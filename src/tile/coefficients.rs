@@ -222,12 +222,36 @@ impl Levels {
     }
 }
 
+/// The coefficients of a block that are not zero, beginning with the last one.
+pub(super) struct Found {
+    /// The place in the scan order, the column, the row, and the level.
+    list: [(u16, u8, u8, u16); 1024],
+    count: usize,
+}
+
+impl Default for Found {
+    fn default() -> Self {
+        Found { list: [(0, 0, 0, 0); 1024], count: 0 }
+    }
+}
+
+impl Found {
+    /// Adds a coefficient. If the level is zero, the next one replaces it, which is faster than
+    /// an `if`.
+    #[inline(always)]
+    fn add(&mut self, i: usize, x: usize, y: usize, level: usize) {
+        self.list[self.count % 1024] = (i as u16, x as u8, y as u8, level as u16);
+        self.count += usize::from(level > 0);
+    }
+}
+
 /// What has to be known to read the levels of a block.
 struct LevelReader<'a, 'b> {
     symbols: &'a mut SymbolDecoder<'b>,
     base: &'a mut [[u16; 5]; 42],
     range: &'a mut [[u16; 5]; 21],
     levels: &'a mut Levels,
+    found: &'a mut Found,
     width_log2: usize,
     height_log2: usize,
 }
@@ -272,6 +296,7 @@ impl LevelReader<'_, '_> {
                 level += self.read_range(context);
             }
             self.levels.set(index, level);
+            self.found.add(i, x, y, level);
         }
     }
 
@@ -354,6 +379,7 @@ impl Tile<'_> {
             base: &mut coeffs.coeff_base[size_context][is_chroma],
             range: &mut coeffs.coeff_br[size_context.min(3)][is_chroma],
             levels: &mut self.levels,
+            found: &mut self.found,
             width_log2,
             height_log2,
         };
@@ -380,6 +406,8 @@ impl Tile<'_> {
         }
         let stride = (1 << height_log2) + BORDER;
         reader.levels.set(x * stride + y, level);
+        reader.found.count = 0;
+        reader.found.add(last, x, y, level);
         match class {
             Class::Both => reader.read(Class::Both, scan, last),
             Class::Rows => reader.read(Class::Rows, scan, last),
@@ -409,12 +437,9 @@ impl Tile<'_> {
         let first = self.plan.coefficients.len();
         let mut total = 0;
         let mut dc_category = 0;
-        for i in 0..count {
-            let (x, y) = position(i);
-            let mut level = u32::from(self.levels.get(x * stride + y) & 255);
-            if level == 0 {
-                continue;
-            }
+        for &(i, x, y, level) in self.found.list[..self.found.count].iter().rev() {
+            let (x, y) = (usize::from(x), usize::from(y));
+            let mut level = u32::from(level);
             let negative = if i == 0 {
                 let negative = self.symbols.flag(&mut coeffs.dc_sign[is_chroma][sign_context]);
                 dc_category = if negative { 1 } else { 2 };

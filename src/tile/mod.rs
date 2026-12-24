@@ -24,7 +24,7 @@ use crate::predict::inter::Scale;
 use crate::symbol::SymbolDecoder;
 use crate::transform::TxType;
 pub(crate) use candidates::WarpSamples;
-use coefficients::Levels;
+use coefficients::{Found, Levels};
 pub(crate) use inter_modes::{Compound, InterIntra, MotionMode};
 use palette::Palettes;
 pub(crate) use plan::{palette_areas, Plan, PlannedBlock, PlannedTransform};
@@ -150,6 +150,7 @@ pub(crate) struct Tile<'a> {
 
     palettes: Box<Palettes>,
     levels: Box<Levels>,
+    found: Box<Found>,
 }
 
 /// The block that is being read.
@@ -208,7 +209,7 @@ impl<'a> Tile<'a> {
             cdfs: Box::new(frame.cdfs.clone()),
             output,
             queue,
-            plan: Plan::default(),
+            plan: queue.plan(),
             above: Edge::new(columns.len().next_multiple_of(32), columns.start, shift_x),
             left: Edge::new(32, rows.start, shift_y),
             read_deltas: false,
@@ -218,6 +219,7 @@ impl<'a> Tile<'a> {
             tx_types: [[TxType::DctDct; 32]; 32],
             palettes: Default::default(),
             levels: Default::default(),
+            found: Default::default(),
             rows,
             columns,
         }
@@ -229,7 +231,6 @@ impl<'a> Tile<'a> {
         let size = 1 << (log2 - 2);
         for row in self.rows.clone().step_by(size) {
             self.left.restart(row, self.shift_y);
-            self.plan = self.queue.plan();
             self.plan.rows = self.rows.clone();
             self.plan.columns = self.columns.clone();
             // The memory can have blocks of an earlier frame.
@@ -240,7 +241,11 @@ impl<'a> Tile<'a> {
                 self.read_restoration_units(row, column, size);
                 self.decode_partition(row, column, log2)?;
             }
-            self.output.plans[row / size].push(std::mem::take(&mut self.plan));
+            let next = self.queue.plan();
+            let plan = std::mem::replace(&mut self.plan, next);
+            // The next row probably needs about as much memory.
+            self.plan.reserve_like(&plan);
+            self.output.plans[row / size].push(plan);
         }
         Ok(self.cdfs)
     }

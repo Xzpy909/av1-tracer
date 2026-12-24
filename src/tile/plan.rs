@@ -105,6 +105,14 @@ impl Plan {
         self.warp_samples.clear();
     }
 
+    /// Makes room for a bit more than another plan has.
+    pub fn reserve_like(&mut self, other: &Plan) {
+        let enough = |count: usize| count + count / 4;
+        self.blocks.reserve(enough(other.blocks.len()));
+        self.transforms.reserve(enough(other.transforms.len()));
+        self.coefficients.reserve(enough(other.coefficients.len()));
+    }
+
     /// Adds a block. Its transforms follow.
     pub(super) fn add_block(&mut self, block: &Block) {
         if block.motion_mode == MotionMode::Warped {

@@ -28,7 +28,7 @@ pub(crate) fn add_grain(picture: &Arc<Picture>, grain: &FilmGrain, pool: &Pool) 
     let job = Arc::new(Job {
         source: picture.clone(),
         output: output.clone(),
-        grain: grain.clone(),
+        grain: *grain,
         planes: OnceLock::new(),
     });
     for band in 0..output.band_count() {

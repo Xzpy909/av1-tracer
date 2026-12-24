@@ -431,9 +431,9 @@ fn smooth_flat<const COUNT: usize, const BOTH: usize>(
         *output = lanes(|l| (sums[l] >> shift) as i16);
         add(&mut sums, at(i + taps + 1));
         add(&mut sums, at(i + doubled + 1));
-        for l in 0..LANES {
-            let old = (at(i - taps)[l] as u16).wrapping_add(at(i - doubled)[l] as u16);
-            sums[l] = sums[l].wrapping_sub(old);
+        let old = at(i - taps).iter().zip(at(i - doubled));
+        for (sum, (&a, &b)) in sums.iter_mut().zip(old) {
+            *sum = sum.wrapping_sub((a as u16).wrapping_add(b as u16));
         }
     }
     output

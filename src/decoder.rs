@@ -125,11 +125,6 @@ impl Decoder {
         self.pool = Arc::new(Pool::new(threads));
     }
 
-    /// Uses the threads of another decoder.
-    pub(crate) fn set_pool(&mut self, pool: Arc<Pool>) {
-        self.pool = pool;
-    }
-
     /// Frames with more luma samples than this give an error, and so do packets whose frames have
     /// more than eight times as many together. The default is 16384 * 16384.
     ///
