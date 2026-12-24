@@ -7,7 +7,7 @@
 
 # av1-tracer
 
-An AV1 video decoder in pure Rust, with no dependencies and no unsafe code.
+An AV1 video and AVIF image decoder in pure Rust, with no dependencies and no unsafe code.
 
 ## Status
 
@@ -17,18 +17,25 @@ In development. What works:
 - Decoding key frames and inter frames with 8, 10 or 12 bits, in all chroma layouts
 - Deblocking, CDEF, super-resolution, loop restoration and film grain
 - Videos with layers for several sizes or frame rates
+- AVIF images as RGB with 8, 10 or 12 bits, with transparency, ICC profile, Exif and XMP. They can
+  consist of tiles or layers, and can be rotated, flipped and cropped.
+- Animated AVIF images
 
 Every pixel is the same as with dav1d in 125 test videos from the libaom project, and in 139 more
-streams made for this project. Damaged videos give errors, and never a panic.
+streams made for this project. AVIF images are compared with libavif, which rounds colors a bit
+differently, and with an exact calculation. Damaged files give errors, and never a panic.
 
-What comes next:
+What comes next is to make it faster. It uses a single thread so far.
 
-- Make it faster. It uses a single thread so far.
-- AVIF stills
+Not supported:
 
-Large scale tile decoding, a special mode for light field pictures, is not supported.
+- Large scale tile decoding, a special mode of AV1 for light field pictures
+- AVIF images that are put together from others in other ways than a grid, and gain maps for HDR
+  screens. If a file has a gain map, you get the normal image.
 
 ## Use
+
+### Videos
 
 ```rust
 use av1_tracer::{Decoder, StreamReader};
@@ -48,24 +55,55 @@ for packet in StreamReader::new(&file)? {
 `StreamReader` reads files that hold nothing but AV1: IVF, OBU and Annex B. For MP4, Matroska and
 WebM, a demuxer gives the packets.
 
-There are two examples. The first writes the decoded frames as raw samples, one plane after the
-other, and the second shows the size and format of a video:
+### Images
+
+```rust
+use av1_tracer::avif::{self, Animation, Pixels};
+
+let image = avif::decode(&file)?;
+match image.pixels {
+    Pixels::U8(samples) => {
+        // `image.channels` samples for each pixel: red, green, blue, and alpha if there is some
+    }
+    Pixels::U16(samples) => {
+        // The same for images with 10 or 12 bits, see `image.bit_depth`
+    }
+}
+
+for frame in Animation::open(&file)?.frames() {
+    let frame = frame?;
+    // Show `frame.image` for `frame.duration`.
+}
+```
+
+`avif::read_info` gives the size and format without decoding, and `avif::read_exif` and
+`avif::read_xmp` give the metadata. The colors stay as they are in the file. `image.color` and
+`image.icc_profile` tell what they mean.
+
+### Examples
+
+The first one writes the frames of a video as raw samples, one plane after the other. The second
+shows the size and format of a video, and the third turns an AVIF image into a PPM file, or a PAM
+file if it has transparency.
 
 ```
 cargo run --release --example av1dec -- input.ivf output.yuv
 cargo run --release --example av1info -- input.ivf
+cargo run --release --example avif2ppm -- input.avif output.ppm
 ```
 
 ## Tests
 
-`cargo test` decodes the small videos in `tests/data`, and damaged versions of them. The videos show
-pictures that FFmpeg generates. `cargo test -- --ignored` encodes more videos and compares every
+`cargo test` decodes the small videos and images in `tests/data`, and damaged versions of them. The
+videos show pictures that FFmpeg generates, and the images show one that the tests calculate.
+`cargo test -- --ignored` encodes more videos and compares every
 pixel with dav1d. It needs an `ffmpeg` with libdav1d, libaom and SVT-AV1.
 
 ## Origin
 
 The decoder is written from the [AV1 specification](https://aomediacodec.github.io/av1-spec/). The
-tables in `src/tables` are taken from it.
+tables in `src/tables` are taken from it. The part for images follows the
+[AVIF specification](https://aomediacodec.github.io/av1-avif/).
 
 ## License
 

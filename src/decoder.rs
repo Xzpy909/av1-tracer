@@ -30,6 +30,12 @@ const ALL_SLOTS: u8 = 0xff;
 pub struct Decoder {
     film_grain: bool,
     max_samples: usize,
+    /// Whether each packet is an image of an AVIF file. Then only its last frame counts.
+    is_image: bool,
+    /// Which of the operating points to decode.
+    operating_point: usize,
+    /// The spatial layer to give out, instead of the highest one.
+    spatial_layer: Option<u8>,
     sequence: Option<Arc<SequenceHeader>>,
     references: [Option<Arc<Reference>>; 8],
     /// A frame of which some tiles are still missing.
@@ -40,6 +46,10 @@ pub struct Decoder {
     shown: Vec<Shown>,
     /// How many of them belong to earlier temporal units.
     shown_before: usize,
+    /// The number of luma samples in all of them.
+    shown_samples: usize,
+    /// How many frames this packet had until now.
+    frame_count: usize,
 }
 
 /// A frame to give out.
@@ -51,6 +61,7 @@ struct Shown {
 /// A frame that is being decoded.
 struct Current {
     setup: Setup,
+    spatial_id: u8,
     /// The probabilities to keep.
     final_cdfs: Option<Box<Cdfs>>,
     decoded: Option<Decoded>,
@@ -82,12 +93,17 @@ impl Decoder {
         Decoder {
             film_grain: true,
             max_samples: 16384 * 16384,
+            is_image: false,
+            operating_point: 0,
+            spatial_layer: None,
             sequence: None,
             references: Default::default(),
             current: None,
             at_risk: ALL_SLOTS,
             shown: Vec::new(),
             shown_before: 0,
+            shown_samples: 0,
+            frame_count: 0,
         }
     }
 
@@ -98,7 +114,8 @@ impl Decoder {
         self.film_grain = film_grain;
     }
 
-    /// Frames with more luma samples than this give an error. The default is 16384 * 16384.
+    /// Frames with more luma samples than this give an error, and so do packets whose frames have
+    /// more than eight times as many together. The default is 16384 * 16384.
     ///
     /// A few bytes are enough to ask for a very large frame, so this keeps damaged files from
     /// using up the memory.
@@ -106,11 +123,19 @@ impl Decoder {
         self.max_samples = max_samples;
     }
 
+    /// Prepares the decoder for the images of an AVIF file, where each packet gives one frame at
+    /// most. This also chooses which layers to decode, and which one of them to give out.
+    pub(crate) fn set_image(&mut self, operating_point: usize, spatial_layer: Option<u8>) {
+        self.is_image = true;
+        self.operating_point = operating_point;
+        self.spatial_layer = spatial_layer;
+    }
+
     /// Decodes a packet of a video, which is called a temporal unit. Usually this gives one
     /// frame.
     pub fn decode(&mut self, data: &[u8]) -> Result<Vec<Frame>, DecodeError> {
         self.at_risk = ALL_SLOTS;
-        self.shown_before = 0;
+        (self.shown_before, self.shown_samples, self.frame_count) = (0, 0, 0);
         let result = self.decode_unit(data);
         let shown = std::mem::take(&mut self.shown);
         if let Err(error) = result {
@@ -150,10 +175,10 @@ impl Decoder {
         }
     }
 
-    /// Videos can have layers for different sizes and frame rates. The first operating point is
-    /// the one with the best quality, and tells which layers it needs.
+    /// Videos can have layers for different sizes and frame rates. An operating point tells which
+    /// of them to decode. The first one has the best quality.
     fn operating_point(&self) -> Option<&OperatingPoint> {
-        self.sequence.as_ref()?.operating_points.first()
+        self.sequence.as_ref()?.operating_points.get(self.operating_point)
     }
 
     fn is_wanted(&self, obu: &Obu) -> bool {
@@ -166,6 +191,9 @@ impl Decoder {
         match obu.kind {
             ObuKind::SequenceHeader => {
                 let sequence = SequenceHeader::parse(obu.payload)?;
+                if self.operating_point >= sequence.operating_points.len() {
+                    return Err(DecodeError::Invalid("the operating point does not exist"));
+                }
                 if self.sequence.as_deref() != Some(&sequence) {
                     self.sequence = Some(Arc::new(sequence));
                     self.references = Default::default();
@@ -198,6 +226,13 @@ impl Decoder {
 
     /// Reads the header of a frame.
     fn start_frame(&mut self, r: &mut BitReader, obu: &Obu) -> Result<()> {
+        /// An image can have some hidden frames and layers. A file with more of them would only
+        /// take a lot of time.
+        const MAX_IMAGE_FRAMES: usize = 64;
+        self.frame_count += 1;
+        if self.is_image && self.frame_count > MAX_IMAGE_FRAMES {
+            return Err(DecodeError::Unsupported("images made of so many frames"));
+        }
         let sequence = self.sequence.clone();
         let sequence = sequence.ok_or(DecodeError::Invalid("there is no sequence header"))?;
         let references: References =
@@ -210,7 +245,7 @@ impl Decoder {
         }
         let header = match header? {
             ParsedHeader::New(header) => *header,
-            ParsedHeader::ShowExisting(slot) => return self.show_again(slot),
+            ParsedHeader::ShowExisting(slot) => return self.show_again(slot, obu.spatial_id),
         };
         // A key frame that is shown later replaces all others at that time.
         self.at_risk = if header.frame_type == FrameType::Key { ALL_SLOTS } else { refresh };
@@ -218,30 +253,51 @@ impl Decoder {
             return Err(DecodeError::Unsupported("the frame is larger than allowed"));
         }
         let setup = Setup::new(sequence, header, &self.references)?;
-        self.current = Some(Current { setup, final_cdfs: None, decoded: None, next_tile: 0 });
+        self.current = Some(Current {
+            setup,
+            spatial_id: obu.spatial_id,
+            final_cdfs: None,
+            decoded: None,
+            next_tile: 0,
+        });
         Ok(())
     }
 
     /// Shows a frame that was decoded earlier.
-    fn show_again(&mut self, slot: usize) -> Result<()> {
+    fn show_again(&mut self, slot: usize, spatial_id: u8) -> Result<()> {
         let Some(reference) = self.references[slot].clone() else {
             self.at_risk = 0;
             return Err(DecodeError::MissingReference);
         };
-        self.show(&reference);
+        self.show(&reference, spatial_id)?;
         if reference.header.frame_type == FrameType::Key {
             self.references = std::array::from_fn(|_| Some(reference.clone()));
         }
         Ok(())
     }
 
-    fn show(&mut self, reference: &Reference) {
-        if self.operating_point().and_then(|p| p.highest_spatial_layer()) > Some(0) {
+    fn show(&mut self, reference: &Reference, spatial_id: u8) -> Result<()> {
+        // Tiny frames take some memory too.
+        let samples = |picture: &Picture| (picture.size.width * picture.size.height).max(4096);
+        if self.spatial_layer.is_some_and(|layer| layer != spatial_id) {
+            return Ok(());
+        }
+        if self.is_image {
+            self.shown.clear();
+            self.shown_samples = 0;
+        } else if self.operating_point().and_then(|p| p.highest_spatial_layer()) > Some(0) {
             // Only the largest version of each frame counts, and that is the last one.
-            self.shown.truncate(self.shown_before);
+            for shown in self.shown.drain(self.shown_before..) {
+                self.shown_samples -= samples(&shown.picture);
+            }
         }
         let (picture, grain) = (reference.picture.clone(), reference.header.film_grain);
+        self.shown_samples += samples(&picture);
+        if self.shown_samples / 8 > self.max_samples.max(4096) {
+            return Err(DecodeError::Unsupported("so many frames in one packet"));
+        }
         self.shown.push(Shown { picture, grain });
+        Ok(())
     }
 
     /// Decodes the tiles of a tile group, and finishes the frame if they are the last ones.
@@ -251,14 +307,15 @@ impl Decoder {
         current.decode_tiles(data)?;
         if current.next_tile == current.setup.header.tiles.count() {
             if let Some(current) = self.current.take() {
-                self.finish_frame(current);
+                self.finish_frame(current)?;
             }
         }
         Ok(())
     }
 
-    fn finish_frame(&mut self, current: Current) {
-        let Some(mut decoded) = current.decoded else { return };
+    fn finish_frame(&mut self, current: Current) -> Result<()> {
+        let Some(mut decoded) = current.decoded else { return Ok(()) };
+        let spatial_id = current.spatial_id;
         let segments = current.setup.segments(&decoded.blocks);
         let Setup { sequence, header, cdfs, .. } = current.setup;
         let mut cdfs = match current.final_cdfs {
@@ -276,7 +333,7 @@ impl Decoder {
         });
         let reference = Arc::new(Reference { header, picture, cdfs, segments, motion });
         if reference.header.show_frame {
-            self.show(&reference);
+            self.show(&reference, spatial_id)?;
         }
         for (i, slot) in self.references.iter_mut().enumerate() {
             if reference.header.refresh >> i & 1 == 1 {
@@ -284,6 +341,7 @@ impl Decoder {
             }
         }
         self.at_risk = ALL_SLOTS;
+        Ok(())
     }
 }
 

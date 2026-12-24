@@ -26,6 +26,20 @@ pub(crate) struct FrameSize {
 }
 
 impl FrameSize {
+    /// The size of a frame that does not use super-resolution.
+    pub fn new(width: usize, height: usize) -> Self {
+        FrameSize {
+            width,
+            height,
+            upscaled_width: width,
+            superres_denominator: SUPERRES_NUMERATOR,
+            render_width: width,
+            render_height: height,
+            mi_cols: 2 * width.div_ceil(8),
+            mi_rows: 2 * height.div_ceil(8),
+        }
+    }
+
     pub fn parse(r: &mut BitReader, seq: &SequenceHeader, has_own_size: bool) -> Result<Self> {
         let (mut width, mut height) = (seq.info.max_width, seq.info.max_height);
         if has_own_size {
@@ -86,13 +100,9 @@ impl FrameSize {
         }
         Ok(FrameSize {
             width,
-            height,
-            upscaled_width,
             superres_denominator: denominator,
-            render_width: upscaled_width,
-            render_height: height,
             mi_cols: 2 * width.div_ceil(8),
-            mi_rows: 2 * height.div_ceil(8),
+            ..Self::new(upscaled_width, height)
         })
     }
 

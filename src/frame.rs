@@ -37,6 +37,19 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// An empty frame of another size.
+    pub(crate) fn new_like(&self, width: usize, height: usize) -> Picture {
+        let size = FrameSize::new(width, height);
+        let layout = self.layout();
+        let planes = (0..layout.planes()).map(|i| {
+            let (x, y) = if i > 0 { layout.shifts() } else { (0, 0) };
+            let (width, height) = size.plane_size(x, y);
+            Grid::new(0..height, 0..width, 0)
+        });
+        let (bit_depth, color) = (self.bit_depth(), self.color());
+        Picture { size, bit_depth, layout, color, planes: planes.collect() }
+    }
+
     /// The width in samples of the first plane.
     #[allow(clippy::misnamed_getters)] // The other width is the one before super-resolution.
     pub fn width(&self) -> usize {
@@ -100,7 +113,17 @@ impl<'a> Plane<'a> {
 
     /// The rows from top to bottom.
     pub fn rows(&self) -> impl ExactSizeIterator<Item = &'a [u16]> {
-        let (samples, width) = (self.samples, self.width);
-        (0..self.height).map(move |y| samples.row(y, 0..width))
+        let plane = *self;
+        (0..self.height).map(move |y| plane.row(y))
+    }
+
+    /// One row. The first one has the number 0.
+    ///
+    /// # Panics
+    ///
+    /// If there are not that many rows.
+    pub fn row(&self, y: usize) -> &'a [u16] {
+        assert!(y < self.height, "the plane has only {} rows", self.height);
+        self.samples.row(y, 0..self.width)
     }
 }
