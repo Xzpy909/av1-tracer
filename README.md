@@ -22,8 +22,11 @@ In development. What works:
 - Animated AVIF images
 
 Every pixel is the same as with dav1d in 125 test videos from the libaom project, and in 139 more
-streams made for this project. AVIF images are compared with libavif, which rounds colors a bit
-differently, and with an exact calculation. Damaged files give errors, and never a panic.
+streams made for this project. Damaged files give errors, and never a panic.
+
+Of the 236 sample files that come with the AVIF specification and libavif, 233 are decoded right.
+They are compared with libavif, which rounds colors a bit differently, and with an exact calculation.
+The other three give errors: two of them in libavif too, and the third is damaged on purpose.
 
 What comes next is to make it faster. It uses a single thread so far.
 
@@ -32,6 +35,7 @@ Not supported:
 - Large scale tile decoding, a special mode of AV1 for light field pictures
 - AVIF images that are put together from others in other ways than a grid, and gain maps for HDR
   screens. If a file has a gain map, you get the normal image.
+- Colors with constant luminance, which hardly any file uses
 
 ## Use
 
