@@ -78,7 +78,7 @@ pub(crate) fn finish_band(
         let columns = 0..(size.mi_cols * 4) >> shift_x;
         let is_final = !has_superres && filters.units[plane].is_none();
         let mut output = match is_final {
-            true => Grid::new(rows.clone(), columns.clone(), 0),
+            true => picture.band_buffer(rows.clone(), columns.clone()),
             false => buffers.grid(rows.clone(), columns.clone()),
         };
         for row in rows {
@@ -98,7 +98,7 @@ pub(crate) fn finish_band(
         let mut wide_deblocked = None;
         if has_superres {
             let mut wide = match units {
-                None => Grid::new(rows.clone(), columns.clone(), 0),
+                None => picture.band_buffer(rows.clone(), columns.clone()),
                 Some(_) => buffers.grid(rows.clone(), columns.clone()),
             };
             superres::upscale(drawing, plane, &filtered, &mut wide, rows.clone());
@@ -113,7 +113,7 @@ pub(crate) fn finish_band(
             }
         }
         let Some(units) = units else { return filtered };
-        let mut output = Grid::new(rows, columns, 0);
+        let mut output = picture.band_buffer(rows, columns);
         let around = wide_deblocked.as_ref().unwrap_or(deblocked);
         units.restore(around, &filtered, &mut output, &mut buffers.restoration);
         buffers.keep(filtered);

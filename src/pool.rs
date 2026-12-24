@@ -21,6 +21,8 @@ pub(crate) struct Queue {
     changed: Condvar,
     /// Memory for threads that help out.
     spare: Mutex<Vec<Box<Scratch>>>,
+    /// Memory of pictures that nobody uses any longer.
+    buffers: Mutex<VecDeque<Vec<u16>>>,
     /// The number of threads, together with the one that adds the tasks.
     threads: usize,
 }
@@ -50,6 +52,7 @@ impl Pool {
                 state: Mutex::new(state),
                 changed: Condvar::new(),
                 spare: Mutex::default(),
+                buffers: Mutex::default(),
                 threads: threads.max(1),
             }),
         }
@@ -105,6 +108,24 @@ impl Queue {
     pub fn help(&self) -> bool {
         let task = lock(&self.state).tasks.pop_front();
         task.map(|task| self.run(task)).is_some()
+    }
+
+    /// Gives memory for samples, which can still have old ones. New memory from the system is
+    /// slower, because it has to be cleared.
+    pub fn buffer(&self, length: usize) -> Vec<u16> {
+        let mut buffers = lock(&self.buffers);
+        let found = buffers.iter().position(|buffer| buffer.len() == length);
+        let buffer = found.and_then(|index| buffers.swap_remove_back(index));
+        drop(buffers);
+        buffer.unwrap_or_else(|| vec![0; length])
+    }
+
+    /// Keeps memory for later, but not more than `limit` buffers.
+    pub fn keep(&self, unused: impl Iterator<Item = Vec<u16>>, limit: usize) {
+        let mut buffers = lock(&self.buffers);
+        buffers.extend(unused);
+        let excess = buffers.len().saturating_sub(limit);
+        buffers.drain(..excess);
     }
 
     fn run(&self, task: Task) {

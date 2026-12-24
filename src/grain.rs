@@ -47,11 +47,14 @@ struct Job {
     planes: OnceLock<Vec<Option<PlaneNoise>>>,
 }
 
+/// The number of values that a sample with 12 bits can have.
+const MAX_VALUES: usize = 4096;
+
 /// The noise for a plane.
 struct PlaneNoise {
     noise: Noise,
     /// How strong it is for each value of a sample.
-    scaling: Vec<u8>,
+    scaling: Box<[u8; MAX_VALUES]>,
     max: i16,
 }
 
@@ -107,19 +110,20 @@ impl Job {
         let shift = u32::from(grain.scaling_shift);
         let mut outputs = Vec::with_capacity(input.len());
         for (plane, noise) in planes.iter().enumerate() {
-            let mut samples = input[plane].clone();
-            let Some(PlaneNoise { noise, scaling, max }) = noise else {
-                outputs.push(samples);
-                continue;
-            };
             let (shift_x, shift_y) = source.shifts(plane);
             let (width, height) = source.size.plane_size(shift_x, shift_y);
             let rows = source.band_rows(band, shift_y);
+            let mut samples = output.band_buffer(rows.clone(), input[plane].columns());
+            let Some(PlaneNoise { noise, scaling, max }) = noise else {
+                samples.data_mut().copy_from_slice(input[plane].data());
+                outputs.push(samples);
+                continue;
+            };
             let mut noise_row = vec![0; width + BLOCK_SIZE];
             let mut brightness = vec![0; width];
             for y in rows.start..rows.end.min(height) {
                 noise.fill_row(y, &mut noise_row);
-                let row = samples.row_mut(y, 0..width);
+                let row = input[plane].row(y, 0..width);
                 if plane > 0 {
                     let luma = input[0].row(y << shift_y, 0..source.size.upscaled_width);
                     average_luma(luma, shift_x, &mut brightness);
@@ -131,13 +135,10 @@ impl Job {
                     brightness.copy_from_slice(row);
                 }
                 for value in &mut brightness {
-                    *value = u16::from(scaling[usize::from(*value)]);
+                    *value = u16::from(scaling[usize::from(*value) % MAX_VALUES]);
                 }
-                let noise = noise_row.iter().zip(&brightness);
-                for (sample, (&noise, &strength)) in row.iter_mut().zip(noise) {
-                    let noise = to_i16(round(i32::from(strength as i16) * i32::from(noise), shift));
-                    *sample = (*sample as i16 + noise).clamp(min, *max) as u16;
-                }
+                let output = samples.row_mut(y, 0..width);
+                add_noise(row, output, &noise_row, &brightness, shift, (min, *max));
             }
             outputs.push(samples);
         }
@@ -341,7 +342,7 @@ fn blend_weights(shift: usize, distance: usize) -> (i32, i32) {
 }
 
 /// How strong the noise is for each value of a sample.
-fn scaling_table(curve: &ScalingCurve, bit_depth: u8) -> Vec<u8> {
+fn scaling_table(curve: &ScalingCurve, bit_depth: u8) -> Box<[u8; MAX_VALUES]> {
     let points = curve.points();
     let mut table = [0; 257];
     if let (Some(first), Some(last)) = (points.first(), points.last()) {
@@ -365,7 +366,29 @@ fn scaling_table(curve: &ScalingCurve, bit_depth: u8) -> Vec<u8> {
         let (start, end) = (i32::from(table[index]), i32::from(table[index + 1]));
         (start + round((end - start) * rest, shift)) as u8
     };
-    (0..256 << shift).map(between).collect()
+    let mut values = Box::new([0; MAX_VALUES]);
+    for (value, output) in values[..256 << shift].iter_mut().enumerate() {
+        *output = between(value);
+    }
+    values
+}
+
+/// Adds the noise to a row of samples, and limits them.
+fn add_noise(
+    samples: &[u16],
+    output: &mut [u16],
+    noise: &[i16],
+    strengths: &[u16],
+    shift: u32,
+    (min, max): (i16, i16),
+) {
+    let half = 1 << shift >> 1;
+    let noise = noise.iter().zip(strengths);
+    for ((output, &sample), (&noise, &strength)) in output.iter_mut().zip(samples).zip(noise) {
+        let product = i32::from(strength as i16) * i32::from(noise);
+        let noise = to_i16((product + half) >> (shift & 15));
+        *output = (sample as i16 + noise).max(min).min(max) as u16;
+    }
 }
 
 /// The luma samples at the places of the color samples.
@@ -374,8 +397,12 @@ fn average_luma(luma: &[u16], shift_x: usize, output: &mut [u16]) {
         output.copy_from_slice(luma);
         return;
     }
-    for (output, pair) in output.iter_mut().zip(luma.chunks(2)) {
-        *output = (pair[0] + pair[pair.len() - 1] + 1) >> 1;
+    let pairs = luma.chunks_exact(2);
+    if let ([last], Some(output)) = (pairs.remainder(), output.last_mut()) {
+        *output = *last;
+    }
+    for (output, pair) in output.iter_mut().zip(pairs) {
+        *output = (pair[0] + pair[1] + 1) >> 1;
     }
 }
 
@@ -383,8 +410,10 @@ fn average_luma(luma: &[u16], shift_x: usize, output: &mut [u16]) {
 fn mix_brightness(brightness: &mut [u16], samples: &[u16], mix: &ChromaMix, bit_depth: u8) {
     let max = (1 << bit_depth) - 1;
     let offset = mix.offset << (bit_depth - 8);
+    let (luma, chroma) = (mix.luma as i16, mix.chroma as i16);
     for (brightness, &sample) in brightness.iter_mut().zip(samples) {
-        let sum = i32::from(*brightness) * mix.luma + i32::from(sample) * mix.chroma;
+        let sum = i32::from(*brightness as i16) * i32::from(luma)
+            + i32::from(sample as i16) * i32::from(chroma);
         *brightness = to_i16((sum >> 6) + offset).clamp(0, max) as u16;
     }
 }

@@ -145,6 +145,16 @@ impl Picture {
         self.band(band)
     }
 
+    /// Memory for a plane of a band, which can still have old samples.
+    pub fn band_buffer(&self, rows: Range<usize>, columns: Range<usize>) -> Grid<u16> {
+        let length = rows.len() * columns.len();
+        let data = match &self.queue {
+            Some(queue) => queue.buffer(length),
+            None => vec![0; length],
+        };
+        Grid::from_data(rows, columns, data)
+    }
+
     /// Hands in the samples of a band.
     pub fn finish_band(&self, band: usize, planes: Vec<Grid<u16>>) {
         let _ = self.bands[band].set(planes);
@@ -157,6 +167,17 @@ impl Picture {
     pub fn fail(&self) {
         *lock(&self.has_failed) = true;
         self.changed.notify_all();
+    }
+}
+
+impl Drop for Picture {
+    fn drop(&mut self) {
+        if let Some(queue) = &self.queue {
+            // Enough for two pictures
+            let limit = 2 * self.bands.len() * self.layout.planes();
+            let planes = self.bands.iter_mut().filter_map(OnceLock::take).flatten();
+            queue.keep(planes.map(Grid::into_data), limit);
+        }
     }
 }
 
