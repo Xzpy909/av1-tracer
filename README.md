@@ -106,7 +106,7 @@ cargo run --release --example avif2ppm -- input.avif output.ppm
 
 ## Speed
 
-Decoding 1920x1080 videos on a desktop computer with 12 cores, in frames per second:
+Decoding 1920x1080 videos on a desktop computer, in frames per second:
 
 | Video | 1 thread | 4 threads | All cores |
 | --- | ---: | ---: | ---: |
