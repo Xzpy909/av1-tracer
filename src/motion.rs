@@ -1,0 +1,156 @@
+//! Motion that is taken over from earlier frames.
+//!
+//! Each frame keeps a motion vector for every 8x8 luma samples. Assuming that things keep moving
+//! at the same speed, these vectors show where the blocks of the next frames are likely to go.
+
+use crate::block::{BlockInfo, Mv};
+use crate::frame::Reference;
+use crate::grid::Grid;
+use crate::header::{
+    FrameHeader, SequenceHeader, ALTREF2_FRAME, ALTREF_FRAME, BWDREF_FRAME, GOLDEN_FRAME,
+    INTRA_FRAME, LAST2_FRAME, LAST_FRAME,
+};
+
+/// The largest number of frames that a motion vector is stretched over.
+const MAX_FRAME_DISTANCE: i32 = 31;
+
+/// A motion vector, and how many frames it spans. Zero stands for no vector.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SavedMotion {
+    pub mv: Mv,
+    pub distance: u8,
+}
+
+impl SavedMotion {
+    /// The motion over another number of frames, which is negative for the other direction.
+    pub fn over(self, distance: i32) -> Mv {
+        let distance = distance.clamp(-MAX_FRAME_DISTANCE, MAX_FRAME_DISTANCE);
+        let factor = distance * (16384 / i32::from(self.distance.max(1)));
+        let scale = |value: i16| {
+            let product = i32::from(value) * factor;
+            // Rounded to the nearest number, and away from zero in the middle
+            let rounded = (product.abs() + (1 << 13)) >> 14;
+            (rounded * product.signum()).clamp(-(1 << 14) + 1, (1 << 14) - 1)
+        };
+        Mv::new(scale(self.mv.row), scale(self.mv.col))
+    }
+}
+
+/// Picks the vectors of a decoded frame that later frames can use.
+pub(crate) fn save_motion(
+    sequence: &SequenceHeader,
+    header: &FrameHeader,
+    blocks: &Grid<BlockInfo>,
+) -> Grid<SavedMotion> {
+    const LIMIT: u16 = (1 << 12) - 1;
+    let (rows, columns) = (header.size.mi_rows / 2, header.size.mi_cols / 2);
+    let mut motion = Grid::new(0..rows, 0..columns, SavedMotion::default());
+    if header.frame_type.is_intra() {
+        return motion;
+    }
+    // Whether each reference frame is in the past, and how far. At exactly half of the range of the
+    // order hints, a frame is in the past but has no distance.
+    let current = header.order_hint;
+    let references = header.order_hints.map(|hint| {
+        let distance = sequence.relative_distance(current, hint);
+        let is_usable = (1..=MAX_FRAME_DISTANCE).contains(&distance);
+        let is_past = sequence.relative_distance(hint, current) < 0;
+        (is_past, if is_usable { distance as u8 } else { 0 })
+    });
+    for row in 0..rows {
+        let saved = motion.row_mut(row, 0..columns);
+        let blocks = blocks.row(2 * row + 1, 0..2 * columns);
+        for (saved, block) in saved.iter_mut().zip(blocks.iter().skip(1).step_by(2)) {
+            for (mv, reference) in block.mv.into_iter().zip(block.references) {
+                if reference <= INTRA_FRAME {
+                    continue;
+                }
+                let (is_past, distance) = references[reference as usize];
+                let is_small = mv.row.unsigned_abs() <= LIMIT && mv.col.unsigned_abs() <= LIMIT;
+                if is_past && is_small {
+                    *saved = SavedMotion { mv, distance };
+                }
+            }
+        }
+    }
+    motion
+}
+
+/// Finds out which motion passes through each 8x8 luma samples of a new frame.
+pub(crate) fn project_motion(
+    sequence: &SequenceHeader,
+    header: &FrameHeader,
+    references: &[Option<&Reference>; 8],
+) -> Grid<SavedMotion> {
+    let (rows, columns) = (header.size.mi_rows / 2, header.size.mi_cols / 2);
+    let mut field = Grid::new(0..rows, 0..columns, SavedMotion::default());
+    let distance = |frame: i8| {
+        sequence.relative_distance(header.order_hints[frame as usize], header.order_hint)
+    };
+    // Later projections replace earlier ones at the same place.
+    let mut project = |frame: i8, is_future: bool| {
+        references[frame as usize].is_some_and(|reference| {
+            project_frame(&mut field, reference, distance(frame), is_future)
+        })
+    };
+
+    let last = references[LAST_FRAME as usize];
+    let last_altref = last.map(|r| r.header.order_hints[ALTREF_FRAME as usize]);
+    if last_altref != Some(header.order_hints[GOLDEN_FRAME as usize]) {
+        project(LAST_FRAME, false);
+    }
+    let mut remaining = 2;
+    for frame in [BWDREF_FRAME, ALTREF2_FRAME, ALTREF_FRAME] {
+        let is_allowed = remaining > 0 || frame != ALTREF_FRAME;
+        if distance(frame) > 0 && is_allowed && project(frame, true) {
+            remaining -= 1;
+        }
+    }
+    if remaining > 0 {
+        project(LAST2_FRAME, false);
+    }
+    field
+}
+
+/// Follows the vectors of a reference frame to where they meet the current one. Returns false if
+/// the frame has no suitable vectors.
+fn project_frame(
+    field: &mut Grid<SavedMotion>,
+    reference: &Reference,
+    distance: i32,
+    is_future: bool,
+) -> bool {
+    let (rows, columns) = (field.rows().end, field.columns().end);
+    let motion = &reference.motion;
+    let has_same_size = motion.rows().end == rows && motion.columns().end == columns;
+    if !has_same_size || reference.header.frame_type.is_intra() {
+        return false;
+    }
+    if distance.abs() > MAX_FRAME_DISTANCE {
+        return true;
+    }
+    let sign = if is_future { 1 } else { -1 };
+    // Moves a position, but only so far out of its group of 8
+    let shift = |position: usize, motion: i16, count: usize, limit: isize| {
+        let position = position as isize;
+        let start = position & !7;
+        let position = position + sign * isize::from(motion / 64);
+        let allowed = (start - limit).max(0)..(start + 8 + limit).min(count as isize);
+        allowed.contains(&position).then_some(position as usize)
+    };
+    for row in 0..rows {
+        for column in 0..columns {
+            let saved = motion[(row, column)];
+            if saved.distance == 0 {
+                continue;
+            }
+            let mv = saved.over(distance * sign as i32);
+            let row = shift(row, mv.row, rows, 0);
+            let column = shift(column, mv.col, columns, 8);
+            if let (Some(row), Some(column)) = (row, column) {
+                field[(row, column)] = saved;
+            }
+        }
+    }
+    true
+}

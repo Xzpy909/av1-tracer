@@ -1,0 +1,469 @@
+//! Prediction from other frames: fetching samples and interpolating between them.
+
+use crate::block::Mv;
+use crate::grid::Grid;
+use crate::tables::interpolation::SUBPEL_FILTERS;
+
+/// The number of the filter that mixes the two closest samples.
+pub(crate) const BILINEAR: u8 = 3;
+
+/// The largest width and height of a block.
+pub(crate) const MAX_SIZE: usize = 128;
+
+/// Subtracted from predictions that will be combined with others, so they fit into 16 bits.
+pub(crate) const BIAS: i32 = 8192;
+
+/// How much larger a reference frame is than the current one, in units of 1/16384.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Scale {
+    x: u32,
+    y: u32,
+}
+
+impl Scale {
+    pub const NONE: Scale = Scale { x: 1 << 14, y: 1 << 14 };
+
+    /// Works out the scale from the sizes of the frames. A reference frame can be up to twice as
+    /// large as the current one in each direction, or 16 times smaller.
+    pub fn new(size: (usize, usize), reference: (usize, usize)) -> Option<Self> {
+        let scale = |size: usize, reference: usize| {
+            let is_allowed = 2 * size >= reference && size <= 16 * reference;
+            is_allowed.then(|| (((reference << 14) + size / 2) / size) as u32)
+        };
+        Some(Scale { x: scale(size.0, reference.0)?, y: scale(size.1, reference.1)? })
+    }
+
+    pub fn is_scaled(self) -> bool {
+        self != Self::NONE
+    }
+}
+
+/// Where a block comes from in one direction, in units of 1/1024 sample.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Position {
+    start: i32,
+    /// The distance between two samples.
+    step: i32,
+}
+
+impl Position {
+    /// `position` is the place of the block, and `mv` the part of its motion vector.
+    fn new(position: usize, mv: i16, shift: usize, scale: u32) -> Self {
+        let original = ((position as i64) << 4) + i64::from((2 * i32::from(mv)) >> shift) + 8;
+        let base = original * i64::from(scale) - (8 << 14);
+        let start = ((base.abs() + 128) >> 8) * base.signum() + 32;
+        Position { start: start as i32, step: ((scale + 8) >> 4) as i32 }
+    }
+
+    /// The first sample, and how many are needed for a block with this many samples.
+    fn range(self, count: usize) -> (isize, usize) {
+        let first = (self.start >> 10) as isize - 3;
+        let length = (((count as i32 - 1) * self.step + 1023) >> 10) + 8;
+        (first, length as usize)
+    }
+
+    /// The first position within the samples that `range` describes.
+    fn offset(self) -> i32 {
+        self.start & 1023
+    }
+}
+
+/// How the results of a filter are rounded and stored.
+pub(crate) trait Rounding: Copy {
+    type Sample: Copy + Default;
+
+    /// Takes the sum after the vertical filter. Its scale is `1 << (14 - FIRST)`, where `FIRST`
+    /// is the number of bits that were removed after the horizontal filter.
+    fn store(self, sum: i32) -> Self::Sample;
+}
+
+/// For blocks with one prediction: results are final samples.
+#[derive(Clone, Copy)]
+pub(crate) struct ToSamples {
+    shift: u32,
+    max: i32,
+}
+
+/// For blocks with two predictions: results have a few more bits.
+#[derive(Clone, Copy)]
+pub(crate) struct ToPrediction;
+
+impl ToSamples {
+    pub fn new(bit_depth: u8) -> Self {
+        ToSamples { shift: 14 - first_shift(bit_depth), max: (1 << bit_depth) - 1 }
+    }
+}
+
+impl Rounding for ToSamples {
+    type Sample = u16;
+
+    #[inline(always)]
+    fn store(self, sum: i32) -> u16 {
+        ((sum + (1 << self.shift >> 1)) >> self.shift).clamp(0, self.max) as u16
+    }
+}
+
+impl Rounding for ToPrediction {
+    type Sample = i16;
+
+    #[inline(always)]
+    fn store(self, sum: i32) -> i16 {
+        (((sum + 64) >> 7) - BIAS) as i16
+    }
+}
+
+/// How many bits are removed after the horizontal filter.
+pub(crate) fn first_shift(bit_depth: u8) -> u32 {
+    if bit_depth == 12 {
+        5
+    } else {
+        3
+    }
+}
+
+/// A plane of a reference frame.
+#[derive(Clone, Copy)]
+pub(crate) struct Source<'a> {
+    pub samples: &'a Grid<u16>,
+    pub width: usize,
+    pub height: usize,
+}
+
+impl<'a> Source<'a> {
+    /// Gives samples of a rectangle and the distance between its rows. Behind the edges of the
+    /// plane its outermost samples are repeated, which needs a copy.
+    pub fn fetch(
+        &self,
+        (row, rows): (isize, usize),
+        (column, columns): (isize, usize),
+        buffer: &'a mut [u16],
+    ) -> (&'a [u16], usize) {
+        let is_inside = row >= 0
+            && column >= 0
+            && row as usize + rows <= self.height
+            && column as usize + columns <= self.width;
+        if is_inside {
+            return (self.samples.tail(row as usize, column as usize), self.samples.stride());
+        }
+        let last = self.width as isize - 1;
+        // How many samples lie before, in and behind the plane
+        let before = (-column).clamp(0, columns as isize) as usize;
+        let behind = (column + columns as isize - 1 - last).clamp(0, columns as isize) as usize;
+        for (i, output) in buffer.chunks_exact_mut(columns).take(rows).enumerate() {
+            let row = (row + i as isize).clamp(0, self.height as isize - 1) as usize;
+            let row = self.samples.row(row, 0..self.width);
+            output[..before].fill(row[0]);
+            if before + behind < columns {
+                let start = (column + before as isize) as usize;
+                let count = columns - before - behind;
+                output[before..before + count].copy_from_slice(&row[start..start + count]);
+            }
+            output[columns - behind..].fill(row[last as usize]);
+        }
+        (buffer, columns)
+    }
+}
+
+/// Space for intermediate results.
+pub(crate) struct Buffers {
+    fetched: Vec<u16>,
+    filtered: Vec<i16>,
+}
+
+impl Default for Buffers {
+    fn default() -> Self {
+        // Scaled blocks need up to twice as many samples in each direction.
+        let side = 2 * MAX_SIZE + 9;
+        Buffers { fetched: vec![0; side * side], filtered: vec![0; side * MAX_SIZE] }
+    }
+}
+
+/// Which block to predict, and from where.
+#[derive(Clone, Copy)]
+pub(crate) struct Motion {
+    /// The position in the plane, in samples.
+    pub row: usize,
+    pub column: usize,
+    pub width: usize,
+    pub height: usize,
+    pub mv: Mv,
+    /// How much smaller the plane is than luma, as powers of two.
+    pub shift_x: usize,
+    pub shift_y: usize,
+    pub scale: Scale,
+    /// Filters in the vertical and horizontal direction.
+    pub filters: [u8; 2],
+}
+
+/// Small blocks use shorter filters.
+fn filter_kind(filter: u8, length: usize) -> usize {
+    match filter {
+        0 | 2 if length <= 4 => 4,
+        1 if length <= 4 => 5,
+        _ => usize::from(filter.min(BILINEAR)),
+    }
+}
+
+/// Predicts a block from a plane of another frame.
+pub(crate) fn predict<R: Rounding>(
+    source: &Source,
+    motion: &Motion,
+    bit_depth: u8,
+    buffers: &mut Buffers,
+    rounding: R,
+    output: &mut [R::Sample],
+    stride: usize,
+) {
+    let (width, height) = (motion.width, motion.height);
+    let x = Position::new(motion.column, motion.mv.col, motion.shift_x, motion.scale.x);
+    let y = Position::new(motion.row, motion.mv.row, motion.shift_y, motion.scale.y);
+    let filters_x = &SUBPEL_FILTERS[filter_kind(motion.filters[1], width)];
+    let filters_y = &SUBPEL_FILTERS[filter_kind(motion.filters[0], height)];
+    let (columns, rows) = (x.range(width), y.range(height));
+    let (input, input_stride) = source.fetch(rows, columns, &mut buffers.fetched);
+    let shift = first_shift(bit_depth);
+    let output = output.chunks_mut(stride).take(height).map(|row| &mut row[..width]);
+    let phase = |offset: i32| (offset >> 6 & 15) as usize;
+
+    if motion.scale.is_scaled() {
+        let filtered = &mut buffers.filtered[..rows.1 * width];
+        for (input, output) in input.chunks(input_stride).zip(filtered.chunks_exact_mut(width)) {
+            for (i, value) in output.iter_mut().enumerate() {
+                let position = x.offset() + i as i32 * x.step;
+                let samples = &input[(position >> 10) as usize..][..8];
+                let sum: i32 = samples
+                    .iter()
+                    .zip(&filters_x[phase(position)])
+                    .map(|(&sample, &tap)| i32::from(sample) * i32::from(tap))
+                    .sum();
+                *value = ((sum + (1 << shift >> 1)) >> shift) as i16;
+            }
+        }
+        for (i, output) in output.enumerate() {
+            let position = y.offset() + i as i32 * y.step;
+            let input = &filtered[(position >> 10) as usize * width..];
+            filter(columns_of(input, width), &filters_y[phase(position)], output, |sum| {
+                rounding.store(sum)
+            });
+        }
+        return;
+    }
+
+    let (phase_x, phase_y) = (phase(x.offset()), phase(y.offset()));
+    // The scale of samples that did not go through the horizontal filter
+    let raise = 7 - shift;
+    match (phase_x, phase_y) {
+        (0, 0) => {
+            let input = input[3 * input_stride..].chunks(input_stride);
+            for (input, output) in input.zip(output) {
+                for (value, &sample) in output.iter_mut().zip(&input[3..]) {
+                    *value = rounding.store(i32::from(sample) << (raise + 7));
+                }
+            }
+        }
+        (0, _) => {
+            for (i, output) in output.enumerate() {
+                let input = &input[i * input_stride + 3..];
+                filter(columns_of(input, input_stride), &filters_y[phase_y], output, |sum| {
+                    rounding.store(sum << raise)
+                });
+            }
+        }
+        (_, 0) => {
+            let input = input[3 * input_stride..].chunks(input_stride);
+            for (input, output) in input.zip(output) {
+                filter(columns_of(input, 1), &filters_x[phase_x], output, |sum| {
+                    rounding.store(((sum + (1 << shift >> 1)) >> shift) << 7)
+                });
+            }
+        }
+        _ => {
+            let filtered = &mut buffers.filtered[..rows.1 * width];
+            for (input, output) in input.chunks(input_stride).zip(filtered.chunks_exact_mut(width))
+            {
+                filter(columns_of(input, 1), &filters_x[phase_x], output, |sum| {
+                    ((sum + (1 << shift >> 1)) >> shift) as i16
+                });
+            }
+            for (i, output) in output.enumerate() {
+                let input = &filtered[i * width..];
+                filter(columns_of(input, width), &filters_y[phase_y], output, |sum| {
+                    rounding.store(sum)
+                });
+            }
+        }
+    }
+}
+
+/// Eight parts of an array, each `distance` values after the one before.
+#[inline(always)]
+fn columns_of<T>(input: &[T], distance: usize) -> [&[T]; 8] {
+    [0, 1, 2, 3, 4, 5, 6, 7].map(|i| &input[i * distance..])
+}
+
+/// A sample that is multiplied with filter taps. All values fit into 16 bits with a sign.
+pub(crate) trait FilterInput: Copy {
+    fn widen(self) -> i32;
+}
+
+impl FilterInput for u16 {
+    #[inline(always)]
+    fn widen(self) -> i32 {
+        i32::from(self as i16)
+    }
+}
+
+impl FilterInput for i16 {
+    #[inline(always)]
+    fn widen(self) -> i32 {
+        i32::from(self)
+    }
+}
+
+/// Computes weighted sums of eight values each.
+#[inline(always)]
+fn filter<T: FilterInput, O>(
+    input: [&[T]; 8],
+    taps: &[i16; 8],
+    output: &mut [O],
+    round: impl Fn(i32) -> O,
+) {
+    let count = output.len();
+    let [a, b, c, d, e, f, g, h] = input.map(|part| &part[..count]);
+    let taps = taps.map(i32::from);
+    for i in 0..count {
+        let sum = a[i].widen() * taps[0]
+            + b[i].widen() * taps[1]
+            + c[i].widen() * taps[2]
+            + d[i].widen() * taps[3]
+            + e[i].widen() * taps[4]
+            + f[i].widen() * taps[5]
+            + g[i].widen() * taps[6]
+            + h[i].widen() * taps[7];
+        output[i] = round(sum);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The formula of the specification, sample by sample.
+    fn slow_prediction(
+        source: &Source,
+        motion: &Motion,
+        bit_depth: u8,
+        last_shift: u32,
+    ) -> Vec<i32> {
+        let x = Position::new(motion.column, motion.mv.col, motion.shift_x, motion.scale.x);
+        let y = Position::new(motion.row, motion.mv.row, motion.shift_y, motion.scale.y);
+        let filters_x = &SUBPEL_FILTERS[filter_kind(motion.filters[1], motion.width)];
+        let filters_y = &SUBPEL_FILTERS[filter_kind(motion.filters[0], motion.height)];
+        let round = |value: i32, shift: u32| (value + (1 << shift >> 1)) >> shift;
+        let mut result = Vec::new();
+        for r in 0..motion.height as i32 {
+            for c in 0..motion.width as i32 {
+                let row = (y.start & 1023) + r * y.step;
+                let column = x.start + c * x.step;
+                let sum = (0..8)
+                    .map(|i| {
+                        let sample_row = (y.start >> 10) + (row >> 10) + i - 3;
+                        let sample_row = sample_row.clamp(0, source.height as i32 - 1) as usize;
+                        let sum = (0..8)
+                            .map(|j| {
+                                let sample_column = (column >> 10) + j - 3;
+                                let last = source.width as i32 - 1;
+                                let sample_column = sample_column.clamp(0, last) as usize;
+                                i32::from(source.samples[(sample_row, sample_column)])
+                                    * i32::from(filters_x[(column >> 6 & 15) as usize][j as usize])
+                            })
+                            .sum();
+                        round(sum, first_shift(bit_depth))
+                            * i32::from(filters_y[(row >> 6 & 15) as usize][i as usize])
+                    })
+                    .sum();
+                result.push(round(sum, last_shift));
+            }
+        }
+        result
+    }
+
+    #[test]
+    fn matches_formula() {
+        let (width, height) = (61, 47);
+        for bit_depth in [8, 10, 12] {
+            let mut samples = Grid::new(0..height + 5, 0..width + 3, 0);
+            let mut state = 1u32;
+            for row in 0..height {
+                for sample in samples.row_mut(row, 0..width) {
+                    state = state.wrapping_mul(1103515245).wrapping_add(12345);
+                    // Mostly extreme values
+                    let max = (1 << bit_depth) - 1;
+                    *sample = match state >> 28 {
+                        0..=6 => 0,
+                        7..=13 => max,
+                        _ => (state >> 8) as u16 & max,
+                    };
+                }
+            }
+            let source = Source { samples: &samples, width, height };
+            let mut buffers = Buffers::default();
+            let half = Scale::new((width, height), (width / 2 + 1, height / 2)).unwrap();
+            let larger = Scale::new((width / 2 + 1, height - 7), (width, height)).unwrap();
+            for scale in [Scale::NONE, half, larger] {
+                for (row, col) in
+                    [(0, 0), (8, -16), (3, 0), (0, 5), (-13, 22), (-500, 900), (301, -407), (6, 7)]
+                {
+                    for (w, h) in [(2, 2), (4, 8), (16, 4), (32, 16)] {
+                        for filters in [[0, 0], [1, 2], [2, 1], [3, 3]] {
+                            let motion = Motion {
+                                row: 8,
+                                column: 16,
+                                width: w,
+                                height: h,
+                                mv: Mv { row, col },
+                                shift_x: 1,
+                                shift_y: 0,
+                                scale,
+                                filters,
+                            };
+                            let max = (1 << bit_depth) - 1;
+                            let rounding = ToSamples::new(bit_depth);
+                            let mut output = vec![0; 40 * h];
+                            predict(
+                                &source,
+                                &motion,
+                                bit_depth,
+                                &mut buffers,
+                                rounding,
+                                &mut output,
+                                40,
+                            );
+                            let shift = 14 - first_shift(bit_depth);
+                            let expected = slow_prediction(&source, &motion, bit_depth, shift);
+                            for (output, expected) in output.chunks(40).zip(expected.chunks(w)) {
+                                for (&value, &expected) in output.iter().zip(expected) {
+                                    assert_eq!(i32::from(value), expected.clamp(0, max));
+                                }
+                            }
+                            let mut output = vec![0; w * h];
+                            predict(
+                                &source,
+                                &motion,
+                                bit_depth,
+                                &mut buffers,
+                                ToPrediction,
+                                &mut output,
+                                w,
+                            );
+                            let expected = slow_prediction(&source, &motion, bit_depth, 7);
+                            for (&value, &expected) in output.iter().zip(&expected) {
+                                assert_eq!(i32::from(value) + BIAS, expected);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

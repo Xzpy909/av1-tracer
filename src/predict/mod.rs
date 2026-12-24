@@ -1,0 +1,6 @@
+//! Predicting samples from others that are already decoded.
+
+pub(crate) mod blend;
+pub(crate) mod inter;
+pub(crate) mod intra;
+pub(crate) mod warp;

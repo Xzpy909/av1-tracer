@@ -1,0 +1,345 @@
+//! Reading how each block is predicted.
+
+use super::{Block, Tile};
+use crate::block::{mode, BlockInfo, BlockSize, TxSize};
+use crate::error::{DecodeError, Result};
+use crate::header::{Feature, TxMode};
+
+impl Tile<'_> {
+    /// Reads everything about a block except for palettes, transform sizes and coefficients.
+    pub(super) fn read_mode_info(&mut self, block: &mut Block) -> Result<()> {
+        if self.frame.header.frame_type.is_intra() {
+            self.read_intra_frame_mode_info(block)
+        } else {
+            self.read_inter_frame_mode_info(block)
+        }
+    }
+
+    fn read_intra_frame_mode_info(&mut self, block: &mut Block) -> Result<()> {
+        let header = self.frame.header;
+        let segmentation = &header.segmentation;
+        if segmentation.before_skip {
+            self.read_intra_segment(block)?;
+        }
+        self.read_skip(block);
+        if !segmentation.before_skip {
+            self.read_intra_segment(block)?;
+        }
+        block.lossless = header.lossless[usize::from(block.info.segment_id)];
+        self.read_cdef(block);
+        self.read_deltas(block);
+        block.use_intrabc = header.intrabc && self.symbols.flag(&mut self.cdfs.modes.intrabc);
+        if block.use_intrabc {
+            return self.read_block_copy(block);
+        }
+        let context = |neighbor: Option<BlockInfo>| {
+            const CONTEXTS: [usize; 13] = [0, 1, 2, 3, 4, 4, 4, 4, 3, 0, 1, 2, 0];
+            neighbor.map_or(0, |b| CONTEXTS[usize::from(b.mode)])
+        };
+        let (above, left) = (context(block.above), context(block.left));
+        let cdf = &mut self.cdfs.modes.intra_frame_y_mode[above][left];
+        block.info.mode = self.symbols.symbol(cdf) as u8;
+        self.read_intra_details(block);
+        Ok(())
+    }
+
+    /// Reads what follows the luma mode of an intra block.
+    pub(super) fn read_intra_details(&mut self, block: &mut Block) {
+        let size = block.info.size;
+        let luma_mode = block.info.mode;
+        let has_angles = size >= BlockSize::B8x8;
+        if has_angles && mode::is_directional(luma_mode) {
+            block.angle_delta[0] = self.read_angle_delta(luma_mode);
+        }
+        let largest_side = size.width().max(size.height());
+        if block.has_chroma {
+            let allow_cfl = match block.lossless {
+                true => block.uv_size == BlockSize::B4x4,
+                false => largest_side <= 32,
+            };
+            let modes = &mut self.cdfs.modes;
+            let uv_mode = if allow_cfl {
+                self.symbols.symbol(&mut modes.uv_mode_with_cfl[usize::from(luma_mode)])
+            } else {
+                self.symbols.symbol(&mut modes.uv_mode_without_cfl[usize::from(luma_mode)])
+            } as u8;
+            block.info.uv_mode = uv_mode;
+            if uv_mode == mode::CFL {
+                block.cfl_alpha = self.read_cfl_alphas();
+            }
+            if has_angles && mode::is_directional(uv_mode) {
+                block.angle_delta[1] = self.read_angle_delta(uv_mode);
+            }
+        }
+        if has_angles && largest_side <= 64 && self.frame.header.screen_content {
+            self.read_palettes(block);
+        }
+        let no_palette = block.info.palette_sizes[0] == 0;
+        let allowed = self.frame.sequence.filter_intra && luma_mode == mode::DC && no_palette;
+        let modes = &mut self.cdfs.modes;
+        if allowed
+            && largest_side <= 32
+            && self.symbols.flag(&mut modes.filter_intra[size as usize])
+        {
+            block.filter_intra = Some(self.symbols.symbol(&mut modes.filter_intra_mode));
+        }
+    }
+
+    fn read_angle_delta(&mut self, mode: u8) -> i8 {
+        let cdf = &mut self.cdfs.modes.angle_delta[usize::from(mode - mode::V)];
+        self.symbols.symbol(cdf) as i8 - 3
+    }
+
+    /// Reads by how much the color planes follow luma, in units of 1/8.
+    fn read_cfl_alphas(&mut self) -> [i8; 2] {
+        let modes = &mut self.cdfs.modes;
+        // Each sign can be zero, minus or plus, but at least one is not zero.
+        let signs = self.symbols.symbol(&mut modes.cfl_sign) + 1;
+        let signs = [signs / 3, signs % 3];
+        [0, 1].map(|i| {
+            if signs[i] == 0 {
+                return 0;
+            }
+            let context = (signs[i] - 1) * 3 + signs[1 - i];
+            let alpha = self.symbols.symbol(&mut modes.cfl_alpha[context]) as i8 + 1;
+            if signs[i] == 1 {
+                -alpha
+            } else {
+                alpha
+            }
+        })
+    }
+
+    pub(super) fn read_skip(&mut self, block: &mut Block) {
+        let segmentation = &self.frame.header.segmentation;
+        let is_skipped = segmentation.has(block.info.segment_id, Feature::Skip);
+        block.info.skip = segmentation.before_skip && is_skipped || {
+            let count = |neighbor: Option<BlockInfo>| usize::from(neighbor.is_some_and(|b| b.skip));
+            let context = count(block.above) + count(block.left);
+            self.symbols.flag(&mut self.cdfs.modes.skip[context])
+        };
+    }
+
+    fn read_intra_segment(&mut self, block: &mut Block) -> Result<()> {
+        if self.frame.header.segmentation.enabled {
+            block.info.segment_id = self.read_segment(block)?;
+        }
+        Ok(())
+    }
+
+    /// Reads a segment, which is likely to be that of a block nearby.
+    pub(super) fn read_segment(&mut self, block: &Block) -> Result<u8> {
+        let above = block.above.map(|b| usize::from(b.segment_id));
+        let left = block.left.map(|b| usize::from(b.segment_id));
+        let corner = match (above, left) {
+            (Some(_), Some(_)) => self.block_at(Some(block.row - 1), Some(block.column - 1)),
+            _ => None,
+        };
+        let corner = corner.map(|b| usize::from(b.segment_id));
+        let predicted = match (above, left) {
+            (None, left) => left.unwrap_or(0),
+            (Some(above), None) => above,
+            (Some(above), Some(_)) if corner == Some(above) => above,
+            (_, Some(left)) => left,
+        };
+        if block.info.skip {
+            return Ok(predicted as u8);
+        }
+        let context = match corner {
+            None => 0,
+            _ if corner == above && corner == left => 2,
+            _ if corner == above || corner == left || above == left => 1,
+            _ => 0,
+        };
+        let coded = self.symbols.symbol(&mut self.cdfs.modes.segment_id[context]);
+        let count = usize::from(self.frame.header.segmentation.last_active_segment) + 1;
+        // Numbers close to the predicted one come first.
+        let segment = if predicted == 0 {
+            Some(coded)
+        } else if predicted + 1 >= count {
+            (count - 1).checked_sub(coded)
+        } else if coded <= 2 * predicted.min(count - 1 - predicted) {
+            if coded % 2 == 1 {
+                Some(predicted + coded.div_ceil(2))
+            } else {
+                Some(predicted - coded / 2)
+            }
+        } else if 2 * predicted < count {
+            Some(coded)
+        } else {
+            (count - 1).checked_sub(coded)
+        };
+        match segment {
+            Some(segment) if segment < count => Ok(segment as u8),
+            _ => Err(DecodeError::Invalid("segment out of range")),
+        }
+    }
+
+    /// Reads which filter to use for the 64x64 samples around a block, once for each of them.
+    pub(super) fn read_cdef(&mut self, block: &Block) {
+        let header = self.frame.header;
+        if block.info.skip || header.coded_lossless || !self.frame.sequence.cdef || header.intrabc {
+            return;
+        }
+        let (row, column) = (block.row / 16, block.column / 16);
+        if self.output.cdef[(row, column)] != -1 {
+            return;
+        }
+        let index = self.symbols.bits(u32::from(header.cdef.bits)) as i8;
+        let rows = row..row + block.info.size.height4().div_ceil(16);
+        let columns = column..column + block.info.size.width4().div_ceil(16);
+        self.output.cdef.fill(rows, columns, index);
+    }
+
+    /// Reads changes of the quantizer and the loop filter, once for each superblock.
+    pub(super) fn read_deltas(&mut self, block: &mut Block) {
+        let read = std::mem::take(&mut self.read_deltas);
+        let is_superblock = match self.frame.sequence.superblock_128 {
+            true => block.info.size == BlockSize::B128x128,
+            false => block.info.size == BlockSize::B64x64,
+        };
+        let deltas = &self.frame.header.deltas;
+        if read && !(is_superblock && block.info.skip) {
+            let modes = &mut self.cdfs.modes;
+            let symbols = &mut self.symbols;
+            // Values above 2 are written in another way.
+            let mut read_delta = |cdf: &mut [u16; 5]| {
+                let mut value = symbols.symbol(cdf) as i32;
+                if value == 3 {
+                    let bits = symbols.bits(3) + 1;
+                    value = symbols.bits(bits) as i32 + (1 << bits) + 1;
+                }
+                if value > 0 && symbols.bit() {
+                    -value
+                } else {
+                    value
+                }
+            };
+            let delta = read_delta(&mut modes.delta_q);
+            if delta != 0 {
+                let index = i32::from(self.quantizer_index) + (delta << deltas.quantizer_shift);
+                self.quantizer_index = index.clamp(1, 255) as u8;
+            }
+            if deltas.loop_filter {
+                let count = match (deltas.loop_filter_multi, self.planes) {
+                    (false, _) => 1,
+                    (true, 1) => 2,
+                    (true, _) => 4,
+                };
+                for i in 0..count {
+                    let cdf = match deltas.loop_filter_multi {
+                        true => &mut modes.delta_lf_multi[i],
+                        false => &mut modes.delta_lf,
+                    };
+                    let delta = read_delta(cdf) << deltas.loop_filter_shift;
+                    self.delta_lf[i] = (i32::from(self.delta_lf[i]) + delta).clamp(-63, 63) as i8;
+                }
+            }
+        }
+        block.info.delta_lf = self.delta_lf;
+    }
+
+    /// Reads the sizes of the luma transforms.
+    pub(super) fn read_tx_sizes(&mut self, block: &mut Block) {
+        let size = block.info.size;
+        let select = self.frame.header.tx_mode == TxMode::Select
+            && size > BlockSize::B4x4
+            && !block.lossless;
+        let max = size.max_tx_size();
+        let (row, column) = (block.row, block.column);
+        let (width, height) = (size.width4(), size.height4());
+        let (above, left) = (self.above.index(0, column), self.left.index(0, row));
+        if select && block.info.is_inter && !block.info.skip {
+            for row in (row..row + height).step_by(max.height4()) {
+                for column in (column..column + width).step_by(max.width4()) {
+                    self.read_tx_tree(block, row, column, max, 0);
+                }
+            }
+            return;
+        }
+
+        block.tx_size = if block.lossless {
+            TxSize::T4x4
+        } else if select && !(block.info.skip && block.info.is_inter) {
+            let modes = &mut self.cdfs.modes;
+            let above_width = match block.above {
+                Some(b) if b.is_inter => b.size.width(),
+                Some(_) => usize::from(self.above.tx_sizes[above]),
+                None => 0,
+            };
+            let left_height = match block.left {
+                Some(b) if b.is_inter => b.size.height(),
+                Some(_) => usize::from(self.left.tx_sizes[left]),
+                None => 0,
+            };
+            let context =
+                usize::from(above_width >= max.width()) + usize::from(left_height >= max.height());
+            let depth = match size.max_tx_depth() {
+                0 | 1 => self.symbols.symbol(&mut modes.tx_depth_8[context]),
+                n => self.symbols.symbol(&mut modes.tx_depth_16_to_64[n - 2][context]),
+            };
+            (0..depth).fold(max, |size, _| size.split())
+        } else {
+            max
+        };
+        self.set_tx_size(row, column, (width, height), block.tx_size);
+        if block.info.skip && block.info.is_inter {
+            self.above.tx_sizes[above..][..width].fill(size.width() as u8);
+            self.left.tx_sizes[left..][..height].fill(size.height() as u8);
+        }
+    }
+
+    /// Keeps the transform size of an area, given in units of 4 samples.
+    fn set_tx_size(
+        &mut self,
+        row: usize,
+        column: usize,
+        (width, height): (usize, usize),
+        size: TxSize,
+    ) {
+        let frame_size = &self.frame.header.size;
+        let rows = row..(row + height).min(frame_size.mi_rows);
+        let columns = column..(column + width).min(frame_size.mi_cols);
+        self.output.tx_sizes.fill(rows, columns, size);
+        let above = self.above.index(0, column);
+        self.above.tx_sizes[above..][..width].fill(size.width() as u8);
+        let left = self.left.index(0, row);
+        self.left.tx_sizes[left..][..height].fill(size.height() as u8);
+    }
+
+    /// Reads whether to split a transform, up to twice.
+    fn read_tx_tree(
+        &mut self,
+        block: &mut Block,
+        row: usize,
+        column: usize,
+        size: TxSize,
+        depth: usize,
+    ) {
+        let frame_size = &self.frame.header.size;
+        if row >= frame_size.mi_rows || column >= frame_size.mi_cols {
+            return;
+        }
+        let split = size != TxSize::T4x4 && depth < 2 && {
+            let above = self.above.tx_sizes[self.above.index(0, column)];
+            let left = self.left.tx_sizes[self.left.index(0, row)];
+            let max = block.info.size.max_tx_depth();
+            let context = usize::from(size.longer() != max) * 3
+                + (4 - max) * 6
+                + usize::from(usize::from(above) < size.width())
+                + usize::from(usize::from(left) < size.height());
+            self.symbols.flag(&mut self.cdfs.modes.txfm_split[context])
+        };
+        if !split {
+            self.set_tx_size(row, column, (size.width4(), size.height4()), size);
+            block.tx_size = size;
+            return;
+        }
+        let part = size.split();
+        for y in (0..size.height4()).step_by(part.height4()) {
+            for x in (0..size.width4()).step_by(part.width4()) {
+                self.read_tx_tree(block, row + y, column + x, part, depth + 1);
+            }
+        }
+    }
+}

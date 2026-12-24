@@ -1,0 +1,3 @@
+# Test videos must not be changed by line ending conversion.
+*.ivf binary
+*.obu binary
