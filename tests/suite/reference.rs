@@ -39,13 +39,19 @@ const NOISE: &str = "mandelbrot=size=352x288:rate=10,noise=alls=20:allf=t";
 #[test]
 #[ignore = "needs ffmpeg"]
 fn libaom() {
-    for format in ["yuv420p", "yuv422p", "yuv444p", "gray", "yuv420p10le", "yuv444p12le"] {
+    std::thread::scope(|scope| {
         for (kind, source) in [("zoom", ZOOM), ("shapes", SHAPES), ("noise", NOISE)] {
-            let options =
-                ["-pix_fmt", format, "-c:v", "libaom-av1", "-crf", "35", "-cpu-used", "4"];
-            compare(&format!("libaom-{kind}-{format}"), source, "12", &options);
+            scope.spawn(move || {
+                for format in
+                    ["yuv420p", "yuv422p", "yuv444p", "gray", "yuv420p10le", "yuv444p12le"]
+                {
+                    let options =
+                        ["-pix_fmt", format, "-c:v", "libaom-av1", "-crf", "35", "-cpu-used", "4"];
+                    compare(&format!("libaom-{kind}-{format}"), source, "12", &options);
+                }
+            });
         }
-    }
+    });
 }
 
 #[test]
