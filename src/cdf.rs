@@ -1,0 +1,171 @@
+//! How likely each value of each symbol is. The decoder adapts these numbers as it goes.
+
+use crate::tables::coeff_cdfs::COEFFS;
+use crate::tables::mode_cdfs::MODES;
+
+/// A row with the probabilities of one symbol, or a collection of such rows.
+trait Rows {
+    /// Sets the number at the end of each row, which counts how often it was used, to zero.
+    fn reset_counters(&mut self);
+}
+
+impl<const N: usize> Rows for [u16; N] {
+    fn reset_counters(&mut self) {
+        self[N - 1] = 0;
+    }
+}
+
+impl<T: Rows, const N: usize> Rows for [T; N] {
+    fn reset_counters(&mut self) {
+        self.iter_mut().for_each(T::reset_counters);
+    }
+}
+
+macro_rules! rows {
+    ($(#[$doc:meta])* $name:ident { $($field:ident: $type:ty,)* }) => {
+        $(#[$doc])*
+        #[derive(Clone)]
+        pub(crate) struct $name {
+            $(pub $field: $type,)*
+        }
+
+        impl Rows for $name {
+            fn reset_counters(&mut self) {
+                $(self.$field.reset_counters();)*
+            }
+        }
+    };
+}
+
+rows! {
+    /// Symbols that describe blocks. The names are those of the syntax elements in the
+    /// specification.
+    ModeCdfs {
+        intra_frame_y_mode: [[[u16; 14]; 5]; 5],
+        y_mode: [[u16; 14]; 4],
+        uv_mode_without_cfl: [[u16; 14]; 13],
+        uv_mode_with_cfl: [[u16; 15]; 13],
+        angle_delta: [[u16; 8]; 8],
+        intrabc: [u16; 3],
+        partition_8: [[u16; 5]; 4],
+        partition_16_to_64: [[[u16; 11]; 4]; 3],
+        partition_128: [[u16; 9]; 4],
+        segment_id: [[u16; 9]; 3],
+        segment_id_predicted: [[u16; 3]; 3],
+        tx_depth_8: [[u16; 3]; 3],
+        tx_depth_16_to_64: [[[u16; 4]; 3]; 3],
+        txfm_split: [[u16; 3]; 21],
+        filter_intra: [[u16; 3]; 22],
+        filter_intra_mode: [u16; 6],
+        interp_filter: [[u16; 4]; 16],
+        motion_mode: [[u16; 4]; 22],
+        new_mv: [[u16; 3]; 6],
+        zero_mv: [[u16; 3]; 2],
+        ref_mv: [[u16; 3]; 6],
+        drl_mode: [[u16; 3]; 3],
+        compound_mode: [[u16; 9]; 8],
+        is_inter: [[u16; 3]; 4],
+        comp_mode: [[u16; 3]; 5],
+        skip_mode: [[u16; 3]; 3],
+        skip: [[u16; 3]; 3],
+        comp_ref_type: [[u16; 3]; 5],
+        uni_comp_ref: [[[u16; 3]; 3]; 3],
+        comp_ref: [[[u16; 3]; 3]; 3],
+        comp_bwd_ref: [[[u16; 3]; 2]; 3],
+        single_ref: [[[u16; 3]; 6]; 3],
+        mv: [MvCdfs; 2],
+        palette_y_mode: [[[u16; 3]; 3]; 7],
+        palette_uv_mode: [[u16; 3]; 2],
+        palette_y_size: [[u16; 8]; 7],
+        palette_uv_size: [[u16; 8]; 7],
+        palette_y_color: [[[u16; 9]; 5]; 7],
+        palette_uv_color: [[[u16; 9]; 5]; 7],
+        delta_q: [u16; 5],
+        delta_lf: [u16; 5],
+        delta_lf_multi: [[u16; 5]; 4],
+        intra_tx_type_1: [[[u16; 8]; 13]; 2],
+        intra_tx_type_2: [[[u16; 6]; 13]; 3],
+        inter_tx_type_1: [[u16; 17]; 2],
+        inter_tx_type_2: [u16; 13],
+        inter_tx_type_3: [[u16; 3]; 4],
+        use_obmc: [[u16; 3]; 22],
+        inter_intra: [[u16; 3]; 3],
+        inter_intra_mode: [[u16; 5]; 3],
+        wedge_inter_intra: [[u16; 3]; 22],
+        wedge_index: [[u16; 17]; 22],
+        comp_group_idx: [[u16; 3]; 6],
+        compound_idx: [[u16; 3]; 6],
+        compound_type: [[u16; 3]; 22],
+        cfl_sign: [u16; 9],
+        cfl_alpha: [[u16; 17]; 6],
+        use_wiener: [u16; 3],
+        use_sgrproj: [u16; 3],
+        restoration_type: [u16; 4],
+    }
+}
+
+rows! {
+    /// Symbols of motion vectors.
+    MvCdfs {
+        joint: [u16; 5],
+        components: [MvComponentCdfs; 2],
+    }
+}
+
+rows! {
+    /// Symbols of the vertical or horizontal part of a motion vector.
+    MvComponentCdfs {
+        sign: [u16; 3],
+        class: [u16; 12],
+        class0_bit: [u16; 3],
+        class0_fr: [[u16; 5]; 2],
+        class0_hp: [u16; 3],
+        bits: [[u16; 3]; 10],
+        fr: [u16; 5],
+        hp: [u16; 3],
+    }
+}
+
+rows! {
+    /// Symbols of transform coefficients.
+    CoeffCdfs {
+        all_zero: [[[u16; 3]; 13]; 5],
+        eob_pt_16: [[[u16; 6]; 2]; 2],
+        eob_pt_32: [[[u16; 7]; 2]; 2],
+        eob_pt_64: [[[u16; 8]; 2]; 2],
+        eob_pt_128: [[[u16; 9]; 2]; 2],
+        eob_pt_256: [[[u16; 10]; 2]; 2],
+        eob_pt_512: [[u16; 11]; 2],
+        eob_pt_1024: [[u16; 12]; 2],
+        eob_extra: [[[[u16; 3]; 9]; 2]; 5],
+        dc_sign: [[[u16; 3]; 3]; 2],
+        coeff_base_eob: [[[[u16; 4]; 4]; 2]; 5],
+        coeff_base: [[[[u16; 5]; 42]; 2]; 5],
+        coeff_br: [[[[u16; 5]; 21]; 2]; 5],
+    }
+}
+
+/// The probabilities of all symbols.
+#[derive(Clone)]
+pub(crate) struct Cdfs {
+    pub modes: ModeCdfs,
+    pub coeffs: CoeffCdfs,
+}
+
+impl Cdfs {
+    /// The numbers to start with, given the quantizer index of the frame.
+    pub fn new(base_index: u8) -> Self {
+        let set = match base_index {
+            0..=20 => 0,
+            21..=60 => 1,
+            61..=120 => 2,
+            _ => 3,
+        };
+        Cdfs { modes: MODES.clone(), coeffs: COEFFS[set].clone() }
+    }
+
+    pub fn reset_counters(&mut self) {
+        self.modes.reset_counters();
+        self.coeffs.reset_counters();
+    }
+}
