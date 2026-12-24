@@ -226,9 +226,8 @@ fn dct_second_half<const L: usize>(values: &mut [[f32; L]]) {
 fn adst4<const N: usize, const L: usize>(values: &mut [[f32; L]; N]) {
     const FACTORS: [f32; 4] = [1321.0 / 4096.0, 2482.0 / 4096.0, 3344.0 / 4096.0, 3803.0 / 4096.0];
     let [f1, f2, f3, f4] = FACTORS;
-    let input = *values;
     for i in 0..L {
-        let [a, b, c, d] = [0, 1, 2, 3].map(|j| input[j][i]);
+        let [a, b, c, d] = [0, 1, 2, 3].map(|j| values[j][i]);
         values[0][i] = a * f1 + b * f2 + c * f3 + d * f4;
         values[1][i] = (a + b - d) * f3;
         values[2][i] = a * f4 - b * f1 - c * f3 + d * f2;

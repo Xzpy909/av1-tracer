@@ -14,6 +14,10 @@ exclude = [".github", "assets", "CLAUDE.md"]
 unsafe_code = "forbid"
 missing_docs = "warn"
 
+[lints.clippy]
+# An index for several arrays is easier to read than nested iterators.
+needless_range_loop = "allow"
+
 # The decoder is far too slow without optimization to run the tests in a plain debug build.
 [profile.dev]
 opt-level = 2
