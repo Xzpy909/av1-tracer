@@ -22,13 +22,16 @@ mod raster;
 
 use crate::decoder::Decoder;
 use crate::error::{DecodeError, Result};
-use crate::frame::Frame;
-use crate::header::{ChromaLayout, ColorInfo};
+use crate::frame::{Frame, Picture};
+use crate::header::{ChromaLayout, ColorInfo, FrameSize};
 use crate::obu::{read_obu, ObuKind};
 use boxes::{Colors, Item, Kind, Meta, Property, Reader, Transform};
 use color::Alpha;
 use raster::{Raster, Sample};
 use std::sync::Arc;
+
+/// A plane of an image.
+type Samples = crate::grid::Grid<u16>;
 
 pub use animation::{Animation, AnimationFrame, Frames};
 
@@ -386,9 +389,10 @@ impl<'m, 'a> MainImage<'m, 'a> {
                 return Err(DecodeError::Invalid("the tiles of the image do not fit together"));
             }
             grid.check_tile(first)?;
-            let whole = whole.get_or_insert_with(|| first.new_like(grid.width, grid.height));
+            let size = FrameSize::new(grid.width, grid.height);
+            let whole = whole.get_or_insert_with(|| empty_planes(size, first.layout()));
             let (row, column) = (i / grid.columns, i % grid.columns);
-            for (plane, output) in tile.planes().zip(&mut whole.planes) {
+            for (plane, output) in tile.planes().zip(whole) {
                 let (top, left) = (row * plane.height(), column * plane.width());
                 let width = plane.width().min(output.columns().end - left);
                 for (y, samples) in (top..output.rows().end).zip(plane.rows()) {
@@ -396,9 +400,23 @@ impl<'m, 'a> MainImage<'m, 'a> {
                 }
             }
         }
-        let picture = whole.ok_or(DecodeError::Invalid("the image has no tiles"))?;
-        Ok(Frame { picture: Arc::new(picture) })
+        let (Some(planes), Some(first)) = (whole, first) else {
+            return Err(DecodeError::Invalid("the image has no tiles"));
+        };
+        let size = FrameSize::new(grid.width, grid.height);
+        let (depth, layout, color) = (first.bit_depth(), first.layout(), first.color());
+        Ok(Frame { picture: Arc::new(Picture::from_planes(size, depth, layout, color, planes)) })
     }
+}
+
+/// Makes room for the samples of an image.
+fn empty_planes(size: FrameSize, layout: ChromaLayout) -> Vec<Samples> {
+    let planes = (0..layout.planes()).map(|plane| {
+        let (shift_x, shift_y) = if plane > 0 { layout.shifts() } else { (0, 0) };
+        let (width, height) = size.plane_size(shift_x, shift_y);
+        Samples::new(0..height, 0..width, 0)
+    });
+    planes.collect()
 }
 
 /// The images for the transparency.

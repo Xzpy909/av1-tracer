@@ -1,5 +1,6 @@
 //! Reading transform coefficients.
 
+use super::plan::Coefficient;
 use super::{Block, Tile};
 use crate::block::{mode, TxSize};
 use crate::symbol::SymbolDecoder;
@@ -289,17 +290,20 @@ impl LevelReader<'_, '_> {
     }
 }
 
-/// Coefficients of a transform block, ready to be transformed.
+/// What is known about the coefficients of a transform block.
+#[derive(Default)]
 pub(super) struct Coded {
     pub kind: TxType,
     /// Only the first columns and rows can have coefficients.
     pub columns: usize,
     pub rows: usize,
+    /// How many are not zero.
+    pub count: usize,
 }
 
 impl Tile<'_> {
     /// Reads the coefficients of a transform block at a position in units of 4 samples of the
-    /// plane. Returns nothing if there are none.
+    /// plane, and adds them to the plan. Returns nothing if there are none.
     pub(super) fn read_coefficients(
         &mut self,
         block: &Block,
@@ -402,6 +406,7 @@ impl Tile<'_> {
             _ => 2,
         };
         let limit = 1i32 << (7 + self.frame.sequence.info.bit_depth);
+        let first = self.plan.coefficients.len();
         let mut total = 0;
         let mut dc_category = 0;
         for i in 0..count {
@@ -427,14 +432,15 @@ impl Tile<'_> {
             }
             let value = (level.wrapping_mul(step) & 0xFFFFFF) >> step_shift;
             let value = if negative { -(value as i32) } else { value as i32 };
-            self.coefficients.values[(x << height_log2) + y] = value.clamp(-limit, limit - 1);
+            let value = value.clamp(-limit, limit - 1);
+            self.plan.coefficients.push(Coefficient::new((x << height_log2) + y, value));
         }
         for column in 0..columns {
             self.levels.0[column * stride..][..rows].fill(0);
         }
         let context = total.min(63) as u8 | dc_category << 6;
         self.set_coefficient_contexts(plane, (row, column), size, context);
-        Some(Coded { kind, columns, rows })
+        Some(Coded { kind, columns, rows, count: self.plan.coefficients.len() - first })
     }
 
     /// Reads how many coefficients there are, counting to the last one that is not zero.

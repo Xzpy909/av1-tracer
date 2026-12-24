@@ -193,6 +193,7 @@ impl Warp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frame::tests::picture;
     use crate::grid::Grid;
     use crate::predict::inter::ToSamples;
 
@@ -228,7 +229,8 @@ mod tests {
             }
         }
         let warp = Warp::new([0, 0, ONE, 0, 0, ONE]).unwrap();
-        let source = Source { samples: &samples, width: 32, height: 32 };
+        let picture = picture(samples.clone(), 32, 32, 10);
+        let source = Source::new(&picture, 0);
         let mut output = [0; 16 * 8];
         warp.predict(&source, (8, 8), (16, 8), (0, 0), 10, ToSamples::new(10), &mut output, 16);
         for (i, output) in output.chunks(16).enumerate() {

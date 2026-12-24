@@ -3,8 +3,8 @@
 use crate::bits::BitReader;
 use crate::block::BlockInfo;
 use crate::cdf::Cdfs;
+use crate::draw::Drawing;
 use crate::error::{DecodeError, Result};
-use crate::filter::finish_planes;
 use crate::frame::{Frame, Picture, Reference};
 use crate::grain::add_grain;
 use crate::grid::Grid;
@@ -14,6 +14,7 @@ use crate::header::{
 };
 use crate::motion::{project_motion, save_motion, SavedMotion};
 use crate::obu::{read_obu, Obu, ObuKind};
+use crate::pool::Pool;
 use crate::predict::inter::Scale;
 use crate::predict::warp::Warp;
 use crate::tile::{Decoded, FrameContext, Tile};
@@ -50,6 +51,7 @@ pub struct Decoder {
     shown_samples: usize,
     /// How many frames this packet had until now.
     frame_count: usize,
+    pool: Arc<Pool>,
 }
 
 /// A frame to give out.
@@ -71,7 +73,7 @@ struct Current {
 /// What is known about a frame before its tiles are decoded.
 struct Setup {
     sequence: Arc<SequenceHeader>,
-    header: FrameHeader,
+    header: Arc<FrameHeader>,
     /// The probabilities for the start of each tile.
     cdfs: Cdfs,
     /// The frames that this one refers to, by their numbers. The first is not used.
@@ -104,6 +106,7 @@ impl Decoder {
             shown_before: 0,
             shown_samples: 0,
             frame_count: 0,
+            pool: Arc::new(Pool::new(default_threads())),
         }
     }
 
@@ -112,6 +115,19 @@ impl Decoder {
     /// Without it, frames look smoother than they should, but decoding is a bit faster.
     pub fn set_film_grain(&mut self, film_grain: bool) {
         self.film_grain = film_grain;
+    }
+
+    /// The largest number of threads to use, by default one per CPU core. The result does not
+    /// depend on it. Use 1 if the program already decodes several videos at once.
+    ///
+    /// Set this before the first packet.
+    pub fn set_threads(&mut self, threads: usize) {
+        self.pool = Arc::new(Pool::new(threads));
+    }
+
+    /// Uses the threads of another decoder.
+    pub(crate) fn set_pool(&mut self, pool: Arc<Pool>) {
+        self.pool = pool;
     }
 
     /// Frames with more luma samples than this give an error, and so do packets whose frames have
@@ -133,6 +149,10 @@ impl Decoder {
 
     /// Decodes a packet of a video, which is called a temporal unit. Usually this gives one
     /// frame.
+    ///
+    /// With several threads, the frame may still be in the works, but errors are always found
+    /// here. Looking at the samples waits for them. It is fastest to decode a few more packets
+    /// before that, so that the threads always have enough to do.
     pub fn decode(&mut self, data: &[u8]) -> Result<Vec<Frame>, DecodeError> {
         self.at_risk = ALL_SLOTS;
         (self.shown_before, self.shown_samples, self.frame_count) = (0, 0, 0);
@@ -150,10 +170,15 @@ impl Decoder {
         }
         let finish = |Shown { picture, grain }| {
             let has_grain = self.film_grain && grain.apply;
-            let picture = if has_grain { Arc::new(add_grain(&picture, &grain)) } else { picture };
+            let picture = match has_grain {
+                true => add_grain(&picture, &grain, &self.pool),
+                false => picture,
+            };
             Frame { picture }
         };
-        Ok(shown.into_iter().map(finish).collect())
+        let frames = shown.into_iter().map(finish).collect();
+        self.pool.catch_up();
+        Ok(frames)
     }
 
     fn decode_unit(&mut self, mut data: &[u8]) -> Result<()> {
@@ -236,7 +261,7 @@ impl Decoder {
         let sequence = self.sequence.clone();
         let sequence = sequence.ok_or(DecodeError::Invalid("there is no sequence header"))?;
         let references: References =
-            std::array::from_fn(|i| self.references[i].as_ref().map(|r| &r.header));
+            std::array::from_fn(|i| self.references[i].as_ref().map(|r| &*r.header));
         let layers = (obu.temporal_id, obu.spatial_id);
         let mut refresh = ALL_SLOTS;
         let header = FrameHeader::parse(r, &sequence, &references, layers, &mut refresh);
@@ -314,23 +339,37 @@ impl Decoder {
     }
 
     fn finish_frame(&mut self, current: Current) -> Result<()> {
-        let Some(mut decoded) = current.decoded else { return Ok(()) };
+        let Some(decoded) = current.decoded else { return Ok(()) };
         let spatial_id = current.spatial_id;
         let segments = current.setup.segments(&decoded.blocks);
-        let Setup { sequence, header, cdfs, .. } = current.setup;
+        let Setup { sequence, header, cdfs, references, scales, global_warps, .. } = current.setup;
         let mut cdfs = match current.final_cdfs {
             Some(cdfs) if !header.disable_frame_end_update_cdf => *cdfs,
             _ => cdfs,
         };
         cdfs.reset_counters();
         let motion = save_motion(&sequence, &header, &decoded.blocks);
-        let picture = Arc::new(Picture {
-            size: header.size,
-            bit_depth: sequence.info.bit_depth,
-            layout: sequence.info.layout,
-            color: sequence.info.color,
-            planes: finish_planes(&sequence, &header, &mut decoded),
-        });
+        let info = &sequence.info;
+        let picture = Arc::new(Picture::new(
+            header.size,
+            info.bit_depth,
+            info.layout,
+            info.color,
+            sequence.superblock_size().ilog2(),
+            self.pool.queue(),
+        ));
+        let references = references.map(|r| r.map(|r| r.picture.clone()));
+        let (drawing, plans) = Drawing::new(
+            sequence,
+            header.clone(),
+            references,
+            scales,
+            global_warps,
+            decoded,
+            picture.clone(),
+        );
+        drawing.start(plans, &self.pool);
+        self.pool.catch_up();
         let reference = Arc::new(Reference { header, picture, cdfs, segments, motion });
         if reference.header.show_frame {
             self.show(&reference, spatial_id)?;
@@ -383,6 +422,7 @@ impl Setup {
                 reference.ok_or(DecodeError::MissingReference)?.cdfs.clone()
             }
         };
+        let header = Arc::new(header);
         Ok(Setup { sequence, header, cdfs, references, scales, global_warps, motion_field })
     }
 
@@ -393,9 +433,7 @@ impl Setup {
             header: &self.header,
             cdfs: &self.cdfs,
             previous_segments: self.previous_segments(),
-            references: self.references.each_ref().map(|r| r.as_deref()),
             scales: self.scales,
-            global_warps: self.global_warps,
             motion_field: self.motion_field.as_ref(),
         }
     }
@@ -464,22 +502,21 @@ impl Current {
             let (row, column) = (number / tiles.columns(), number % tiles.columns());
             let rows = tiles.row_starts[row]..tiles.row_starts[row + 1];
             let columns = tiles.column_starts[column]..tiles.column_starts[column + 1];
-            let (decoded, cdfs) = Tile::new(&context, rows, columns, tile).decode()?;
+            let decoded =
+                self.decoded.get_or_insert_with(|| Decoded::new(context.sequence, header));
+            let cdfs = Tile::new(&context, rows, columns, tile, decoded).decode()?;
             if number == tiles.context_update_tile {
                 self.final_cdfs = Some(cdfs);
-            }
-            if tiles.count() == 1 {
-                self.decoded = Some(decoded);
-            } else {
-                let frame = self.decoded.get_or_insert_with(|| {
-                    Decoded::new(context.sequence, 0..header.size.mi_rows, 0..header.size.mi_cols)
-                });
-                frame.insert(decoded);
             }
         }
         self.next_tile = last + 1;
         Ok(())
     }
+}
+
+/// One thread for each CPU core.
+pub(crate) fn default_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |count| count.get())
 }
 
 /// Reads what the start of a stream says about the whole video.

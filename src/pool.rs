@@ -1,0 +1,165 @@
+//! Threads that share the work on the samples.
+
+use crate::draw::Scratch;
+use std::collections::VecDeque;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+
+/// A part of the work. It may wait for the results of tasks that were added before it, but never
+/// for later ones. As tasks are started in the same order, at least one of them can always go on.
+pub(crate) type Task = Box<dyn FnOnce(&mut Scratch) + Send>;
+
+/// Runs tasks on several threads. When it is dropped, the threads finish what is left, and end.
+pub(crate) struct Pool {
+    queue: Arc<Queue>,
+}
+
+/// The tasks that no thread has started yet.
+pub(crate) struct Queue {
+    state: Mutex<State>,
+    /// There is a new task, or there will be no more.
+    changed: Condvar,
+    /// Memory for threads that help out.
+    spare: Mutex<Vec<Box<Scratch>>>,
+    /// The number of threads, together with the one that adds the tasks.
+    threads: usize,
+}
+
+struct State {
+    tasks: VecDeque<Task>,
+    workers: usize,
+    /// How many of them have nothing to do.
+    idle: usize,
+    is_closed: bool,
+}
+
+/// Locks a mutex. The data is still fine after a panic somewhere else.
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub(crate) fn wait<'a, T>(condition: &Condvar, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
+    condition.wait(guard).unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Pool {
+    pub fn new(threads: usize) -> Self {
+        let state = State { tasks: VecDeque::new(), workers: 0, idle: 0, is_closed: false };
+        Pool {
+            queue: Arc::new(Queue {
+                state: Mutex::new(state),
+                changed: Condvar::new(),
+                spare: Mutex::default(),
+                threads: threads.max(1),
+            }),
+        }
+    }
+
+    pub fn queue(&self) -> &Arc<Queue> {
+        &self.queue
+    }
+
+    /// The number of threads, together with the one that adds the tasks.
+    pub fn threads(&self) -> usize {
+        self.queue.threads
+    }
+
+    /// Runs a task, now or later.
+    pub fn add(&self, task: Task) {
+        let queue = &self.queue;
+        let mut state = lock(&queue.state);
+        if state.idle <= state.tasks.len() && state.workers + 1 < queue.threads {
+            let copy = queue.clone();
+            let thread = std::thread::Builder::new().name("av1-tracer".into());
+            // Without another thread, the ones that are there do all the work.
+            if thread.spawn(move || copy.work()).is_ok() {
+                state.workers += 1;
+            }
+        }
+        if state.workers == 0 {
+            drop(state);
+            queue.run(task);
+            return;
+        }
+        state.tasks.push_back(task);
+        drop(state);
+        queue.changed.notify_one();
+    }
+
+    /// Helps with the tasks if there are too many. This limits how much memory they take.
+    pub fn catch_up(&self) {
+        while lock(&self.queue.state).tasks.len() > 2 * self.queue.threads && self.queue.help() {}
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        lock(&self.queue.state).is_closed = true;
+        self.queue.changed.notify_all();
+    }
+}
+
+impl Queue {
+    /// Runs a task that no other thread has started, if there is one. Tasks must not call this,
+    /// because the new task could wait for the one that is running.
+    pub fn help(&self) -> bool {
+        let task = lock(&self.state).tasks.pop_front();
+        task.map(|task| self.run(task)).is_some()
+    }
+
+    fn run(&self, task: Task) {
+        let scratch = lock(&self.spare).pop();
+        let mut scratch = scratch.unwrap_or_default();
+        task(&mut scratch);
+        lock(&self.spare).push(scratch);
+    }
+
+    /// What each thread does.
+    fn work(&self) {
+        let mut scratch = Box::<Scratch>::default();
+        let mut state = lock(&self.state);
+        loop {
+            if let Some(task) = state.tasks.pop_front() {
+                drop(state);
+                // Whoever waits for the results learns about a panic from the frame.
+                if catch_unwind(AssertUnwindSafe(|| task(&mut scratch))).is_err() {
+                    scratch = Box::default();
+                }
+                state = lock(&self.state);
+            } else if state.is_closed {
+                state.workers -= 1;
+                return;
+            } else {
+                state.idle += 1;
+                state = wait(&self.changed, state);
+                state.idle -= 1;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn all_tasks_run() {
+        for threads in [1, 2, 5] {
+            let count = Arc::new(AtomicUsize::new(0));
+            let pool = Pool::new(threads);
+            for _ in 0..100 {
+                let count = count.clone();
+                pool.add(Box::new(move |_| {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }));
+            }
+            drop(pool);
+            // The threads hold the counter until they are done.
+            while Arc::strong_count(&count) > 1 {
+                std::thread::yield_now();
+            }
+            assert_eq!(count.load(Ordering::Relaxed), 100);
+        }
+    }
+}

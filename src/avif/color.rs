@@ -397,7 +397,9 @@ mod tests {
             plane.row_mut(0, 0..samples.len()).copy_from_slice(samples);
             plane
         });
-        let picture = Picture { size, bit_depth, layout, color, planes: planes.into() };
+        let count = layout.planes();
+        let planes = planes.into_iter().take(count).collect();
+        let picture = Picture::from_planes(size, bit_depth, layout, color, planes);
         Frame { picture: Arc::new(picture) }
     }
 

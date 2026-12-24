@@ -1,7 +1,7 @@
 //! Prediction from other frames: fetching samples and interpolating between them.
 
 use crate::block::Mv;
-use crate::grid::Grid;
+use crate::frame::Picture;
 use crate::tables::interpolation::SUBPEL_FILTERS;
 
 /// The number of the filter that mixes the two closest samples.
@@ -124,34 +124,55 @@ pub(crate) fn first_shift(bit_depth: u8) -> u32 {
 /// A plane of a reference frame.
 #[derive(Clone, Copy)]
 pub(crate) struct Source<'a> {
-    pub samples: &'a Grid<u16>,
-    pub width: usize,
-    pub height: usize,
+    picture: &'a Picture,
+    plane: usize,
+    shift_y: usize,
+    width: usize,
+    height: usize,
 }
 
 impl<'a> Source<'a> {
-    /// Gives samples of a rectangle and the distance between its rows. Behind the edges of the
-    /// plane its outermost samples are repeated, which needs a copy.
+    pub fn new(picture: &'a Picture, plane: usize) -> Self {
+        let (shift_x, shift_y) = picture.shifts(plane);
+        let (width, height) = picture.size.plane_size(shift_x, shift_y);
+        Source { picture, plane, shift_y, width, height }
+    }
+
+    /// Gives samples of a rectangle and the distance between its rows. This needs a copy if the
+    /// rows are not all in one band, and behind the edges of the plane, where its outermost samples
+    /// are repeated.
     pub fn fetch(
         &self,
         (row, rows): (isize, usize),
         (column, columns): (isize, usize),
         buffer: &'a mut [u16],
     ) -> (&'a [u16], usize) {
-        let is_inside = row >= 0
-            && column >= 0
-            && row as usize + rows <= self.height
-            && column as usize + columns <= self.width;
-        if is_inside {
-            return (self.samples.tail(row as usize, column as usize), self.samples.stride());
+        let last_row = self.height as isize - 1;
+        let is_inside = row >= 0 && row + rows as isize - 1 <= last_row;
+        let has_columns = column >= 0 && column as usize + columns <= self.width;
+        let clamp = |row: isize| row.clamp(0, last_row) as usize;
+        let band_of = |row: usize| self.picture.band_of(row, self.shift_y);
+        let mut band = band_of(clamp(row));
+        let mut samples = &self.picture.band(band)[self.plane];
+        if is_inside && has_columns && band_of(clamp(row + rows as isize - 1)) == band {
+            return (samples.tail(row as usize, column as usize), samples.stride());
         }
         let last = self.width as isize - 1;
         // How many samples lie before, in and behind the plane
         let before = (-column).clamp(0, columns as isize) as usize;
         let behind = (column + columns as isize - 1 - last).clamp(0, columns as isize) as usize;
         for (i, output) in buffer.chunks_exact_mut(columns).take(rows).enumerate() {
-            let row = (row + i as isize).clamp(0, self.height as isize - 1) as usize;
-            let row = self.samples.row(row, 0..self.width);
+            let row = clamp(row + i as isize);
+            if band_of(row) != band {
+                band = band_of(row);
+                samples = &self.picture.band(band)[self.plane];
+            }
+            if has_columns {
+                let start = column as usize;
+                output.copy_from_slice(samples.row(row, start..start + columns));
+                continue;
+            }
+            let row = samples.row(row, 0..self.width);
             output[..before].fill(row[0]);
             if before + behind < columns {
                 let start = (column + before as isize) as usize;
@@ -347,9 +368,12 @@ fn filter<T: FilterInput, O>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frame::tests::picture;
+    use crate::grid::Grid;
 
     /// The formula of the specification, sample by sample.
     fn slow_prediction(
+        samples: &Grid<u16>,
         source: &Source,
         motion: &Motion,
         bit_depth: u8,
@@ -374,7 +398,7 @@ mod tests {
                                 let sample_column = (column >> 10) + j - 3;
                                 let last = source.width as i32 - 1;
                                 let sample_column = sample_column.clamp(0, last) as usize;
-                                i32::from(source.samples[(sample_row, sample_column)])
+                                i32::from(samples[(sample_row, sample_column)])
                                     * i32::from(filters_x[(column >> 6 & 15) as usize][j as usize])
                             })
                             .sum();
@@ -406,7 +430,8 @@ mod tests {
                     };
                 }
             }
-            let source = Source { samples: &samples, width, height };
+            let picture = picture(samples.clone(), width, height, bit_depth);
+            let source = Source::new(&picture, 0);
             let mut buffers = Buffers::default();
             let half = Scale::new((width, height), (width / 2 + 1, height / 2)).unwrap();
             let larger = Scale::new((width / 2 + 1, height - 7), (width, height)).unwrap();
@@ -440,7 +465,8 @@ mod tests {
                                 40,
                             );
                             let shift = 14 - first_shift(bit_depth);
-                            let expected = slow_prediction(&source, &motion, bit_depth, shift);
+                            let expected =
+                                slow_prediction(&samples, &source, &motion, bit_depth, shift);
                             for (output, expected) in output.chunks(40).zip(expected.chunks(w)) {
                                 for (&value, &expected) in output.iter().zip(expected) {
                                     assert_eq!(i32::from(value), expected.clamp(0, max));
@@ -456,7 +482,8 @@ mod tests {
                                 &mut output,
                                 w,
                             );
-                            let expected = slow_prediction(&source, &motion, bit_depth, 7);
+                            let expected =
+                                slow_prediction(&samples, &source, &motion, bit_depth, 7);
                             for (&value, &expected) in output.iter().zip(&expected) {
                                 assert_eq!(i32::from(value) + BIAS, expected);
                             }

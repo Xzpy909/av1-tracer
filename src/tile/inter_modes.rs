@@ -13,7 +13,7 @@ use std::cmp::Ordering;
 
 /// How the motion of a block is described.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum MotionMode {
+pub(crate) enum MotionMode {
     /// All samples move by the same vector.
     #[default]
     Simple,
@@ -25,7 +25,7 @@ pub(super) enum MotionMode {
 
 /// How the two predictions of a block are combined.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum Compound {
+pub(crate) enum Compound {
     #[default]
     Average,
     /// The closer frame has more weight.
@@ -38,7 +38,7 @@ pub(super) enum Compound {
 
 /// An intra prediction that is mixed with the inter prediction.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct InterIntra {
+pub(crate) struct InterIntra {
     pub mode: u8,
     /// Which line separates the predictions. Without one, the intra prediction fades out.
     pub wedge: Option<usize>,

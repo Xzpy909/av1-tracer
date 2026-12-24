@@ -1,70 +1,63 @@
 //! The constrained directional enhancement filter (CDEF): removes noise around edges while
 //! following their direction.
 
+use crate::draw::Drawing;
 use crate::grid::Grid;
-use crate::header::{CdefStrength, FrameHeader, SequenceHeader};
-use crate::tile::Decoded;
+use crate::header::{CdefStrength, FrameHeader, FrameSize};
+use std::ops::Range;
 
 /// How far the filter looks, in samples.
 const REACH: usize = 2;
 /// Stands for samples outside of the frame. It is so different from all others that it has no
 /// influence on them.
 const OUTSIDE: i16 = 0x4000;
-/// The width of a block of 64x64 samples with those around it.
-const STRIDE: usize = 64 + 2 * REACH;
 
-type Area = [i16; STRIDE * STRIDE];
-
-/// Filters a frame. There is no result if nothing changes.
-pub(super) fn filter_directions(
-    sequence: &SequenceHeader,
-    header: &FrameHeader,
-    decoded: &Decoded,
-    input: &[Grid<u16>],
-) -> Option<Vec<Grid<u16>>> {
+/// Whether a frame uses the filter at all.
+pub(super) fn is_used(header: &FrameHeader) -> bool {
     let cdef = &header.cdef;
-    let is_used = |strengths: &[CdefStrength]| {
-        strengths.iter().any(|strength| *strength != CdefStrength::default())
-    };
-    if !is_used(&cdef.luma) && !is_used(&cdef.chroma) {
-        return None;
+    cdef.luma.iter().chain(&cdef.chroma).any(|strength| *strength != CdefStrength::default())
+}
+
+/// Filters a band. `outputs` has a copy of its samples. The input has space around the frame, which
+/// this fills.
+pub(super) fn filter_directions(
+    drawing: &Drawing,
+    band: usize,
+    inputs: &mut [Grid<u16>],
+    outputs: &mut [Grid<u16>],
+) {
+    let cdef = &drawing.header.cdef;
+    let bit_depth = drawing.sequence.info.bit_depth;
+    let size = &drawing.header.size;
+    let rows = drawing.picture.band_rows(band, 0);
+    for (plane, input) in inputs.iter_mut().enumerate() {
+        let (shift_x, shift_y) = drawing.shifts(plane);
+        mark_outside(input, rows.clone(), size, (shift_x, shift_y));
     }
-    let mut output = input.to_vec();
-    let mut area = [0; STRIDE * STRIDE];
-    let (rows, columns) = (header.size.mi_rows, header.size.mi_cols);
-    for row in (0..rows).step_by(16) {
-        for column in (0..columns).step_by(16) {
-            let Ok(index) = usize::try_from(decoded.cdef[(row / 16, column / 16)]) else {
+    let mut blocks = Vec::with_capacity(16);
+    for row in (rows.start / 4..rows.end / 4).step_by(2) {
+        for column in (0..size.mi_cols).step_by(16) {
+            let Ok(index) = usize::try_from(drawing.cdef[(row / 16, column / 16)]) else {
                 continue;
             };
-            let mut blocks = Vec::with_capacity(64);
-            for r in (row..rows.min(row + 16)).step_by(2) {
-                for c in (column..columns.min(column + 16)).step_by(2) {
-                    let is_skipped = |r, c| decoded.blocks[(r, c)].skip;
-                    if !(is_skipped(r, c)
-                        && is_skipped(r + 1, c)
-                        && is_skipped(r, c + 1)
-                        && is_skipped(r + 1, c + 1))
-                    {
-                        blocks.push(Block::new(r, c));
-                    }
+            blocks.clear();
+            for c in (column..size.mi_cols.min(column + 16)).step_by(2) {
+                let is_skipped = |r| drawing.blocks.row(r, c..c + 2).iter().all(|b| b.skip);
+                if !(is_skipped(row) && is_skipped(row + 1)) {
+                    blocks.push(Block::new(row, c));
                 }
             }
-            let bit_depth = sequence.info.bit_depth;
             if cdef.luma[index].primary > 0 || cdef.chroma[index].primary > 0 {
                 for block in &mut blocks {
-                    block.find_direction(&input[0], bit_depth);
+                    block.find_direction(&inputs[0], bit_depth);
                 }
             }
-            for (plane, (input, output)) in input.iter().zip(&mut output).enumerate() {
+            for (plane, (input, output)) in inputs.iter().zip(outputs.iter_mut()).enumerate() {
                 let strength = if plane > 0 { cdef.chroma[index] } else { cdef.luma[index] };
-                if strength == CdefStrength::default() || blocks.is_empty() {
+                if strength == CdefStrength::default() {
                     continue;
                 }
-                let shifts = if plane > 0 { sequence.info.layout.shifts() } else { (0, 0) };
-                let size = ((columns * 4) >> shifts.0, (rows * 4) >> shifts.1);
-                let start = ((column * 4) >> shifts.0, (row * 4) >> shifts.1);
-                copy_area(input, start, size, (64 >> shifts.0, 64 >> shifts.1), &mut area);
+                let shifts = drawing.shifts(plane);
                 let filter = Filter {
                     strength,
                     damping: cdef.damping - u8::from(plane > 0),
@@ -76,36 +69,34 @@ pub(super) fn filter_directions(
                     let x = (block.column * 4) >> shifts.0;
                     let y = (block.row * 4) >> shifts.1;
                     let stride = output.stride();
-                    let place = (y - start.1 + REACH) * STRIDE + (x - start.0 + REACH);
-                    filter.apply(block, &area, place, output.tail_mut(y, x), stride);
+                    filter.apply(block, input, input.index(y, x), output.tail_mut(y, x), stride);
                 }
             }
         }
     }
-    Some(output)
 }
 
-/// Copies a block of up to 64x64 samples with those around it. The start and the sizes have the
-/// horizontal value first.
-fn copy_area(
-    input: &Grid<u16>,
-    (start_x, start_y): (usize, usize),
-    (width, height): (usize, usize),
-    (block_width, block_height): (usize, usize),
-    area: &mut Area,
+/// Marks the samples around the frame, as far as they are close to a band. The rows are those of
+/// luma.
+fn mark_outside(
+    samples: &mut Grid<u16>,
+    rows: Range<usize>,
+    size: &FrameSize,
+    (shift_x, shift_y): (usize, usize),
 ) {
-    let first = start_x.saturating_sub(REACH);
-    let last = (start_x + block_width + REACH).min(width);
-    // How many samples are outside on the left
-    let before = first + REACH - start_x;
-    for (i, output) in area.chunks_exact_mut(STRIDE).take(block_height + 2 * REACH).enumerate() {
-        output.fill(OUTSIDE);
-        let y = start_y + i;
-        if (REACH..height + REACH).contains(&y) {
-            let input = input.row(y - REACH, first..last);
-            for (output, &input) in output[before..].iter_mut().zip(input) {
-                *output = input as i16;
-            }
+    let width = (size.mi_cols * 4) >> shift_x;
+    let height = (size.mi_rows * 4) >> shift_y;
+    let rows = rows.start >> shift_y..rows.end >> shift_y;
+    let stride = samples.stride();
+    for i in 0..rows.len() + 2 * REACH {
+        let start = samples.index(rows.start.wrapping_sub(REACH).wrapping_add(i), 0);
+        let row = &mut samples.data_mut()[start - REACH..][..width + 2 * REACH];
+        debug_assert!(row.len() <= stride);
+        if (rows.start + i).wrapping_sub(REACH) < height {
+            row[..REACH].fill(OUTSIDE as u16);
+            row[REACH + width..].fill(OUTSIDE as u16);
+        } else {
+            row.fill(OUTSIDE as u16);
         }
     }
 }
@@ -186,7 +177,15 @@ struct Filter {
 }
 
 impl Filter {
-    fn apply(&self, block: &Block, area: &Area, place: usize, output: &mut [u16], stride: usize) {
+    /// Filters a block. `place` is where it is in the input.
+    fn apply(
+        &self,
+        block: &Block,
+        input: &Grid<u16>,
+        place: usize,
+        output: &mut [u16],
+        stride: usize,
+    ) {
         let shift = self.bit_depth - 8;
         let mut primary = i32::from(self.strength.primary) << shift;
         let secondary = i32::from(self.strength.secondary) << shift;
@@ -216,9 +215,9 @@ impl Filter {
         };
         let height = 8 >> self.shifts.1;
         if self.shifts.0 == 0 {
-            kernel.filter::<8>(area, place, output, stride, height);
+            kernel.filter::<8>(input, place, output, stride, height);
         } else {
-            kernel.filter::<4>(area, place, output, stride, height);
+            kernel.filter::<4>(input, place, output, stride, height);
         }
     }
 }
@@ -259,17 +258,22 @@ impl Kernel {
     /// Filters a block that is `W` samples wide.
     fn filter<const W: usize>(
         &self,
-        area: &Area,
+        input: &Grid<u16>,
         place: usize,
         output: &mut [u16],
         stride: usize,
         height: usize,
     ) {
+        let distances = OFFSETS.map(|steps| steps.map(|(y, x)| y * input.stride() as isize + x));
+        let (input, input_stride) = (input.data(), input.stride());
         for (y, output) in output.chunks_mut(stride).take(height).enumerate() {
-            let place = place + y * STRIDE;
-            let row = |place: usize| -> &[i16; W] { area[place..place + W].try_into().unwrap() };
+            let place = place + y * input_stride;
+            let row = |place: usize| -> [i16; W] {
+                let row: &[u16; W] = input[place..place + W].try_into().unwrap();
+                row.map(|sample| sample as i16)
+            };
             let samples = row(place);
-            let (mut sum, mut min, mut max) = ([0i16; W], *samples, *samples);
+            let (mut sum, mut min, mut max) = ([0i16; W], samples, samples);
             let mut add = |distance: isize, constraint: Constraint, tap: i16| {
                 for place in
                     [place.wrapping_add_signed(distance), place.wrapping_add_signed(-distance)]
@@ -285,9 +289,9 @@ impl Kernel {
             };
             for k in 0..2 {
                 // Without a strength, the samples still widen the range of the result.
-                add(OFFSETS[self.direction][k], self.primary, self.primary_taps[k]);
-                add(OFFSETS[(self.direction + 2) & 7][k], self.secondary, 2 - k as i16);
-                add(OFFSETS[(self.direction + 6) & 7][k], self.secondary, 2 - k as i16);
+                add(distances[self.direction][k], self.primary, self.primary_taps[k]);
+                add(distances[(self.direction + 2) & 7][k], self.secondary, 2 - k as i16);
+                add(distances[(self.direction + 6) & 7][k], self.secondary, 2 - k as i16);
             }
             let output: &mut [u16; W] = (&mut output[..W]).try_into().unwrap();
             for i in 0..W {
@@ -298,17 +302,14 @@ impl Kernel {
     }
 }
 
-/// Distances to the two next samples in each direction.
-const OFFSETS: [[isize; 2]; 8] = {
-    const S: isize = STRIDE as isize;
-    [
-        [1 - S, 2 - 2 * S],
-        [1, 2 - S],
-        [1, 2],
-        [1, 2 + S],
-        [1 + S, 2 + 2 * S],
-        [S, 1 + 2 * S],
-        [S, 2 * S],
-        [S, 2 * S - 1],
-    ]
-};
+/// The rows and columns to the two next samples in each direction.
+const OFFSETS: [[(isize, isize); 2]; 8] = [
+    [(-1, 1), (-2, 2)],
+    [(0, 1), (-1, 2)],
+    [(0, 1), (0, 2)],
+    [(0, 1), (1, 2)],
+    [(1, 1), (2, 2)],
+    [(1, 0), (2, 1)],
+    [(1, 0), (2, 0)],
+    [(1, 0), (2, -1)],
+];

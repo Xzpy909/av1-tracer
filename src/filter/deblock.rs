@@ -1,9 +1,10 @@
 //! Deblocking: smooths the edges between transforms.
 
 use crate::block::{mode, BlockInfo, TxSize};
+use crate::draw::Drawing;
 use crate::grid::Grid;
-use crate::header::{FrameHeader, SequenceHeader, INTRA_FRAME};
-use crate::tile::Decoded;
+use crate::header::{FrameHeader, INTRA_FRAME};
+use std::ops::Range;
 
 const MAX_LEVEL: i32 = 63;
 
@@ -14,66 +15,106 @@ enum Pass {
     Horizontal,
 }
 
-/// Smooths all edges in a frame.
-pub(super) fn deblock(sequence: &SequenceHeader, header: &FrameHeader, decoded: &mut Decoded) {
-    let levels = header.loop_filter.levels;
-    if levels[0] == 0 && levels[1] == 0 {
-        return;
+/// The settings for all edges of a frame.
+pub(crate) struct Deblock {
+    /// For each plane, those for vertical and for horizontal edges. There are none if nothing is
+    /// smoothed.
+    strengths: Vec<Option<[Strengths; 2]>>,
+}
+
+impl Deblock {
+    pub fn new(header: &FrameHeader, planes: usize) -> Self {
+        let levels = header.loop_filter.levels;
+        let is_used = |plane: usize| {
+            (levels[0] > 0 || levels[1] > 0) && (plane == 0 || levels[plane + 1] > 0)
+        };
+        let strengths = |plane: usize| {
+            let passes = [Pass::Vertical, Pass::Horizontal];
+            is_used(plane).then(|| passes.map(|pass| Strengths::new(header, plane, pass)))
+        };
+        Deblock { strengths: (0..planes).map(strengths).collect() }
     }
-    for plane in 0..decoded.planes.len() {
-        if plane > 0 && levels[plane + 1] == 0 {
-            continue;
-        }
-        let shifts = if plane > 0 { sequence.info.layout.shifts() } else { (0, 0) };
-        // The horizontal edges come last, because they use samples changed at the vertical ones.
-        for pass in [Pass::Vertical, Pass::Horizontal] {
-            let strengths = Strengths::new(header, plane, pass);
-            let filter = PlaneFilter {
-                header,
-                strengths,
-                blocks: &decoded.blocks,
-                tx_sizes: &decoded.tx_sizes,
+
+    fn filters<'a>(
+        &'a self,
+        drawing: &'a Drawing,
+        pass: Pass,
+    ) -> impl Iterator<Item = PlaneFilter<'a>> {
+        self.strengths.iter().enumerate().filter_map(move |(plane, strengths)| {
+            Some(PlaneFilter {
+                header: &drawing.header,
+                strengths: &strengths.as_ref()?[pass as usize],
+                blocks: &drawing.blocks,
+                tx_sizes: &drawing.tx_sizes,
                 plane,
-                shifts,
-                bit_depth: sequence.info.bit_depth,
-            };
-            match pass {
-                Pass::Vertical => filter.filter_vertical_edges(&mut decoded.planes[plane]),
-                Pass::Horizontal => filter.filter_horizontal_edges(&mut decoded.planes[plane]),
-            }
+                shifts: drawing.shifts(plane),
+                bit_depth: drawing.sequence.info.bit_depth,
+            })
+        })
+    }
+
+    /// Smooths the vertical edges in some rows, given in units of 4 luma samples. No edge has an
+    /// influence on another one of the same direction, so the order does not matter.
+    pub fn smooth_vertical_edges(
+        &self,
+        drawing: &Drawing,
+        planes: &mut [Grid<u16>],
+        rows: Range<usize>,
+    ) {
+        for filter in self.filters(drawing, Pass::Vertical) {
+            filter.filter_vertical_edges(&mut planes[filter.plane], rows.clone());
+        }
+    }
+
+    /// Smooths the horizontal edges at the top of some rows. Samples on both sides must have gone
+    /// through the filter for vertical edges before.
+    pub fn smooth_horizontal_edges(
+        &self,
+        drawing: &Drawing,
+        planes: &mut [Grid<u16>],
+        rows: Range<usize>,
+    ) {
+        for filter in self.filters(drawing, Pass::Horizontal) {
+            filter.filter_horizontal_edges(&mut planes[filter.plane], rows.clone());
         }
     }
 }
 
 /// How strongly the edges of each kind of block are smoothed, from 0 to 63.
-struct Strengths<'a> {
-    header: &'a FrameHeader,
+struct Strengths {
     /// The place in the lists of strengths: vertical and horizontal luma edges, U and V.
     index: usize,
     /// By the segment, reference frame and kind of mode, if there are no changes by blocks.
     table: [[[u8; 2]; 8]; 8],
 }
 
-impl<'a> Strengths<'a> {
-    fn new(header: &'a FrameHeader, plane: usize, pass: Pass) -> Self {
+impl Strengths {
+    fn new(header: &FrameHeader, plane: usize, pass: Pass) -> Self {
         let index = if plane > 0 { plane + 1 } else { usize::from(pass == Pass::Horizontal) };
-        let mut strengths = Strengths { header, index, table: [[[0; 2]; 8]; 8] };
+        let mut strengths = Strengths { index, table: [[[0; 2]; 8]; 8] };
         for segment in 0..8 {
             for reference in 0..8 {
                 for kind in 0..2 {
                     strengths.table[segment][reference][kind] =
-                        strengths.compute(segment as u8, reference, kind, 0);
+                        strengths.compute(header, segment as u8, reference, kind, 0);
                 }
             }
         }
         strengths
     }
 
-    fn compute(&self, segment: u8, reference: usize, kind: usize, change: i8) -> u8 {
-        let filter = &self.header.loop_filter;
+    fn compute(
+        &self,
+        header: &FrameHeader,
+        segment: u8,
+        reference: usize,
+        kind: usize,
+        change: i8,
+    ) -> u8 {
+        let filter = &header.loop_filter;
         let level = i32::from(filter.levels[self.index]) + i32::from(change);
         let mut level = level.clamp(0, MAX_LEVEL);
-        if let Some(change) = self.header.segmentation.loop_filter_delta(segment, self.index) {
+        if let Some(change) = header.segmentation.loop_filter_delta(segment, self.index) {
             level = (level + change).clamp(0, MAX_LEVEL);
         }
         if filter.delta_enabled {
@@ -87,23 +128,23 @@ impl<'a> Strengths<'a> {
         level as u8
     }
 
-    fn get(&self, block: &BlockInfo) -> u8 {
+    fn get(&self, header: &FrameHeader, block: &BlockInfo) -> u8 {
         let reference = block.references[0].max(INTRA_FRAME) as usize;
         let is_global = matches!(block.mode, mode::GLOBAL_MV | mode::GLOBAL_GLOBAL_MV);
         let kind = usize::from(block.mode >= mode::NEAREST_MV && !is_global);
-        let deltas = &self.header.deltas;
+        let deltas = &header.deltas;
         if !deltas.loop_filter {
             return self.table[usize::from(block.segment_id)][reference][kind];
         }
         let index = if deltas.loop_filter_multi { self.index } else { 0 };
-        self.compute(block.segment_id, reference, kind, block.delta_lf[index])
+        self.compute(header, block.segment_id, reference, kind, block.delta_lf[index])
     }
 }
 
 /// Smooths edges of one direction in one plane.
 struct PlaneFilter<'a> {
     header: &'a FrameHeader,
-    strengths: Strengths<'a>,
+    strengths: &'a Strengths,
     blocks: &'a Grid<BlockInfo>,
     tx_sizes: &'a Grid<TxSize>,
     plane: usize,
@@ -138,11 +179,12 @@ impl PlaneFilter<'_> {
         }
     }
 
-    fn filter_vertical_edges(&self, samples: &mut Grid<u16>) {
+    fn filter_vertical_edges(&self, samples: &mut Grid<u16>, rows: Range<usize>) {
         let (shift_x, shift_y) = self.shifts;
         let size = &self.header.size;
         let stride = samples.stride();
-        for row in (0..size.height.div_ceil(4)).step_by(1 << shift_y) {
+        let rows = rows.start..rows.end.min(size.height.div_ceil(4));
+        for row in rows.step_by(1 << shift_y) {
             let mut before: Option<(&BlockInfo, TxSize)> = None;
             let mut column = 0;
             while column * 4 < size.width {
@@ -164,11 +206,13 @@ impl PlaneFilter<'_> {
         }
     }
 
-    fn filter_horizontal_edges(&self, samples: &mut Grid<u16>) {
+    fn filter_horizontal_edges(&self, samples: &mut Grid<u16>, rows: Range<usize>) {
         let (shift_x, shift_y) = self.shifts;
         let size = &self.header.size;
         let stride = samples.stride();
-        for row in (1 << shift_y..size.height.div_ceil(4)).step_by(1 << shift_y) {
+        let start = rows.start.next_multiple_of(1 << shift_y).max(1 << shift_y);
+        let rows = start..rows.end.min(size.height.div_ceil(4));
+        for row in rows.step_by(1 << shift_y) {
             let y = (row * 4) >> shift_y;
             for column in (0..size.width.div_ceil(4)).step_by(1 << shift_x) {
                 let (block, tx_size) = self.at(row, column);
@@ -199,8 +243,8 @@ impl PlaneFilter<'_> {
         if !is_block_edge && block.skip && !block.is_intra() {
             return 0;
         }
-        match self.strengths.get(block) {
-            0 => self.strengths.get(other),
+        match self.strengths.get(self.header, block) {
+            0 => self.strengths.get(self.header, other),
             level => level,
         }
     }
