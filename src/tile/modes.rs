@@ -3,7 +3,7 @@
 use super::{Block, Tile};
 use crate::block::{mode, BlockInfo, BlockSize, TxSize};
 use crate::error::{DecodeError, Result};
-use crate::header::{Feature, TxMode, INTRA_FRAME, NONE};
+use crate::header::{Feature, TxMode};
 
 impl Tile<'_> {
     /// Reads everything about a block except for palettes, transform sizes and coefficients.
@@ -11,7 +11,7 @@ impl Tile<'_> {
         if self.frame.header.frame_type.is_intra() {
             self.read_intra_frame_mode_info(block)
         } else {
-            Err(DecodeError::Unsupported("inter frames"))
+            self.read_inter_frame_mode_info(block)
         }
     }
 
@@ -30,7 +30,7 @@ impl Tile<'_> {
         self.read_deltas(block);
         block.use_intrabc = header.intrabc && self.symbols.flag(&mut self.cdfs.modes.intrabc);
         if block.use_intrabc {
-            return Err(DecodeError::Unsupported("intra block copy"));
+            return self.read_block_copy(block);
         }
         let context = |neighbor: Option<BlockInfo>| {
             const CONTEXTS: [usize; 13] = [0, 1, 2, 3, 4, 4, 4, 4, 3, 0, 1, 2, 0];
@@ -44,7 +44,7 @@ impl Tile<'_> {
     }
 
     /// Reads what follows the luma mode of an intra block.
-    fn read_intra_details(&mut self, block: &mut Block) {
+    pub(super) fn read_intra_details(&mut self, block: &mut Block) {
         let size = block.info.size;
         let luma_mode = block.info.mode;
         let has_angles = size >= BlockSize::B8x8;
@@ -110,7 +110,7 @@ impl Tile<'_> {
         })
     }
 
-    fn read_skip(&mut self, block: &mut Block) {
+    pub(super) fn read_skip(&mut self, block: &mut Block) {
         let segmentation = &self.frame.header.segmentation;
         let is_skipped = segmentation.has(block.info.segment_id, Feature::Skip);
         block.info.skip = segmentation.before_skip && is_skipped || {
@@ -128,7 +128,7 @@ impl Tile<'_> {
     }
 
     /// Reads a segment, which is likely to be that of a block nearby.
-    fn read_segment(&mut self, block: &Block) -> Result<u8> {
+    pub(super) fn read_segment(&mut self, block: &Block) -> Result<u8> {
         let above = block.above.map(|b| usize::from(b.segment_id));
         let left = block.left.map(|b| usize::from(b.segment_id));
         let corner = match (above, left) {
@@ -176,7 +176,7 @@ impl Tile<'_> {
     }
 
     /// Reads which filter to use for the 64x64 samples around a block, once for each of them.
-    fn read_cdef(&mut self, block: &Block) {
+    pub(super) fn read_cdef(&mut self, block: &Block) {
         let header = self.frame.header;
         if block.info.skip || header.coded_lossless || !self.frame.sequence.cdef || header.intrabc {
             return;
@@ -192,7 +192,7 @@ impl Tile<'_> {
     }
 
     /// Reads changes of the quantizer and the loop filter, once for each superblock.
-    fn read_deltas(&mut self, block: &mut Block) {
+    pub(super) fn read_deltas(&mut self, block: &mut Block) {
         let read = std::mem::take(&mut self.read_deltas);
         let is_superblock = match self.frame.sequence.superblock_128 {
             true => block.info.size == BlockSize::B128x128,
@@ -343,5 +343,3 @@ impl Tile<'_> {
         }
     }
 }
-
-const _: () = assert!(INTRA_FRAME == 0 && NONE == -1);

@@ -259,6 +259,14 @@ pub(crate) mod mode {
     pub fn is_directional(mode: u8) -> bool {
         (V..=D67).contains(&mode)
     }
+
+    /// Whether a motion vector of the block was written as difference from a candidate.
+    pub fn has_new_mv(mode: u8) -> bool {
+        matches!(
+            mode,
+            NEW_MV | NEAREST_NEW_MV | NEW_NEAREST_MV | NEAR_NEW_MV | NEW_NEAR_MV | NEW_NEW_MV
+        )
+    }
 }
 
 /// A motion vector in units of 1/8 sample.

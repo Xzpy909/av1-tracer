@@ -1,13 +1,25 @@
 //! Predicting blocks and adding what the transforms give.
 
 use super::{Block, Tile};
-use crate::block::{mode, BlockInfo, BlockSize, TxSize};
-use crate::error::Result;
+use crate::block::{mode, BlockInfo, TxSize};
 use crate::predict::intra::{EdgeFilter, IntraPredictor};
 use crate::transform::Transform;
 
+/// How to predict an area from the samples around it.
+#[derive(Clone, Copy)]
+pub(super) struct IntraMode {
+    pub mode: u8,
+    /// Changes the angle of directional modes, in steps of 3 degrees.
+    pub angle_delta: i8,
+    /// Replaces the mode by one that predicts samples from others in the same area.
+    pub filter: Option<usize>,
+}
+
 impl Tile<'_> {
-    pub(super) fn predict_and_add_residual(&mut self, block: &Block) -> Result<()> {
+    pub(super) fn predict_and_add_residual(&mut self, block: &Block) {
+        if block.info.is_inter {
+            self.predict_inter(block);
+        }
         let size = block.info.size;
         let planes = if block.has_chroma { 3 } else { 1 };
         // Large blocks are decoded in parts of 64x64 samples.
@@ -18,7 +30,6 @@ impl Tile<'_> {
                 }
             }
         }
-        Ok(())
     }
 
     /// Decodes the transform blocks of one plane in up to 64x64 luma samples. The position is
@@ -91,13 +102,19 @@ impl Tile<'_> {
             return;
         }
         if !block.info.is_inter {
-            let is_first_row = row == block.row >> shift_y;
-            let is_first_column = column == block.column >> shift_x;
-            let position = (row, column);
-            if block.info.palette_sizes[plane.min(1)] > 0 {
-                self.predict_from_palette(block, plane, position, size);
+            let kind = plane.min(1);
+            if block.info.palette_sizes[kind] > 0 {
+                self.predict_from_palette(block, plane, (row, column), size);
             } else {
-                self.predict_intra(block, plane, position, size, is_first_row, is_first_column);
+                let mode = IntraMode {
+                    mode: [block.info.mode, block.info.uv_mode][kind],
+                    angle_delta: block.angle_delta[kind],
+                    filter: block.filter_intra.filter(|_| plane == 0),
+                };
+                self.predict_intra(block, plane, (row, column), size, mode);
+                if mode.mode == mode::CFL {
+                    self.add_luma_changes(block, plane, (row, column), size);
+                }
             }
         }
         if !block.info.skip {
@@ -146,14 +163,15 @@ impl Tile<'_> {
         }
     }
 
-    fn predict_intra(
+    /// Predicts an area of a block from the samples around it. The position is in units of 4
+    /// samples of the plane.
+    pub(super) fn predict_intra(
         &mut self,
         block: &Block,
         plane: usize,
         (row, column): (usize, usize),
         size: TxSize,
-        is_first_row: bool,
-        is_first_column: bool,
+        IntraMode { mode, angle_delta, filter }: IntraMode,
     ) {
         let (shift_x, shift_y) = self.shifts(plane);
         let bit_depth = self.frame.sequence.info.bit_depth;
@@ -162,8 +180,8 @@ impl Tile<'_> {
 
         // The neighbors of this block. Those of the color planes can be further away.
         let (above, left) = self.neighbors(block, plane);
-        let have_above = above.is_some() || !is_first_row;
-        let have_left = left.is_some() || !is_first_column;
+        let have_above = above.is_some() || row > block.row >> shift_y;
+        let have_left = left.is_some() || column > block.column >> shift_x;
         predictor.have_above = have_above;
         predictor.have_left = have_left;
 
@@ -213,13 +231,11 @@ impl Tile<'_> {
         let output = &mut self.output.planes[plane];
         let stride = output.stride();
         let output = output.from_mut(y, x);
-        let mode = if plane > 0 { block.info.uv_mode } else { block.info.mode };
-        if let (0, Some(filter)) = (plane, block.filter_intra) {
+        if let Some(filter) = filter {
             predictor.predict_filtered(filter, output, stride);
         } else if mode::is_directional(mode) {
             const ANGLES: [i32; 8] = [90, 180, 45, 135, 113, 157, 203, 67];
-            let delta = i32::from(block.angle_delta[plane.min(1)]);
-            let angle = ANGLES[usize::from(mode - mode::V)] + 3 * delta;
+            let angle = ANGLES[usize::from(mode - mode::V)] + 3 * i32::from(angle_delta);
             let filter = self.frame.sequence.intra_edge_filter.then(|| EdgeFilter {
                 is_smooth: is_smooth(above, plane) || is_smooth(left, plane),
                 visible_width: width.min(end_x - x),
@@ -228,9 +244,6 @@ impl Tile<'_> {
             predictor.predict_directional(angle as usize, filter, output, stride);
         } else {
             predictor.predict(mode, output, stride);
-            if mode == mode::CFL {
-                self.add_luma_changes(block, plane, (row, column), size);
-            }
         }
     }
 
@@ -315,5 +328,3 @@ fn is_smooth(block: Option<BlockInfo>, plane: usize) -> bool {
         None => false,
     }
 }
-
-const _: BlockSize = BlockSize::B4x4;

@@ -8,6 +8,7 @@ mod error;
 mod frame;
 mod grid;
 mod header;
+mod motion;
 mod obu;
 mod predict;
 mod stream;

@@ -3,6 +3,7 @@
 use crate::cdf::Cdfs;
 use crate::grid::Grid;
 use crate::header::{ChromaLayout, ColorInfo, FrameHeader, FrameSize, SequenceHeader};
+use crate::motion::SavedMotion;
 use std::sync::Arc;
 
 /// The samples of a frame.
@@ -25,6 +26,8 @@ pub(crate) struct Reference {
     pub cdfs: Cdfs,
     /// The segment of each block, if there are segments.
     pub segments: Option<Grid<u8>>,
+    /// The motion of each 8x8 luma samples.
+    pub motion: Grid<SavedMotion>,
 }
 
 impl Reference {

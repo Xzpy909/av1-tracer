@@ -1,12 +1,18 @@
 //! Puts the parts together: takes packets and gives frames.
 
 use crate::bits::BitReader;
+use crate::block::BlockInfo;
 use crate::cdf::Cdfs;
 use crate::error::{DecodeError, Result};
 use crate::frame::{Frame, Picture, Reference};
 use crate::grid::Grid;
-use crate::header::{FrameHeader, FrameType, ParsedHeader, References, SequenceHeader, StreamInfo};
+use crate::header::{
+    FrameHeader, FrameType, MotionKind, ParsedHeader, References, SequenceHeader, StreamInfo,
+};
+use crate::motion::{project_motion, save_motion, SavedMotion};
 use crate::obu::{read_obu, Obu, ObuKind};
+use crate::predict::inter::Scale;
+use crate::predict::warp::Warp;
 use crate::tile::{Decoded, FrameContext, Tile};
 use std::sync::Arc;
 
@@ -25,14 +31,24 @@ pub struct Decoder {
 
 /// A frame that is being decoded.
 struct Current {
-    sequence: Arc<SequenceHeader>,
-    header: FrameHeader,
-    /// The probabilities for the start of each tile.
-    cdfs: Cdfs,
+    setup: Setup,
     /// The probabilities to keep.
     final_cdfs: Option<Box<Cdfs>>,
     decoded: Option<Decoded>,
     next_tile: usize,
+}
+
+/// What is known about a frame before its tiles are decoded.
+struct Setup {
+    sequence: Arc<SequenceHeader>,
+    header: FrameHeader,
+    /// The probabilities for the start of each tile.
+    cdfs: Cdfs,
+    /// The frames that this one refers to, by their numbers. The first is not used.
+    references: [Option<Arc<Reference>>; 8],
+    scales: [Scale; 8],
+    global_warps: [Option<Warp>; 8],
+    motion_field: Option<Grid<SavedMotion>>,
 }
 
 impl Decoder {
@@ -104,16 +120,8 @@ impl Decoder {
                 return Ok(());
             }
         };
-        let cdfs = match header.primary_ref {
-            None => Cdfs::new(header.quantization.base_index),
-            Some(primary) => {
-                let slot = usize::from(header.ref_slots[primary]);
-                let reference = self.references[slot].as_ref();
-                reference.ok_or(DecodeError::Invalid("a reference frame is missing"))?.cdfs.clone()
-            }
-        };
-        self.current =
-            Some(Current { sequence, header, cdfs, final_cdfs: None, decoded: None, next_tile: 0 });
+        let setup = Setup::new(sequence, header, &self.references)?;
+        self.current = Some(Current { setup, final_cdfs: None, decoded: None, next_tile: 0 });
         Ok(())
     }
 
@@ -122,7 +130,7 @@ impl Decoder {
         let current = self.current.take();
         let mut current = current.ok_or(DecodeError::Invalid("tiles without a frame header"))?;
         current.decode_tiles(data)?;
-        if current.next_tile < current.header.tiles.count() {
+        if current.next_tile < current.setup.header.tiles.count() {
             self.current = Some(current);
         } else {
             self.finish_frame(current);
@@ -131,25 +139,15 @@ impl Decoder {
     }
 
     fn finish_frame(&mut self, current: Current) {
-        let Current { sequence, header, cdfs, final_cdfs, decoded, .. } = current;
-        let Some(decoded) = decoded else { return };
-        let mut cdfs = match final_cdfs {
+        let Some(decoded) = current.decoded else { return };
+        let segments = current.setup.segments(&decoded.blocks);
+        let Setup { sequence, header, cdfs, .. } = current.setup;
+        let mut cdfs = match current.final_cdfs {
             Some(cdfs) if !header.disable_frame_end_update_cdf => *cdfs,
             _ => cdfs,
         };
         cdfs.reset_counters();
-        let segments = header.segmentation.enabled.then(|| {
-            let mut segments = Grid::new(0..header.size.mi_rows, 0..header.size.mi_cols, 0);
-            for row in segments.rows() {
-                let blocks = decoded.blocks.row(row, 0..header.size.mi_cols);
-                for (segment, block) in
-                    segments.row_mut(row, 0..header.size.mi_cols).iter_mut().zip(blocks)
-                {
-                    *segment = block.segment_id;
-                }
-            }
-            segments
-        });
+        let motion = save_motion(&sequence, &header, &decoded.blocks);
         let picture = Arc::new(Picture {
             size: header.size,
             bit_depth: sequence.info.bit_depth,
@@ -161,7 +159,7 @@ impl Decoder {
             self.output.push(Frame { picture: picture.clone() });
         }
         let refresh = header.refresh;
-        let reference = Arc::new(Reference { header, picture, cdfs, segments });
+        let reference = Arc::new(Reference { header, picture, cdfs, segments, motion });
         for (i, slot) in self.references.iter_mut().enumerate() {
             if refresh >> i & 1 == 1 {
                 *slot = Some(reference.clone());
@@ -170,9 +168,97 @@ impl Decoder {
     }
 }
 
+impl Setup {
+    /// Collects what is needed from earlier frames.
+    fn new(
+        sequence: Arc<SequenceHeader>,
+        header: FrameHeader,
+        slots: &[Option<Arc<Reference>>; 8],
+    ) -> Result<Self> {
+        let mut references = [const { None }; 8];
+        let mut scales = [Scale::NONE; 8];
+        let mut global_warps = [None; 8];
+        let mut motion_field = None;
+        if !header.frame_type.is_intra() {
+            for (i, &slot) in header.ref_slots.iter().enumerate() {
+                let frame = i + 1;
+                let Some(reference) = &slots[usize::from(slot)] else { continue };
+                let (size, source) = (&header.size, &reference.header.size);
+                // Without a scale, blocks cannot use the frame.
+                if let Some(scale) =
+                    Scale::new((size.width, size.height), (source.upscaled_width, source.height))
+                {
+                    scales[frame] = scale;
+                    references[frame] = Some(reference.clone());
+                }
+                let motion = &header.global_motion[frame];
+                if motion.kind > MotionKind::Translation {
+                    global_warps[frame] = Warp::new(motion.params);
+                }
+            }
+            if header.ref_frame_mvs {
+                let references = references.each_ref().map(|r| r.as_deref());
+                motion_field = Some(project_motion(&sequence, &header, &references));
+            }
+        }
+        let cdfs = match header.primary_ref {
+            None => Cdfs::new(header.quantization.base_index),
+            Some(primary) => {
+                let reference = slots[usize::from(header.ref_slots[primary])].as_ref();
+                reference.ok_or(DecodeError::Invalid("a reference frame is missing"))?.cdfs.clone()
+            }
+        };
+        Ok(Setup { sequence, header, cdfs, references, scales, global_warps, motion_field })
+    }
+
+    /// What the tiles need.
+    fn context(&self) -> FrameContext<'_> {
+        FrameContext {
+            sequence: &self.sequence,
+            header: &self.header,
+            cdfs: &self.cdfs,
+            previous_segments: self.previous_segments(),
+            references: self.references.each_ref().map(|r| r.as_deref()),
+            scales: self.scales,
+            global_warps: self.global_warps,
+            motion_field: self.motion_field.as_ref(),
+        }
+    }
+
+    /// The segments of the blocks in the frame that most settings are taken from. All are zero
+    /// if there are none.
+    fn previous_segments(&self) -> Option<&Grid<u8>> {
+        let size = &self.header.size;
+        let reference = self.references[self.header.primary_ref? + 1].as_ref()?;
+        let source = &reference.header.size;
+        let has_same_size = (source.mi_rows, source.mi_cols) == (size.mi_rows, size.mi_cols);
+        reference.segments.as_ref().filter(|_| self.header.segmentation.enabled && has_same_size)
+    }
+
+    /// The segments of the blocks in this frame, for later frames.
+    fn segments(&self, blocks: &Grid<BlockInfo>) -> Option<Grid<u8>> {
+        if !self.header.segmentation.enabled {
+            return None;
+        }
+        if !self.header.segmentation.update_map {
+            return self.previous_segments().cloned();
+        }
+        let (rows, columns) = (0..self.header.size.mi_rows, 0..self.header.size.mi_cols);
+        let mut segments = Grid::new(rows.clone(), columns.clone(), 0);
+        for row in rows {
+            let output = segments.row_mut(row, columns.clone());
+            for (segment, block) in output.iter_mut().zip(blocks.row(row, columns.clone())) {
+                *segment = block.segment_id;
+            }
+        }
+        Some(segments)
+    }
+}
+
 impl Current {
     fn decode_tiles(&mut self, data: &[u8]) -> Result<()> {
-        let tiles = &self.header.tiles;
+        let header = &self.setup.header;
+        let tiles = &header.tiles;
         let mut r = BitReader::new(data);
         let (mut first, mut last) = (0, tiles.count() - 1);
         if tiles.count() > 1 && r.flag()? {
@@ -185,12 +271,7 @@ impl Current {
             return Err(DecodeError::Invalid("tiles are out of order"));
         }
         let mut data = r.remaining_bytes();
-        let context = FrameContext {
-            sequence: &self.sequence,
-            header: &self.header,
-            cdfs: &self.cdfs,
-            previous_segments: None,
-        };
+        let context = self.setup.context();
         for number in first..=last {
             let mut size = data.len();
             if number < last {
@@ -215,9 +296,8 @@ impl Current {
             if tiles.count() == 1 {
                 self.decoded = Some(decoded);
             } else {
-                let size = &self.header.size;
                 let frame = self.decoded.get_or_insert_with(|| {
-                    Decoded::new(&self.sequence, 0..size.mi_rows, 0..size.mi_cols)
+                    Decoded::new(context.sequence, 0..header.size.mi_rows, 0..header.size.mi_cols)
                 });
                 frame.insert(decoded);
             }

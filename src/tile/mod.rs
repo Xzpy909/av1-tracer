@@ -3,7 +3,10 @@
 //! All positions called `row` and `column` are in units of 4 luma samples and start at the corner
 //! of the frame, unless a comment says something else.
 
+mod candidates;
 mod coefficients;
+mod compensation;
+mod inter_modes;
 mod modes;
 mod palette;
 mod residual;
@@ -12,11 +15,18 @@ mod restoration;
 use crate::block::{BlockInfo, BlockSize, TxSize};
 use crate::cdf::Cdfs;
 use crate::error::{DecodeError, Result};
+use crate::frame::Reference;
 use crate::grid::Grid;
 use crate::header::{FrameHeader, SequenceHeader};
+use crate::motion::SavedMotion;
+use crate::predict::inter::Scale;
+use crate::predict::warp::Warp;
 use crate::symbol::SymbolDecoder;
 use crate::transform::{Coefficients, TxType};
+use candidates::WarpSamples;
 use coefficients::Levels;
+use compensation::Predictions;
+use inter_modes::{Compound, InterIntra, MotionMode};
 use palette::Palettes;
 pub(crate) use restoration::RestorationUnit;
 use std::ops::Range;
@@ -29,6 +39,13 @@ pub(crate) struct FrameContext<'a> {
     pub cdfs: &'a Cdfs,
     /// The segments of the blocks in an earlier frame.
     pub previous_segments: Option<&'a Grid<u8>>,
+    /// The reference frames by their numbers. The first is not used.
+    pub references: [Option<&'a Reference>; 8],
+    pub scales: [Scale; 8],
+    /// Motion of the whole frame that is more than a translation.
+    pub global_warps: [Option<Warp>; 8],
+    /// Motion that is expected from earlier frames, for each 8x8 luma samples.
+    pub motion_field: Option<&'a Grid<SavedMotion>>,
 }
 
 /// What comes out of a tile, or of a whole frame.
@@ -159,6 +176,7 @@ pub(crate) struct Tile<'a> {
     palettes: Box<Palettes>,
     levels: Box<Levels>,
     coefficients: Coefficients,
+    predictions: Predictions,
 }
 
 /// The block that is being decoded.
@@ -185,7 +203,12 @@ struct Block {
     filter_intra: Option<usize>,
     /// How strongly the color planes follow luma.
     cfl_alpha: [i8; 2],
+    /// Whether the block is copied from an earlier part of the same frame.
     use_intrabc: bool,
+    inter_intra: Option<InterIntra>,
+    motion_mode: MotionMode,
+    warp_samples: WarpSamples,
+    compound: Compound,
     /// Step sizes for each plane: for the first coefficient, and for all others.
     steps: [[u32; 2]; 3],
     /// Quantizer matrices for each plane, or 15 for none.
@@ -221,6 +244,7 @@ impl<'a> Tile<'a> {
             palettes: Default::default(),
             levels: Default::default(),
             coefficients: Coefficients::default(),
+            predictions: Predictions::default(),
             rows,
             columns,
         }
@@ -447,6 +471,10 @@ impl<'a> Tile<'a> {
             filter_intra: None,
             cfl_alpha: [0; 2],
             use_intrabc: false,
+            inter_intra: None,
+            motion_mode: MotionMode::default(),
+            warp_samples: WarpSamples::default(),
+            compound: Compound::default(),
             steps: [[0; 2]; 3],
             matrix_levels: [15; 3],
         };
@@ -461,7 +489,8 @@ impl<'a> Tile<'a> {
         let columns = column..(column + width).min(frame_size.mi_cols);
         self.output.blocks.fill(rows, columns, block.info);
         self.set_quantizer(&mut block);
-        self.predict_and_add_residual(&block)
+        self.predict_and_add_residual(&block);
+        Ok(())
     }
 
     /// Skipped blocks have no coefficients.
