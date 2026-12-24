@@ -19,6 +19,7 @@ use crate::error::{DecodeError, Result};
 use crate::grid::Grid;
 use crate::header::{FrameHeader, SequenceHeader};
 use crate::motion::SavedMotion;
+use crate::pool::Queue;
 use crate::predict::inter::Scale;
 use crate::symbol::SymbolDecoder;
 use crate::transform::TxType;
@@ -59,14 +60,15 @@ pub(crate) struct Decoded {
 
 impl Decoded {
     /// Makes room for a frame.
-    pub fn new(sequence: &SequenceHeader, header: &FrameHeader) -> Self {
+    pub fn new(sequence: &SequenceHeader, header: &FrameHeader, queue: &Queue) -> Self {
         let (rows, columns) = (header.size.mi_rows, header.size.mi_cols);
         // Blocks may reach behind the edge of the frame.
         let cdef_size = |length: usize| 0..length.next_multiple_of(32) / 16;
         let superblock_rows = rows.div_ceil(sequence.superblock_size() / 4);
+        let (blocks, tx_sizes) = queue.block_grids(rows, columns);
         Decoded {
-            blocks: Grid::new(0..rows, 0..columns, BlockInfo::default()),
-            tx_sizes: Grid::new(0..rows, 0..columns, TxSize::T4x4),
+            blocks,
+            tx_sizes,
             cdef: Grid::new(cdef_size(rows), cdef_size(columns), -1),
             restoration: Vec::new(),
             plans: (0..superblock_rows).map(|_| Vec::new()).collect(),
@@ -130,6 +132,8 @@ pub(crate) struct Tile<'a> {
     symbols: SymbolDecoder<'a>,
     cdfs: Box<Cdfs>,
     output: &'a mut Decoded,
+    /// Where to get memory.
+    queue: &'a Queue,
     /// The current row of superblocks.
     plan: Plan,
     above: Edge,
@@ -192,6 +196,7 @@ impl<'a> Tile<'a> {
         columns: Range<usize>,
         data: &'a [u8],
         output: &'a mut Decoded,
+        queue: &'a Queue,
     ) -> Self {
         let (shift_x, shift_y) = frame.sequence.info.layout.shifts();
         Tile {
@@ -202,6 +207,7 @@ impl<'a> Tile<'a> {
             symbols: SymbolDecoder::new(data, !frame.header.disable_cdf_update),
             cdfs: Box::new(frame.cdfs.clone()),
             output,
+            queue,
             plan: Plan::default(),
             above: Edge::new(columns.len().next_multiple_of(32), columns.start, shift_x),
             left: Edge::new(32, rows.start, shift_y),
@@ -223,7 +229,12 @@ impl<'a> Tile<'a> {
         let size = 1 << (log2 - 2);
         for row in self.rows.clone().step_by(size) {
             self.left.restart(row, self.shift_y);
-            self.plan = Plan::new(self.rows.clone(), self.columns.clone());
+            self.plan = self.queue.plan();
+            self.plan.rows = self.rows.clone();
+            self.plan.columns = self.columns.clone();
+            // The memory can have blocks of an earlier frame.
+            let rows = row..(row + size).min(self.rows.end);
+            self.output.blocks.fill(rows, self.columns.clone(), BlockInfo::default());
             for column in self.columns.clone().step_by(size) {
                 self.read_deltas = self.frame.header.deltas.quantizer;
                 self.read_restoration_units(row, column, size);

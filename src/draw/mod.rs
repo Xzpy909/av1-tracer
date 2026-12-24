@@ -12,7 +12,7 @@ use crate::filter::{self, FilterBuffers, FrameFilters};
 use crate::frame::{Picture, BAND_OFFSET};
 use crate::grid::Grid;
 use crate::header::{FrameHeader, SequenceHeader};
-use crate::pool::{lock, wait, Pool};
+use crate::pool::{lock, wait, Pool, Queue};
 use crate::predict::inter::Scale;
 use crate::predict::warp::Warp;
 use crate::tile::{Decoded, Plan};
@@ -45,6 +45,7 @@ pub(crate) struct Drawing {
     /// What each row of superblocks leaves behind for the next one.
     handovers: Vec<Handover>,
     pub picture: Arc<Picture>,
+    queue: Arc<Queue>,
 }
 
 /// Memory that a thread uses again for each row.
@@ -89,6 +90,13 @@ impl Drop for FailureGuard<'_> {
     }
 }
 
+impl Drop for Drawing {
+    fn drop(&mut self) {
+        let grids = (std::mem::take(&mut self.blocks), std::mem::take(&mut self.tx_sizes));
+        self.queue.keep_block_grids(grids);
+    }
+}
+
 impl Handover {
     /// Waits for something in the state.
     fn wait_for<T>(&self, mut find: impl FnMut(&mut HandoverState) -> Option<T>) -> T {
@@ -113,6 +121,7 @@ impl Drawing {
         global_warps: [Option<Warp>; 8],
         decoded: Decoded,
         picture: Arc<Picture>,
+        queue: Arc<Queue>,
     ) -> (Arc<Self>, Vec<Vec<Plan>>) {
         let Decoded { blocks, tx_sizes, cdef, restoration, plans } = decoded;
         let drawing = Drawing {
@@ -127,6 +136,7 @@ impl Drawing {
             tx_sizes,
             cdef,
             picture,
+            queue,
         };
         (Arc::new(drawing), plans)
     }
@@ -135,7 +145,10 @@ impl Drawing {
     pub fn start(self: Arc<Self>, plans: Vec<Vec<Plan>>, pool: &Pool) {
         for (row, plans) in plans.into_iter().enumerate() {
             let drawing = self.clone();
-            pool.add(Box::new(move |scratch| drawing.draw_row(row, &plans, scratch)));
+            pool.add(Box::new(move |scratch| {
+                drawing.draw_row(row, &plans, scratch);
+                drawing.queue.keep_plans(plans, drawing.handovers.len());
+            }));
         }
     }
 

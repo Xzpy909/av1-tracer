@@ -21,11 +21,22 @@ pub(crate) struct SavedMotion {
     pub distance: u8,
 }
 
+/// 16384 divided by each distance.
+const FACTORS: [i32; MAX_FRAME_DISTANCE as usize + 1] = {
+    let mut factors = [16384; MAX_FRAME_DISTANCE as usize + 1];
+    let mut distance = 1;
+    while distance < factors.len() {
+        factors[distance] /= distance as i32;
+        distance += 1;
+    }
+    factors
+};
+
 impl SavedMotion {
     /// The motion over another number of frames, which is negative for the other direction.
     pub fn over(self, distance: i32) -> Mv {
         let distance = distance.clamp(-MAX_FRAME_DISTANCE, MAX_FRAME_DISTANCE);
-        let factor = distance * (16384 / i32::from(self.distance.max(1)));
+        let factor = distance * FACTORS[usize::from(self.distance) % FACTORS.len()];
         let scale = |value: i16| {
             let product = i32::from(value) * factor;
             // Rounded to the nearest number, and away from zero in the middle
@@ -139,8 +150,7 @@ fn project_frame(
         allowed.contains(&position).then_some(position as usize)
     };
     for row in 0..rows {
-        for column in 0..columns {
-            let saved = motion[(row, column)];
+        for (column, &saved) in motion.row(row, 0..columns).iter().enumerate() {
             if saved.distance == 0 {
                 continue;
             }

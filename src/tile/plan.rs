@@ -95,8 +95,14 @@ impl Coefficient {
 }
 
 impl Plan {
-    pub fn new(rows: Range<usize>, columns: Range<usize>) -> Self {
-        Plan { rows, columns, ..Plan::default() }
+    /// Removes everything, but keeps the memory.
+    pub fn clear(&mut self) {
+        self.blocks.clear();
+        self.transforms.clear();
+        self.coefficients.clear();
+        self.colors.clear();
+        self.color_indices.clear();
+        self.warp_samples.clear();
     }
 
     /// Adds a block. Its transforms follow.

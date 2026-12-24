@@ -1,6 +1,9 @@
 //! Threads that share the work on the samples.
 
+use crate::block::{BlockInfo, TxSize};
 use crate::draw::Scratch;
+use crate::grid::Grid;
+use crate::tile::Plan;
 use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -23,6 +26,9 @@ pub(crate) struct Queue {
     spare: Mutex<Vec<Box<Scratch>>>,
     /// Memory of pictures that nobody uses any longer.
     buffers: Mutex<VecDeque<Vec<u16>>>,
+    /// The same for what is known about the blocks of frames.
+    frames: Mutex<Vec<BlockGrids>>,
+    plans: Mutex<Vec<Plan>>,
     /// The number of threads, together with the one that adds the tasks.
     threads: usize,
 }
@@ -34,6 +40,12 @@ struct State {
     idle: usize,
     is_closed: bool,
 }
+
+/// The blocks and transforms at each place of a frame.
+pub(crate) type BlockGrids = (Grid<BlockInfo>, Grid<TxSize>);
+
+/// The memory of so many frames is kept.
+const MAX_FRAMES: usize = 4;
 
 /// Locks a mutex. The data is still fine after a panic somewhere else.
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -53,6 +65,8 @@ impl Pool {
                 changed: Condvar::new(),
                 spare: Mutex::default(),
                 buffers: Mutex::default(),
+                frames: Mutex::default(),
+                plans: Mutex::default(),
                 threads: threads.max(1),
             }),
         }
@@ -126,6 +140,45 @@ impl Queue {
         buffers.extend(unused);
         let excess = buffers.len().saturating_sub(limit);
         buffers.drain(..excess);
+    }
+
+    /// Gives arrays for the blocks of a frame, which can still have old values.
+    pub fn block_grids(&self, rows: usize, columns: usize) -> BlockGrids {
+        let mut frames = lock(&self.frames);
+        while let Some(grids) = frames.pop() {
+            if grids.0.rows().end == rows && grids.0.columns().end == columns {
+                return grids;
+            }
+        }
+        drop(frames);
+        (
+            Grid::new(0..rows, 0..columns, BlockInfo::default()),
+            Grid::new(0..rows, 0..columns, TxSize::T4x4),
+        )
+    }
+
+    pub fn keep_block_grids(&self, grids: BlockGrids) {
+        let mut frames = lock(&self.frames);
+        if frames.len() < MAX_FRAMES {
+            frames.push(grids);
+        }
+    }
+
+    /// Gives an empty plan.
+    pub fn plan(&self) -> Plan {
+        lock(&self.plans).pop().unwrap_or_default()
+    }
+
+    /// Keeps the memory of plans, for no more than some frames.
+    pub fn keep_plans(&self, plans: Vec<Plan>, rows: usize) {
+        let mut kept = lock(&self.plans);
+        let limit = MAX_FRAMES * rows * plans.len();
+        for mut plan in plans {
+            if kept.len() < limit {
+                plan.clear();
+                kept.push(plan);
+            }
+        }
     }
 
     fn run(&self, task: Task) {

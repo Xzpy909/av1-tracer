@@ -14,7 +14,7 @@ use crate::header::{
 };
 use crate::motion::{project_motion, save_motion, SavedMotion};
 use crate::obu::{read_obu, Obu, ObuKind};
-use crate::pool::Pool;
+use crate::pool::{Pool, Queue};
 use crate::predict::inter::Scale;
 use crate::predict::warp::Warp;
 use crate::tile::{Decoded, FrameContext, Tile};
@@ -329,7 +329,7 @@ impl Decoder {
     fn decode_tiles(&mut self, data: &[u8]) -> Result<()> {
         let current = self.current.as_mut();
         let current = current.ok_or(DecodeError::Invalid("tiles without a frame header"))?;
-        current.decode_tiles(data)?;
+        current.decode_tiles(data, self.pool.queue())?;
         if current.next_tile == current.setup.header.tiles.count() {
             if let Some(current) = self.current.take() {
                 self.finish_frame(current)?;
@@ -367,6 +367,7 @@ impl Decoder {
             global_warps,
             decoded,
             picture.clone(),
+            self.pool.queue().clone(),
         );
         drawing.start(plans, &self.pool);
         self.pool.catch_up();
@@ -469,7 +470,7 @@ impl Setup {
 }
 
 impl Current {
-    fn decode_tiles(&mut self, data: &[u8]) -> Result<()> {
+    fn decode_tiles(&mut self, data: &[u8], queue: &Queue) -> Result<()> {
         let header = &self.setup.header;
         let tiles = &header.tiles;
         let mut r = BitReader::new(data);
@@ -503,8 +504,8 @@ impl Current {
             let rows = tiles.row_starts[row]..tiles.row_starts[row + 1];
             let columns = tiles.column_starts[column]..tiles.column_starts[column + 1];
             let decoded =
-                self.decoded.get_or_insert_with(|| Decoded::new(context.sequence, header));
-            let cdfs = Tile::new(&context, rows, columns, tile, decoded).decode()?;
+                self.decoded.get_or_insert_with(|| Decoded::new(context.sequence, header, queue));
+            let cdfs = Tile::new(&context, rows, columns, tile, decoded, queue).decode()?;
             if number == tiles.context_update_tile {
                 self.final_cdfs = Some(cdfs);
             }
