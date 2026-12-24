@@ -3,11 +3,11 @@ name = "av1-tracer"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.80"
-description = "An AV1 video decoder in pure Rust, with no dependencies and no unsafe code."
+description = "An AV1 video and AVIF image decoder in pure Rust, with no dependencies and no unsafe code."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Xzpy909/av1-tracer"
-keywords = ["av1", "video", "decoder", "codec", "obu"]
-categories = ["multimedia::video", "encoding"]
+keywords = ["av1", "avif", "video", "image", "decoder"]
+categories = ["multimedia::video", "multimedia::images"]
 exclude = [".github", "assets", "CLAUDE.md"]
 
 [lints.rust]

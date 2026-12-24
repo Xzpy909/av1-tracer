@@ -1,0 +1,550 @@
+//! Decodes AVIF images: files that hold pictures compressed with AV1.
+//!
+//! ```
+//! use av1_tracer::avif::{self, Pixels};
+//!
+//! # let file = include_bytes!("../../tests/data/photo.avif");
+//! let image = avif::decode(file)?;
+//! println!("{} x {}, {} channels", image.width, image.height, image.channels);
+//! match image.pixels {
+//!     Pixels::U8(samples) => println!("the first sample is {}", samples[0]),
+//!     Pixels::U16(samples) => println!("the first of {} bits is {}", image.bit_depth, samples[0]),
+//! }
+//! # Ok::<(), av1_tracer::DecodeError>(())
+//! ```
+//!
+//! [`Animation`] decodes animated images.
+
+mod animation;
+mod boxes;
+mod color;
+mod raster;
+
+use crate::decoder::Decoder;
+use crate::error::{DecodeError, Result};
+use crate::frame::Frame;
+use crate::header::{ChromaLayout, ColorInfo};
+use crate::obu::{read_obu, ObuKind};
+use boxes::{Colors, Item, Kind, Meta, Property, Reader, Transform};
+use color::Alpha;
+use raster::{Raster, Sample};
+use std::sync::Arc;
+
+pub use animation::{Animation, AnimationFrame, Frames};
+
+/// Settings for [`decode_with`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Options {
+    /// The largest number of pixels to accept, by default 2^28 (268 megapixels).
+    ///
+    /// The size is in the header, so a tiny damaged file can ask for a lot of memory.
+    pub max_pixels: usize,
+    /// Convert images with more than 8 bits per sample to 8 bits. Off by default.
+    pub eight_bit: bool,
+    /// Rotate, flip and crop the image as the file says. On by default.
+    pub apply_transforms: bool,
+    /// How to enlarge the color planes, which are often smaller than the image.
+    pub upsampling: Upsampling,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            max_pixels: 1 << 28,
+            eight_bit: false,
+            apply_transforms: true,
+            upsampling: Upsampling::default(),
+        }
+    }
+}
+
+/// How to enlarge the color planes to the size of the image.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Upsampling {
+    /// Mixes the color samples around each pixel.
+    #[default]
+    Bilinear,
+    /// Repeats the color samples. This is faster, but the edges of colored areas look like stairs.
+    Nearest,
+}
+
+/// The samples of an [`Image`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Pixels {
+    /// For images with 8 bits per sample.
+    U8(Vec<u8>),
+    /// For images with 10 or 12 bits per sample. The largest value is `(1 << bit_depth) - 1`.
+    U16(Vec<u16>),
+}
+
+/// A decoded image.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Image {
+    /// The width in pixels.
+    pub width: u32,
+    /// The height in pixels.
+    pub height: u32,
+    /// 3 for red, green and blue, or 4 if there is transparency (alpha) too.
+    pub channels: u32,
+    /// The number of bits per sample.
+    pub bit_depth: u32,
+    /// The samples of each pixel follow each other, and so do the rows, without gaps.
+    pub pixels: Pixels,
+    /// Whether the colors are already multiplied by alpha.
+    pub premultiplied_alpha: bool,
+    /// The meaning of the colors. The pixels are RGB with these primaries and this transfer
+    /// function. They are not converted to the colors of a screen.
+    pub color: ColorInfo,
+    /// The ICC color profile. If there is one, use it instead of `color`.
+    pub icc_profile: Option<Vec<u8>>,
+}
+
+/// What a file says about its image. This is known without decoding it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageInfo {
+    /// The width in pixels, after rotating and cropping.
+    pub width: u32,
+    /// The height in pixels, after rotating and cropping.
+    pub height: u32,
+    /// The number of bits per sample.
+    pub bit_depth: u32,
+    /// Whether there is transparency.
+    pub has_alpha: bool,
+    /// Whether the file also holds an animation, which [`Animation`] decodes.
+    pub is_animated: bool,
+    /// The meaning of the colors, if the file says it outside of the AV1 data.
+    pub color: Option<ColorInfo>,
+    /// The ICC color profile.
+    pub icc_profile: Option<Vec<u8>>,
+}
+
+/// Decodes the main image of a file. For animations this is usually the first frame.
+pub fn decode(file: &[u8]) -> Result<Image, DecodeError> {
+    decode_with(file, &Options::default())
+}
+
+/// Decodes the main image of a file with other settings.
+pub fn decode_with(file: &[u8], options: &Options) -> Result<Image, DecodeError> {
+    if let Some(meta) = find_meta(file)? {
+        return MainImage::find(&meta)?.decode(options);
+    }
+    let animation = Animation::open_with(file, options)?;
+    let first = animation.frames().next();
+    Ok(first.ok_or(DecodeError::Invalid("the animation has no frames"))??.image)
+}
+
+/// Reads the size and other facts about the main image, without decoding it.
+pub fn read_info(file: &[u8]) -> Result<ImageInfo, DecodeError> {
+    let animation = Animation::open(file);
+    let Some(meta) = find_meta(file)? else { return Ok(animation?.info()) };
+    let is_animated = animation.is_ok_and(|animation| animation.frame_count() > 1);
+    Ok(ImageInfo { is_animated, ..MainImage::find(&meta)?.info()? })
+}
+
+/// Reads the Exif data of the main image, such as the settings of the camera.
+///
+/// It begins with the letters `II` or `MM`, as programs for Exif data expect it. Ignore the
+/// orientation in it: AVIF files store that somewhere else, and [`decode`] has already applied it.
+pub fn read_exif(file: &[u8]) -> Result<Option<Vec<u8>>, DecodeError> {
+    let Some(meta) = find_meta(file)? else { return Ok(None) };
+    let Some(item) = find_description(&meta, |item| &item.kind == b"Exif") else {
+        return Ok(None);
+    };
+    let data = meta.data(item)?;
+    let mut r = Reader::new(&data);
+    let skipped = r.u32()?;
+    r.bytes(skipped as usize)?;
+    Ok(Some(r.rest().to_vec()))
+}
+
+/// Reads the XMP data of the main image, which is XML text.
+pub fn read_xmp(file: &[u8]) -> Result<Option<Vec<u8>>, DecodeError> {
+    let Some(meta) = find_meta(file)? else { return Ok(None) };
+    let is_xmp = |item: &Item| &item.kind == b"mime" && item.content_type == b"application/rdf+xml";
+    let item = find_description(&meta, is_xmp);
+    item.map(|item| Ok(meta.data(item)?.into_owned())).transpose()
+}
+
+/// Finds metadata that belongs to the main image.
+fn find_description<'m, 'a>(
+    meta: &'m Meta<'a>,
+    is_wanted: impl Fn(&Item) -> bool,
+) -> Option<&'m Item<'a>> {
+    let mut items = meta.items().filter(|item| is_wanted(item));
+    items.find(|item| meta.references(b"cdsc", item.id).contains(&meta.primary))
+}
+
+/// Finds a box at the outermost level of a file.
+fn find_box<'a>(file: &'a [u8], wanted: &Kind) -> Result<Option<Reader<'a>>> {
+    let mut r = Reader::new(file);
+    if !matches!(r.next_box(), Ok((kind, _)) if &kind == b"ftyp") {
+        return Err(DecodeError::Invalid("this is not an AVIF file"));
+    }
+    while !r.is_empty() {
+        let (kind, content) = r.next_box()?;
+        if &kind == wanted {
+            return Ok(Some(content));
+        }
+    }
+    Ok(None)
+}
+
+/// Reads the list of images of a file. Files with nothing but an animation do not have one.
+fn find_meta(file: &[u8]) -> Result<Option<Meta<'_>>> {
+    find_box(file, b"meta")?.map_or(Ok(None), |content| Meta::parse(file, content))
+}
+
+/// The main image of a file, and what the file says about it.
+struct MainImage<'m, 'a> {
+    meta: &'m Meta<'a>,
+    /// The image itself.
+    item: &'m Item<'a>,
+    /// Images that only stand for another one with other properties, from the outside to the inside.
+    /// The last one is `item`.
+    chain: Vec<&'m Item<'a>>,
+}
+
+impl<'m, 'a> MainImage<'m, 'a> {
+    fn find(meta: &'m Meta<'a>) -> Result<Self> {
+        /// More would hardly make sense.
+        const MAX_CHAIN: usize = 5;
+        let mut item = meta.item(meta.primary)?;
+        let mut chain = vec![item];
+        while &item.kind == b"iden" {
+            let &[source] = meta.references(b"dimg", item.id) else {
+                return Err(DecodeError::Invalid("a derived image needs exactly one source"));
+            };
+            item = meta.item(source)?;
+            chain.push(item);
+            if chain.len() > MAX_CHAIN {
+                return Err(DecodeError::Unsupported("images derived from each other many times"));
+            }
+        }
+        for item in &chain {
+            meta.check_properties(item)?;
+        }
+        Ok(MainImage { meta, item, chain })
+    }
+
+    /// All properties of the image. The outer images come first.
+    fn properties(&self) -> impl Iterator<Item = &'m Property<'a>> + '_ {
+        self.chain.iter().flat_map(|item| self.meta.properties(item))
+    }
+
+    /// The first tile, or the image itself if there are no tiles.
+    fn first_tile(&self) -> Result<&'m Item<'a>> {
+        match (&self.item.kind, self.meta.references(b"dimg", self.item.id)) {
+            (b"grid", &[first, ..]) => self.meta.item(first),
+            _ => Ok(self.item),
+        }
+    }
+
+    /// The color information for the image, or for its first tile.
+    fn colors(&self) -> Result<(Option<ColorInfo>, Option<Vec<u8>>)> {
+        let tile = self.first_tile()?;
+        let properties = || self.properties().chain(self.meta.properties(tile));
+        let numbers = properties().find_map(|property| match property {
+            Property::Colors(Colors::Numbers(color)) => Some(*color),
+            _ => None,
+        });
+        let profile = properties().find_map(|property| match property {
+            Property::Colors(Colors::IccProfile(profile)) => Some(profile.to_vec()),
+            _ => None,
+        });
+        Ok((numbers, profile))
+    }
+
+    /// Changes to the picture by all images of the chain, in the order in which they are applied.
+    fn transforms(&self) -> impl Iterator<Item = &'m Transform> + '_ {
+        self.transforms_of(&self.chain)
+    }
+
+    fn transforms_of<'c>(
+        &self,
+        chain: &'c [&'m Item<'a>],
+    ) -> impl Iterator<Item = &'m Transform> + 'c {
+        let meta = self.meta;
+        let properties = chain.iter().rev().flat_map(|item| meta.properties(item));
+        properties.filter_map(|property| match property {
+            Property::Transform(transform) => Some(transform),
+            _ => None,
+        })
+    }
+
+    /// The width and height that the file tells, after all changes.
+    fn size(&self) -> Result<(usize, usize)> {
+        let sizes = self.chain.iter().map(|item| {
+            self.meta.properties(item).find_map(|property| match property {
+                &Property::Size(width, height) if width > 0 && height > 0 => Some((width, height)),
+                _ => None,
+            })
+        });
+        let size = sizes.enumerate().find_map(|(i, size)| Some((i, size?)));
+        let (i, (width, height)) =
+            size.ok_or(DecodeError::Invalid("the size of the image is missing"))?;
+        // The size of a derived image already includes the changes to its source.
+        let mut transforms = self.transforms_of(&self.chain[..=i]);
+        transforms.try_fold((width as usize, height as usize), |(width, height), transform| {
+            transform.new_size(width, height)
+        })
+    }
+
+    /// The images that hold the transparency: one, or one for each tile.
+    fn alpha(&self) -> Option<Layers<'m, 'a>> {
+        let whole = self.chain.iter().find_map(|item| self.meta.alpha(item.id));
+        if let Some(alpha) = whole {
+            return self.meta.item(alpha).ok().map(Layers::Item);
+        }
+        if &self.item.kind != b"grid" {
+            return None;
+        }
+        let tiles = self.meta.references(b"dimg", self.item.id);
+        let alpha = |&tile: &u32| self.meta.item(self.meta.alpha(tile)?).ok();
+        let tiles: Option<Vec<_>> = tiles.iter().map(alpha).collect();
+        tiles.filter(|tiles| !tiles.is_empty()).map(Layers::Tiles)
+    }
+
+    fn info(&self) -> Result<ImageInfo> {
+        let (width, height) = self.size()?;
+        let (color, icc_profile) = self.colors()?;
+        let config = self.meta.properties(self.first_tile()?).find_map(|property| match property {
+            Property::Av1Config(config) => Some(config),
+            _ => None,
+        });
+        let config = config.ok_or(DecodeError::Invalid("the AV1 configuration is missing"))?;
+        let bit_depth = match &color {
+            Some(color) => color::rgb_depth(config.layout, config.bit_depth, color),
+            None => config.bit_depth,
+        };
+        Ok(ImageInfo {
+            width: width as u32,
+            height: height as u32,
+            bit_depth: u32::from(bit_depth),
+            has_alpha: self.alpha().is_some(),
+            is_animated: false,
+            color,
+            icc_profile,
+        })
+    }
+
+    fn decode(&self, options: &Options) -> Result<Image> {
+        let alpha = self.alpha();
+        // The color planes and the alpha plane are independent, so the order does not matter.
+        let frame = self.decode_item(self.item, options)?;
+        let alpha = match &alpha {
+            None => None,
+            Some(Layers::Item(item)) => Some(self.decode_item(item, options)?),
+            Some(Layers::Tiles(tiles)) => Some(self.decode_grid(self.item, tiles, options)?),
+        };
+        let (color, icc_profile) = self.colors()?;
+        let color = color.unwrap_or(frame.color());
+        let transforms: Vec<_> = self.transforms().filter(|_| options.apply_transforms).collect();
+        let premultiplied_alpha = self.chain.iter().any(|item| {
+            let alpha = self.meta.alpha(item.id);
+            alpha.is_some_and(|id| self.meta.references(b"prem", item.id).contains(&id))
+        });
+        let settings = Settings { color, icc_profile, transforms, premultiplied_alpha };
+        finish(&frame, alpha.as_ref(), settings, options)
+    }
+
+    /// Decodes an image that is stored as AV1, or as a grid of such images.
+    fn decode_item(&self, item: &Item, options: &Options) -> Result<Frame> {
+        match &item.kind {
+            b"av01" => decode_av1(self.meta, item, &self.meta.data(item)?, options.max_pixels),
+            b"grid" => {
+                let tiles = self.meta.references(b"dimg", item.id).iter();
+                let tiles = tiles.map(|&id| self.meta.item(id)).collect::<Result<Vec<_>>>()?;
+                self.decode_grid(item, &tiles, options)
+            }
+            _ => Err(DecodeError::Unsupported("this kind of image")),
+        }
+    }
+
+    /// Decodes tiles, and puts them together as `grid` says.
+    fn decode_grid(&self, grid: &Item, tiles: &[&Item], options: &Options) -> Result<Frame> {
+        self.meta.check_properties(grid)?;
+        let data = self.meta.data(grid)?;
+        let grid = Grid::parse(&data)?;
+        if tiles.len() != grid.rows * grid.columns {
+            return Err(DecodeError::Invalid("the image has a wrong number of tiles"));
+        }
+        if grid.width.saturating_mul(grid.height) > options.max_pixels {
+            return Err(DecodeError::Unsupported("the image is larger than allowed"));
+        }
+        let mut whole = None;
+        let mut first = None;
+        for (i, (tile, data)) in tiles.iter().zip(self.meta.tile_data(tiles)?).enumerate() {
+            if &tile.kind != b"av01" {
+                return Err(DecodeError::Unsupported("tiles that are not AV1 images"));
+            }
+            let tile = decode_av1(self.meta, tile, &data, options.max_pixels)?;
+            let first = first.get_or_insert_with(|| tile.clone());
+            let format =
+                |frame: &Frame| (frame.width(), frame.height(), frame.bit_depth(), frame.layout());
+            if format(&tile) != format(first) {
+                return Err(DecodeError::Invalid("the tiles of the image do not fit together"));
+            }
+            grid.check_tile(first)?;
+            let whole = whole.get_or_insert_with(|| first.new_like(grid.width, grid.height));
+            let (row, column) = (i / grid.columns, i % grid.columns);
+            for (plane, output) in tile.planes().zip(&mut whole.planes) {
+                let (top, left) = (row * plane.height(), column * plane.width());
+                let width = plane.width().min(output.columns().end - left);
+                for (y, samples) in (top..output.rows().end).zip(plane.rows()) {
+                    output.row_mut(y, left..left + width).copy_from_slice(&samples[..width]);
+                }
+            }
+        }
+        let picture = whole.ok_or(DecodeError::Invalid("the image has no tiles"))?;
+        Ok(Frame { picture: Arc::new(picture) })
+    }
+}
+
+/// The images for the transparency.
+enum Layers<'m, 'a> {
+    Item(&'m Item<'a>),
+    /// Tiles in the same places as those of the main image.
+    Tiles(Vec<&'m Item<'a>>),
+}
+
+/// How tiles are put together.
+struct Grid {
+    rows: usize,
+    columns: usize,
+    /// The size of the whole image. The last tiles may go beyond it.
+    width: usize,
+    height: usize,
+}
+
+impl Grid {
+    fn parse(data: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(data);
+        if r.u8()? != 0 {
+            return Err(DecodeError::Unsupported("the version of the grid"));
+        }
+        let size = if r.u8()? & 1 == 1 { 4 } else { 2 };
+        let (rows, columns) = (usize::from(r.u8()?) + 1, usize::from(r.u8()?) + 1);
+        let (width, height) = (r.number(size)? as usize, r.number(size)? as usize);
+        if width == 0 || height == 0 {
+            return Err(DecodeError::Invalid("the grid has no size"));
+        }
+        Ok(Grid { rows, columns, width, height })
+    }
+
+    /// Tiles have to cover the image, and no tile may be completely outside of it. Two tiles cannot
+    /// share a color sample.
+    fn check_tile(&self, tile: &Frame) -> Result<()> {
+        let (shift_x, shift_y) = match tile.layout() {
+            ChromaLayout::Monochrome => (0, 0),
+            layout => layout.shifts(),
+        };
+        let fits = |count: usize, tile: usize, whole: usize, shift: usize| {
+            let covers = tile * count >= whole && tile * (count - 1) < whole;
+            covers && (count == 1 || tile >> shift << shift == tile)
+        };
+        if fits(self.columns, tile.width(), self.width, shift_x)
+            && fits(self.rows, tile.height(), self.height, shift_y)
+        {
+            Ok(())
+        } else {
+            Err(DecodeError::Invalid("the tiles do not fit the size of the image"))
+        }
+    }
+}
+
+/// Decodes the data of an image that is stored as AV1.
+fn decode_av1(meta: &Meta, item: &Item, data: &[u8], max_pixels: usize) -> Result<Frame> {
+    meta.check_properties(item)?;
+    let mut decoder = Decoder::new();
+    decoder.set_max_samples(max_pixels);
+    let (mut operating_point, mut layer, mut headers) = (0, None, &[][..]);
+    for property in meta.properties(item) {
+        match *property {
+            Property::OperatingPoint(index) => operating_point = usize::from(index),
+            Property::Layer(index) => layer = u8::try_from(index).ok(),
+            Property::Av1Config(config) => headers = config.obus,
+            _ => {}
+        }
+    }
+    decoder.set_image(operating_point, layer);
+    if !has_sequence_header(data) {
+        decoder.decode(headers)?;
+    }
+    decoder.decode(data)?.pop().ok_or(DecodeError::Invalid("the image has no visible frame"))
+}
+
+/// Whether the data can be decoded without the headers from another place.
+fn has_sequence_header(mut data: &[u8]) -> bool {
+    while let Ok((obu, rest)) = read_obu(data) {
+        if obu.kind == ObuKind::SequenceHeader {
+            return true;
+        }
+        data = rest;
+        if data.is_empty() {
+            break;
+        }
+    }
+    false
+}
+
+/// What to do with a decoded frame.
+struct Settings<'a> {
+    color: ColorInfo,
+    icc_profile: Option<Vec<u8>>,
+    transforms: Vec<&'a Transform>,
+    premultiplied_alpha: bool,
+}
+
+/// Makes an image from the decoded planes.
+fn finish(
+    frame: &Frame,
+    alpha: Option<&Frame>,
+    settings: Settings,
+    options: &Options,
+) -> Result<Image> {
+    let depth = color::rgb_depth(frame.layout(), frame.bit_depth(), &settings.color);
+    let bit_depth = if options.eight_bit { 8 } else { depth };
+    let format = Format { bit_depth, upsampling: options.upsampling };
+    if bit_depth == 8 {
+        finish_with(frame, alpha, settings, format, Pixels::U8)
+    } else {
+        finish_with(frame, alpha, settings, format, Pixels::U16)
+    }
+}
+
+struct Format {
+    bit_depth: u8,
+    upsampling: Upsampling,
+}
+
+fn finish_with<T: Sample>(
+    frame: &Frame,
+    alpha: Option<&Frame>,
+    settings: Settings,
+    format: Format,
+    wrap: fn(Vec<T>) -> Pixels,
+) -> Result<Image> {
+    /// Images need one of each kind at most. Each one takes time.
+    const MAX_TRANSFORMS: usize = 16;
+    let Settings { color, icc_profile, transforms, premultiplied_alpha } = settings;
+    if transforms.len() > MAX_TRANSFORMS {
+        return Err(DecodeError::Unsupported("so many rotations and other changes"));
+    }
+    let alpha = alpha.map(Alpha::new).transpose()?;
+    let mut raster: Raster<T> =
+        color::to_rgb(frame, alpha, &color, format.bit_depth, format.upsampling)?;
+    for transform in transforms {
+        raster = raster.apply(transform)?;
+    }
+    Ok(Image {
+        width: raster.width as u32,
+        height: raster.height as u32,
+        channels: raster.channels as u32,
+        bit_depth: u32::from(format.bit_depth),
+        pixels: wrap(raster.samples),
+        premultiplied_alpha,
+        color,
+        icc_profile,
+    })
+}
