@@ -120,24 +120,30 @@ impl Block {
     /// Compares how similar the samples along lines in each direction are.
     fn find_direction(&mut self, luma: &Grid<u16>, bit_depth: u8) {
         // The sums of the samples on each line
-        let mut lines = [[0i32; 15]; 8];
+        let mut lines = [[0i16; 15]; 8];
+        let mut add = |direction: usize, first: usize, values: &[i16]| {
+            for (sum, value) in lines[direction][first..].iter_mut().zip(values) {
+                *sum += value;
+            }
+        };
         for i in 0..8 {
             let row = luma.row(self.row * 4 + i, self.column * 4..self.column * 4 + 8);
-            for (j, &sample) in row.iter().enumerate() {
-                let x = i32::from(sample >> (bit_depth - 8)) - 128;
-                lines[0][i + j] += x;
-                lines[1][i + j / 2] += x;
-                lines[2][i] += x;
-                lines[3][3 + i - j / 2] += x;
-                lines[4][7 + i - j] += x;
-                lines[5][3 - i / 2 + j] += x;
-                lines[6][j] += x;
-                lines[7][i / 2 + j] += x;
-            }
+            let row: [i16; 8] = std::array::from_fn(|j| (row[j] >> (bit_depth - 8)) as i16 - 128);
+            let reversed: [i16; 8] = std::array::from_fn(|j| row[7 - j]);
+            let pairs: [i16; 4] = std::array::from_fn(|j| row[2 * j] + row[2 * j + 1]);
+            let reversed_pairs: [i16; 4] = std::array::from_fn(|j| pairs[3 - j]);
+            add(0, i, &row);
+            add(1, i, &pairs);
+            add(2, i, &[pairs.iter().sum()]);
+            add(3, i, &reversed_pairs);
+            add(4, i, &reversed);
+            add(5, 3 - i / 2, &row);
+            add(6, 0, &row);
+            add(7, i / 2, &row);
         }
         /// 840 divided by the number of samples on a line
         const FACTORS: [i32; 9] = [0, 840, 420, 280, 210, 168, 140, 120, 105];
-        let square = |x: i32| x * x;
+        let square = |x: i16| i32::from(x) * i32::from(x);
         let mut costs = [0; 8];
         for direction in [2, 6] {
             costs[direction] = lines[direction][..8].iter().map(|&x| square(x)).sum::<i32>() * 105;
@@ -239,11 +245,8 @@ impl Constraint {
     fn apply(self, difference: i16) -> i16 {
         let size = difference.abs();
         let limited = (self.threshold - (size >> self.shift)).max(0).min(size);
-        if difference < 0 {
-            -limited
-        } else {
-            limited
-        }
+        let sign = difference >> 15;
+        (limited ^ sign) - sign
     }
 }
 
@@ -255,7 +258,7 @@ struct Kernel {
 }
 
 impl Kernel {
-    /// Filters a block that is `W` samples wide.
+    /// Filters a block that is `W` samples wide, 8 samples at a time.
     fn filter<const W: usize>(
         &self,
         input: &Grid<u16>,
@@ -264,41 +267,95 @@ impl Kernel {
         stride: usize,
         height: usize,
     ) {
-        let distances = OFFSETS.map(|steps| steps.map(|(y, x)| y * input.stride() as isize + x));
+        // If only one of the two is used, the result always stays between the samples that have
+        // an influence, so the others are not needed.
+        match (self.primary.threshold > 0, self.secondary.threshold > 0) {
+            (true, true) => self.filter_with::<W, true, true>(input, place, output, stride, height),
+            (true, false) => {
+                self.filter_with::<W, true, false>(input, place, output, stride, height)
+            }
+            _ => self.filter_with::<W, false, true>(input, place, output, stride, height),
+        }
+    }
+
+    #[inline(never)]
+    fn filter_with<const W: usize, const PRIMARY: bool, const SECONDARY: bool>(
+        &self,
+        input: &Grid<u16>,
+        place: usize,
+        output: &mut [u16],
+        stride: usize,
+        height: usize,
+    ) {
+        let distances =
+            |direction: usize| OFFSETS[direction & 7].map(|(y, x)| y * input.stride() as isize + x);
+        let along = distances(self.direction);
+        let across = [distances(self.direction + 2), distances(self.direction + 6)];
         let (input, input_stride) = (input.data(), input.stride());
-        for (y, output) in output.chunks_mut(stride).take(height).enumerate() {
-            let place = place + y * input_stride;
-            let row = |place: usize| -> [i16; W] {
-                let row: &[u16; W] = input[place..place + W].try_into().unwrap();
-                row.map(|sample| sample as i16)
-            };
-            let samples = row(place);
-            let (mut sum, mut min, mut max) = ([0i16; W], samples, samples);
-            let mut add = |distance: isize, constraint: Constraint, tap: i16| {
-                for place in
-                    [place.wrapping_add_signed(distance), place.wrapping_add_signed(-distance)]
-                {
-                    let others = row(place);
-                    for i in 0..W {
-                        let other = others[i];
-                        sum[i] += tap * constraint.apply(other - samples[i]);
-                        min[i] = min[i].min(other);
-                        max[i] = max[i].max(if other == OUTSIDE { samples[i] } else { other });
+        let rows = 8 / W;
+        for (y, output) in output.chunks_mut(stride * rows).take(height / rows).enumerate() {
+            let place = place + y * rows * input_stride;
+            // One or two rows
+            let load = |place: usize| -> [i16; 8] {
+                let mut samples = [0; 8];
+                for (row, samples) in samples.chunks_exact_mut(W).enumerate() {
+                    let input: &[u16; W] =
+                        input[place + row * input_stride..][..W].try_into().unwrap();
+                    for (sample, &input) in samples.iter_mut().zip(input) {
+                        *sample = input as i16;
                     }
                 }
+                samples
             };
+            let samples = load(place);
+            let mut sum = Sum { samples, sum: [0; 8], min: samples, max: samples };
             for k in 0..2 {
-                // Without a strength, the samples still widen the range of the result.
-                add(distances[self.direction][k], self.primary, self.primary_taps[k]);
-                add(distances[(self.direction + 2) & 7][k], self.secondary, 2 - k as i16);
-                add(distances[(self.direction + 6) & 7][k], self.secondary, 2 - k as i16);
+                let mut add = |distance: isize, constraint: Constraint, tap: i16| {
+                    sum.add(load(place.wrapping_add_signed(distance)), constraint, tap);
+                    sum.add(load(place.wrapping_add_signed(-distance)), constraint, tap);
+                };
+                if PRIMARY {
+                    add(along[k], self.primary, self.primary_taps[k]);
+                }
+                if SECONDARY {
+                    add(across[0][k], self.secondary, 2 - k as i16);
+                    add(across[1][k], self.secondary, 2 - k as i16);
+                }
             }
-            let output: &mut [u16; W] = (&mut output[..W]).try_into().unwrap();
-            for i in 0..W {
-                let change = (8 + sum[i] - i16::from(sum[i] < 0)) >> 4;
-                output[i] = (samples[i] + change).clamp(min[i], max[i]) as u16;
+            let result = sum.finish();
+            for (output, result) in output.chunks_mut(stride).zip(result.chunks_exact(W)) {
+                output[..W].copy_from_slice(result);
             }
         }
+    }
+}
+
+/// The influence of other samples on 8 samples.
+struct Sum {
+    samples: [i16; 8],
+    sum: [i16; 8],
+    /// The range of all samples so far.
+    min: [i16; 8],
+    max: [i16; 8],
+}
+
+impl Sum {
+    #[inline(always)]
+    fn add(&mut self, others: [i16; 8], constraint: Constraint, tap: i16) {
+        for i in 0..8 {
+            let (sample, other) = (self.samples[i], others[i]);
+            self.sum[i] += tap * constraint.apply(other - sample);
+            self.min[i] = self.min[i].min(other);
+            self.max[i] = self.max[i].max(if other == OUTSIDE { sample } else { other });
+        }
+    }
+
+    #[inline(always)]
+    fn finish(&self) -> [u16; 8] {
+        std::array::from_fn(|i| {
+            let change = (8 + self.sum[i] + (self.sum[i] >> 15)) >> 4;
+            (self.samples[i] + change).max(self.min[i]).min(self.max[i]) as u16
+        })
     }
 }
 

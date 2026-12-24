@@ -268,7 +268,9 @@ impl Drawing {
             let end = self.lines(row).end >> shift_y;
             let width = self.coded_width(plane);
             let lines = end - Self::lines_above(shift_y)..end;
-            lines.flat_map(|y| samples.row(y, 0..width)).copied().collect()
+            let mut tail = Vec::with_capacity(lines.len() * width);
+            lines.for_each(|y| tail.extend_from_slice(samples.row(y, 0..width)));
+            tail
         });
         let tail = tail.collect();
         let handover = &self.handovers[row];

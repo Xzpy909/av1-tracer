@@ -8,6 +8,7 @@ use crate::frame::Picture;
 use crate::grid::Grid;
 use crate::header::{ChromaMix, FilmGrain, ScalingCurve};
 use crate::pool::Pool;
+use crate::predict::inter::to_i16;
 use crate::tables::noise::GAUSSIAN;
 use std::sync::{Arc, OnceLock};
 
@@ -51,7 +52,7 @@ struct PlaneNoise {
     noise: Noise,
     /// How strong it is for each value of a sample.
     scaling: Vec<u8>,
-    max: i32,
+    max: i16,
 }
 
 impl Drop for Job {
@@ -129,11 +130,13 @@ impl Job {
                 } else {
                     brightness.copy_from_slice(row);
                 }
+                for value in &mut brightness {
+                    *value = u16::from(scaling[usize::from(*value)]);
+                }
                 let noise = noise_row.iter().zip(&brightness);
-                for (sample, (&noise, &brightness)) in row.iter_mut().zip(noise) {
-                    let strength = i32::from(scaling[usize::from(brightness)]);
-                    let noise = round(strength * i32::from(noise), shift);
-                    *sample = (i32::from(*sample) + noise).clamp(min, *max) as u16;
+                for (sample, (&noise, &strength)) in row.iter_mut().zip(noise) {
+                    let noise = to_i16(round(i32::from(strength as i16) * i32::from(noise), shift));
+                    *sample = (*sample as i16 + noise).clamp(min, *max) as u16;
                 }
             }
             outputs.push(samples);
@@ -382,7 +385,7 @@ fn mix_brightness(brightness: &mut [u16], samples: &[u16], mix: &ChromaMix, bit_
     let offset = mix.offset << (bit_depth - 8);
     for (brightness, &sample) in brightness.iter_mut().zip(samples) {
         let sum = i32::from(*brightness) * mix.luma + i32::from(sample) * mix.chroma;
-        *brightness = ((sum >> 6) + offset).clamp(0, max) as u16;
+        *brightness = to_i16((sum >> 6) + offset).clamp(0, max) as u16;
     }
 }
 
