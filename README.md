@@ -37,6 +37,10 @@ Not supported:
   screens. If a file has a gain map, you get the normal image.
 - Colors with constant luminance, which hardly any file uses
 
+There is also the beginning of an encoder. dav1d and libaom decode its videos to exactly the frames
+that it expects, with 8, 10 and 12 bits and in all chroma layouts. But so far every frame is a key
+frame, and the files are much larger than they have to be.
+
 ## Use
 
 ### Videos
@@ -58,6 +62,30 @@ for packet in StreamReader::new(&file)? {
 
 `StreamReader` reads files that hold nothing but AV1: IVF, OBU and Annex B. For MP4, Matroska and
 WebM, a demuxer gives the packets.
+
+### Encoding
+
+```rust
+use av1_tracer::{ChromaLayout, ColorInfo, Encoder, EncoderSettings, Frame, IvfWriter};
+
+let mut settings = EncoderSettings::default();
+settings.quantizer = 60; // From 1 to 255. Smaller numbers look better and need more data.
+let mut encoder = Encoder::new(settings)?;
+let mut writer = IvfWriter::new(file, 1920, 1080, (24, 1))?;
+for [y, u, v] in pictures {
+    let layout = ChromaLayout::Yuv420;
+    let frame = Frame::new(1920, 1080, 8, layout, ColorInfo::default(), &[&y, &u, &v])?;
+    for packet in encoder.encode(&frame)? {
+        writer.write(&packet.data)?;
+    }
+}
+for packet in encoder.finish()? {
+    writer.write(&packet.data)?;
+}
+writer.finish()?;
+```
+
+`packet.frame` is the frame that a decoder gets from the packet.
 
 ### Images
 
@@ -88,12 +116,13 @@ for frame in Animation::open(&file)?.frames() {
 
 The first one writes the frames of a video as raw samples, one plane after the other. The second
 shows the size and format of a video, and the third turns an AVIF image into a PPM file, or a PAM
-file if it has transparency.
+file if it has transparency. The last one encodes a `.y4m` file, which holds raw video.
 
 ```
 cargo run --release --example av1dec -- input.ivf output.yuv
 cargo run --release --example av1info -- input.ivf
 cargo run --release --example avif2ppm -- input.avif output.ppm
+cargo run --release --example av1enc -- --quantizer 60 input.y4m output.ivf
 ```
 
 ## Tests
@@ -101,11 +130,12 @@ cargo run --release --example avif2ppm -- input.avif output.ppm
 `cargo test` decodes the small videos and images in `tests/data`, and damaged versions of them. The
 videos show pictures that FFmpeg generates, and the images show one that the tests calculate.
 `cargo test -- --ignored` encodes more videos and compares every
-pixel with dav1d. It needs an `ffmpeg` with libdav1d, libaom and SVT-AV1.
+pixel with dav1d. It needs an `ffmpeg` with libdav1d, libaom and SVT-AV1. Both also check that our
+own encoder and the decoders get the same frames.
 
 ## Origin
 
-The decoder is written from the [AV1 specification](https://aomediacodec.github.io/av1-spec/). The
+The code is written from the [AV1 specification](https://aomediacodec.github.io/av1-spec/). The
 tables in `src/tables` are taken from it. The part for images follows the
 [AVIF specification](https://aomediacodec.github.io/av1-avif/).
 

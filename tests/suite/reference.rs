@@ -1,7 +1,9 @@
 //! Compares every pixel with dav1d. These tests need an `ffmpeg` that has libdav1d, libaom and
 //! SVT-AV1: `cargo test -- --ignored`.
 
-use crate::videos::{decode, raw_samples};
+use crate::encoder::{cut, encode, ivf, noise, FORMATS};
+use crate::videos::{decode, raw_samples, video};
+use av1_tracer::Frame;
 use std::process::Command;
 
 fn ffmpeg(arguments: &[&str]) -> Vec<u8> {
@@ -62,5 +64,59 @@ fn svt_av1() {
             let options = ["-pix_fmt", format, "-c:v", "libsvtav1", "-crf", "35", "-preset", "6"];
             compare(&format!("svt-{kind}-{format}"), source, "24", &options);
         }
+    }
+}
+
+/// Encodes a frame once with each quantizer, and makes sure that dav1d and libaom get the same as
+/// our own encoder.
+fn compare_encoder(name: &str, frame: &Frame, quantizers: &[u8]) {
+    let packets = encode(frame, quantizers);
+    let expected: Vec<u8> = packets.iter().flat_map(|p| raw_samples(&p.frame)).collect();
+    let name = format!("encoder-{}x{}-{name}", frame.width(), frame.height());
+    let path = format!("{}/{name}", env!("CARGO_TARGET_TMPDIR"));
+    std::fs::write(&path, ivf(frame, &packets)).unwrap();
+    for decoder in ["libdav1d", "libaom-av1"] {
+        let samples = ffmpeg(&["-c:v", decoder, "-i", &path, "-f", "rawvideo", "-"]);
+        assert!(samples == expected, "{name}: {decoder} gives something else");
+    }
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn encoder_with_many_sizes() {
+    let sizes = [
+        (1, 1),
+        (2, 3),
+        (3, 130),
+        (8, 8),
+        (16, 16),
+        (17, 9),
+        (25, 40),
+        (64, 64),
+        (65, 63),
+        (150, 7),
+        (127, 129),
+        (176, 144),
+    ];
+    std::thread::scope(|scope| {
+        for format in FORMATS {
+            scope.spawn(move || {
+                let source = &decode(video(format)).unwrap()[0];
+                for (width, height) in sizes {
+                    compare_encoder(format, &cut(source, width, height), &[1, 90, 255]);
+                }
+                let all: Vec<u8> = (1..=255).collect();
+                compare_encoder(&format!("noise-{format}"), &noise(&cut(source, 70, 50)), &all);
+            });
+        }
+    });
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn encoder_with_tiles() {
+    for (name, width, height) in [("intra.ivf", 4097, 70), ("inter-10-bits-grain.ivf", 4096, 2310)]
+    {
+        compare_encoder(name, &cut(&decode(video(name)).unwrap()[0], width, height), &[120]);
     }
 }
