@@ -140,7 +140,8 @@ impl IntraPredictor {
     }
 
     /// Fills in the edges for a block at a position in a plane. `above` and `left` are how many
-    /// samples can be used on each side, counted from the corner of the block. There can be none.
+    /// samples there are on each side, counted from the corner of the block. There can be none, or
+    /// more than needed.
     pub fn load_edges(
         &mut self,
         samples: &Grid<u16>,
@@ -153,6 +154,7 @@ impl IntraPredictor {
         let base = 1 << (self.bit_depth - 1);
         let edge = self.above_mut();
         if above > 0 {
+            let above = above.min(edge.len());
             let row = samples.row(y - 1, x..x + above);
             edge[..above].copy_from_slice(row);
             edge[above..].fill(row[above - 1]);
@@ -161,6 +163,7 @@ impl IntraPredictor {
         }
         let edge = self.left_mut();
         if left > 0 {
+            let left = left.min(edge.len());
             for (i, value) in edge[..left].iter_mut().enumerate() {
                 *value = samples[(y + i, x - 1)];
             }
