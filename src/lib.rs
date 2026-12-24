@@ -1,6 +1,6 @@
 //! An AV1 video and AVIF image decoder in pure Rust, with no dependencies and no unsafe code.
 //!
-//! For images and animations, see [`avif`].
+//! For images and animations, see [`avif`]. It can also encode images.
 //!
 //! [`Decoder`] takes the packets of a video and gives frames. For files that hold nothing but AV1,
 //! such as `.ivf` and `.obu`, [`StreamReader`] finds the packets. For MP4, Matroska and WebM they

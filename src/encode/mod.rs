@@ -94,15 +94,38 @@ impl Encoder {
             return Err(EncodeError::Invalid("a frame has another size or format than the first"));
         }
         let header = key_frame_header(&sequence, size, self.settings.quantizer);
-        let packet = encode_key_frame(frame, &sequence, header);
+        let mut data = Vec::new();
+        write_obu(ObuKind::TemporalDelimiter, &[], &mut data);
+        let frame = encode_key_frame(frame, &sequence, header, &mut data);
         self.sequence = Some(sequence);
-        Ok(vec![packet])
+        Ok(vec![Packet { data, frame }])
     }
 
     /// Gives the packets that are left after the last frame.
     pub fn finish(&mut self) -> Result<Vec<Packet>, EncodeError> {
         Ok(Vec::new())
     }
+}
+
+/// Encodes a frame as a single image, like those in AVIF files. Gives the facts about the image
+/// that a file has to repeat, and the data.
+pub(crate) fn encode_image(
+    frame: &Frame,
+    quantizer: u8,
+) -> Result<(StreamInfo, Vec<u8>), EncodeError> {
+    let size = FrameSize::new(frame.width(), frame.height());
+    check_color(frame.layout(), &frame.color())?;
+    let sequence = sequence_header(&size, frame.bit_depth(), frame.layout(), frame.color());
+    let sequence = SequenceHeader {
+        info: StreamInfo { still_picture: true, ..sequence.info },
+        reduced_still_picture: true,
+        // The short header for images leaves this to the frame.
+        screen_content: Choice::PerFrame,
+        ..sequence
+    };
+    let mut data = Vec::new();
+    encode_key_frame(frame, &sequence, key_frame_header(&sequence, size, quantizer), &mut data);
+    Ok((sequence.info, data))
 }
 
 /// Some colors go only with planes of the same size and with the full range.
@@ -234,7 +257,13 @@ fn key_frame_header(sequence: &SequenceHeader, size: FrameSize, quantizer: u8) -
     }
 }
 
-fn encode_key_frame(frame: &Frame, sequence: &SequenceHeader, mut header: FrameHeader) -> Packet {
+/// Adds a frame and everything that a decoder needs to know before it. Returns what the decoder gets.
+fn encode_key_frame(
+    frame: &Frame,
+    sequence: &SequenceHeader,
+    mut header: FrameHeader,
+    data: &mut Vec<u8>,
+) -> Frame {
     let size = header.size;
     let source = fill_up(frame, &size);
     let mut rebuilt = Rebuilt {
@@ -262,11 +291,9 @@ fn encode_key_frame(frame: &Frame, sequence: &SequenceHeader, mut header: FrameH
 
     let StreamInfo { bit_depth, layout, color, .. } = sequence.info;
     let picture = Picture::from_planes(size, bit_depth, layout, color, rebuilt.planes);
-    let mut data = Vec::new();
-    write_obu(ObuKind::TemporalDelimiter, &[], &mut data);
-    write_obu(ObuKind::SequenceHeader, &headers::write_sequence(sequence), &mut data);
-    write_obu(ObuKind::Frame, &join_tiles(sequence, &mut header, &tiles), &mut data);
-    Packet { data, frame: Frame { picture: Arc::new(picture) } }
+    write_obu(ObuKind::SequenceHeader, &headers::write_sequence(sequence), data);
+    write_obu(ObuKind::Frame, &join_tiles(sequence, &mut header, &tiles), data);
+    Frame { picture: Arc::new(picture) }
 }
 
 /// Copies the samples of a frame. The planes are filled up to whole superblocks with the samples

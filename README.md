@@ -35,9 +35,10 @@ Not supported:
   screens. If a file has a gain map, you get the normal image.
 - Colors with constant luminance, which hardly any file uses
 
-There is also the beginning of an encoder. dav1d and libaom decode its videos to exactly the frames
-that it expects, with 8, 10 and 12 bits and in all chroma layouts. But so far every frame is a key
-frame, and the files are much larger than they have to be.
+There is also the beginning of an encoder, for AVIF images and for videos, with 8, 10 and 12 bits and
+in all chroma layouts. dav1d and libaom decode its videos to exactly the frames that it expects, and
+libavif reads its images with everything in them. But so far the files are much larger than they have
+to be, every frame of a video is a key frame, and the encoder uses a single thread.
 
 ## Use
 
@@ -65,30 +66,6 @@ because then the threads always have enough to do. The example `av1dec` does thi
 `StreamReader` reads files that hold nothing but AV1: IVF, OBU and Annex B. For MP4, Matroska and
 WebM, a demuxer gives the packets.
 
-### Encoding
-
-```rust
-use av1_tracer::{ChromaLayout, ColorInfo, Encoder, EncoderSettings, Frame, IvfWriter};
-
-let mut settings = EncoderSettings::default();
-settings.quantizer = 60; // From 1 to 255. Smaller numbers look better and need more data.
-let mut encoder = Encoder::new(settings)?;
-let mut writer = IvfWriter::new(file, 1920, 1080, (24, 1))?;
-for [y, u, v] in pictures {
-    let layout = ChromaLayout::Yuv420;
-    let frame = Frame::new(1920, 1080, 8, layout, ColorInfo::default(), &[&y, &u, &v])?;
-    for packet in encoder.encode(&frame)? {
-        writer.write(&packet.data)?;
-    }
-}
-for packet in encoder.finish()? {
-    writer.write(&packet.data)?;
-}
-writer.finish()?;
-```
-
-`packet.frame` is the frame that a decoder gets from the packet.
-
 ### Images
 
 ```rust
@@ -114,6 +91,47 @@ for frame in Animation::open(&file)?.frames() {
 `avif::read_xmp` give the metadata. The colors stay as they are in the file. `image.color` and
 `image.icc_profile` tell what they mean.
 
+### Encoding
+
+An image needs its pixels as red, green and blue, with or without alpha, or as gray:
+
+```rust
+use av1_tracer::avif::{self, EncodeOptions, Image};
+
+let image = Image::srgb(width, height, 4, samples);
+let mut options = EncodeOptions::default();
+options.quality = 70; // From 0 to 100
+options.exif = exif;
+let file = avif::encode(&image, &options)?;
+```
+
+For other colors and for more than 8 bits, fill in the fields of `Image` yourself. The options also
+have XMP, the size of the color planes, and the number of bits to store.
+
+A video needs frames that consist of planes:
+
+```rust
+use av1_tracer::{ChromaLayout, ColorInfo, Encoder, EncoderSettings, Frame, IvfWriter};
+
+let mut settings = EncoderSettings::default();
+settings.quantizer = 60; // From 1 to 255. Smaller numbers look better and need more data.
+let mut encoder = Encoder::new(settings)?;
+let mut writer = IvfWriter::new(file, 1920, 1080, (24, 1))?;
+for [y, u, v] in pictures {
+    let layout = ChromaLayout::Yuv420;
+    let frame = Frame::new(1920, 1080, 8, layout, ColorInfo::default(), &[&y, &u, &v])?;
+    for packet in encoder.encode(&frame)? {
+        writer.write(&packet.data)?;
+    }
+}
+for packet in encoder.finish()? {
+    writer.write(&packet.data)?;
+}
+writer.finish()?;
+```
+
+`packet.frame` is the frame that a decoder gets from the packet.
+
 ### Threads
 
 By default, there is one thread per CPU core. `Decoder::set_threads` and `avif::Options::threads`
@@ -124,12 +142,14 @@ once.
 
 The first one writes the frames of a video as raw samples, one plane after the other. The second
 shows the size and format of a video, and the third turns an AVIF image into a PPM file, or a PAM
-file if it has transparency. The last one encodes a `.y4m` file, which holds raw video.
+file if it has transparency. The last two encode: one turns a PPM, PGM or PAM file into an AVIF image,
+and the other makes a video from a `.y4m` file, which holds raw frames.
 
 ```
 cargo run --release --example av1dec -- input.ivf output.yuv
 cargo run --release --example av1info -- input.ivf
 cargo run --release --example avif2ppm -- input.avif output.ppm
+cargo run --release --example ppm2avif -- --quality 70 input.ppm output.avif
 cargo run --release --example av1enc -- --quantizer 60 input.y4m output.ivf
 ```
 

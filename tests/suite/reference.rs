@@ -2,8 +2,10 @@
 //! SVT-AV1: `cargo test -- --ignored`.
 
 use crate::encoder::{cut, encode, ivf, noise, FORMATS};
+use crate::image_encoder::picture;
 use crate::videos::{decode, raw_samples, video};
-use av1_tracer::Frame;
+use av1_tracer::avif::{self, EncodeOptions};
+use av1_tracer::{ChromaLayout, Decoder, Frame};
 use std::process::Command;
 
 fn ffmpeg(arguments: &[&str]) -> Vec<u8> {
@@ -12,6 +14,11 @@ fn ffmpeg(arguments: &[&str]) -> Vec<u8> {
     let message = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "ffmpeg {arguments:?}: {message}");
     output.stdout
+}
+
+fn ffprobe(arguments: &[&str]) -> String {
+    let output = Command::new("ffprobe").args(["-v", "error"]).args(arguments).output().unwrap();
+    String::from_utf8(output.stdout).unwrap()
 }
 
 /// Encodes a generated video, and compares the frames of both decoders.
@@ -124,5 +131,34 @@ fn encoder_with_tiles() {
     for (name, width, height) in [("intra.ivf", 4097, 70), ("inter-10-bits-grain.ivf", 4096, 2310)]
     {
         compare_encoder(name, &cut(&decode(video(name)).unwrap()[0], width, height), &[120]);
+    }
+}
+
+/// FFmpeg finds the image in our files, and gets the same planes as our own decoder.
+#[test]
+#[ignore = "needs ffmpeg"]
+fn encoded_images() {
+    use ChromaLayout::*;
+    let layouts =
+        [(Monochrome, "gray"), (Yuv420, "yuv420p"), (Yuv422, "yuv422p"), (Yuv444, "yuv444p")];
+    for (width, height) in [(1, 1), (33, 50), (120, 81)] {
+        for (layout, format) in layouts {
+            for (bit_depth, ending) in [(8, ""), (10, "10le"), (12, "12le")] {
+                let mut options = EncodeOptions::default();
+                (options.layout, options.bit_depth) = (Some(layout), Some(bit_depth));
+                let file = avif::encode(&picture(width, height, 3), &options).unwrap();
+                let name = format!("{width}x{height}-{format}{ending}.avif");
+                let path = format!("{}/{name}", env!("CARGO_TARGET_TMPDIR"));
+                std::fs::write(&path, &file).unwrap();
+                let samples = ffmpeg(&["-i", &path, "-f", "rawvideo", "-"]);
+
+                // Nothing but the data of the image is in the last box.
+                let start = file.windows(4).position(|kind| kind == b"mdat").unwrap() + 4;
+                let frames = Decoder::new().decode(&file[start..]).unwrap();
+                assert!(samples == raw_samples(&frames[0]), "{name} is different");
+                let found = ffprobe(&["-show_entries", "stream=pix_fmt", "-of", "csv=p=0", &path]);
+                assert_eq!(found.trim(), format!("{format}{ending}"), "{name}");
+            }
+        }
     }
 }

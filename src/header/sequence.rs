@@ -66,6 +66,17 @@ pub struct ColorInfo {
     pub chroma_position: ChromaPosition,
 }
 
+impl ColorInfo {
+    /// The usual colors for images: sRGB, and the matrix of BT.601 with the full range of values.
+    pub const SRGB: ColorInfo = ColorInfo {
+        primaries: 1,
+        transfer: 13,
+        matrix: 6,
+        full_range: true,
+        chroma_position: ChromaPosition::Unknown,
+    };
+}
+
 impl Default for ColorInfo {
     /// Nothing is known about the colors, and the samples do not use the full range.
     fn default() -> Self {
