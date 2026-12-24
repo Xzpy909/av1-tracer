@@ -29,12 +29,16 @@
 //!
 //! Damaged files give errors, never a panic. After an error in a video, decoding can go on with the next
 //! packet.
+//!
+//! [`Encoder`] turns frames into packets. It is at its beginning: every frame is a key frame, and
+//! the files are much larger than they have to be.
 
 pub mod avif;
 mod bits;
 mod block;
 mod cdf;
 mod decoder;
+mod encode;
 mod error;
 mod filter;
 mod frame;
@@ -51,7 +55,8 @@ mod tile;
 mod transform;
 
 pub use decoder::{read_info, Decoder};
-pub use error::DecodeError;
+pub use encode::{Encoder, EncoderSettings, Packet};
+pub use error::{DecodeError, EncodeError};
 pub use frame::{Frame, Plane};
 pub use header::{ChromaLayout, ChromaPosition, ColorInfo, StreamInfo};
 pub use stream::StreamReader;

@@ -1,0 +1,301 @@
+//! Writes the headers, in the same order as the code that reads them.
+
+use super::bits::BitWriter;
+use crate::header::{
+    Choice, ChromaLayout, ChromaPosition, FrameHeader, FrameType, LoopFilter, Quantization,
+    SequenceHeader, StreamInfo, TileInfo, TileLimits, TxMode,
+};
+
+/// Primaries, transfer function and matrix of sRGB without a conversion. With these numbers, the
+/// full range and the largest color planes go without saying.
+pub(super) const SRGB: (u8, u8, u8) = (1, 13, 0);
+
+/// Gives the content of a unit (OBU) with the sequence header. There is no timing information, and
+/// there are no layers and no frame numbers.
+pub(super) fn write_sequence(sequence: &SequenceHeader) -> Vec<u8> {
+    let mut w = BitWriter::default();
+    let info = &sequence.info;
+    w.bits(u32::from(info.profile), 3);
+    w.flag(info.still_picture);
+    w.flag(sequence.reduced_still_picture);
+    if sequence.reduced_still_picture {
+        w.bits(u32::from(info.level), 5);
+    } else {
+        w.flag(false); // timing_info_present_flag
+        w.flag(false); // initial_display_delay_present_flag
+        w.bits(0, 5); // operating_points_cnt_minus_1
+        w.bits(0, 12); // operating_point_idc
+        w.bits(u32::from(info.level), 5);
+        if info.level > 7 {
+            w.flag(info.high_tier);
+        }
+    }
+    w.bits(sequence.width_bits - 1, 4);
+    w.bits(sequence.height_bits - 1, 4);
+    w.bits(info.max_width - 1, sequence.width_bits);
+    w.bits(info.max_height - 1, sequence.height_bits);
+    if !sequence.reduced_still_picture {
+        w.flag(false); // frame_id_numbers_present_flag
+    }
+    w.flag(sequence.superblock_128);
+    w.flag(sequence.filter_intra);
+    w.flag(sequence.intra_edge_filter);
+    if !sequence.reduced_still_picture {
+        w.flag(sequence.interintra);
+        w.flag(sequence.masked_compound);
+        w.flag(sequence.warped_motion);
+        w.flag(sequence.dual_filter);
+        let has_order_hints = sequence.order_hint_bits > 0;
+        w.flag(has_order_hints);
+        if has_order_hints {
+            w.flag(sequence.distance_weights);
+            w.flag(sequence.ref_frame_mvs);
+        }
+        write_choice(&mut w, sequence.screen_content);
+        if sequence.screen_content != Choice::Off {
+            write_choice(&mut w, sequence.integer_mv);
+        }
+        if has_order_hints {
+            w.bits(sequence.order_hint_bits - 1, 3);
+        }
+    }
+    w.flag(sequence.superres);
+    w.flag(sequence.cdef);
+    w.flag(sequence.restoration);
+    write_color(&mut w, info);
+    if info.layout != ChromaLayout::Monochrome {
+        w.flag(sequence.separate_uv_delta_q);
+    }
+    w.flag(info.film_grain);
+    w.finish_with_one()
+}
+
+fn write_choice(w: &mut BitWriter, choice: Choice) {
+    w.flag(choice == Choice::PerFrame);
+    if choice != Choice::PerFrame {
+        w.flag(choice == Choice::On);
+    }
+}
+
+fn write_color(w: &mut BitWriter, info: &StreamInfo) {
+    let color = &info.color;
+    w.flag(info.bit_depth > 8);
+    if info.profile == 2 && info.bit_depth > 8 {
+        w.flag(info.bit_depth == 12);
+    }
+    let is_monochrome = info.layout == ChromaLayout::Monochrome;
+    if info.profile != 1 {
+        w.flag(is_monochrome);
+    }
+    let numbers = (color.primaries, color.transfer, color.matrix);
+    let is_known = numbers != (2, 2, 2);
+    w.flag(is_known);
+    if is_known {
+        for number in [color.primaries, color.transfer, color.matrix] {
+            w.bits(u32::from(number), 8);
+        }
+    }
+    if is_monochrome {
+        w.flag(color.full_range);
+        return;
+    }
+    if numbers == SRGB {
+        return;
+    }
+    w.flag(color.full_range);
+    if info.profile == 2 && info.bit_depth == 12 {
+        w.flag(info.layout != ChromaLayout::Yuv444);
+        if info.layout != ChromaLayout::Yuv444 {
+            w.flag(info.layout == ChromaLayout::Yuv420);
+        }
+    }
+    if info.layout == ChromaLayout::Yuv420 {
+        let position = match color.chroma_position {
+            ChromaPosition::Unknown => 0,
+            ChromaPosition::Vertical => 1,
+            ChromaPosition::Colocated => 2,
+        };
+        w.bits(position, 2);
+    }
+}
+
+/// Writes the header of a key frame that is shown. It does not use segments, changes of the
+/// quantizer between blocks, or filters other than the one for block edges.
+pub(super) fn write_frame(w: &mut BitWriter, header: &FrameHeader, sequence: &SequenceHeader) {
+    debug_assert!(header.frame_type == FrameType::Key && header.show_frame);
+    if !sequence.reduced_still_picture {
+        w.flag(false); // show_existing_frame
+        w.bits(0, 2); // frame_type
+        w.flag(header.show_frame);
+    }
+    w.flag(header.disable_cdf_update);
+    if sequence.screen_content == Choice::PerFrame {
+        w.flag(header.screen_content);
+    }
+    if header.screen_content && sequence.integer_mv == Choice::PerFrame {
+        w.flag(header.integer_mv);
+    }
+    if !sequence.reduced_still_picture {
+        w.flag(false); // frame_size_override_flag
+    }
+    w.bits(header.order_hint, sequence.order_hint_bits);
+    if sequence.superres {
+        w.flag(false); // use_superres
+    }
+    w.flag(false); // render_and_frame_size_different
+    if header.screen_content {
+        w.flag(header.intrabc);
+    }
+    if !sequence.reduced_still_picture && !header.disable_cdf_update {
+        w.flag(header.disable_frame_end_update_cdf);
+    }
+
+    write_tiles(w, header, sequence);
+    write_quantization(w, &header.quantization, sequence);
+    w.flag(false); // segmentation_enabled
+    if header.quantization.base_index > 0 {
+        w.flag(false); // delta_q_present
+    }
+    if !header.coded_lossless {
+        write_loop_filter(w, &header.loop_filter, sequence.planes());
+        w.flag(header.tx_mode == TxMode::Select);
+    }
+    w.flag(header.reduced_tx_set);
+}
+
+fn write_tiles(w: &mut BitWriter, header: &FrameHeader, sequence: &SequenceHeader) {
+    let TileInfo { columns_log2, rows_log2, .. } = header.tiles;
+    let limits = TileLimits::new(&header.size, sequence.superblock_128);
+    w.flag(true); // uniform_tile_spacing_flag
+    let mut write_increments = |min: u32, max: u32, value: u32| {
+        (min..value).for_each(|_| w.flag(true));
+        if value < max {
+            w.flag(false);
+        }
+    };
+    write_increments(limits.min_columns_log2, limits.max_columns_log2, columns_log2);
+    write_increments(limits.min_rows_log2(columns_log2), limits.max_rows_log2, rows_log2);
+    if columns_log2 + rows_log2 > 0 {
+        w.bits(header.tiles.context_update_tile as u32, columns_log2 + rows_log2);
+        w.bits(header.tiles.size_bytes as u32 - 1, 2);
+    }
+}
+
+fn write_quantization(w: &mut BitWriter, q: &Quantization, sequence: &SequenceHeader) {
+    let write_delta = |w: &mut BitWriter, delta: i8| {
+        w.flag(delta != 0);
+        if delta != 0 {
+            w.signed(i32::from(delta), 7);
+        }
+    };
+    w.bits(u32::from(q.base_index), 8);
+    write_delta(w, q.dc_delta[0]);
+    if sequence.planes() > 1 {
+        let separate = (q.dc_delta[1], q.ac_delta[1]) != (q.dc_delta[2], q.ac_delta[2]);
+        if sequence.separate_uv_delta_q {
+            w.flag(separate);
+        }
+        for plane in if separate { 1..3 } else { 1..2 } {
+            write_delta(w, q.dc_delta[plane]);
+            write_delta(w, q.ac_delta[plane]);
+        }
+    }
+    w.flag(q.matrix_levels.is_some());
+    if let Some([y, u, v]) = q.matrix_levels {
+        w.bits(u32::from(y), 4);
+        w.bits(u32::from(u), 4);
+        if sequence.separate_uv_delta_q {
+            w.bits(u32::from(v), 4);
+        }
+    }
+}
+
+/// The strengths for the reference frames and modes always stay as they are.
+fn write_loop_filter(w: &mut BitWriter, filter: &LoopFilter, planes: usize) {
+    let levels = filter.levels.map(u32::from);
+    w.bits(levels[0], 6);
+    w.bits(levels[1], 6);
+    if planes > 1 && (levels[0] > 0 || levels[1] > 0) {
+        w.bits(levels[2], 6);
+        w.bits(levels[3], 6);
+    }
+    w.bits(u32::from(filter.sharpness), 3);
+    w.flag(filter.delta_enabled);
+    if filter.delta_enabled {
+        w.flag(false); // loop_filter_delta_update
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bits::BitReader;
+    use crate::encode::{key_frame_header, sequence_header};
+    use crate::header::{ColorInfo, FrameSize, ParsedHeader};
+
+    const COLOR: ColorInfo = ColorInfo {
+        primaries: 9,
+        transfer: 16,
+        matrix: 9,
+        full_range: true,
+        chroma_position: ChromaPosition::Unknown,
+    };
+
+    #[test]
+    fn sequence_headers_can_be_read_again() {
+        use ChromaLayout::*;
+        for (width, height) in [(1, 1), (7, 300), (1920, 1080), (65536, 65536)] {
+            for bit_depth in [8, 10, 12] {
+                for layout in [Monochrome, Yuv420, Yuv422, Yuv444] {
+                    let size = FrameSize::new(width, height);
+                    let sequence = sequence_header(&size, bit_depth, layout, COLOR);
+                    let data = write_sequence(&sequence);
+                    assert_eq!(SequenceHeader::parse(&data), Ok(sequence));
+                }
+            }
+        }
+        let unknown = ColorInfo::default();
+        let vertical = ColorInfo { chroma_position: ChromaPosition::Vertical, ..unknown };
+        let srgb = ColorInfo { primaries: 1, transfer: 13, matrix: 0, ..COLOR };
+        for (color, layout) in [(unknown, Yuv420), (vertical, Yuv420), (srgb, Yuv444)] {
+            let sequence = sequence_header(&FrameSize::new(64, 64), 8, layout, color);
+            assert_eq!(SequenceHeader::parse(&write_sequence(&sequence)), Ok(sequence));
+        }
+    }
+
+    #[test]
+    fn frame_headers_can_be_read_again() {
+        let layout = ChromaLayout::Yuv420;
+        for (width, height) in [(1, 1), (4096, 64), (4097, 64), (4096, 2368), (65536, 65536)] {
+            let size = FrameSize::new(width, height);
+            let mut sequence = sequence_header(&size, 10, layout, COLOR);
+            sequence.separate_uv_delta_q = width % 2 == 0;
+            let mut header = key_frame_header(&sequence, size, 1);
+            let check = |header: &FrameHeader| {
+                let mut writer = BitWriter::default();
+                write_frame(&mut writer, header, &sequence);
+                let data = writer.finish();
+                let mut reader = BitReader::new(&data);
+                let parsed = FrameHeader::parse(&mut reader, &sequence, &[None; 8], (0, 0), &mut 0);
+                assert_eq!(parsed, Ok(ParsedHeader::New(Box::new(header.clone()))));
+                assert!(reader.remaining_bytes().is_empty());
+            };
+            if header.tiles.count() > 1 {
+                header.tiles.size_bytes = 3;
+                header.tiles.context_update_tile = 1;
+            }
+            check(&header);
+            header.quantization = Quantization {
+                base_index: 200,
+                dc_delta: [-5, 63, 63],
+                ac_delta: [0, -64, -64],
+                matrix_levels: Some([1, 15, 15]),
+            };
+            header.loop_filter.levels = [0, 5, 63, 1];
+            header.loop_filter.sharpness = 7;
+            header.tx_mode = TxMode::Select;
+            header.reduced_tx_set = true;
+            check(&header);
+        }
+    }
+}

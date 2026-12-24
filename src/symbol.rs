@@ -146,9 +146,9 @@ impl<'a> SymbolDecoder<'a> {
     }
 }
 
-/// Makes the symbol that was just read more likely. The first uses of a row change it the most.
+/// Makes a symbol more likely after it was used. The first uses of a row change it the most.
 #[inline(always)]
-fn adapt(cdf: &mut [u16], count: usize, symbol: usize) {
+pub(crate) fn adapt(cdf: &mut [u16], count: usize, symbol: usize) {
     let last = cdf.len() - 1;
     let uses = cdf[last];
     let rate = 3 + u32::from(uses > 15) + u32::from(uses > 31) + count.ilog2().min(2);

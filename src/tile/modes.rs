@@ -5,6 +5,12 @@ use crate::block::{mode, BlockInfo, BlockSize, TxSize};
 use crate::error::{DecodeError, Result};
 use crate::header::{Feature, TxMode};
 
+/// How the mode of a block nearby selects the probabilities for luma modes.
+pub(crate) fn mode_context(neighbor: Option<BlockInfo>) -> usize {
+    const CONTEXTS: [usize; 13] = [0, 1, 2, 3, 4, 4, 4, 4, 3, 0, 1, 2, 0];
+    neighbor.map_or(0, |b| CONTEXTS[usize::from(b.mode)])
+}
+
 impl Tile<'_> {
     /// Reads everything about a block except for palettes, transform sizes and coefficients.
     pub(super) fn read_mode_info(&mut self, block: &mut Block) -> Result<()> {
@@ -32,11 +38,7 @@ impl Tile<'_> {
         if block.use_intrabc {
             return self.read_block_copy(block);
         }
-        let context = |neighbor: Option<BlockInfo>| {
-            const CONTEXTS: [usize; 13] = [0, 1, 2, 3, 4, 4, 4, 4, 3, 0, 1, 2, 0];
-            neighbor.map_or(0, |b| CONTEXTS[usize::from(b.mode)])
-        };
-        let (above, left) = (context(block.above), context(block.left));
+        let (above, left) = (mode_context(block.above), mode_context(block.left));
         let cdf = &mut self.cdfs.modes.intra_frame_y_mode[above][left];
         block.info.mode = self.symbols.symbol(cdf) as u8;
         self.read_intra_details(block);

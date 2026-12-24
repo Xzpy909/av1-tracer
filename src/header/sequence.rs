@@ -66,6 +66,19 @@ pub struct ColorInfo {
     pub chroma_position: ChromaPosition,
 }
 
+impl Default for ColorInfo {
+    /// Nothing is known about the colors, and the samples do not use the full range.
+    fn default() -> Self {
+        ColorInfo {
+            primaries: 2,
+            transfer: 2,
+            matrix: 2,
+            full_range: false,
+            chroma_position: ChromaPosition::Unknown,
+        }
+    }
+}
+
 /// What the start of a stream says about the whole video.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamInfo {
@@ -348,13 +361,7 @@ fn read_color(r: &mut BitReader, profile: u8) -> Result<(u8, ChromaLayout, Color
         (_, false) => 8,
     };
     let monochrome = profile != 1 && r.flag()?;
-    let mut color = ColorInfo {
-        primaries: 2,
-        transfer: 2,
-        matrix: 2,
-        full_range: false,
-        chroma_position: ChromaPosition::Unknown,
-    };
+    let mut color = ColorInfo::default();
     if r.flag()? {
         color.primaries = r.small(8)?;
         color.transfer = r.small(8)?;
