@@ -147,8 +147,8 @@ pub(crate) struct BlockDeltas {
 
 impl BlockDeltas {
     pub fn parse(r: &mut BitReader, base_index: u8, allow_intrabc: bool) -> Result<Self> {
-        let mut d = BlockDeltas::default();
-        d.quantizer = base_index > 0 && r.flag()?;
+        let quantizer = base_index > 0 && r.flag()?;
+        let mut d = BlockDeltas { quantizer, ..Default::default() };
         if d.quantizer {
             d.quantizer_shift = r.small(2)?;
             d.loop_filter = !allow_intrabc && r.flag()?;

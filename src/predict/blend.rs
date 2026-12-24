@@ -112,7 +112,7 @@ static WEDGE_MASKS: [[[u8; 64]; 64]; 6] = {
         let mut x: usize = 0;
         while x < 64 {
             // The oblique line moves by one sample every two rows.
-            let moved = (x + (y + 1) / 2).saturating_sub(16);
+            let moved = (x + y.div_ceil(2)).saturating_sub(16);
             let oblique = weight(y % 2, moved);
             let straight = weight(2, x);
             masks[VERTICAL][y][x] = straight;

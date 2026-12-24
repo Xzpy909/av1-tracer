@@ -30,7 +30,7 @@ pub struct StreamReader<'a> {
 
 impl<'a> StreamReader<'a> {
     /// Finds out the format of a file.
-    pub fn new(data: &'a [u8]) -> Result<Self> {
+    pub fn new(data: &'a [u8]) -> Result<Self, DecodeError> {
         if data.starts_with(b"DKIF") {
             return Self::ivf(data);
         }
@@ -126,7 +126,7 @@ impl<'a> StreamReader<'a> {
 }
 
 impl<'a> Iterator for StreamReader<'a> {
-    type Item = Result<Cow<'a, [u8]>>;
+    type Item = Result<Cow<'a, [u8]>, DecodeError>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.rest.is_empty() {

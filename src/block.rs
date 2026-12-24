@@ -230,7 +230,6 @@ pub(crate) mod mode {
     pub const DC: u8 = 0;
     pub const V: u8 = 1;
     pub const H: u8 = 2;
-    pub const D45: u8 = 3;
     pub const D135: u8 = 4;
     pub const D113: u8 = 5;
     pub const D157: u8 = 6;

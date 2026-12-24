@@ -13,30 +13,54 @@ An AV1 video decoder in pure Rust, with no dependencies and no unsafe code.
 
 In development. What works:
 
-- Reading `.ivf` and `.obu` files
+- Reading IVF, OBU and Annex B files
 - Decoding key frames and inter frames with 8, 10 or 12 bits, in all chroma layouts
 - Deblocking, CDEF, super-resolution, loop restoration and film grain
 - Videos with layers for several sizes or frame rates
 
-Every pixel is the same as with dav1d in 125 test videos from the libaom project, and in 80 more
-streams made for this project.
+Every pixel is the same as with dav1d in 125 test videos from the libaom project, and in 139 more
+streams made for this project. Damaged videos give errors, and never a panic.
 
 What comes next:
 
-- Compare super-resolution, and the filters with 4:2:2, 4:4:4 and 12 bits. They are written, but
-  not checked yet.
-- Test damaged files
-- Add small tests, automatic checks and an example that shows information about a stream
 - Make it faster. It uses a single thread so far.
 - AVIF stills
 
-## Try it
+Large scale tile decoding, a special mode for light field pictures, is not supported.
 
-This writes the decoded frames as raw samples, one plane after the other:
+## Use
+
+```rust
+use av1_tracer::{Decoder, StreamReader};
+
+let mut decoder = Decoder::new();
+for packet in StreamReader::new(&file)? {
+    for frame in decoder.decode(&packet?)? {
+        for plane in frame.planes() {
+            for row in plane.rows() {
+                // The samples of a row, as `u16` for all bit depths
+            }
+        }
+    }
+}
+```
+
+`StreamReader` reads files that hold nothing but AV1: IVF, OBU and Annex B. For MP4, Matroska and
+WebM, a demuxer gives the packets.
+
+There are two examples. The first writes the decoded frames as raw samples, one plane after the
+other, and the second shows the size and format of a video:
 
 ```
 cargo run --release --example av1dec -- input.ivf output.yuv
+cargo run --release --example av1info -- input.ivf
 ```
+
+## Tests
+
+`cargo test` decodes the small videos in `tests/data`, and damaged versions of them. The videos show
+pictures that FFmpeg generates. `cargo test -- --ignored` encodes more videos and compares every
+pixel with dav1d. It needs an `ffmpeg` with libdav1d, libaom and SVT-AV1.
 
 ## Origin
 

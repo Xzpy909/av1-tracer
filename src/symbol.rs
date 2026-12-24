@@ -69,7 +69,7 @@ impl<'a> SymbolDecoder<'a> {
         let mut symbol = 0;
         for (i, &part) in cdf[..count].iter().enumerate() {
             let rest = 4 * (count - 1 - i) as u32;
-            low = (scale * (u32::from(part) >> 6) >> 1) + rest;
+            low = ((scale * (u32::from(part) >> 6)) >> 1) + rest;
             if value >= low {
                 symbol = i;
                 break;
@@ -109,7 +109,7 @@ impl<'a> SymbolDecoder<'a> {
     #[inline]
     pub fn flag_with(&mut self, part: u32) -> bool {
         let value = (self.window >> 48) as u32;
-        let middle = ((self.range >> 8) * (part >> 6) >> 1) + 4;
+        let middle = (((self.range >> 8) * (part >> 6)) >> 1) + 4;
         let result = value < middle;
         if result {
             self.narrow(0, middle);

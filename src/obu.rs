@@ -80,7 +80,7 @@ mod tests {
         assert!(obu.payload.is_empty());
         assert_eq!(rest, [0x0a]);
 
-        let (obu, rest) = read_obu(&[0x34, 0b010_01_000, 1, 2, 3]).unwrap();
+        let (obu, rest) = read_obu(&[0x34, 0b0100_1000, 1, 2, 3]).unwrap();
         assert_eq!(obu.kind, ObuKind::Frame);
         assert!(obu.has_layers);
         assert_eq!((obu.temporal_id, obu.spatial_id), (2, 1));

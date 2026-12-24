@@ -38,6 +38,7 @@ pub struct Frame {
 
 impl Frame {
     /// The width in samples of the first plane.
+    #[allow(clippy::misnamed_getters)] // The other width is the one before super-resolution.
     pub fn width(&self) -> usize {
         self.picture.size.upscaled_width
     }

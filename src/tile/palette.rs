@@ -150,8 +150,8 @@ impl Tile<'_> {
         let height = size.height();
         let visible_width = width.min((frame_size.mi_cols - block.column) * 4);
         let visible_height = height.min((frame_size.mi_rows - block.row) * 4);
-        for plane in 0..2 {
-            let colors = usize::from(block.info.palette_sizes[plane]);
+        for (plane, colors) in block.info.palette_sizes.into_iter().enumerate() {
+            let colors = usize::from(colors);
             if colors == 0 {
                 continue;
             }

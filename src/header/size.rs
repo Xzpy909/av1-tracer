@@ -74,9 +74,8 @@ impl FrameSize {
         upscaled_width: usize,
         height: usize,
     ) -> Result<Self> {
-        if upscaled_width > seq.info.max_width as usize || height > seq.info.max_height as usize {
-            return Err(DecodeError::Invalid("a frame is larger than the header allows"));
-        }
+        // SVT-AV1 can write frames that are a bit larger than the size in the sequence header, and
+        // other decoders accept them.
         let mut denominator = SUPERRES_NUMERATOR;
         let mut width = upscaled_width;
         if seq.superres && r.flag()? {

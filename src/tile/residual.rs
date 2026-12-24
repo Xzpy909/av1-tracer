@@ -129,7 +129,7 @@ impl Tile<'_> {
                 };
                 let output = &mut self.output.planes[plane];
                 let stride = output.stride();
-                let samples = output.from_mut(row * 4, column * 4);
+                let samples = output.tail_mut(row * 4, column * 4);
                 transform.add(&mut self.coefficients, samples, stride);
             }
         }
@@ -230,7 +230,7 @@ impl Tile<'_> {
 
         let output = &mut self.output.planes[plane];
         let stride = output.stride();
-        let output = output.from_mut(y, x);
+        let output = output.tail_mut(y, x);
         if let Some(filter) = filter {
             predictor.predict_filtered(filter, output, stride);
         } else if mode::is_directional(mode) {
@@ -312,7 +312,7 @@ impl Tile<'_> {
             for (sample, value) in color.row_mut(row * 4 + y, columns).iter_mut().zip(values) {
                 let change = alpha * (value - average);
                 // Rounded to the nearest number, and away from zero in the middle
-                let change = (change.abs() + 32 >> 6) * change.signum();
+                let change = ((change.abs() + 32) >> 6) * change.signum();
                 *sample = (i32::from(*sample) + change).clamp(0, max) as u16;
             }
         }

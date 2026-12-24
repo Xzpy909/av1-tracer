@@ -77,7 +77,7 @@ pub(super) fn filter_directions(
                     let y = (block.row * 4) >> shifts.1;
                     let stride = output.stride();
                     let place = (y - start.1 + REACH) * STRIDE + (x - start.0 + REACH);
-                    filter.apply(block, &area, place, output.from_mut(y, x), stride);
+                    filter.apply(block, &area, place, output.tail_mut(y, x), stride);
                 }
             }
         }

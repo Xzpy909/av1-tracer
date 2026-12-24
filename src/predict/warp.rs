@@ -66,7 +66,7 @@ impl Warp {
         let mut a = [[0i64; 2]; 2];
         let mut b_x = [0i64; 2];
         let mut b_y = [0i64; 2];
-        let product = |a: i32, b: i32| i64::from((a * b >> 2) + (a + b));
+        let product = |a: i32, b: i32| i64::from(((a * b) >> 2) + (a + b));
         for sample in samples {
             let from_y = sample[0] - y * 8;
             let from_x = sample[1] - x * 8;

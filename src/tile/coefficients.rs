@@ -263,11 +263,11 @@ impl LevelReader<'_, '_> {
             let (near, all) = self.levels.around(index, stride, class);
             let context = match class {
                 Class::Both if i == 0 => 0,
-                _ => (all + 1 >> 1).min(4) + base_offset,
+                _ => ((all + 1) >> 1).min(4) + base_offset,
             };
             let mut level = self.symbols.symbol(&mut self.base[context]);
             if level == 3 {
-                let context = (near + 1 >> 1).min(6) + if i == 0 { 0 } else { range_offset };
+                let context = ((near + 1) >> 1).min(6) + if i == 0 { 0 } else { range_offset };
                 level += self.read_range(context);
             }
             self.levels.set(index, level);
@@ -315,7 +315,7 @@ impl Tile<'_> {
         let context = zero_context(block, plane, size, above, left);
         let sign_context = sign_context(above, left);
 
-        let size_context = (size.shorter() + size.longer() + 1) / 2;
+        let size_context = (size.shorter() + size.longer()).div_ceil(2);
         let is_chroma = usize::from(plane > 0);
         let all_zero = self.symbols.flag(&mut self.cdfs.coeffs.all_zero[size_context][context]);
         if all_zero {

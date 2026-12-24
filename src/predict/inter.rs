@@ -143,7 +143,7 @@ impl<'a> Source<'a> {
             && row as usize + rows <= self.height
             && column as usize + columns <= self.width;
         if is_inside {
-            return (self.samples.from(row as usize, column as usize), self.samples.stride());
+            return (self.samples.tail(row as usize, column as usize), self.samples.stride());
         }
         let last = self.width as isize - 1;
         // How many samples lie before, in and behind the plane

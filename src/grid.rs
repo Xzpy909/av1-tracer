@@ -35,19 +35,19 @@ impl<T: Copy> Grid<T> {
         self.first_row..self.first_row + self.data.len() / self.stride.max(1)
     }
 
-    /// The distance between a value and the one below it in `from` and `from_mut`.
+    /// The distance between a value and the one below it in `tail` and `tail_mut`.
     pub fn stride(&self) -> usize {
         self.stride
     }
 
     /// Everything from a position to the end of the array, row after row.
     #[inline]
-    pub fn from(&self, row: usize, column: usize) -> &[T] {
+    pub fn tail(&self, row: usize, column: usize) -> &[T] {
         &self.data[self.index(row, column)..]
     }
 
     #[inline]
-    pub fn from_mut(&mut self, row: usize, column: usize) -> &mut [T] {
+    pub fn tail_mut(&mut self, row: usize, column: usize) -> &mut [T] {
         let index = self.index(row, column);
         &mut self.data[index..]
     }
@@ -110,6 +110,6 @@ mod tests {
         whole.copy_from(&part);
         assert_eq!(whole.row(1, 0..6), [0, 0, 0, 0, 0, 0]);
         assert_eq!(whole.row(2, 0..6), [0, 0, 0, 9, 9, 1]);
-        assert_eq!(whole.from(3, 2), [0, 1, 1, 7]);
+        assert_eq!(whole.tail(3, 2), [0, 1, 1, 7]);
     }
 }

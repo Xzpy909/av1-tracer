@@ -154,7 +154,7 @@ impl PlaneFilter<'_> {
                     if level > 0 {
                         let reach = self.reach(tx_size.width(), other_size.width());
                         let limits = Limits::new(self.header, level, self.bit_depth);
-                        let samples = samples.from_mut((row * 4) >> shift_y, x - reach);
+                        let samples = samples.tail_mut((row * 4) >> shift_y, x - reach);
                         smooth_edge(samples, 1, stride, reach, &limits);
                     }
                 }
@@ -181,7 +181,7 @@ impl PlaneFilter<'_> {
                 if level > 0 {
                     let reach = self.reach(tx_size.height(), other_size.height());
                     let limits = Limits::new(self.header, level, self.bit_depth);
-                    let samples = samples.from_mut(y - reach, (column * 4) >> shift_x);
+                    let samples = samples.tail_mut(y - reach, (column * 4) >> shift_x);
                     smooth_edge(samples, stride, 1, reach, &limits);
                 }
             }

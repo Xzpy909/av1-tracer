@@ -127,12 +127,8 @@ impl Restoration {
         }
         let used = |p: &Restoration| p.kind != RestorationKind::None;
         if planes.iter().any(used) {
-            let mut size = 6;
-            if seq.superblock_128 {
-                size = 7 + r.small(1)?;
-            } else if r.flag()? {
-                size = 7 + r.small(1)?;
-            }
+            let is_larger = seq.superblock_128 || r.flag()?;
+            let size = if is_larger { 7 + r.small(1)? } else { 6 };
             let subsampled = seq.info.layout == ChromaLayout::Yuv420;
             let smaller = subsampled && planes[1..].iter().any(used) && r.flag()?;
             planes[0].unit_size_log2 = size;

@@ -1,4 +1,32 @@
 //! An AV1 video decoder in pure Rust, with no dependencies and no unsafe code.
+//!
+//! [`Decoder`] takes the packets of a video and gives frames. For files that hold nothing but AV1,
+//! such as `.ivf` and `.obu`, [`StreamReader`] finds the packets. For MP4, Matroska and WebM they
+//! come from a demuxer.
+//!
+//! ```
+//! use av1_tracer::{Decoder, DecodeError, StreamReader};
+//!
+//! fn print_frames(file: &[u8]) -> Result<(), DecodeError> {
+//!     let mut decoder = Decoder::new();
+//!     for packet in StreamReader::new(file)? {
+//!         for frame in decoder.decode(&packet?)? {
+//!             println!("{}x{}, {} bits", frame.width(), frame.height(), frame.bit_depth());
+//!             for plane in frame.planes() {
+//!                 for row in plane.rows() {
+//!                     // `row` is a slice with the samples, as `u16` for all bit depths.
+//!                     assert_eq!(row.len(), plane.width());
+//!                 }
+//!             }
+//!         }
+//!     }
+//!     Ok(())
+//! }
+//! # print_frames(include_bytes!("../tests/data/inter.ivf")).unwrap();
+//! ```
+//!
+//! Damaged videos give errors, never a panic. After an error, decoding can go on with the next
+//! packet.
 
 mod bits;
 mod block;

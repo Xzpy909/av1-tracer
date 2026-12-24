@@ -59,7 +59,7 @@ pub(super) fn restore(
             }
             let area = Area { rows: next - y, columns: columns.len(), bit_depth };
             let stride = output.stride();
-            let samples = output.from_mut(y, columns.start);
+            let samples = output.tail_mut(y, columns.start);
             match unit.filter {
                 RestorationFilter::Wiener(factors) => {
                     wiener(&mut buffers, area, factors, samples, stride);

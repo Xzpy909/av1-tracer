@@ -112,8 +112,8 @@ impl<'a> Tile<'a> {
         let (shift_x, shift_y) = self.shifts(area.plane);
         let row = (block.row >> shift_y) << shift_y;
         let column = (block.column >> shift_x) << shift_x;
-        (row..row + (area.height / 4 << shift_y)).all(|row| {
-            let columns = column..column + (area.width / 4 << shift_x);
+        (row..row + ((area.height / 4) << shift_y)).all(|row| {
+            let columns = column..column + ((area.width / 4) << shift_x);
             columns
                 .into_iter()
                 .all(|column| self.block_at(Some(row), Some(column)).is_some_and(|b| !b.is_intra()))
@@ -130,7 +130,7 @@ impl<'a> Tile<'a> {
         let buffers = &mut predictions.buffers;
         let grid = &mut self.output.planes[area.plane];
         let stride = grid.stride();
-        let output = grid.from_mut(area.row, area.column);
+        let output = grid.tail_mut(area.row, area.column);
         let predictor = Predictor { tile: self.frame, block, source, area, shifts, warp };
 
         if !source.is_compound() {
@@ -246,7 +246,7 @@ impl<'a> Tile<'a> {
         let samples = &samples[..area.width * area.height];
         let grid = &mut self.output.planes[area.plane];
         let stride = grid.stride();
-        let output = grid.from_mut(area.row, area.column);
+        let output = grid.tail_mut(area.row, area.column);
         let size = (area.width, area.height);
         if is_above {
             blend::mix_from_above(samples, output, stride, size);
