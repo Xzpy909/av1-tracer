@@ -10,6 +10,9 @@ pub enum DecodeError {
     Invalid(&'static str),
     /// The data may be fine, but it uses something this crate does not handle. The text says what.
     Unsupported(&'static str),
+    /// The frame needs an earlier one that is not there. Either that one was damaged, or decoding
+    /// started in the middle of a video.
+    MissingReference,
 }
 
 impl fmt::Display for DecodeError {
@@ -17,10 +20,11 @@ impl fmt::Display for DecodeError {
         match self {
             DecodeError::Invalid(what) => write!(f, "invalid AV1 data: {what}"),
             DecodeError::Unsupported(what) => write!(f, "unsupported AV1 data: {what}"),
+            DecodeError::MissingReference => write!(f, "an earlier frame is missing"),
         }
     }
 }
 
 impl std::error::Error for DecodeError {}
 
-pub(crate) type Result<T> = std::result::Result<T, DecodeError>;
+pub(crate) type Result<T, E = DecodeError> = std::result::Result<T, E>;

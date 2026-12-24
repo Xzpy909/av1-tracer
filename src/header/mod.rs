@@ -15,8 +15,8 @@ pub(crate) use motion::{
     GOLDEN_FRAME, INTRA_FRAME, LAST2_FRAME, LAST3_FRAME, LAST_FRAME, NONE, WARP_PRECISION,
 };
 pub(crate) use quant::{BlockDeltas, Feature, Quantization, Segmentation, MAX_SEGMENTS};
-pub(crate) use sequence::SequenceHeader;
 pub use sequence::{ChromaLayout, ChromaPosition, ColorInfo, StreamInfo};
+pub(crate) use sequence::{OperatingPoint, SequenceHeader};
 pub(crate) use size::{FrameSize, SUPERRES_NUMERATOR};
 pub(crate) use tiles::TileInfo;
 
@@ -106,6 +106,7 @@ pub(crate) struct FrameHeader {
     pub film_grain: FilmGrain,
 }
 
+#[derive(Debug, PartialEq)]
 pub(crate) enum ParsedHeader {
     /// Shows the frame in this slot again.
     ShowExisting(usize),
@@ -113,16 +114,18 @@ pub(crate) enum ParsedHeader {
 }
 
 impl FrameHeader {
-    /// Reads a header. `temporal_id` and `spatial_id` are the layers of the frame.
+    /// Reads a header. `temporal_id` and `spatial_id` are the layers of the frame. As soon as it
+    /// is known which slots the frame goes to, they are written to `refresh`.
     pub fn parse(
         r: &mut BitReader,
         seq: &SequenceHeader,
         references: &References,
-        temporal_id: u8,
-        spatial_id: u8,
+        (temporal_id, spatial_id): (u8, u8),
+        refresh: &mut u8,
     ) -> Result<ParsedHeader> {
-        const MISSING: DecodeError = DecodeError::Invalid("a reference frame is missing");
+        const MISSING: DecodeError = DecodeError::MissingReference;
 
+        let mut references = *references;
         let presentation_time_bits = match seq.decoder_model {
             Some(model) if !seq.equal_picture_interval => model.presentation_time_bits,
             _ => 0,
@@ -189,15 +192,16 @@ impl FrameHeader {
 
         let refreshes_all =
             frame_type == FrameType::Switch || frame_type == FrameType::Key && show_frame;
-        let refresh = if refreshes_all { 0xff } else { r.small(8)? };
-        if frame_type == FrameType::IntraOnly && refresh == 0xff {
+        *refresh = if refreshes_all { 0xff } else { r.small(8)? };
+        if frame_type == FrameType::IntraOnly && *refresh == 0xff {
             return Err(DecodeError::Invalid("an intra-only frame replaces all others"));
         }
-        if (!is_intra || refresh != 0xff) && error_resilient {
-            // The order hints that the reference frames should have. A difference means that
-            // frames were lost, and then the ones that are there are still the best guess.
-            for _ in 0..8 {
-                r.bits(seq.order_hint_bits)?;
+        if (!is_intra || *refresh != 0xff) && error_resilient {
+            // The order hints that the reference frames should have. If there is a difference, the
+            // right frame was lost.
+            for reference in &mut references {
+                let expected = r.bits(seq.order_hint_bits)?;
+                *reference = reference.filter(|f| f.order_hint == expected);
             }
         }
 
@@ -217,7 +221,7 @@ impl FrameHeader {
             let short_signaling = seq.order_hint_bits > 0 && r.flag()?;
             if short_signaling {
                 let (last, golden) = (r.small(3)?, r.small(3)?);
-                ref_slots = motion::infer_references(seq, references, order_hint, last, golden)?;
+                ref_slots = motion::infer_references(seq, &references, order_hint, last, golden)?;
             }
             for slot in &mut ref_slots {
                 if !short_signaling {
@@ -233,7 +237,7 @@ impl FrameHeader {
                 }
             }
             size = if has_own_size && !error_resilient {
-                FrameSize::parse_with_references(r, seq, references, &ref_slots)?
+                FrameSize::parse_with_references(r, seq, &references, &ref_slots)?
             } else {
                 FrameSize::parse(r, seq, has_own_size)?
             };
@@ -303,7 +307,7 @@ impl FrameHeader {
         }
         let mut film_grain = FilmGrain::default();
         if seq.info.film_grain && (show_frame || showable_frame) {
-            film_grain = FilmGrain::parse(r, seq, frame_type, references, &ref_slots)?;
+            film_grain = FilmGrain::parse(r, seq, frame_type, &references, &ref_slots)?;
         }
 
         Ok(ParsedHeader::New(Box::new(FrameHeader {
@@ -318,7 +322,7 @@ impl FrameHeader {
             frame_id,
             order_hint,
             primary_ref,
-            refresh,
+            refresh: *refresh,
             ref_slots,
             size,
             intrabc,
@@ -345,10 +349,6 @@ impl FrameHeader {
             global_motion,
             film_grain,
         })))
-    }
-
-    pub fn is_intra(&self) -> bool {
-        self.frame_type.is_intra()
     }
 }
 

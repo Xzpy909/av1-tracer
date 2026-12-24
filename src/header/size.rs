@@ -49,8 +49,8 @@ impl FrameSize {
     ) -> Result<Self> {
         for &slot in reference_slots {
             if r.flag()? {
-                let reference = references[usize::from(slot)]
-                    .ok_or(DecodeError::Invalid("a reference frame is missing"))?;
+                let reference =
+                    references[usize::from(slot)].ok_or(DecodeError::MissingReference)?;
                 let source = reference.size;
                 let size = Self::with_superres(r, seq, source.upscaled_width, source.height)?;
                 return Ok(FrameSize {

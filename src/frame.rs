@@ -2,7 +2,7 @@
 
 use crate::cdf::Cdfs;
 use crate::grid::Grid;
-use crate::header::{ChromaLayout, ColorInfo, FrameHeader, FrameSize, SequenceHeader};
+use crate::header::{ChromaLayout, ColorInfo, FrameHeader, FrameSize};
 use crate::motion::SavedMotion;
 use std::sync::Arc;
 
@@ -28,14 +28,6 @@ pub(crate) struct Reference {
     pub segments: Option<Grid<u8>>,
     /// The motion of each 8x8 luma samples.
     pub motion: Grid<SavedMotion>,
-}
-
-impl Reference {
-    /// Whether frames of a sequence can be predicted from this one.
-    pub fn matches(&self, sequence: &SequenceHeader) -> bool {
-        self.picture.bit_depth == sequence.info.bit_depth
-            && self.picture.layout == sequence.info.layout
-    }
 }
 
 /// A decoded frame of a video.

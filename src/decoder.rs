@@ -6,9 +6,11 @@ use crate::cdf::Cdfs;
 use crate::error::{DecodeError, Result};
 use crate::filter::finish_planes;
 use crate::frame::{Frame, Picture, Reference};
+use crate::grain::add_grain;
 use crate::grid::Grid;
 use crate::header::{
-    FrameHeader, FrameType, MotionKind, ParsedHeader, References, SequenceHeader, StreamInfo,
+    FilmGrain, FrameHeader, FrameType, MotionKind, OperatingPoint, ParsedHeader, References,
+    SequenceHeader, StreamInfo,
 };
 use crate::motion::{project_motion, save_motion, SavedMotion};
 use crate::obu::{read_obu, Obu, ObuKind};
@@ -17,17 +19,33 @@ use crate::predict::warp::Warp;
 use crate::tile::{Decoded, FrameContext, Tile};
 use std::sync::Arc;
 
+/// All eight slots for reference frames.
+const ALL_SLOTS: u8 = 0xff;
+
 /// Decodes AV1 video.
 ///
-/// Pass the data of each packet to [`decode`](Self::decode), in the order of the file. If there
-/// is an error, decoding can go on with the next key frame.
-#[derive(Default)]
+/// Pass the data of each packet to [`decode`](Self::decode), in the order of the file. After an
+/// error, go on with the next packet. Frames that need the damaged part give errors too, but
+/// from the next key frame on everything is fine again.
 pub struct Decoder {
+    film_grain: bool,
+    max_samples: usize,
     sequence: Option<Arc<SequenceHeader>>,
     references: [Option<Arc<Reference>>; 8],
     /// A frame of which some tiles are still missing.
     current: Option<Current>,
-    output: Vec<Frame>,
+    /// The slots that cannot be used any more if there is an error now, with one bit for each.
+    at_risk: u8,
+    /// The frames to give out for this packet.
+    shown: Vec<Shown>,
+    /// How many of them belong to earlier temporal units.
+    shown_before: usize,
+}
+
+/// A frame to give out.
+struct Shown {
+    picture: Arc<Picture>,
+    grain: FilmGrain,
 }
 
 /// A frame that is being decoded.
@@ -52,21 +70,96 @@ struct Setup {
     motion_field: Option<Grid<SavedMotion>>,
 }
 
+impl Default for Decoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Decoder {
     /// A decoder that has not seen any data yet.
     pub fn new() -> Self {
-        Self::default()
+        Decoder {
+            film_grain: true,
+            max_samples: 16384 * 16384,
+            sequence: None,
+            references: Default::default(),
+            current: None,
+            at_risk: ALL_SLOTS,
+            shown: Vec::new(),
+            shown_before: 0,
+        }
+    }
+
+    /// Whether to add film grain to the frames, if the video has some. This is on by default.
+    ///
+    /// Without it, frames look smoother than they should, but decoding is a bit faster.
+    pub fn set_film_grain(&mut self, film_grain: bool) {
+        self.film_grain = film_grain;
+    }
+
+    /// Frames with more luma samples than this give an error. The default is 16384 * 16384.
+    ///
+    /// A few bytes are enough to ask for a very large frame, so this keeps damaged files from
+    /// using up the memory.
+    pub fn set_max_samples(&mut self, max_samples: usize) {
+        self.max_samples = max_samples;
     }
 
     /// Decodes a packet of a video, which is called a temporal unit. Usually this gives one
     /// frame.
-    pub fn decode(&mut self, mut data: &[u8]) -> Result<Vec<Frame>> {
+    pub fn decode(&mut self, data: &[u8]) -> Result<Vec<Frame>, DecodeError> {
+        self.at_risk = ALL_SLOTS;
+        self.shown_before = 0;
+        let result = self.decode_unit(data);
+        let shown = std::mem::take(&mut self.shown);
+        if let Err(error) = result {
+            // Later frames expect something else in these slots.
+            self.current = None;
+            for (i, slot) in self.references.iter_mut().enumerate() {
+                if self.at_risk >> i & 1 == 1 {
+                    *slot = None;
+                }
+            }
+            return Err(error);
+        }
+        let finish = |Shown { picture, grain }| {
+            let has_grain = self.film_grain && grain.apply;
+            let picture = if has_grain { Arc::new(add_grain(&picture, &grain)) } else { picture };
+            Frame { picture }
+        };
+        Ok(shown.into_iter().map(finish).collect())
+    }
+
+    fn decode_unit(&mut self, mut data: &[u8]) -> Result<()> {
         while !data.is_empty() {
             let (obu, rest) = read_obu(data)?;
             data = rest;
-            self.decode_obu(&obu)?;
+            if self.is_wanted(&obu) {
+                self.decode_obu(&obu)?;
+            }
         }
-        Ok(std::mem::take(&mut self.output))
+        self.check_complete()
+    }
+
+    /// Frames never go on in the next temporal unit.
+    fn check_complete(&self) -> Result<()> {
+        match self.current {
+            Some(_) => Err(DecodeError::Invalid("some tiles of a frame are missing")),
+            None => Ok(()),
+        }
+    }
+
+    /// Videos can have layers for different sizes and frame rates. The first operating point is
+    /// the one with the best quality, and tells which layers it needs.
+    fn operating_point(&self) -> Option<&OperatingPoint> {
+        self.sequence.as_ref()?.operating_points.first()
+    }
+
+    fn is_wanted(&self, obu: &Obu) -> bool {
+        let is_general = matches!(obu.kind, ObuKind::SequenceHeader | ObuKind::TemporalDelimiter);
+        let is_included = |point: &OperatingPoint| point.contains(obu.temporal_id, obu.spatial_id);
+        is_general || !obu.has_layers || self.operating_point().map_or(true, is_included)
     }
 
     fn decode_obu(&mut self, obu: &Obu) -> Result<()> {
@@ -78,7 +171,10 @@ impl Decoder {
                     self.references = Default::default();
                 }
             }
-            ObuKind::TemporalDelimiter => self.current = None,
+            ObuKind::TemporalDelimiter => {
+                self.check_complete()?;
+                self.shown_before = self.shown.len();
+            }
             ObuKind::FrameHeader | ObuKind::RedundantFrameHeader | ObuKind::Frame => {
                 if self.current.is_some() {
                     // A copy of the header
@@ -106,35 +202,57 @@ impl Decoder {
         let sequence = sequence.ok_or(DecodeError::Invalid("there is no sequence header"))?;
         let references: References =
             std::array::from_fn(|i| self.references[i].as_ref().map(|r| &r.header));
-        let header =
-            FrameHeader::parse(r, &sequence, &references, obu.temporal_id, obu.spatial_id)?;
-        let header = match header {
+        let layers = (obu.temporal_id, obu.spatial_id);
+        let mut refresh = ALL_SLOTS;
+        let header = FrameHeader::parse(r, &sequence, &references, layers, &mut refresh);
+        if header == Err(DecodeError::MissingReference) {
+            self.at_risk = refresh;
+        }
+        let header = match header? {
             ParsedHeader::New(header) => *header,
-            ParsedHeader::ShowExisting(slot) => {
-                let reference = self.references[slot].clone();
-                let reference = reference.ok_or(DecodeError::Invalid("missing frame to show"))?;
-                self.output.push(Frame { picture: reference.picture.clone() });
-                if reference.header.frame_type == FrameType::Key {
-                    // A key frame that is shown late starts everything anew.
-                    self.references = std::array::from_fn(|_| Some(reference.clone()));
-                }
-                return Ok(());
-            }
+            ParsedHeader::ShowExisting(slot) => return self.show_again(slot),
         };
+        // A key frame that is shown later replaces all others at that time.
+        self.at_risk = if header.frame_type == FrameType::Key { ALL_SLOTS } else { refresh };
+        if header.size.upscaled_width.saturating_mul(header.size.height) > self.max_samples {
+            return Err(DecodeError::Unsupported("the frame is larger than allowed"));
+        }
         let setup = Setup::new(sequence, header, &self.references)?;
         self.current = Some(Current { setup, final_cdfs: None, decoded: None, next_tile: 0 });
         Ok(())
     }
 
+    /// Shows a frame that was decoded earlier.
+    fn show_again(&mut self, slot: usize) -> Result<()> {
+        let Some(reference) = self.references[slot].clone() else {
+            self.at_risk = 0;
+            return Err(DecodeError::MissingReference);
+        };
+        self.show(&reference);
+        if reference.header.frame_type == FrameType::Key {
+            self.references = std::array::from_fn(|_| Some(reference.clone()));
+        }
+        Ok(())
+    }
+
+    fn show(&mut self, reference: &Reference) {
+        if self.operating_point().and_then(|p| p.highest_spatial_layer()) > Some(0) {
+            // Only the largest version of each frame counts, and that is the last one.
+            self.shown.truncate(self.shown_before);
+        }
+        let (picture, grain) = (reference.picture.clone(), reference.header.film_grain);
+        self.shown.push(Shown { picture, grain });
+    }
+
     /// Decodes the tiles of a tile group, and finishes the frame if they are the last ones.
     fn decode_tiles(&mut self, data: &[u8]) -> Result<()> {
-        let current = self.current.take();
-        let mut current = current.ok_or(DecodeError::Invalid("tiles without a frame header"))?;
+        let current = self.current.as_mut();
+        let current = current.ok_or(DecodeError::Invalid("tiles without a frame header"))?;
         current.decode_tiles(data)?;
-        if current.next_tile < current.setup.header.tiles.count() {
-            self.current = Some(current);
-        } else {
-            self.finish_frame(current);
+        if current.next_tile == current.setup.header.tiles.count() {
+            if let Some(current) = self.current.take() {
+                self.finish_frame(current);
+            }
         }
         Ok(())
     }
@@ -156,16 +274,16 @@ impl Decoder {
             color: sequence.info.color,
             planes: finish_planes(&sequence, &header, &mut decoded),
         });
-        if header.show_frame {
-            self.output.push(Frame { picture: picture.clone() });
-        }
-        let refresh = header.refresh;
         let reference = Arc::new(Reference { header, picture, cdfs, segments, motion });
+        if reference.header.show_frame {
+            self.show(&reference);
+        }
         for (i, slot) in self.references.iter_mut().enumerate() {
-            if refresh >> i & 1 == 1 {
+            if reference.header.refresh >> i & 1 == 1 {
                 *slot = Some(reference.clone());
             }
         }
+        self.at_risk = ALL_SLOTS;
     }
 }
 
@@ -183,15 +301,13 @@ impl Setup {
         if !header.frame_type.is_intra() {
             for (i, &slot) in header.ref_slots.iter().enumerate() {
                 let frame = i + 1;
-                let Some(reference) = &slots[usize::from(slot)] else { continue };
+                let reference = slots[usize::from(slot)].as_ref();
+                let reference = reference.ok_or(DecodeError::MissingReference)?;
+                references[frame] = Some(reference.clone());
                 let (size, source) = (&header.size, &reference.header.size);
-                // Without a scale, blocks cannot use the frame.
-                if let Some(scale) =
+                scales[frame] =
                     Scale::new((size.width, size.height), (source.upscaled_width, source.height))
-                {
-                    scales[frame] = scale;
-                    references[frame] = Some(reference.clone());
-                }
+                        .ok_or(DecodeError::Invalid("a reference frame has a different size"))?;
                 let motion = &header.global_motion[frame];
                 if motion.kind > MotionKind::Translation {
                     global_warps[frame] = Warp::new(motion.params);
@@ -206,7 +322,7 @@ impl Setup {
             None => Cdfs::new(header.quantization.base_index),
             Some(primary) => {
                 let reference = slots[usize::from(header.ref_slots[primary])].as_ref();
-                reference.ok_or(DecodeError::Invalid("a reference frame is missing"))?.cdfs.clone()
+                reference.ok_or(DecodeError::MissingReference)?.cdfs.clone()
             }
         };
         Ok(Setup { sequence, header, cdfs, references, scales, global_warps, motion_field })
@@ -309,7 +425,7 @@ impl Current {
 }
 
 /// Reads what the start of a stream says about the whole video.
-pub fn read_info(mut data: &[u8]) -> Result<StreamInfo> {
+pub fn read_info(mut data: &[u8]) -> Result<StreamInfo, DecodeError> {
     while !data.is_empty() {
         let (obu, rest) = read_obu(data)?;
         data = rest;

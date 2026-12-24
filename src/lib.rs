@@ -7,6 +7,7 @@ mod decoder;
 mod error;
 mod filter;
 mod frame;
+mod grain;
 mod grid;
 mod header;
 mod motion;

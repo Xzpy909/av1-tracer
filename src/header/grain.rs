@@ -8,7 +8,7 @@ use crate::error::{DecodeError, Result};
 /// A curve given by points, which tells how strong the grain is for each brightness.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ScalingCurve {
-    pub count: usize,
+    count: usize,
     /// Pairs of brightness and strength, for 8-bit samples.
     points: [(u8, u8); 14],
 }
@@ -32,6 +32,11 @@ impl ScalingCurve {
 
     pub fn points(&self) -> &[(u8, u8)] {
         &self.points[..self.count]
+    }
+
+    /// Whether there is no grain in this plane.
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
     }
 }
 
@@ -90,12 +95,12 @@ impl FilmGrain {
         g.chroma_from_luma = layout != ChromaLayout::Monochrome && r.flag()?;
         let no_chroma_curves = layout == ChromaLayout::Monochrome
             || g.chroma_from_luma
-            || layout == ChromaLayout::Yuv420 && g.luma_curve.count == 0;
+            || layout == ChromaLayout::Yuv420 && g.luma_curve.is_empty();
         if !no_chroma_curves {
             g.chroma_curves[0] = ScalingCurve::parse(r, 10)?;
             g.chroma_curves[1] = ScalingCurve::parse(r, 10)?;
             if layout == ChromaLayout::Yuv420
-                && (g.chroma_curves[0].count == 0) != (g.chroma_curves[1].count == 0)
+                && g.chroma_curves[0].is_empty() != g.chroma_curves[1].is_empty()
             {
                 return Err(DecodeError::Invalid("film grain for only one color plane"));
             }
@@ -103,18 +108,18 @@ impl FilmGrain {
         g.scaling_shift = r.small(2)? + 8;
         g.lag = r.bits(2)? as usize;
         let count = 2 * g.lag * (g.lag + 1);
-        let mut read_coefficients = |r: &mut BitReader, list: &mut [i8]| -> Result<()> {
+        let read_coefficients = |r: &mut BitReader, list: &mut [i8]| -> Result<()> {
             for coefficient in list {
                 *coefficient = (r.bits(8)? as i32 - 128) as i8;
             }
             Ok(())
         };
-        let has_luma = g.luma_curve.count > 0;
+        let has_luma = !g.luma_curve.is_empty();
         if has_luma {
             read_coefficients(r, &mut g.luma_coefficients[..count])?;
         }
         for plane in 0..2 {
-            if g.chroma_from_luma || g.chroma_curves[plane].count > 0 {
+            if g.chroma_from_luma || !g.chroma_curves[plane].is_empty() {
                 let count = count + usize::from(has_luma);
                 read_coefficients(r, &mut g.chroma_coefficients[plane][..count])?;
             }
@@ -122,7 +127,7 @@ impl FilmGrain {
         g.coefficient_shift = r.small(2)? + 6;
         g.grain_shift = r.small(2)?;
         for plane in 0..2 {
-            if g.chroma_curves[plane].count > 0 {
+            if !g.chroma_curves[plane].is_empty() {
                 g.chroma_mix[plane] = ChromaMix {
                     chroma: r.bits(8)? as i32 - 128,
                     luma: r.bits(8)? as i32 - 128,
