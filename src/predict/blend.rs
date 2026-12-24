@@ -1,6 +1,6 @@
 //! Combining two predictions of a block.
 
-use super::inter::{first_shift, BIAS, MAX_SIZE};
+use super::inter::{first_shift, to_i16, BIAS, MAX_SIZE};
 use crate::block::{mode, BlockSize};
 
 /// Weights for the samples of a block, from 0 to 64, in rows of `MAX_SIZE`.
@@ -176,6 +176,10 @@ fn prediction_shift(bit_depth: u8) -> u32 {
     7 - first_shift(bit_depth)
 }
 
+/// How many samples are combined side by side. Weights are repeated as often, because the compiler
+/// has faster instructions for products of 16-bit numbers if both are read from memory.
+const LANES: usize = 8;
+
 /// Combines two predictions with the same weights for all samples. The sum of the weights is 16.
 pub(crate) fn mix(
     predictions: [&[i16]; 2],
@@ -188,11 +192,17 @@ pub(crate) fn mix(
     let max = (1 << bit_depth) - 1;
     let shift = prediction_shift(bit_depth) + 4;
     let offset = 16 * BIAS + (1 << shift >> 1);
+    let weights = weights.map(|weight| [weight as i16; LANES]);
     let rows = predictions[0].chunks_exact(width).zip(predictions[1].chunks_exact(width));
     for (output, (first, second)) in output.chunks_mut(stride).zip(rows) {
-        for (output, (&first, &second)) in output.iter_mut().zip(first.iter().zip(second)) {
-            let sum = i32::from(first) * weights[0] + i32::from(second) * weights[1];
-            *output = ((sum + offset) >> shift).clamp(0, max) as u16;
+        let samples = first.chunks(LANES).zip(second.chunks(LANES));
+        for (output, (first, second)) in output[..width].chunks_mut(LANES).zip(samples) {
+            let weights = weights[0].iter().zip(&weights[1]);
+            let samples = first.iter().zip(second).zip(weights);
+            for (output, ((&first, &second), (&a, &b))) in output.iter_mut().zip(samples) {
+                let sum = i32::from(first) * i32::from(a) + i32::from(second) * i32::from(b);
+                *output = to_i16((sum + offset) >> shift).clamp(0, max) as u16;
+            }
         }
     }
 }
@@ -216,9 +226,10 @@ pub(crate) fn mix_with_mask(
         weights_for_row(mask, y, shifts, &mut weights[..width]);
         let samples = first.iter().zip(second).zip(&weights);
         for (output, ((&first, &second), &weight)) in output.iter_mut().zip(samples) {
-            let weight = i32::from(weight);
-            let sum = i32::from(first) * weight + i32::from(second) * (64 - weight);
-            *output = ((sum + offset) >> shift).clamp(0, max) as u16;
+            let weight = i16::from(weight);
+            let sum =
+                i32::from(first) * i32::from(weight) + i32::from(second) * i32::from(64 - weight);
+            *output = to_i16((sum + offset) >> shift).clamp(0, max) as u16;
         }
     }
 }
@@ -322,6 +333,7 @@ pub(crate) fn mix_from_left(
 /// Mixes two samples. The weight is that of the first, from 0 to 64.
 #[inline(always)]
 fn mix_samples(first: u16, second: u16, weight: u8) -> u16 {
-    let weight = u32::from(weight);
-    ((u32::from(first) * weight + u32::from(second) * (64 - weight) + 32) >> 6) as u16
+    let (first, second, weight) = (first as i16, second as i16, i16::from(weight));
+    let sum = i32::from(first) * i32::from(weight) + i32::from(second) * i32::from(64 - weight);
+    to_i16((sum + 32) >> 6) as u16
 }

@@ -1,7 +1,7 @@
 //! Prediction from other frames: fetching samples and interpolating between them.
 
 use crate::block::Mv;
-use crate::grid::Grid;
+use crate::frame::Picture;
 use crate::tables::interpolation::SUBPEL_FILTERS;
 
 /// The number of the filter that mixes the two closest samples.
@@ -75,13 +75,16 @@ pub(crate) trait Rounding: Copy {
     /// Takes the sum after the vertical filter. Its scale is `1 << (14 - FIRST)`, where `FIRST`
     /// is the number of bits that were removed after the horizontal filter.
     fn store(self, sum: i32) -> Self::Sample;
+
+    /// The same for samples that did not go through a filter. `shift` gives them the right scale.
+    fn copy(self, samples: &[u16], output: &mut [Self::Sample], shift: u32);
 }
 
 /// For blocks with one prediction: results are final samples.
 #[derive(Clone, Copy)]
 pub(crate) struct ToSamples {
     shift: u32,
-    max: i32,
+    max: i16,
 }
 
 /// For blocks with two predictions: results have a few more bits.
@@ -99,7 +102,12 @@ impl Rounding for ToSamples {
 
     #[inline(always)]
     fn store(self, sum: i32) -> u16 {
-        ((sum + (1 << self.shift >> 1)) >> self.shift).clamp(0, self.max) as u16
+        to_i16((sum + (1 << self.shift >> 1)) >> self.shift).clamp(0, self.max) as u16
+    }
+
+    #[inline(always)]
+    fn copy(self, samples: &[u16], output: &mut [u16], _shift: u32) {
+        output.copy_from_slice(samples);
     }
 }
 
@@ -108,8 +116,22 @@ impl Rounding for ToPrediction {
 
     #[inline(always)]
     fn store(self, sum: i32) -> i16 {
-        (((sum + 64) >> 7) - BIAS) as i16
+        to_i16((sum + 64 - (BIAS << 7)) >> 7)
     }
+
+    #[inline(always)]
+    fn copy(self, samples: &[u16], output: &mut [i16], shift: u32) {
+        for (output, &sample) in output.iter_mut().zip(samples) {
+            *output = ((sample as i16) << (shift - 7)) - BIAS as i16;
+        }
+    }
+}
+
+/// Limits a number to 16 bits. Vector instructions do this in one step, so it is a good start for
+/// other limits.
+#[inline(always)]
+pub(crate) fn to_i16(value: i32) -> i16 {
+    value.clamp(-(1 << 15), (1 << 15) - 1) as i16
 }
 
 /// How many bits are removed after the horizontal filter.
@@ -124,34 +146,55 @@ pub(crate) fn first_shift(bit_depth: u8) -> u32 {
 /// A plane of a reference frame.
 #[derive(Clone, Copy)]
 pub(crate) struct Source<'a> {
-    pub samples: &'a Grid<u16>,
-    pub width: usize,
-    pub height: usize,
+    picture: &'a Picture,
+    plane: usize,
+    shift_y: usize,
+    width: usize,
+    height: usize,
 }
 
 impl<'a> Source<'a> {
-    /// Gives samples of a rectangle and the distance between its rows. Behind the edges of the
-    /// plane its outermost samples are repeated, which needs a copy.
+    pub fn new(picture: &'a Picture, plane: usize) -> Self {
+        let (shift_x, shift_y) = picture.shifts(plane);
+        let (width, height) = picture.size.plane_size(shift_x, shift_y);
+        Source { picture, plane, shift_y, width, height }
+    }
+
+    /// Gives samples of a rectangle and the distance between its rows. This needs a copy if the
+    /// rows are not all in one band, and behind the edges of the plane, where its outermost samples
+    /// are repeated.
     pub fn fetch(
         &self,
         (row, rows): (isize, usize),
         (column, columns): (isize, usize),
         buffer: &'a mut [u16],
     ) -> (&'a [u16], usize) {
-        let is_inside = row >= 0
-            && column >= 0
-            && row as usize + rows <= self.height
-            && column as usize + columns <= self.width;
-        if is_inside {
-            return (self.samples.tail(row as usize, column as usize), self.samples.stride());
+        let last_row = self.height as isize - 1;
+        let is_inside = row >= 0 && row + rows as isize - 1 <= last_row;
+        let has_columns = column >= 0 && column as usize + columns <= self.width;
+        let clamp = |row: isize| row.clamp(0, last_row) as usize;
+        let band_of = |row: usize| self.picture.band_of(row, self.shift_y);
+        let mut band = band_of(clamp(row));
+        let mut samples = &self.picture.band(band)[self.plane];
+        if is_inside && has_columns && band_of(clamp(row + rows as isize - 1)) == band {
+            return (samples.tail(row as usize, column as usize), samples.stride());
         }
         let last = self.width as isize - 1;
         // How many samples lie before, in and behind the plane
         let before = (-column).clamp(0, columns as isize) as usize;
         let behind = (column + columns as isize - 1 - last).clamp(0, columns as isize) as usize;
         for (i, output) in buffer.chunks_exact_mut(columns).take(rows).enumerate() {
-            let row = (row + i as isize).clamp(0, self.height as isize - 1) as usize;
-            let row = self.samples.row(row, 0..self.width);
+            let row = clamp(row + i as isize);
+            if band_of(row) != band {
+                band = band_of(row);
+                samples = &self.picture.band(band)[self.plane];
+            }
+            if has_columns {
+                let start = column as usize;
+                output.copy_from_slice(samples.row(row, start..start + columns));
+                continue;
+            }
+            let row = samples.row(row, 0..self.width);
             output[..before].fill(row[0]);
             if before + behind < columns {
                 let start = (column + before as isize) as usize;
@@ -222,7 +265,7 @@ pub(crate) fn predict<R: Rounding>(
     let (columns, rows) = (x.range(width), y.range(height));
     let (input, input_stride) = source.fetch(rows, columns, &mut buffers.fetched);
     let shift = first_shift(bit_depth);
-    let output = output.chunks_mut(stride).take(height).map(|row| &mut row[..width]);
+    let half = 1 << shift >> 1;
     let phase = |offset: i32| (offset >> 6 & 15) as usize;
 
     if motion.scale.is_scaled() {
@@ -236,13 +279,14 @@ pub(crate) fn predict<R: Rounding>(
                     .zip(&filters_x[phase(position)])
                     .map(|(&sample, &tap)| i32::from(sample) * i32::from(tap))
                     .sum();
-                *value = ((sum + (1 << shift >> 1)) >> shift) as i16;
+                *value = ((sum + half) >> shift) as i16;
             }
         }
-        for (i, output) in output.enumerate() {
+        for (i, output) in output.chunks_mut(stride).take(height).enumerate() {
             let position = y.offset() + i as i32 * y.step;
             let input = &filtered[(position >> 10) as usize * width..];
-            filter(columns_of(input, width), &filters_y[phase(position)], output, |sum| {
+            let taps = Taps::new(&filters_y[phase(position)]);
+            taps.filter(input, (width, width), output, stride, (width, 1), |sum| {
                 rounding.store(sum)
             });
         }
@@ -250,55 +294,136 @@ pub(crate) fn predict<R: Rounding>(
     }
 
     let (phase_x, phase_y) = (phase(x.offset()), phase(y.offset()));
+    let taps_x = Taps::new(&filters_x[phase_x]);
+    let taps_y = Taps::new(&filters_y[phase_y]);
     // The scale of samples that did not go through the horizontal filter
     let raise = 7 - shift;
+    let size = (width, height);
     match (phase_x, phase_y) {
         (0, 0) => {
             let input = input[3 * input_stride..].chunks(input_stride);
-            for (input, output) in input.zip(output) {
-                for (value, &sample) in output.iter_mut().zip(&input[3..]) {
-                    *value = rounding.store(i32::from(sample) << (raise + 7));
-                }
+            for (input, output) in input.zip(output.chunks_mut(stride)).take(height) {
+                rounding.copy(&input[3..3 + width], &mut output[..width], raise + 7);
             }
         }
         (0, _) => {
-            for (i, output) in output.enumerate() {
-                let input = &input[i * input_stride + 3..];
-                filter(columns_of(input, input_stride), &filters_y[phase_y], output, |sum| {
-                    rounding.store(sum << raise)
-                });
-            }
+            let distances = (input_stride, input_stride);
+            taps_y.filter(&input[3..], distances, output, stride, size, |sum| {
+                rounding.store(sum << raise)
+            });
         }
         (_, 0) => {
-            let input = input[3 * input_stride..].chunks(input_stride);
-            for (input, output) in input.zip(output) {
-                filter(columns_of(input, 1), &filters_x[phase_x], output, |sum| {
-                    rounding.store(((sum + (1 << shift >> 1)) >> shift) << 7)
-                });
-            }
+            let input = &input[3 * input_stride..];
+            taps_x.filter(input, (1, input_stride), output, stride, size, |sum| {
+                rounding.store(((sum + half) >> shift) << 7)
+            });
         }
         _ => {
-            let filtered = &mut buffers.filtered[..rows.1 * width];
-            for (input, output) in input.chunks(input_stride).zip(filtered.chunks_exact_mut(width))
-            {
-                filter(columns_of(input, 1), &filters_x[phase_x], output, |sum| {
-                    ((sum + (1 << shift >> 1)) >> shift) as i16
-                });
-            }
-            for (i, output) in output.enumerate() {
-                let input = &filtered[i * width..];
-                filter(columns_of(input, width), &filters_y[phase_y], output, |sum| {
-                    rounding.store(sum)
-                });
+            // Shorter filters do not need all rows.
+            let skipped = taps_y.first;
+            let rows = height + taps_y.count - 1;
+            let filtered = &mut buffers.filtered[skipped * width..(skipped + rows) * width];
+            let input = &input[skipped * input_stride..];
+            taps_x.filter(input, (1, input_stride), filtered, width, (width, rows), |sum| {
+                to_i16((sum + half) >> shift)
+            });
+            taps_y.filter(&buffers.filtered, (width, width), output, stride, size, |sum| {
+                rounding.store(sum)
+            });
+        }
+    }
+}
+
+/// How many samples are filtered side by side.
+const LANES: usize = 8;
+
+/// The factors of a filter.
+struct Taps {
+    /// Copies of each factor. Reading them from memory with the samples lets the compiler use the
+    /// instructions for products of 16-bit numbers, which are much faster than those for 32 bits.
+    values: [[i16; LANES]; 8],
+    /// Which factors are not zero.
+    first: usize,
+    count: usize,
+}
+
+impl Taps {
+    #[inline]
+    fn new(taps: &[i16; 8]) -> Self {
+        let count = match taps {
+            [0, 0, 0, _, _, 0, 0, 0] => 2,
+            [0, 0, _, _, _, _, 0, 0] => 4,
+            [0, _, _, _, _, _, _, 0] => 6,
+            _ => 8,
+        };
+        Taps { values: taps.map(|tap| [tap; LANES]), first: 4 - count / 2, count }
+    }
+
+    /// Computes a weighted sum of 8 values for each output. The distances are those between the
+    /// 8 values, and between the rows of the input.
+    #[inline(always)]
+    fn filter<T: FilterInput, O: Copy>(
+        &self,
+        input: &[T],
+        distances: (usize, usize),
+        output: &mut [O],
+        stride: usize,
+        size: (usize, usize),
+        round: impl Fn(i32) -> O + Copy,
+    ) {
+        match self.count {
+            2 => self.filter_with::<T, O, 2>(input, distances, output, stride, size, round),
+            4 => self.filter_with::<T, O, 4>(input, distances, output, stride, size, round),
+            6 => self.filter_with::<T, O, 6>(input, distances, output, stride, size, round),
+            _ => self.filter_with::<T, O, 8>(input, distances, output, stride, size, round),
+        }
+    }
+
+    #[inline(never)]
+    fn filter_with<T: FilterInput, O: Copy, const N: usize>(
+        &self,
+        input: &[T],
+        distances: (usize, usize),
+        output: &mut [O],
+        stride: usize,
+        size: (usize, usize),
+        round: impl Fn(i32) -> O + Copy,
+    ) {
+        let input = &input[self.first * distances.0..];
+        let taps = self.values[self.first..].first_chunk::<N>().expect("there are 8 factors");
+        match size.0 {
+            2 => filter_blocks::<T, O, N, 2>(input, distances, taps, output, stride, size, round),
+            4 => filter_blocks::<T, O, N, 4>(input, distances, taps, output, stride, size, round),
+            _ => {
+                filter_blocks::<T, O, N, LANES>(input, distances, taps, output, stride, size, round)
             }
         }
     }
 }
 
-/// Eight parts of an array, each `distance` values after the one before.
+/// Filters `L` samples at a time, with `N` factors.
 #[inline(always)]
-fn columns_of<T>(input: &[T], distance: usize) -> [&[T]; 8] {
-    [0, 1, 2, 3, 4, 5, 6, 7].map(|i| &input[i * distance..])
+fn filter_blocks<T: FilterInput, O: Copy, const N: usize, const L: usize>(
+    input: &[T],
+    (distance, input_stride): (usize, usize),
+    taps: &[[i16; LANES]; N],
+    output: &mut [O],
+    stride: usize,
+    (width, height): (usize, usize),
+    round: impl Fn(i32) -> O,
+) {
+    for (y, output) in output.chunks_mut(stride).take(height).enumerate() {
+        let input = &input[y * input_stride..];
+        let parts: [&[T]; N] = std::array::from_fn(|k| &input[k * distance..][..width]);
+        for (x, output) in output[..width].chunks_exact_mut(L).enumerate() {
+            let start = x * L;
+            let samples: [&[T]; N] = std::array::from_fn(|k| &parts[k][start..start + L]);
+            for i in 0..L {
+                let products = (0..N).map(|k| samples[k][i].widen() * i32::from(taps[k][i]));
+                output[i] = round(products.sum());
+            }
+        }
+    }
 }
 
 /// A sample that is multiplied with filter taps. All values fit into 16 bits with a sign.
@@ -320,36 +445,15 @@ impl FilterInput for i16 {
     }
 }
 
-/// Computes weighted sums of eight values each.
-#[inline(always)]
-fn filter<T: FilterInput, O>(
-    input: [&[T]; 8],
-    taps: &[i16; 8],
-    output: &mut [O],
-    round: impl Fn(i32) -> O,
-) {
-    let count = output.len();
-    let [a, b, c, d, e, f, g, h] = input.map(|part| &part[..count]);
-    let taps = taps.map(i32::from);
-    for i in 0..count {
-        let sum = a[i].widen() * taps[0]
-            + b[i].widen() * taps[1]
-            + c[i].widen() * taps[2]
-            + d[i].widen() * taps[3]
-            + e[i].widen() * taps[4]
-            + f[i].widen() * taps[5]
-            + g[i].widen() * taps[6]
-            + h[i].widen() * taps[7];
-        output[i] = round(sum);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frame::tests::picture;
+    use crate::grid::Grid;
 
     /// The formula of the specification, sample by sample.
     fn slow_prediction(
+        samples: &Grid<u16>,
         source: &Source,
         motion: &Motion,
         bit_depth: u8,
@@ -374,7 +478,7 @@ mod tests {
                                 let sample_column = (column >> 10) + j - 3;
                                 let last = source.width as i32 - 1;
                                 let sample_column = sample_column.clamp(0, last) as usize;
-                                i32::from(source.samples[(sample_row, sample_column)])
+                                i32::from(samples[(sample_row, sample_column)])
                                     * i32::from(filters_x[(column >> 6 & 15) as usize][j as usize])
                             })
                             .sum();
@@ -406,7 +510,8 @@ mod tests {
                     };
                 }
             }
-            let source = Source { samples: &samples, width, height };
+            let picture = picture(samples.clone(), width, height, bit_depth);
+            let source = Source::new(&picture, 0);
             let mut buffers = Buffers::default();
             let half = Scale::new((width, height), (width / 2 + 1, height / 2)).unwrap();
             let larger = Scale::new((width / 2 + 1, height - 7), (width, height)).unwrap();
@@ -440,7 +545,8 @@ mod tests {
                                 40,
                             );
                             let shift = 14 - first_shift(bit_depth);
-                            let expected = slow_prediction(&source, &motion, bit_depth, shift);
+                            let expected =
+                                slow_prediction(&samples, &source, &motion, bit_depth, shift);
                             for (output, expected) in output.chunks(40).zip(expected.chunks(w)) {
                                 for (&value, &expected) in output.iter().zip(expected) {
                                     assert_eq!(i32::from(value), expected.clamp(0, max));
@@ -456,7 +562,8 @@ mod tests {
                                 &mut output,
                                 w,
                             );
-                            let expected = slow_prediction(&source, &motion, bit_depth, 7);
+                            let expected =
+                                slow_prediction(&samples, &source, &motion, bit_depth, 7);
                             for (&value, &expected) in output.iter().zip(&expected) {
                                 assert_eq!(i32::from(value) + BIAS, expected);
                             }

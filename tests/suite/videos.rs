@@ -65,3 +65,19 @@ pub fn checksum(frames: &[Frame]) -> u64 {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
     })
 }
+
+/// The threads change nothing about the samples, even if a frame outlives the decoder.
+#[test]
+fn any_number_of_threads() {
+    for (name, data, expected) in VIDEOS {
+        for threads in [1, 2, 7] {
+            let mut decoder = Decoder::new();
+            decoder.set_threads(threads);
+            let packets = packets(data);
+            let frames: Vec<Frame> =
+                packets.iter().flat_map(|packet| decoder.decode(packet).unwrap()).collect();
+            drop(decoder);
+            assert_eq!(checksum(&frames), *expected, "{name} with {threads} threads");
+        }
+    }
+}

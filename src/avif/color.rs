@@ -1,10 +1,11 @@
 //! Turning luma and color differences into red, green and blue.
 
 use super::raster::{Raster, Sample};
-use super::Upsampling;
+use super::{Format, Upsampling};
 use crate::error::{DecodeError, Result};
 use crate::frame::{Frame, Plane};
 use crate::header::{ChromaLayout, ChromaPosition, ColorInfo};
+use crate::pool::in_parallel;
 
 /// How to get from the planes to RGB.
 enum Conversion {
@@ -284,14 +285,17 @@ impl<'a> Alpha<'a> {
     }
 }
 
+/// Starting threads takes longer than converting so many pixels.
+const SMALL_IMAGE: usize = 1 << 18;
+
 /// Makes an image with red, green and blue, and with transparency if there is some.
 pub(super) fn to_rgb<T: Sample>(
     frame: &Frame,
     alpha: Option<Alpha>,
     color: &ColorInfo,
-    output_depth: u8,
-    upsampling: Upsampling,
+    format: &Format,
 ) -> Result<Raster<T>> {
+    let output_depth = format.bit_depth;
     let (width, height) = (frame.width(), frame.height());
     let conversion = match frame.layout() {
         ChromaLayout::Monochrome => Conversion::Weights([[0.0; 2]; 3]),
@@ -304,53 +308,60 @@ pub(super) fn to_rgb<T: Sample>(
         if let Conversion::Weights(weights) = conversion { weights } else { [[0.0; 2]; 3] };
     let matrix = Matrix::new(weights, color.full_range, frame.bit_depth(), output_depth);
     let planes: Vec<Plane> = frame.planes().collect();
-    let mut upsampler = Upsampler::new(frame, upsampling);
-    let mut chroma = [vec![0; width], vec![0; width]];
-    let mut opacity = vec![T::default(); if alpha.is_some() { width } else { 0 }];
-
     let channels = if alpha.is_some() { 4 } else { 3 };
     let mut samples = vec![T::default(); width * height * channels];
-    for (y, output) in samples.chunks_exact_mut(width * channels).enumerate() {
-        let luma = planes[0].row(y);
-        if let Some(alpha) = &alpha {
-            alpha.fill(y, height, output_depth, &mut opacity);
-        }
-        if let ([_, cb, cr], Conversion::Weights(_)) = (&planes[..], &conversion) {
-            upsampler.fill(cb, y, &mut chroma[0]);
-            upsampler.fill(cr, y, &mut chroma[1]);
-        }
-        for start in (0..width).step_by(BLOCK) {
-            let luma: [u16; BLOCK] = block(luma, start);
-            let rgb: [[T; BLOCK]; 3] = match (&conversion, &planes[..]) {
-                (Conversion::Weights(_), [_, _, _]) => {
-                    let [cb, cr] = &chroma;
-                    matrix.convert(&luma, [&block(cb, start), &block(cr, start)])
-                }
-                (Conversion::Planes, [_, blue, red]) => {
-                    [block(red.row(y), start), luma, block(blue.row(y), start)]
-                        .map(|plane: [u16; BLOCK]| plane.map(|sample| matrix.gray(sample)))
-                }
-                (Conversion::LosslessYCgCo, [_, cg, co]) => lossless_ycgco(
-                    &luma,
-                    [&block(cg.row(y), start), &block(co.row(y), start)],
-                    frame.bit_depth(),
-                    output_depth,
-                ),
-                _ => [luma.map(|sample| matrix.gray(sample)); 3],
-            };
-            let end = (start + BLOCK).min(width);
-            let pixels = output[start * channels..end * channels].chunks_exact_mut(channels);
-            if channels == 4 {
-                for (i, (pixel, &alpha)) in pixels.zip(&opacity[start..end]).enumerate() {
-                    pixel.copy_from_slice(&[rgb[0][i], rgb[1][i], rgb[2][i], alpha]);
-                }
-            } else {
-                for (i, pixel) in pixels.enumerate() {
-                    pixel.copy_from_slice(&[rgb[0][i], rgb[1][i], rgb[2][i]]);
+    let convert = |(first, output): (usize, &mut [T])| {
+        let mut upsampler = Upsampler::new(frame, format.upsampling);
+        let mut chroma = [vec![0; width], vec![0; width]];
+        let mut opacity = vec![T::default(); if alpha.is_some() { width } else { 0 }];
+        for (y, output) in (first..).zip(output.chunks_exact_mut(width * channels)) {
+            let luma = planes[0].row(y);
+            if let Some(alpha) = &alpha {
+                alpha.fill(y, height, output_depth, &mut opacity);
+            }
+            if let ([_, cb, cr], Conversion::Weights(_)) = (&planes[..], &conversion) {
+                upsampler.fill(cb, y, &mut chroma[0]);
+                upsampler.fill(cr, y, &mut chroma[1]);
+            }
+            for start in (0..width).step_by(BLOCK) {
+                let luma: [u16; BLOCK] = block(luma, start);
+                let rgb: [[T; BLOCK]; 3] = match (&conversion, &planes[..]) {
+                    (Conversion::Weights(_), [_, _, _]) => {
+                        let [cb, cr] = &chroma;
+                        matrix.convert(&luma, [&block(cb, start), &block(cr, start)])
+                    }
+                    (Conversion::Planes, [_, blue, red]) => {
+                        [block(red.row(y), start), luma, block(blue.row(y), start)]
+                            .map(|plane: [u16; BLOCK]| plane.map(|sample| matrix.gray(sample)))
+                    }
+                    (Conversion::LosslessYCgCo, [_, cg, co]) => lossless_ycgco(
+                        &luma,
+                        [&block(cg.row(y), start), &block(co.row(y), start)],
+                        frame.bit_depth(),
+                        output_depth,
+                    ),
+                    _ => [luma.map(|sample| matrix.gray(sample)); 3],
+                };
+                let end = (start + BLOCK).min(width);
+                let pixels = output[start * channels..end * channels].chunks_exact_mut(channels);
+                if channels == 4 {
+                    for (i, (pixel, &alpha)) in pixels.zip(&opacity[start..end]).enumerate() {
+                        pixel.copy_from_slice(&[rgb[0][i], rgb[1][i], rgb[2][i], alpha]);
+                    }
+                } else {
+                    for (i, pixel) in pixels.enumerate() {
+                        pixel.copy_from_slice(&[rgb[0][i], rgb[1][i], rgb[2][i]]);
+                    }
                 }
             }
         }
-    }
+    };
+    // A few threads are enough, because the memory is not faster.
+    let rows = 64;
+    let threads = if width * height < SMALL_IMAGE { 1 } else { format.threads.min(8) };
+    let parts = samples.chunks_mut(rows * width * channels).enumerate();
+    let parts = parts.map(|(i, part)| (i * rows, part)).collect();
+    in_parallel(threads, parts, convert);
     Ok(Raster { width, height, channels, samples })
 }
 
@@ -379,6 +390,8 @@ fn lossless_ycgco<T: Sample>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const FORMAT: Format = Format { bit_depth: 8, upsampling: Upsampling::Bilinear, threads: 2 };
     use crate::frame::Picture;
     use crate::grid::Grid;
     use crate::header::FrameSize;
@@ -397,7 +410,9 @@ mod tests {
             plane.row_mut(0, 0..samples.len()).copy_from_slice(samples);
             plane
         });
-        let picture = Picture { size, bit_depth, layout, color, planes: planes.into() };
+        let count = layout.planes();
+        let planes = planes.into_iter().take(count).collect();
+        let picture = Picture::from_planes(size, bit_depth, layout, color, planes);
         Frame { picture: Arc::new(picture) }
     }
 
@@ -405,7 +420,7 @@ mod tests {
     fn pixel(matrix: u8, full_range: bool, [y, cb, cr]: [u16; 3]) -> [u8; 3] {
         let color = color(matrix, full_range);
         let frame = frame(ChromaLayout::Yuv444, 8, color, [&[y], &[cb], &[cr]]);
-        let raster: Raster<u8> = to_rgb(&frame, None, &color, 8, Upsampling::Bilinear).unwrap();
+        let raster: Raster<u8> = to_rgb(&frame, None, &color, &FORMAT).unwrap();
         raster.samples.try_into().unwrap()
     }
 
@@ -439,7 +454,7 @@ mod tests {
             let color = color(16, true);
             assert_eq!(rgb_depth(ChromaLayout::Yuv444, 10, &color), 8);
             let frame = frame(ChromaLayout::Yuv444, 10, color, planes.each_ref().map(|p| &p[..]));
-            let raster: Raster<u8> = to_rgb(&frame, None, &color, 8, Upsampling::Bilinear).unwrap();
+            let raster: Raster<u8> = to_rgb(&frame, None, &color, &FORMAT).unwrap();
             assert_eq!(raster.samples, rgb.map(|sample| sample as u8));
         }
     }

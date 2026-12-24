@@ -12,7 +12,8 @@ const PHOTO: &[u8] = include_bytes!("../data/photo.avif");
 /// Made with FFmpeg: 4:2:2 in BT.2020, with a limited range.
 const TEN_BITS: &[u8] = include_bytes!("../data/10-bits.avif");
 /// Six tiles for the colors and six for the transparency, cut off at the right and at the bottom.
-/// The main image is derived from them. It is cropped, turned and flipped.
+/// The main image is derived from them. It is cropped, turned and flipped. The data of each tile is
+/// in two parts, and lies in the `meta` box.
 const GRID: &[u8] = include_bytes!("../data/grid.avif");
 /// Made with FFmpeg: five frames, shown three times.
 const ANIMATION: &[u8] = include_bytes!("../data/animation.avif");

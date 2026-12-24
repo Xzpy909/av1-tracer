@@ -545,7 +545,7 @@ impl Tile<'_> {
 /// Where the centers of other blocks are, and where they come from in the reference frame. Each
 /// has a row and a column for both, in units of 1/8 sample.
 #[derive(Clone, Copy, Default)]
-pub(super) struct WarpSamples {
+pub(crate) struct WarpSamples {
     list: [[i32; 4]; 8],
     count: usize,
     /// How many were looked at, including the ones whose motion was too different.

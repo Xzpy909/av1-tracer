@@ -22,16 +22,18 @@ In development. What works:
 - Animated AVIF images
 
 Every pixel is the same as with dav1d in 125 test videos from the libaom project, and in 139 more
-streams made for this project. AVIF images are compared with libavif, which rounds colors a bit
-differently, and with an exact calculation. Damaged files give errors, and never a panic.
+streams made for this project. Damaged files give errors, and never a panic.
 
-What comes next is to make it faster. It uses a single thread so far.
+Of the 236 sample files that come with the AVIF specification and libavif, 233 are decoded right.
+They are compared with libavif, which rounds colors a bit differently, and with an exact calculation.
+The other three give errors: two of them in libavif too, and the third is damaged on purpose.
 
 Not supported:
 
 - Large scale tile decoding, a special mode of AV1 for light field pictures
 - AVIF images that are put together from others in other ways than a grid, and gain maps for HDR
   screens. If a file has a gain map, you get the normal image.
+- Colors with constant luminance, which hardly any file uses
 
 ## Use
 
@@ -51,6 +53,10 @@ for packet in StreamReader::new(&file)? {
     }
 }
 ```
+
+With several threads, `decode` can return frames whose samples are still in the works. Looking at a
+row waits for it. It is fastest to decode about 8 packets ahead before you look at the first frame,
+because then the threads always have enough to do. The example `av1dec` does this.
 
 `StreamReader` reads files that hold nothing but AV1: IVF, OBU and Annex B. For MP4, Matroska and
 WebM, a demuxer gives the packets.
@@ -80,6 +86,12 @@ for frame in Animation::open(&file)?.frames() {
 `avif::read_xmp` give the metadata. The colors stay as they are in the file. `image.color` and
 `image.icc_profile` tell what they mean.
 
+### Threads
+
+By default, there is one thread per CPU core. `Decoder::set_threads` and `avif::Options::threads`
+change that. The result does not depend on it. Use 1 if your program already decodes several files at
+once.
+
 ### Examples
 
 The first one writes the frames of a video as raw samples, one plane after the other. The second
@@ -90,6 +102,31 @@ file if it has transparency.
 cargo run --release --example av1dec -- input.ivf output.yuv
 cargo run --release --example av1info -- input.ivf
 cargo run --release --example avif2ppm -- input.avif output.ppm
+```
+
+## Speed
+
+Decoding 1920x1080 videos on a desktop computer, in frames per second:
+
+| Video | 1 thread | 4 threads | All cores |
+| --- | ---: | ---: | ---: |
+| SVT-AV1, 8 bits | 137 | 302 | 565 |
+| SVT-AV1, 10 bits, film grain | 61 | 148 | 466 |
+| libaom, 8 bits, a lot of noise | 116 | 253 | 441 |
+| libaom, 10 bits, tiles | 167 | 336 | 518 |
+
+dav1d, which has a lot of hand-written assembly, decodes the same videos with 250 to 650 frames per
+second on one thread, and 680 to 1040 on all cores.
+
+An AVIF photo with 12 megapixels takes about 0.1 seconds. Reading the data of an image or a frame
+takes one thread, and the others work on the samples. Images that consist of tiles are read with
+several threads.
+
+If your program only has to run on newer processors, let the compiler use their instructions. With
+AVX2, one thread is 12 to 42 % faster:
+
+```
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release
 ```
 
 ## Tests

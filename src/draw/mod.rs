@@ -1,0 +1,305 @@
+//! Making the samples of a frame, after everything about its blocks has been read.
+//!
+//! Each row of superblocks is a task of its own, so several threads can work on a frame. A row
+//! needs very little from the one above: the last line for predicting intra blocks, and the last
+//! few lines for the filters.
+
+mod blocks;
+mod inter;
+
+use crate::block::{BlockInfo, TxSize};
+use crate::filter::{self, FilterBuffers, FrameFilters};
+use crate::frame::{Picture, BAND_OFFSET};
+use crate::grid::Grid;
+use crate::header::{FrameHeader, SequenceHeader};
+use crate::pool::{lock, wait, Pool, Queue};
+use crate::predict::inter::Scale;
+use crate::predict::warp::Warp;
+use crate::tile::{Decoded, Plan};
+use crate::transform::Coefficients;
+use blocks::Painter;
+use inter::Predictions;
+use std::ops::Range;
+use std::sync::{Arc, Condvar, Mutex};
+
+/// How many lines above a row of superblocks the filters need, in addition to those that they
+/// change.
+const CONTEXT: usize = 2;
+/// The space to the left and right of the frame.
+const BORDER: usize = 16;
+
+/// A frame whose samples are being made.
+pub(crate) struct Drawing {
+    pub sequence: Arc<SequenceHeader>,
+    pub header: Arc<FrameHeader>,
+    /// The reference frames by their numbers. The first is not used.
+    pub references: [Option<Arc<Picture>>; 8],
+    pub scales: [Scale; 8],
+    /// Motion of the whole frame that is more than a translation.
+    pub global_warps: [Option<Warp>; 8],
+    pub blocks: Grid<BlockInfo>,
+    pub tx_sizes: Grid<TxSize>,
+    /// The filter chosen for each 64x64 samples, or -1.
+    pub cdef: Grid<i8>,
+    pub filters: FrameFilters,
+    /// What each row of superblocks leaves behind for the next one.
+    handovers: Vec<Handover>,
+    pub picture: Arc<Picture>,
+    queue: Arc<Queue>,
+}
+
+/// Memory that a thread uses again for each row.
+#[derive(Default)]
+pub(crate) struct Scratch {
+    /// The samples of the row, and some lines above.
+    planes: Vec<Grid<u16>>,
+    predictions: Predictions,
+    coefficients: Coefficients,
+    filters: FilterBuffers,
+}
+
+/// What a row of superblocks leaves behind for the next one.
+#[derive(Default)]
+struct Handover {
+    state: Mutex<HandoverState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct HandoverState {
+    /// How much of the last line is there, in units of 4 luma samples.
+    ready: usize,
+    /// The last line of each plane before the filters.
+    line: Vec<Vec<u16>>,
+    /// The last lines of each plane, with all edges smoothed except for the one below.
+    tail: Option<Vec<Vec<u16>>>,
+    has_failed: bool,
+}
+
+/// Lets the others know if a thread panics, so that they do not wait forever.
+struct FailureGuard<'a>(&'a Drawing, usize);
+
+impl Drop for FailureGuard<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let handover = &self.0.handovers[self.1];
+            lock(&handover.state).has_failed = true;
+            handover.changed.notify_all();
+            self.0.picture.fail();
+        }
+    }
+}
+
+impl Drop for Drawing {
+    fn drop(&mut self) {
+        let grids = (std::mem::take(&mut self.blocks), std::mem::take(&mut self.tx_sizes));
+        self.queue.keep_block_grids(grids);
+    }
+}
+
+impl Handover {
+    /// Waits for something in the state.
+    fn wait_for<T>(&self, mut find: impl FnMut(&mut HandoverState) -> Option<T>) -> T {
+        let mut state = lock(&self.state);
+        loop {
+            if let Some(found) = find(&mut state) {
+                return found;
+            }
+            assert!(!state.has_failed, "another thread of the decoder has panicked");
+            state = wait(&self.changed, state);
+        }
+    }
+}
+
+impl Drawing {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        sequence: Arc<SequenceHeader>,
+        header: Arc<FrameHeader>,
+        references: [Option<Arc<Picture>>; 8],
+        scales: [Scale; 8],
+        global_warps: [Option<Warp>; 8],
+        decoded: Decoded,
+        picture: Arc<Picture>,
+        queue: Arc<Queue>,
+    ) -> (Arc<Self>, Vec<Vec<Plan>>) {
+        let Decoded { blocks, tx_sizes, cdef, restoration, plans } = decoded;
+        let drawing = Drawing {
+            filters: FrameFilters::new(&sequence, &header, &restoration),
+            handovers: plans.iter().map(|_| Handover::default()).collect(),
+            sequence,
+            header,
+            references,
+            scales,
+            global_warps,
+            blocks,
+            tx_sizes,
+            cdef,
+            picture,
+            queue,
+        };
+        (Arc::new(drawing), plans)
+    }
+
+    /// Adds a task for each row of superblocks.
+    pub fn start(self: Arc<Self>, plans: Vec<Vec<Plan>>, pool: &Pool) {
+        for (row, plans) in plans.into_iter().enumerate() {
+            let drawing = self.clone();
+            pool.add(Box::new(move |scratch| {
+                drawing.draw_row(row, &plans, scratch);
+                drawing.queue.keep_plans(plans, drawing.handovers.len());
+            }));
+        }
+    }
+
+    /// How much smaller a plane is than luma, as powers of two.
+    pub fn shifts(&self, plane: usize) -> (usize, usize) {
+        if plane > 0 {
+            self.sequence.info.layout.shifts()
+        } else {
+            (0, 0)
+        }
+    }
+
+    /// The luma lines of a row of superblocks. The last one can go beyond the frame.
+    fn lines(&self, row: usize) -> Range<usize> {
+        let size = self.sequence.superblock_size();
+        row * size..(row + 1) * size
+    }
+
+    /// How many lines above the row belong to its band, or are needed for the filters.
+    fn lines_above(shift_y: usize) -> usize {
+        (BAND_OFFSET >> shift_y) + CONTEXT
+    }
+
+    /// The first line of a plane that the buffer for a row has.
+    fn first_line(&self, row: usize, shift_y: usize) -> usize {
+        (self.lines(row).start >> shift_y).saturating_sub(Self::lines_above(shift_y))
+    }
+
+    /// The part of a plane's width that has blocks.
+    fn coded_width(&self, plane: usize) -> usize {
+        (self.header.size.mi_cols * 4) >> self.shifts(plane).0
+    }
+
+    fn draw_row(&self, row: usize, plans: &[Plan], scratch: &mut Scratch) {
+        let _guard = FailureGuard(self, row);
+        let Scratch { planes, predictions, coefficients, filters } = scratch;
+        self.make_room(row, planes);
+        let lines = self.lines(row);
+        let is_last = row + 1 == self.handovers.len();
+        // Copied blocks need everything above, and there are no filters in such frames.
+        let has_tail = row == 0 || self.header.intrabc;
+        if row > 0 && has_tail {
+            self.take_tail(row, planes);
+        }
+
+        let mut painter = Painter::new(self, row, planes, predictions, coefficients, has_tail);
+        for plan in plans {
+            painter.draw(plan);
+        }
+
+        let step = lines.start / 4;
+        let rows = step..lines.end / 4;
+        let deblock = &self.filters.deblock;
+        deblock.smooth_vertical_edges(self, planes, rows.clone());
+        deblock.smooth_horizontal_edges(self, planes, step + 1..rows.end);
+        if !is_last {
+            self.hand_over_tail(row, planes);
+        }
+        if !has_tail {
+            self.take_tail(row, planes);
+            deblock.smooth_horizontal_edges(self, planes, step..step + 1);
+        }
+        self.picture.finish_band(row, filter::finish_band(self, row, planes, filters));
+    }
+
+    /// Prepares the planes for a row.
+    fn make_room(&self, row: usize, planes: &mut Vec<Grid<u16>>) {
+        let count = self.sequence.planes();
+        let size = self.sequence.superblock_size();
+        planes.truncate(count);
+        for plane in 0..count {
+            let (shift_x, shift_y) = self.shifts(plane);
+            let above = Self::lines_above(shift_y);
+            let height = above + (size >> shift_y) + CONTEXT;
+            // Blocks can reach behind the edge of the frame.
+            let width = (self.header.size.mi_cols * 4).next_multiple_of(128) >> shift_x;
+            let is_right = planes.get(plane).is_some_and(|grid| {
+                grid.stride() == width + 2 * BORDER && grid.data().len() == height * grid.stride()
+            });
+            if !is_right {
+                planes.truncate(plane);
+                planes.push(Grid::with_border(height, width, BORDER, 0));
+            }
+            planes[plane].move_to((row * size) >> shift_y, above);
+        }
+    }
+
+    /// Keeps a part of the last line for the row below. The columns are in units of 4 luma samples.
+    fn hand_over_line(&self, row: usize, planes: &[Grid<u16>], columns: Range<usize>) {
+        let Some(handover) = self.handovers.get(row).filter(|_| row + 1 < self.handovers.len())
+        else {
+            return;
+        };
+        let columns = columns.start..columns.end.min(self.header.size.mi_cols);
+        let mut state = lock(&handover.state);
+        if state.line.is_empty() {
+            state.line = (0..planes.len()).map(|i| vec![0; self.coded_width(i)]).collect();
+        }
+        for (plane, (samples, line)) in planes.iter().zip(&mut state.line).enumerate() {
+            let (shift_x, shift_y) = self.shifts(plane);
+            let columns = (columns.start * 4) >> shift_x..(columns.end * 4) >> shift_x;
+            let last = (self.lines(row).end >> shift_y) - 1;
+            line[columns.clone()].copy_from_slice(samples.row(last, columns));
+        }
+        state.ready = columns.end;
+        drop(state);
+        handover.changed.notify_all();
+    }
+
+    /// Copies the last line of the row above, from where it is known to at least `end`. Returns
+    /// how much is known now.
+    fn take_line(&self, row: usize, planes: &mut [Grid<u16>], known: usize, end: usize) -> usize {
+        self.handovers[row - 1].wait_for(|state| {
+            if state.ready < end {
+                return None;
+            }
+            for (plane, (samples, line)) in planes.iter_mut().zip(&state.line).enumerate() {
+                let (shift_x, shift_y) = self.shifts(plane);
+                let columns = (known * 4) >> shift_x..(state.ready * 4) >> shift_x;
+                let above = (self.lines(row).start >> shift_y) - 1;
+                samples.row_mut(above, columns.clone()).copy_from_slice(&line[columns]);
+            }
+            Some(state.ready)
+        })
+    }
+
+    fn hand_over_tail(&self, row: usize, planes: &[Grid<u16>]) {
+        let tail = planes.iter().enumerate().map(|(plane, samples)| {
+            let shift_y = self.shifts(plane).1;
+            let end = self.lines(row).end >> shift_y;
+            let width = self.coded_width(plane);
+            let lines = end - Self::lines_above(shift_y)..end;
+            let mut tail = Vec::with_capacity(lines.len() * width);
+            lines.for_each(|y| tail.extend_from_slice(samples.row(y, 0..width)));
+            tail
+        });
+        let tail = tail.collect();
+        let handover = &self.handovers[row];
+        lock(&handover.state).tail = Some(tail);
+        handover.changed.notify_all();
+    }
+
+    fn take_tail(&self, row: usize, planes: &mut [Grid<u16>]) {
+        let tail = self.handovers[row - 1].wait_for(|state| state.tail.take());
+        for (plane, (samples, tail)) in planes.iter_mut().zip(&tail).enumerate() {
+            let shift_y = self.shifts(plane).1;
+            let start = self.first_line(row, shift_y);
+            let width = self.coded_width(plane);
+            for (y, line) in tail.chunks_exact(width).enumerate() {
+                samples.row_mut(start + y, 0..width).copy_from_slice(line);
+            }
+        }
+    }
+}

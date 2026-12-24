@@ -3,7 +3,9 @@
 
 use crate::grid::Grid;
 use crate::header::{FrameHeader, SequenceHeader};
+use crate::predict::inter::{to_i16, FilterInput};
 use crate::tile::{RestorationFilter, RestorationUnit};
+use std::ops::Range;
 
 /// The filters use samples up to this far away.
 const REACH: usize = 3;
@@ -13,65 +15,97 @@ const STRIPE_OFFSET: usize = 8;
 /// The last unit in a row can be half a unit wider than others.
 const MAX_WIDTH: usize = 384;
 /// The width of the samples of a unit together with those around it.
-const STRIDE: usize = MAX_WIDTH + 2 * REACH;
+const STRIDE: usize = MAX_WIDTH + 16;
 
-/// Filters all units. The samples around a stripe are taken from `deblocked`, a version of the
-/// frame before the directional filter.
-pub(super) fn restore(
-    sequence: &SequenceHeader,
-    header: &FrameHeader,
-    units: &[RestorationUnit],
-    deblocked: &[Grid<u16>],
-    input: &[Grid<u16>],
-) -> Vec<Grid<u16>> {
-    let mut output = input.to_vec();
-    let mut buffers = Buffers::default();
-    let bit_depth = sequence.info.bit_depth;
-    for unit in units {
-        let (deblocked, input) = (&deblocked[unit.plane], &input[unit.plane]);
-        let output = &mut output[unit.plane];
-        let shifts = if unit.plane > 0 { sequence.info.layout.shifts() } else { (0, 0) };
-        let (width, height) = header.size.plane_size(shifts.0, shifts.1);
-        let size = 1usize << header.restoration[unit.plane].unit_size_log2;
-        // The last unit gets the rest of the plane.
-        let end = |index: usize, length: usize| match (index + 1) * size + size / 2 > length {
-            true => length,
-            false => (index + 1) * size,
-        };
-        let columns = unit.column * size..end(unit.column, width);
-        let offset = STRIPE_OFFSET >> shifts.1;
-        let first = (unit.row * size).saturating_sub(offset);
-        let last = match end(unit.row, height) {
-            end if end == height => height,
-            end => end - offset,
-        };
-        let mut y = first;
+/// The filters for the parts of a plane.
+pub(crate) struct Units {
+    filters: Grid<Option<RestorationFilter>>,
+    /// The width and height of a unit. The last one gets the rest of the plane.
+    size: usize,
+    width: usize,
+    height: usize,
+    shift_y: usize,
+    bit_depth: u8,
+}
+
+impl Units {
+    /// Collects the units of a plane, if there are any.
+    pub fn new(
+        sequence: &SequenceHeader,
+        header: &FrameHeader,
+        plane: usize,
+        units: &[RestorationUnit],
+    ) -> Option<Self> {
+        let mut units = units.iter().filter(|unit| unit.plane == plane).peekable();
+        units.peek()?;
+        let (shift_x, shift_y) = if plane > 0 { sequence.info.layout.shifts() } else { (0, 0) };
+        let (width, height) = header.size.plane_size(shift_x, shift_y);
+        let size = 1usize << header.restoration[plane].unit_size_log2;
+        let count = |length: usize| ((length + size / 2) / size).max(1);
+        let mut filters = Grid::new(0..count(height), 0..count(width), None);
+        for unit in units {
+            filters[(unit.row, unit.column)] = Some(unit.filter);
+        }
+        let bit_depth = sequence.info.bit_depth;
+        Some(Units { filters, size, width, height, shift_y, bit_depth })
+    }
+
+    /// Filters a band of the plane. The samples around a stripe are taken from `deblocked`, a
+    /// version of the frame before the directional filter.
+    pub fn restore(
+        &self,
+        deblocked: &Grid<u16>,
+        input: &Grid<u16>,
+        output: &mut Grid<u16>,
+        buffers: &mut Buffers,
+    ) {
+        let offset = STRIPE_OFFSET >> self.shift_y;
+        let stripe_height = STRIPE >> self.shift_y;
+        let (mut y, last) = (output.rows().start, output.rows().end.min(self.height));
         while y < last {
-            let stripe = (y + offset) / (STRIPE >> shifts.1) * (STRIPE >> shifts.1);
-            let rows = stripe.saturating_sub(offset)..stripe + (STRIPE >> shifts.1) - offset;
+            let stripe = (y + offset) / stripe_height * stripe_height;
+            let rows = stripe.saturating_sub(offset)..stripe + stripe_height - offset;
             let next = rows.end.min(last);
-            for (i, line) in (0..next - y + 2 * REACH).zip(buffers.input.chunks_exact_mut(STRIDE)) {
-                // The rows are those of the stripe, two on each side, and copies of the outer ones.
-                let row = (y + i).max(rows.start + 1).min(rows.end + 1 + REACH);
-                let row = (row.max(REACH) - REACH).min(height - 1);
-                let source = if rows.contains(&row) { input } else { deblocked };
-                copy_row(source, row, columns.clone(), width, line);
-            }
-            let area = Area { rows: next - y, columns: columns.len(), bit_depth };
-            let stride = output.stride();
-            let samples = output.tail_mut(y, columns.start);
-            match unit.filter {
-                RestorationFilter::Wiener(factors) => {
-                    wiener(&mut buffers, area, factors, samples, stride);
+            let unit_row = (stripe / self.size).min(self.filters.rows().end - 1);
+            for unit in self.filters.columns() {
+                let end = match unit + 1 == self.filters.columns().end {
+                    true => self.width,
+                    false => (unit + 1) * self.size,
+                };
+                let columns = unit * self.size..end;
+                let Some(filter) = self.filters[(unit_row, unit)] else {
+                    for row in y..next {
+                        let input = input.row(row, columns.clone());
+                        output.row_mut(row, columns.clone()).copy_from_slice(input);
+                    }
+                    continue;
+                };
+                for (i, line) in
+                    (0..next - y + 2 * REACH).zip(buffers.input.chunks_exact_mut(STRIDE))
+                {
+                    // The rows are those of the stripe, two on each side, and copies of the outer
+                    // ones.
+                    let row = (y + i).max(rows.start + 1).min(rows.end + 1 + REACH);
+                    let row = (row.max(REACH) - REACH).min(self.height - 1);
+                    let source = if rows.contains(&row) { input } else { deblocked };
+                    copy_row(source, row, columns.clone(), self.width, line);
                 }
-                RestorationFilter::SelfGuided(set, weights) => {
-                    self_guided(&mut buffers, area, set, weights, samples, stride);
+                let bit_depth = self.bit_depth;
+                let area = Area { rows: next - y, columns: columns.len(), bit_depth };
+                let stride = output.stride();
+                let samples = output.tail_mut(y, columns.start);
+                match filter {
+                    RestorationFilter::Wiener(factors) => {
+                        wiener(buffers, area, factors, samples, stride);
+                    }
+                    RestorationFilter::SelfGuided(set, weights) => {
+                        self_guided(buffers, area, set, weights, samples, stride);
+                    }
                 }
             }
             y = next;
         }
     }
-    output
 }
 
 /// Copies part of a row with `REACH` samples more on each side. The outermost samples of the
@@ -79,7 +113,7 @@ pub(super) fn restore(
 fn copy_row(
     source: &Grid<u16>,
     row: usize,
-    columns: std::ops::Range<usize>,
+    columns: Range<usize>,
     width: usize,
     output: &mut [u16],
 ) {
@@ -93,7 +127,7 @@ fn copy_row(
     output[before + end - start..].fill(row[width - 1]);
 }
 
-struct Buffers {
+pub(crate) struct Buffers {
     /// The samples of a stripe with those around it.
     input: Vec<u16>,
     filtered: Vec<i16>,
@@ -128,35 +162,51 @@ fn wiener(
     stride: usize,
 ) {
     let [vertical, horizontal] = factors.map(|factors| {
-        let [a, b, c] = factors.map(i32::from);
-        [a, b, c, 128 - 2 * (a + b + c), c, b, a]
+        let [a, b, c] = factors.map(i16::from);
+        [a, b, c, 128 - 2 * (a + b + c), c, b, a].map(|factor| [factor; LANES])
     });
     let first_shift = if bit_depth == 12 { 5 } else { 3 };
     let last_shift = 14 - first_shift;
     let offset = 1 << (bit_depth + 7 - first_shift - 1);
-    let limit = (1 << (bit_depth + 8 - first_shift)) - 1;
+    let limit = ((1 << (bit_depth + 8 - first_shift)) - 1 - i32::from(offset)) as i16;
+    let width = columns.next_multiple_of(LANES);
     let lines = buffers.input.chunks_exact(STRIDE).zip(buffers.filtered.chunks_exact_mut(STRIDE));
     for (input, filtered) in lines.take(rows + 2 * REACH) {
-        let parts = [0, 1, 2, 3, 4, 5, 6].map(|i| &input[i..i + columns]);
-        for (x, filtered) in filtered[..columns].iter_mut().enumerate() {
-            let mut sum = 1 << first_shift >> 1;
-            for (part, factor) in parts.iter().zip(&horizontal) {
-                sum += i32::from(part[x]) * factor;
-            }
-            *filtered = (sum >> first_shift).clamp(-offset, limit - offset) as i16;
-        }
+        let parts = std::array::from_fn(|i| &input[i..i + width]);
+        filter_line(parts, &horizontal, &mut filtered[..columns], |sum| {
+            to_i16((sum + (1 << first_shift >> 1)) >> first_shift).clamp(-offset, limit)
+        });
     }
-    let max = (1 << bit_depth) - 1;
+    let max = ((1 << bit_depth) - 1) as i16;
     for (y, output) in output.chunks_mut(stride).take(rows).enumerate() {
-        let parts = [0, 1, 2, 3, 4, 5, 6]
-            .map(|i| &buffers.filtered[(y + i) * STRIDE..(y + i) * STRIDE + columns]);
-        for (x, output) in output[..columns].iter_mut().enumerate() {
-            let mut sum = 1 << last_shift >> 1;
-            for (part, factor) in parts.iter().zip(&vertical) {
-                sum += i32::from(part[x]) * factor;
-            }
-            *output = (sum >> last_shift).clamp(0, max) as u16;
-        }
+        let parts =
+            std::array::from_fn(|i| &buffers.filtered[(y + i) * STRIDE..(y + i) * STRIDE + width]);
+        filter_line(parts, &vertical, &mut output[..columns], |sum| {
+            to_i16((sum + (1 << last_shift >> 1)) >> last_shift).clamp(0, max) as u16
+        });
+    }
+}
+
+/// How many samples are filtered side by side.
+const LANES: usize = 8;
+
+/// Filters a line. The parts are those that belong to each factor, and their lengths are multiples
+/// of `LANES`.
+#[inline(always)]
+fn filter_line<T: FilterInput, O: Copy + Default>(
+    parts: [&[T]; 7],
+    factors: &[[i16; LANES]; 7],
+    output: &mut [O],
+    round: impl Fn(i32) -> O,
+) {
+    for (x, output) in output.chunks_mut(LANES).enumerate() {
+        let start = x * LANES;
+        let samples: [&[T]; 7] = std::array::from_fn(|k| &parts[k][start..start + LANES]);
+        let results: [O; LANES] = std::array::from_fn(|i| {
+            let products = (0..7).map(|k| samples[k][i].widen() * i32::from(factors[k][i]));
+            round(products.sum())
+        });
+        output.copy_from_slice(&results[..output.len()]);
     }
 }
 
@@ -222,7 +272,7 @@ struct BoxFilter {
     squares: Vec<u32>,
     /// How much of the sample to keep, and what to add. These arrays start one sample above and
     /// to the left of the output.
-    factors: Vec<u32>,
+    factors: Vec<u16>,
     offsets: Vec<u32>,
     /// The result with 4 more bits than the samples.
     output: Vec<i32>,
@@ -281,13 +331,9 @@ impl BoxFilter {
                 let rounded = (sum + (1 << shift >> 1)) >> shift;
                 let variance = (square * count).saturating_sub(rounded * rounded);
                 let z = ((variance * scale + (1 << 19)) >> 20).min(255);
-                let keep = match z {
-                    0 => 1,
-                    255 => 256,
-                    z => (z * 256 + z / 2) / (z + 1),
-                };
+                let keep = KEEP[z as usize];
                 *factor = keep;
-                *offset = ((256 - keep) * sum * one_over_count + (1 << 11)) >> 12;
+                *offset = (u32::from(256 - keep) * sum * one_over_count + (1 << 11)) >> 12;
             }
         }
 
@@ -299,41 +345,59 @@ impl BoxFilter {
             if R == 1 {
                 let (above, middle, below) = (values(y), values(y + 1), values(y + 2));
                 for x in 0..columns {
-                    let sum = |a: &[u32], b: &[u32], c: &[u32]| {
-                        let straight = a[x + 1] + b[x] + b[x + 1] + b[x + 2] + c[x + 1];
-                        let diagonal = a[x] + a[x + 2] + c[x] + c[x + 2];
-                        4 * straight + 3 * diagonal
-                    };
-                    let factor = sum(above.0, middle.0, below.0);
-                    let offset = sum(above.1, middle.1, below.1);
+                    let factor = around(above.0, x, 3, 4)
+                        + around(middle.0, x, 4, 4)
+                        + around(below.0, x, 3, 4);
+                    let offset = around(above.1, x, 3, 4)
+                        + around(middle.1, x, 4, 4)
+                        + around(below.1, x, 3, 4);
                     output[x] = round_output(factor, samples[x], offset, 5);
                 }
             } else if y % 2 == 0 {
                 let (above, below) = (values(y), values(y + 2));
                 for x in 0..columns {
-                    let sum = |a: &[u32], b: &[u32]| {
-                        6 * (a[x + 1] + b[x + 1]) + 5 * (a[x] + a[x + 2] + b[x] + b[x + 2])
-                    };
-                    let factor = sum(above.0, below.0);
-                    let offset = sum(above.1, below.1);
+                    let factor = around(above.0, x, 5, 6) + around(below.0, x, 5, 6);
+                    let offset = around(above.1, x, 5, 6) + around(below.1, x, 5, 6);
                     output[x] = round_output(factor, samples[x], offset, 5);
                 }
             } else {
                 let middle = values(y + 1);
                 for x in 0..columns {
-                    let sum = |a: &[u32]| 6 * a[x + 1] + 5 * (a[x] + a[x + 2]);
-                    output[x] = round_output(sum(middle.0), samples[x], sum(middle.1), 4);
+                    let factor = around(middle.0, x, 5, 6);
+                    let offset = around(middle.1, x, 5, 6);
+                    output[x] = round_output(factor, samples[x], offset, 4);
                 }
             }
         }
     }
 }
 
+/// How much of a sample to keep, for each amount of details.
+const KEEP: [u16; 256] = {
+    let mut table = [1; 256];
+    let mut z = 1;
+    while z < 255 {
+        table[z] = ((z * 256 + z / 2) / (z + 1)) as u16;
+        z += 1;
+    }
+    table[255] = 256;
+    table
+};
+
+/// A weighted sum of a value and its neighbors in the same line.
+#[inline(always)]
+fn around<T: Copy + Into<u32>>(line: &[T], x: usize, outer: u32, center: u32) -> u32 {
+    outer * (line[x].into() + line[x + 2].into()) + center * line[x + 1].into()
+}
+
 /// Puts together a smoothed sample. The sum of the weights is a power of two.
 #[inline(always)]
 fn round_output(factor: u32, sample: u16, offset: u32, weight_bits: u32) -> i32 {
     let shift = 8 + weight_bits - 4;
-    ((factor * u32::from(sample) + offset + (1 << shift >> 1)) >> shift) as i32
+    (((i32::from(factor as u16 as i16) * i32::from(sample as i16)) as u32
+        + offset
+        + (1 << shift >> 1))
+        >> shift) as i32
 }
 
 /// Adds up `2 * R + 1` values next to each other for each output.
