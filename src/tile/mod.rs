@@ -6,9 +6,9 @@
 //! of the frame, unless a comment says something else.
 
 mod candidates;
-mod coefficients;
+pub(crate) mod coefficients;
 mod inter_modes;
-mod modes;
+pub(crate) mod modes;
 mod palette;
 mod plan;
 mod restoration;
@@ -386,26 +386,13 @@ impl<'a> Tile<'a> {
                 _ => self.symbols.symbol(&mut modes.partition_16_to_64[log2 - 4][context]),
             }];
         }
-        // At the edge of the frame the choice is only whether to split further. The probability
-        // for that comes from those of the partitions that divide the block in this direction.
         let cdf: &[u16] = match log2 {
             3 => &modes.partition_8[context],
             7 => &modes.partition_128[context],
             _ => &modes.partition_16_to_64[log2 - 4][context],
         };
-        let parts: [Partition; 6] = if has_columns {
-            [Vertical, Split, HorizontalA, VerticalA, VerticalB, Vertical4]
-        } else {
-            [Horizontal, Split, HorizontalA, HorizontalB, VerticalA, Horizontal4]
-        };
-        let symbols = cdf.len() - 1;
-        let sum = parts
-            .into_iter()
-            .map(|p| p as usize)
-            .filter(|&p| p < symbols)
-            .map(|p| u32::from(cdf[p - 1]) - u32::from(cdf[p]))
-            .sum();
-        match (self.symbols.flag_with(sum), has_columns) {
+        let probability = split_probability(cdf, has_columns);
+        match (self.symbols.flag_with(probability), has_columns) {
             (true, _) => Split,
             (false, true) => Horizontal,
             (false, false) => Vertical,
@@ -597,9 +584,23 @@ impl<'a> Tile<'a> {
     }
 }
 
+/// At the edge of the frame the choice is only whether to split further. The probability for that
+/// comes from those of the partitions that divide the block in this direction.
+pub(crate) fn split_probability(cdf: &[u16], has_columns: bool) -> u32 {
+    use Partition::*;
+    let parts: [Partition; 6] = if has_columns {
+        [Vertical, Split, HorizontalA, VerticalA, VerticalB, Vertical4]
+    } else {
+        [Horizontal, Split, HorizontalA, HorizontalB, VerticalA, Horizontal4]
+    };
+    let symbols = cdf.len() - 1;
+    let parts = parts.into_iter().map(|p| p as usize).filter(|&p| p < symbols);
+    parts.map(|p| u32::from(cdf[p - 1]) - u32::from(cdf[p])).sum()
+}
+
 /// How a square is split into blocks. The variants with `A` and `B` split one of the halves again.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Partition {
+pub(crate) enum Partition {
     None,
     Horizontal,
     Vertical,

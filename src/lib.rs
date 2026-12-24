@@ -1,6 +1,6 @@
 //! An AV1 video and AVIF image decoder in pure Rust, with no dependencies and no unsafe code.
 //!
-//! For images and animations, see [`avif`].
+//! For images and animations, see [`avif`]. It can also encode images.
 //!
 //! [`Decoder`] takes the packets of a video and gives frames. For files that hold nothing but AV1,
 //! such as `.ivf` and `.obu`, [`StreamReader`] finds the packets. For MP4, Matroska and WebM they
@@ -29,6 +29,9 @@
 //!
 //! Damaged files give errors, never a panic. After an error in a video, decoding can go on with the next
 //! packet.
+//!
+//! [`Encoder`] turns frames into packets, and [`IvfWriter`] puts these into a file. It is at its
+//! beginning: every frame is a key frame, and the files are much larger than they have to be.
 
 pub mod avif;
 mod bits;
@@ -36,6 +39,7 @@ mod block;
 mod cdf;
 mod decoder;
 mod draw;
+mod encode;
 mod error;
 mod filter;
 mod frame;
@@ -53,7 +57,8 @@ mod tile;
 mod transform;
 
 pub use decoder::{read_info, Decoder};
-pub use error::DecodeError;
+pub use encode::{Encoder, EncoderSettings, Packet};
+pub use error::{DecodeError, EncodeError};
 pub use frame::{Frame, Plane};
 pub use header::{ChromaLayout, ChromaPosition, ColorInfo, StreamInfo};
-pub use stream::StreamReader;
+pub use stream::{IvfWriter, StreamReader};

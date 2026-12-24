@@ -1,4 +1,4 @@
-//! Why a video could not be decoded.
+//! Why a video could not be decoded or encoded.
 
 use std::fmt;
 
@@ -26,5 +26,26 @@ impl fmt::Display for DecodeError {
 }
 
 impl std::error::Error for DecodeError {}
+
+/// Why something could not be encoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EncodeError {
+    /// The settings or the frames are not possible in AV1. The text says what is wrong.
+    Invalid(&'static str),
+    /// AV1 allows this, but the encoder does not do it. The text says what.
+    Unsupported(&'static str),
+}
+
+impl fmt::Display for EncodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EncodeError::Invalid(what) => write!(f, "cannot be encoded: {what}"),
+            EncodeError::Unsupported(what) => write!(f, "not supported: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for EncodeError {}
 
 pub(crate) type Result<T, E = DecodeError> = std::result::Result<T, E>;

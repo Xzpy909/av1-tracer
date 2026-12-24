@@ -15,14 +15,13 @@ pub(crate) use motion::{
     GOLDEN_FRAME, INTRA_FRAME, LAST2_FRAME, LAST3_FRAME, LAST_FRAME, NONE, WARP_PRECISION,
 };
 pub(crate) use quant::{BlockDeltas, Feature, Quantization, Segmentation, MAX_SEGMENTS};
+pub(crate) use sequence::{Choice, OperatingPoint, SequenceHeader};
 pub use sequence::{ChromaLayout, ChromaPosition, ColorInfo, StreamInfo};
-pub(crate) use sequence::{OperatingPoint, SequenceHeader};
 pub(crate) use size::{FrameSize, SUPERRES_NUMERATOR};
-pub(crate) use tiles::TileInfo;
+pub(crate) use tiles::{TileInfo, TileLimits};
 
 use crate::bits::BitReader;
 use crate::error::{DecodeError, Result};
-use sequence::Choice;
 
 /// The headers of the frames in the eight slots for reference frames.
 pub(crate) type References<'a> = [Option<&'a FrameHeader>; 8];

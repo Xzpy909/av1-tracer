@@ -21,6 +21,45 @@ pub(crate) struct TileInfo {
     pub size_bytes: usize,
 }
 
+/// How many tiles a frame can have if all have the same size, as base 2 logarithms.
+pub(crate) struct TileLimits {
+    pub min_columns_log2: u32,
+    pub max_columns_log2: u32,
+    pub max_rows_log2: u32,
+    min_tiles_log2: u32,
+}
+
+impl TileLimits {
+    pub fn new(size: &FrameSize, superblock_128: bool) -> Self {
+        let shift = superblock_shift(superblock_128);
+        let columns = size.mi_cols.div_ceil(1 << shift);
+        let rows = size.mi_rows.div_ceil(1 << shift);
+        let sample_shift = shift + 2;
+        let max_area = MAX_TILE_AREA >> (2 * sample_shift);
+        let min_columns_log2 = tile_log2(MAX_TILE_WIDTH >> sample_shift, columns);
+        TileLimits {
+            min_columns_log2,
+            max_columns_log2: tile_log2(1, columns.min(MAX_TILES)),
+            max_rows_log2: tile_log2(1, rows.min(MAX_TILES)),
+            min_tiles_log2: min_columns_log2.max(tile_log2(max_area, rows * columns)),
+        }
+    }
+
+    /// The more columns there are, the fewer rows are needed.
+    pub fn min_rows_log2(&self, columns_log2: u32) -> u32 {
+        self.min_tiles_log2.saturating_sub(columns_log2)
+    }
+}
+
+/// The base 2 logarithm of the size of a superblock in units of 4 samples.
+fn superblock_shift(superblock_128: bool) -> usize {
+    if superblock_128 {
+        5
+    } else {
+        4
+    }
+}
+
 /// The smallest `k` for which `size << k` is at least `target`.
 fn tile_log2(size: usize, target: usize) -> u32 {
     let mut k = 0;
@@ -32,16 +71,10 @@ fn tile_log2(size: usize, target: usize) -> u32 {
 
 impl TileInfo {
     pub fn parse(r: &mut BitReader, size: &FrameSize, superblock_128: bool) -> Result<Self> {
-        let shift = if superblock_128 { 5 } else { 4 };
+        let shift = superblock_shift(superblock_128);
         let columns = size.mi_cols.div_ceil(1 << shift);
         let rows = size.mi_rows.div_ceil(1 << shift);
-        let sample_shift = shift + 2;
-        let max_width = MAX_TILE_WIDTH >> sample_shift;
-        let max_area = MAX_TILE_AREA >> (2 * sample_shift);
-        let min_columns_log2 = tile_log2(max_width, columns);
-        let max_columns_log2 = tile_log2(1, columns.min(MAX_TILES));
-        let max_rows_log2 = tile_log2(1, rows.min(MAX_TILES));
-        let min_tiles_log2 = min_columns_log2.max(tile_log2(max_area, rows * columns));
+        let limits = TileLimits::new(size, superblock_128);
 
         let column_starts;
         let row_starts;
@@ -49,18 +82,19 @@ impl TileInfo {
         let rows_log2;
         if r.flag()? {
             // Tiles of equal size.
-            columns_log2 = read_increments(r, min_columns_log2, max_columns_log2)?;
+            columns_log2 = read_increments(r, limits.min_columns_log2, limits.max_columns_log2)?;
             column_starts = equal_steps(columns, columns_log2, shift, size.mi_cols);
-            let min_rows_log2 = min_tiles_log2.saturating_sub(columns_log2);
-            rows_log2 = read_increments(r, min_rows_log2, max_rows_log2)?;
+            let min_rows_log2 = limits.min_rows_log2(columns_log2);
+            rows_log2 = read_increments(r, min_rows_log2, limits.max_rows_log2)?;
             row_starts = equal_steps(rows, rows_log2, shift, size.mi_rows);
         } else {
             let widest;
+            let max_width = MAX_TILE_WIDTH >> (shift + 2);
             (column_starts, widest) = read_steps(r, columns, max_width, shift, size.mi_cols)?;
             columns_log2 = tile_log2(1, column_starts.len() - 1);
             let mut max_area = rows * columns;
-            if min_tiles_log2 > 0 {
-                max_area >>= min_tiles_log2 + 1;
+            if limits.min_tiles_log2 > 0 {
+                max_area >>= limits.min_tiles_log2 + 1;
             }
             let max_height = (max_area / widest).max(1);
             (row_starts, _) = read_steps(r, rows, max_height, shift, size.mi_rows)?;
@@ -85,6 +119,25 @@ impl TileInfo {
             return Err(DecodeError::Invalid("the tile to learn from does not exist"));
         }
         Ok(tiles)
+    }
+
+    /// Divides a frame into tiles of equal size, as few as possible. Nothing is known yet about
+    /// the sizes of their data.
+    pub fn fewest(size: &FrameSize, superblock_128: bool) -> Self {
+        let limits = TileLimits::new(size, superblock_128);
+        let columns_log2 = limits.min_columns_log2;
+        let rows_log2 = limits.min_rows_log2(columns_log2);
+        let shift = superblock_shift(superblock_128);
+        let starts =
+            |length: usize, log2| equal_steps(length.div_ceil(1 << shift), log2, shift, length);
+        TileInfo {
+            column_starts: starts(size.mi_cols, columns_log2),
+            row_starts: starts(size.mi_rows, rows_log2),
+            columns_log2,
+            rows_log2,
+            context_update_tile: 0,
+            size_bytes: 0,
+        }
     }
 
     pub fn columns(&self) -> usize {

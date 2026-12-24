@@ -2,14 +2,14 @@
 
 use super::plan::Coefficient;
 use super::{Block, Tile};
-use crate::block::{mode, TxSize};
+use crate::block::{mode, BlockSize, TxSize};
 use crate::symbol::SymbolDecoder;
 use crate::tables::qmatrix;
 use crate::transform::TxType;
 
 /// How the coefficients of a block depend on each other.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Class {
+pub(crate) enum Class {
     /// Transformed in both directions, or in none.
     Both,
     /// Only rows are transformed.
@@ -19,7 +19,7 @@ enum Class {
 }
 
 impl Class {
-    fn new(kind: TxType) -> Self {
+    pub fn new(kind: TxType) -> Self {
         match kind {
             TxType::HDct | TxType::HAdst | TxType::HFlipAdst => Class::Rows,
             TxType::VDct | TxType::VAdst | TxType::VFlipAdst => Class::Columns,
@@ -29,7 +29,7 @@ impl Class {
 }
 
 /// The transform types that a block can choose from, by the value that selects them.
-type TypeSet = &'static [TxType];
+pub(crate) type TypeSet = &'static [TxType];
 
 const DCT_ONLY: TypeSet = &[TxType::DctDct];
 const INTRA_SEVEN: TypeSet = &[
@@ -77,7 +77,7 @@ const INTER_TWELVE: TypeSet = &[
 ];
 const INTER_TWO: TypeSet = &[TxType::Identity, TxType::DctDct];
 
-fn type_set(size: TxSize, is_inter: bool, reduced: bool) -> TypeSet {
+pub(crate) fn type_set(size: TxSize, is_inter: bool, reduced: bool) -> TypeSet {
     match (is_inter, size.longer()) {
         (_, 4..) | (false, 3) => DCT_ONLY,
         (true, 3) => INTER_TWO,
@@ -90,7 +90,7 @@ fn type_set(size: TxSize, is_inter: bool, reduced: bool) -> TypeSet {
 }
 
 /// The transform type that goes with an intra prediction mode.
-fn type_for_mode(mode: u8) -> TxType {
+pub(crate) fn type_for_mode(mode: u8) -> TxType {
     match mode {
         mode::V | mode::D113 | mode::D67 | mode::SMOOTH_V => TxType::AdstDct,
         mode::H | mode::D157 | mode::D203 | mode::SMOOTH_H => TxType::DctAdst,
@@ -160,7 +160,7 @@ static SCAN_32X32: [u16; 1024] = scan(32, 32, 0);
 static SCAN_32X64: [u16; 1024] = scan(32, 32, -1);
 static SCAN_64X32: [u16; 1024] = scan(32, 32, 1);
 
-fn scan_for(size: TxSize) -> &'static [u16] {
+pub(crate) fn scan_for(size: TxSize) -> &'static [u16] {
     match size {
         TxSize::T4x4 => &SCAN_4X4,
         TxSize::T4x8 => &SCAN_4X8,
@@ -185,7 +185,7 @@ fn scan_for(size: TxSize) -> &'static [u16] {
 /// without checks. It is larger than needed, because a power of two makes the access faster.
 ///
 /// The lower byte of an entry is the level, up to 15. The upper byte is the level up to 3.
-pub(super) struct Levels([u16; 2048]);
+pub(crate) struct Levels([u16; 2048]);
 
 impl Default for Levels {
     fn default() -> Self {
@@ -194,23 +194,23 @@ impl Default for Levels {
 }
 
 /// Columns are this much further apart than they are high.
-const BORDER: usize = 4;
+pub(crate) const BORDER: usize = 4;
 
 impl Levels {
     #[inline(always)]
-    fn get(&self, index: usize) -> u16 {
+    pub fn get(&self, index: usize) -> u16 {
         self.0[index % 2048]
     }
 
     #[inline(always)]
-    fn set(&mut self, index: usize, level: usize) {
+    pub fn set(&mut self, index: usize, level: usize) {
         self.0[index % 2048] = (level | level.min(3) << 8) as u16;
     }
 
     /// Adds up the levels of the neighbors that select probabilities. The first sum is for the
     /// part of a level above 3, the second for the part up to 3.
     #[inline(always)]
-    fn around(&self, index: usize, stride: usize, class: Class) -> (usize, usize) {
+    pub fn around(&self, index: usize, stride: usize, class: Class) -> (usize, usize) {
         let get = |down: usize, right: usize| usize::from(self.get(index + down + right * stride));
         let near = get(0, 1) + get(1, 0);
         let (near, far) = match class {
@@ -341,7 +341,8 @@ impl Tile<'_> {
         let left = self.left.index(plane, row)..;
         let above = &self.above.coefficients[plane][above][..width4];
         let left = &self.left.coefficients[plane][left][..height4];
-        let context = zero_context(block, plane, size, above, left);
+        let area = if plane == 0 { block.info.size } else { block.uv_size };
+        let context = zero_context(area, plane, size, above, left);
         let sign_context = sign_context(above, left);
 
         let size_context = (size.shorter() + size.longer()).div_ceil(2);
@@ -580,15 +581,21 @@ impl Tile<'_> {
     }
 }
 
-/// Selects the probability that a transform block has no coefficients.
-fn zero_context(block: &Block, plane: usize, size: TxSize, above: &[u8], left: &[u8]) -> usize {
-    let residual = if plane == 0 { block.info.size } else { block.uv_size };
+/// Selects the probability that a transform block has no coefficients. `area` is the size of the
+/// block in the plane.
+pub(crate) fn zero_context(
+    area: BlockSize,
+    plane: usize,
+    size: TxSize,
+    above: &[u8],
+    left: &[u8],
+) -> usize {
     if plane > 0 {
-        let is_part = residual.width() * residual.height() > size.width() * size.height();
+        let is_part = area.width() * area.height() > size.width() * size.height();
         let any = |values: &[u8]| usize::from(values.iter().any(|&v| v != 0));
         return 7 + any(above) + any(left) + if is_part { 3 } else { 0 };
     }
-    if residual.width() == size.width() && residual.height() == size.height() {
+    if area.width() == size.width() && area.height() == size.height() {
         return 0;
     }
     // 0 without coefficients, 1 with small ones, and 2 with larger ones
@@ -602,7 +609,7 @@ fn zero_context(block: &Block, plane: usize, size: TxSize, above: &[u8], left: &
 
 /// Selects the probability that the first coefficient is negative: 1 if it was in most blocks
 /// around, 2 if it was positive.
-fn sign_context(above: &[u8], left: &[u8]) -> usize {
+pub(crate) fn sign_context(above: &[u8], left: &[u8]) -> usize {
     let sum: i32 = above
         .iter()
         .chain(left)

@@ -1,6 +1,7 @@
-//! Decoded frames.
+//! Frames that were decoded, or that will be encoded.
 
 use crate::cdf::Cdfs;
+use crate::error::EncodeError;
 use crate::grid::Grid;
 use crate::header::{ChromaLayout, ColorInfo, FrameHeader, FrameSize};
 use crate::motion::SavedMotion;
@@ -194,10 +195,10 @@ pub(crate) struct Reference {
     pub motion: Grid<SavedMotion>,
 }
 
-/// A decoded frame of a video.
+/// A frame of a video: one that was decoded, or one to encode.
 ///
-/// With several threads, a frame can still be in the works. Its size and the other facts are known
-/// from the start, and looking at the samples waits until they are finished.
+/// With several threads, a decoded frame can still be in the works. Its size and the other facts
+/// are known from the start, and looking at the samples waits until they are finished.
 #[derive(Clone)]
 pub struct Frame {
     pub(crate) picture: Arc<Picture>,
@@ -215,6 +216,48 @@ impl fmt::Debug for Frame {
 }
 
 impl Frame {
+    /// Makes a frame from its samples, to encode it.
+    ///
+    /// `planes` are Y, U and V, or only Y if there is no color. For RGB they are G, B and R. Each
+    /// one has the samples of all rows, one after the other and without gaps. If the layout says
+    /// that color planes have half the width or height, that is rounded up.
+    pub fn new(
+        width: usize,
+        height: usize,
+        bit_depth: u8,
+        layout: ChromaLayout,
+        color: ColorInfo,
+        planes: &[&[u16]],
+    ) -> Result<Frame, EncodeError> {
+        if !(1..=65536).contains(&width) || !(1..=65536).contains(&height) {
+            return Err(EncodeError::Invalid("the width and height must be from 1 to 65536"));
+        }
+        if ![8, 10, 12].contains(&bit_depth) {
+            return Err(EncodeError::Invalid("samples must have 8, 10 or 12 bits"));
+        }
+        if planes.len() != layout.planes() {
+            return Err(EncodeError::Invalid("the layout needs another number of planes"));
+        }
+        let size = FrameSize::new(width, height);
+        let max = (1 << bit_depth) - 1;
+        let mut grids = Vec::new();
+        for (i, &samples) in planes.iter().enumerate() {
+            let (shift_x, shift_y) = if i > 0 { layout.shifts() } else { (0, 0) };
+            let (width, height) = size.plane_size(shift_x, shift_y);
+            if samples.len() != width * height {
+                return Err(EncodeError::Invalid("a plane has the wrong number of samples"));
+            }
+            if samples.iter().any(|&sample| sample > max) {
+                return Err(EncodeError::Invalid("a sample is too large for the bit depth"));
+            }
+            let mut grid = Grid::new(0..height, 0..width, 0);
+            grid.tail_mut(0, 0).copy_from_slice(samples);
+            grids.push(grid);
+        }
+        let picture = Picture::from_planes(size, bit_depth, layout, color, grids);
+        Ok(Frame { picture: Arc::new(picture) })
+    }
+
     /// The width in samples of the first plane.
     #[allow(clippy::misnamed_getters)] // The other width is the one before super-resolution.
     pub fn width(&self) -> usize {

@@ -1,7 +1,11 @@
 //! Compares every pixel with dav1d. These tests need an `ffmpeg` that has libdav1d, libaom and
 //! SVT-AV1: `cargo test -- --ignored`.
 
-use crate::videos::{decode, raw_samples};
+use crate::encoder::{cut, encode, ivf, noise, FORMATS};
+use crate::image_encoder::picture;
+use crate::videos::{decode, raw_samples, video};
+use av1_tracer::avif::{self, EncodeOptions};
+use av1_tracer::{ChromaLayout, Decoder, Frame};
 use std::process::Command;
 
 fn ffmpeg(arguments: &[&str]) -> Vec<u8> {
@@ -10,6 +14,11 @@ fn ffmpeg(arguments: &[&str]) -> Vec<u8> {
     let message = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "ffmpeg {arguments:?}: {message}");
     output.stdout
+}
+
+fn ffprobe(arguments: &[&str]) -> String {
+    let output = Command::new("ffprobe").args(["-v", "error"]).args(arguments).output().unwrap();
+    String::from_utf8(output.stdout).unwrap()
 }
 
 /// Encodes a generated video, and compares the frames of both decoders.
@@ -37,13 +46,19 @@ const NOISE: &str = "mandelbrot=size=352x288:rate=10,noise=alls=20:allf=t";
 #[test]
 #[ignore = "needs ffmpeg"]
 fn libaom() {
-    for format in ["yuv420p", "yuv422p", "yuv444p", "gray", "yuv420p10le", "yuv444p12le"] {
+    std::thread::scope(|scope| {
         for (kind, source) in [("zoom", ZOOM), ("shapes", SHAPES), ("noise", NOISE)] {
-            let options =
-                ["-pix_fmt", format, "-c:v", "libaom-av1", "-crf", "35", "-cpu-used", "4"];
-            compare(&format!("libaom-{kind}-{format}"), source, "12", &options);
+            scope.spawn(move || {
+                for format in
+                    ["yuv420p", "yuv422p", "yuv444p", "gray", "yuv420p10le", "yuv444p12le"]
+                {
+                    let options =
+                        ["-pix_fmt", format, "-c:v", "libaom-av1", "-crf", "35", "-cpu-used", "4"];
+                    compare(&format!("libaom-{kind}-{format}"), source, "12", &options);
+                }
+            });
         }
-    }
+    });
 }
 
 #[test]
@@ -61,6 +76,89 @@ fn svt_av1() {
         for (kind, source) in [("zoom", ZOOM), ("shapes", SHAPES), ("noise", NOISE)] {
             let options = ["-pix_fmt", format, "-c:v", "libsvtav1", "-crf", "35", "-preset", "6"];
             compare(&format!("svt-{kind}-{format}"), source, "24", &options);
+        }
+    }
+}
+
+/// Encodes a frame once with each quantizer, and makes sure that dav1d and libaom get the same as
+/// our own encoder.
+fn compare_encoder(name: &str, frame: &Frame, quantizers: &[u8]) {
+    let packets = encode(frame, quantizers);
+    let expected: Vec<u8> = packets.iter().flat_map(|p| raw_samples(&p.frame)).collect();
+    let name = format!("encoder-{}x{}-{name}", frame.width(), frame.height());
+    let path = format!("{}/{name}", env!("CARGO_TARGET_TMPDIR"));
+    std::fs::write(&path, ivf(frame, &packets)).unwrap();
+    for decoder in ["libdav1d", "libaom-av1"] {
+        let samples = ffmpeg(&["-c:v", decoder, "-i", &path, "-f", "rawvideo", "-"]);
+        assert!(samples == expected, "{name}: {decoder} gives something else");
+    }
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn encoder_with_many_sizes() {
+    let sizes = [
+        (1, 1),
+        (2, 3),
+        (3, 130),
+        (8, 8),
+        (16, 16),
+        (17, 9),
+        (25, 40),
+        (64, 64),
+        (65, 63),
+        (150, 7),
+        (127, 129),
+        (176, 144),
+    ];
+    std::thread::scope(|scope| {
+        for format in FORMATS {
+            scope.spawn(move || {
+                let source = &decode(video(format)).unwrap()[0];
+                for (width, height) in sizes {
+                    compare_encoder(format, &cut(source, width, height), &[1, 90, 255]);
+                }
+                let all: Vec<u8> = (1..=255).collect();
+                compare_encoder(&format!("noise-{format}"), &noise(&cut(source, 70, 50)), &all);
+            });
+        }
+    });
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn encoder_with_tiles() {
+    for (name, width, height) in [("intra.ivf", 4097, 70), ("inter-10-bits-grain.ivf", 4096, 2310)]
+    {
+        compare_encoder(name, &cut(&decode(video(name)).unwrap()[0], width, height), &[120]);
+    }
+}
+
+/// FFmpeg finds the image in our files, and gets the same planes as our own decoder.
+#[test]
+#[ignore = "needs ffmpeg"]
+fn encoded_images() {
+    use ChromaLayout::*;
+    let layouts =
+        [(Monochrome, "gray"), (Yuv420, "yuv420p"), (Yuv422, "yuv422p"), (Yuv444, "yuv444p")];
+    for (width, height) in [(1, 1), (33, 50), (120, 81)] {
+        for (layout, format) in layouts {
+            for (bit_depth, ending) in [(8, ""), (10, "10le"), (12, "12le")] {
+                let mut options = EncodeOptions::default();
+                (options.layout, options.bit_depth) = (Some(layout), Some(bit_depth));
+                let file = avif::encode(&picture(width, height, 3), &options).unwrap();
+                let name = format!("{width}x{height}-{format}{ending}.avif");
+                let path = format!("{}/{name}", env!("CARGO_TARGET_TMPDIR"));
+                std::fs::write(&path, &file).unwrap();
+                let samples = ffmpeg(&["-i", &path, "-f", "rawvideo", "-"]);
+
+                // Nothing but the data of the image is in the last box.
+                let start = file.windows(4).position(|kind| kind == b"mdat").unwrap() + 4;
+                let frames = Decoder::new().decode(&file[start..]).unwrap();
+                assert!(samples == raw_samples(&frames[0]), "{name} is different");
+                let found = ffprobe(&["-show_entries", "stream=pix_fmt", "-of", "csv=p=0", &path]);
+                assert_eq!(found.trim(), format!("{format}{ending}"), "{name}");
+            }
         }
     }
 }

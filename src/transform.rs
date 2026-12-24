@@ -31,7 +31,7 @@ pub(crate) enum TxType {
 
 /// The transform of a row or column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kernel {
+pub(crate) enum Kernel {
     Dct,
     Adst,
     /// An ADST whose results are in reverse order.
@@ -43,7 +43,7 @@ enum Kernel {
 
 impl TxType {
     /// The transforms for columns and for rows.
-    fn kernels(self) -> (Kernel, Kernel) {
+    pub fn kernels(self) -> (Kernel, Kernel) {
         use Kernel::*;
         match self {
             TxType::DctDct => (Dct, Dct),
@@ -281,7 +281,7 @@ impl Kernel {
 }
 
 /// 4096 times the cosine of `i` / 128 half turns.
-const COSINES: [i16; 65] = [
+pub(crate) const COSINES: [i16; 65] = [
     4096, 4095, 4091, 4085, 4076, 4065, 4052, 4036, 4017, 3996, 3973, 3948, 3920, 3889, 3857, 3822,
     3784, 3745, 3703, 3659, 3612, 3564, 3513, 3461, 3406, 3349, 3290, 3229, 3166, 3102, 3035, 2967,
     2896, 2824, 2751, 2675, 2598, 2520, 2440, 2359, 2276, 2191, 2106, 2019, 1931, 1842, 1751, 1660,
@@ -333,7 +333,7 @@ fn butterfly<const L: usize>(values: &mut [[i32; L]], a: usize, b: usize, range:
 
 /// The angles used by the DCT, for 1, 2, 4, 8 and 16 rotations. The ones for `n` rotations start
 /// at index `n`.
-const ANGLES: [u8; 32] = [
+pub(crate) const ANGLES: [u8; 32] = [
     0, 48, 56, 24, 60, 28, 44, 12, 62, 30, 46, 14, 54, 22, 38, 6, 63, 31, 47, 15, 55, 23, 39, 7,
     59, 27, 43, 11, 51, 19, 35, 3,
 ];
@@ -412,6 +412,9 @@ fn adst4<const N: usize, const L: usize>(values: &mut [[i32; L]; N]) {
     }
 }
 
+/// Where the last step of the ADST for 16 values takes its results from.
+pub(crate) const ADST_ORDER: [usize; 16] = [0, 8, 12, 4, 6, 14, 10, 2, 3, 11, 15, 7, 5, 13, 9, 1];
+
 /// The ADST for 8 or 16 values.
 #[inline(always)]
 fn adst<const N: usize, const L: usize>(values: &mut [[i32; L]; N], range: u32) {
@@ -447,9 +450,8 @@ fn adst<const N: usize, const L: usize>(values: &mut [[i32; L]; N], range: u32) 
         butterfly(values, start + 1, start + 3, range);
         rotate_and_swap(values, start + 2, start + 3, 32);
     }
-    const ORDER: [usize; 16] = [0, 8, 12, 4, 6, 14, 10, 2, 3, 11, 15, 7, 5, 13, 9, 1];
     let input = *values;
-    for (i, (value, from)) in values.iter_mut().zip(ORDER).enumerate() {
+    for (i, (value, from)) in values.iter_mut().zip(ADST_ORDER).enumerate() {
         *value = input[from * N / 16];
         if i % 2 == 1 {
             value.iter_mut().for_each(|v| *v = -*v);

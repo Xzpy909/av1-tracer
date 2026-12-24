@@ -1,6 +1,7 @@
 //! Prediction from the samples above and to the left of a block.
 
 use crate::block::mode;
+use crate::grid::Grid;
 
 /// Position 0 of an edge in its array. The positions before are the corner and copies of it.
 const ORIGIN: usize = 16;
@@ -136,6 +137,47 @@ impl IntraPredictor {
     pub fn left_mut(&mut self) -> &mut [u16] {
         let length = self.width() + self.height();
         &mut self.left[ORIGIN..ORIGIN + length]
+    }
+
+    /// Fills in the edges for a block at a position in a plane. `above` and `left` are how many
+    /// samples there are on each side, counted from the corner of the block. There can be none, or
+    /// more than needed.
+    pub fn load_edges(
+        &mut self,
+        samples: &Grid<u16>,
+        (y, x): (usize, usize),
+        above: usize,
+        left: usize,
+    ) {
+        self.have_above = above > 0;
+        self.have_left = left > 0;
+        let base = 1 << (self.bit_depth - 1);
+        let edge = self.above_mut();
+        if above > 0 {
+            let above = above.min(edge.len());
+            let row = samples.row(y - 1, x..x + above);
+            edge[..above].copy_from_slice(row);
+            edge[above..].fill(row[above - 1]);
+        } else {
+            edge.fill(if left > 0 { samples[(y, x - 1)] } else { base - 1 });
+        }
+        let edge = self.left_mut();
+        if left > 0 {
+            let left = left.min(edge.len());
+            for (i, value) in edge[..left].iter_mut().enumerate() {
+                *value = samples[(y + i, x - 1)];
+            }
+            let last = edge[left - 1];
+            edge[left..].fill(last);
+        } else {
+            edge.fill(if above > 0 { samples[(y - 1, x)] } else { base + 1 });
+        }
+        self.set_corner(match (above > 0, left > 0) {
+            (true, true) => samples[(y - 1, x - 1)],
+            (true, false) => samples[(y - 1, x)],
+            (false, true) => samples[(y, x - 1)],
+            (false, false) => base,
+        });
     }
 
     pub fn set_corner(&mut self, value: u16) {

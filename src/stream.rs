@@ -4,6 +4,7 @@ use crate::bits::leb128;
 use crate::error::{DecodeError, Result};
 use crate::obu::{read_obu, ObuKind};
 use std::borrow::Cow;
+use std::io::{self, Write};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Format {
@@ -144,6 +145,54 @@ impl<'a> Iterator for StreamReader<'a> {
     }
 }
 
+/// Writes an IVF file, which holds nothing but video. [`StreamReader`] reads it again.
+///
+/// The packets come from an [`Encoder`](crate::Encoder).
+#[derive(Debug)]
+pub struct IvfWriter<W> {
+    output: W,
+    count: u64,
+}
+
+impl<W: Write> IvfWriter<W> {
+    /// Starts a file. The frame rate is a fraction, for example `(24000, 1001)`.
+    pub fn new(
+        mut output: W,
+        width: usize,
+        height: usize,
+        frame_rate: (u32, u32),
+    ) -> io::Result<Self> {
+        // Players take the size from the video, so it does not matter if it is too large for this.
+        let [width, height] = [width, height].map(|length| length.min(0xffff) as u16);
+        let mut header = b"DKIF\0\0\x20\0AV01".to_vec();
+        header.extend_from_slice(&width.to_le_bytes());
+        header.extend_from_slice(&height.to_le_bytes());
+        header.extend_from_slice(&frame_rate.0.to_le_bytes());
+        header.extend_from_slice(&frame_rate.1.to_le_bytes());
+        // The number of frames, which is not known yet, and four bytes without a meaning
+        header.extend_from_slice(&[0; 8]);
+        output.write_all(&header)?;
+        Ok(IvfWriter { output, count: 0 })
+    }
+
+    /// Adds the data of the packet for the next frame.
+    pub fn write(&mut self, packet: &[u8]) -> io::Result<()> {
+        let size = u32::try_from(packet.len());
+        let size = size.map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        self.output.write_all(&size.to_le_bytes())?;
+        self.output.write_all(&self.count.to_le_bytes())?;
+        self.output.write_all(packet)?;
+        self.count += 1;
+        Ok(())
+    }
+
+    /// Ends the file, and gives back where it was written to.
+    pub fn finish(mut self) -> io::Result<W> {
+        self.output.flush()?;
+        Ok(self.output)
+    }
+}
+
 /// Reads a length and gives that many bytes, and the bytes after them.
 fn split_sized(data: &[u8]) -> Result<(&[u8], &[u8])> {
     let (size, rest) = leb128(data)?;
@@ -193,10 +242,13 @@ mod tests {
         let mut data = b"DKIF\0\0\x20\0AV01".to_vec();
         data.extend_from_slice(&[64, 0, 48, 0, 30, 0, 0, 0, 1, 0, 0, 0]);
         data.resize(32, 0);
-        for unit in [&[1, 2, 3][..], &[4][..]] {
-            data.extend_from_slice(&[unit.len() as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let mut writer = IvfWriter::new(Vec::new(), 64, 48, (30, 1)).unwrap();
+        for (i, unit) in [&[1, 2, 3][..], &[4][..]].into_iter().enumerate() {
+            data.extend_from_slice(&[unit.len() as u8, 0, 0, 0, i as u8, 0, 0, 0, 0, 0, 0, 0]);
             data.extend_from_slice(unit);
+            writer.write(unit).unwrap();
         }
+        assert_eq!(writer.finish().unwrap(), data);
         assert_eq!(units(&data), [&[1, 2, 3][..], &[4][..]]);
         assert_eq!(StreamReader::new(&data).unwrap().frame_rate(), Some((30, 1)));
 

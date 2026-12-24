@@ -1,0 +1,194 @@
+//! Encodes AVIF images.
+
+use super::from_rgb::{alpha_plane, is_gray, stored_color, to_planes, Format};
+use super::write::{write_file, NewItem, NewProperty};
+use super::{Image, Pixels};
+use crate::encode::encode_image;
+use crate::error::EncodeError;
+use crate::frame::Frame;
+use crate::header::{ChromaLayout, ColorInfo, StreamInfo};
+
+/// Settings for [`encode`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EncodeOptions {
+    /// From 0 for the smallest file to 100 for the best picture. The default is 80.
+    ///
+    /// Transparency is stored with a higher quality, because errors at the edges of objects are
+    /// easy to see. 100 is not entirely without loss yet.
+    pub quality: u8,
+    /// How to store the colors. Without a choice, gray images are stored without color, and all
+    /// others with [`ChromaLayout::Yuv444`]. [`ChromaLayout::Yuv420`] gives smaller files, but it
+    /// blurs the edges of colored areas.
+    pub layout: Option<ChromaLayout>,
+    /// How many bits each sample has in the file: 8, 10 or 12. By default there are as many as the
+    /// image has, or 12 if it has more.
+    pub bit_depth: Option<u8>,
+    /// Exif data, such as the settings of the camera. It begins with the letters `II` or `MM`,
+    /// like the data from [`read_exif`](super::read_exif).
+    ///
+    /// Programs ignore the orientation in it, so turn the pixels before you encode them.
+    pub exif: Option<Vec<u8>>,
+    /// XMP data, which is XML text.
+    pub xmp: Option<Vec<u8>>,
+}
+
+impl Default for EncodeOptions {
+    fn default() -> Self {
+        EncodeOptions { quality: 80, layout: None, bit_depth: None, exif: None, xmp: None }
+    }
+}
+
+/// Encodes an image as an AVIF file.
+///
+/// The image can have more kinds of channels and bit depths than decoded ones, see [`Image`]. If it
+/// is completely opaque, the file has no transparency.
+///
+/// ```
+/// use av1_tracer::avif::{self, EncodeOptions, Image};
+///
+/// // Two rows of three pixels
+/// let red = [255, 0, 0];
+/// let white = [255, 255, 255];
+/// let samples = [red, white, red, white, red, white].concat();
+/// let image = Image::srgb(3, 2, 3, samples);
+///
+/// let mut options = EncodeOptions::default();
+/// options.quality = 90;
+/// let file = avif::encode(&image, &options)?;
+/// assert_eq!(avif::read_info(&file).unwrap().width, 3);
+/// # Ok::<(), av1_tracer::EncodeError>(())
+/// ```
+pub fn encode(image: &Image, options: &EncodeOptions) -> Result<Vec<u8>, EncodeError> {
+    check(image, options)?;
+    match &image.pixels {
+        Pixels::U8(samples) => encode_samples(samples, image, options),
+        Pixels::U16(samples) => encode_samples(samples, image, options),
+    }
+}
+
+/// Makes sure that everything has a size that is possible.
+fn check(image: &Image, options: &EncodeOptions) -> Result<(), EncodeError> {
+    let (count, depths) = match &image.pixels {
+        Pixels::U8(samples) => (samples.len(), 8..=8),
+        Pixels::U16(samples) => (samples.len(), 8..=16),
+    };
+    let [width, height, channels] = [image.width, image.height, image.channels].map(u64::from);
+    if !(1..=65536).contains(&width) || !(1..=65536).contains(&height) {
+        return Err(EncodeError::Invalid("the width and height must be from 1 to 65536"));
+    }
+    if !(1..=4).contains(&channels) {
+        return Err(EncodeError::Invalid("an image must have 1 to 4 channels"));
+    }
+    if count as u64 != width * height * channels {
+        return Err(EncodeError::Invalid("the image has the wrong number of samples"));
+    }
+    if !depths.contains(&image.bit_depth) {
+        return Err(EncodeError::Invalid("the bit depth does not fit the type of the samples"));
+    }
+    if let Pixels::U16(samples) = &image.pixels {
+        if samples.iter().any(|&sample| u32::from(sample) >> image.bit_depth != 0) {
+            return Err(EncodeError::Invalid("a sample is too large for the bit depth"));
+        }
+    }
+    if options.quality > 100 {
+        return Err(EncodeError::Invalid("the quality must be from 0 to 100"));
+    }
+    if options.bit_depth.is_some_and(|bit_depth| ![8, 10, 12].contains(&bit_depth)) {
+        return Err(EncodeError::Invalid("a file must have 8, 10 or 12 bits per sample"));
+    }
+    Ok(())
+}
+
+fn encode_samples<T: Copy + PartialEq + Into<f32>>(
+    samples: &[T],
+    image: &Image,
+    options: &EncodeOptions,
+) -> Result<Vec<u8>, EncodeError> {
+    let Image { width, height, .. } = *image;
+    let exif = options.exif.as_deref().map(find_exif).transpose()?;
+    let bit_depth = options.bit_depth.unwrap_or(match image.bit_depth {
+        ..=8 => 8,
+        9 | 10 => 10,
+        _ => 12,
+    });
+    let icc_profile = image.icc_profile.as_deref().filter(|profile| !profile.is_empty());
+    let layout = options.layout.unwrap_or_else(|| {
+        // Not all programs accept a profile for RGB if there is no color.
+        let has_gray_profile = icc_profile.map_or(true, |p| p.get(16..20) == Some(b"GRAY"));
+        match (is_gray(samples, image.channels as usize), has_gray_profile) {
+            (true, true) => ChromaLayout::Monochrome,
+            (true, false) => ChromaLayout::Yuv420,
+            (false, _) => ChromaLayout::Yuv444,
+        }
+    });
+    let encode_planes = |planes: Vec<Vec<u16>>, format: &Format, quality: u8| {
+        let planes: Vec<&[u16]> = planes.iter().map(Vec::as_slice).collect();
+        let (width, height) = (width as usize, height as usize);
+        let Format { layout, bit_depth, color } = *format;
+        let frame = Frame::new(width, height, bit_depth, layout, color, &planes)?;
+        encode_image(&frame, quantizer(quality))
+    };
+
+    let format = Format { layout, bit_depth, color: stored_color(&image.color) };
+    let planes = to_planes(samples, image, &format);
+    let (info, data) = encode_planes(planes, &format, options.quality)?;
+    let mut properties = image_properties(width, height, &info);
+    properties.extend(icc_profile.map(NewProperty::icc_profile));
+    properties.push(NewProperty::color(&format.color));
+    let mut items = vec![NewItem::new(b"av01", data, properties)];
+
+    let color = ColorInfo { full_range: true, ..ColorInfo::default() };
+    let format = Format { layout: ChromaLayout::Monochrome, bit_depth, color };
+    if let Some(alpha) = alpha_plane(samples, image, &format) {
+        let (info, data) = encode_planes(vec![alpha], &format, (options.quality + 100) / 2)?;
+        let mut properties = image_properties(width, height, &info);
+        properties.push(NewProperty::is_alpha());
+        if image.premultiplied_alpha {
+            items[0].references.push((*b"prem", 1));
+        }
+        items.push(NewItem {
+            references: vec![(*b"auxl", 0)],
+            ..NewItem::new(b"av01", data, properties)
+        });
+    }
+
+    let references = vec![(*b"cdsc", 0)];
+    if let Some(exif) = exif {
+        // The number in front is how many bytes to skip before the Exif data begins.
+        let data = [&[0; 4], exif].concat();
+        let references = references.clone();
+        items.push(NewItem { references, ..NewItem::new(b"Exif", data, Vec::new()) });
+    }
+    if let Some(xmp) = &options.xmp {
+        let content_type = b"application/rdf+xml";
+        let item = NewItem::new(b"mime", xmp.clone(), Vec::new());
+        items.push(NewItem { references, content_type, ..item });
+    }
+    write_file(&items, &info)
+}
+
+/// Checks how Exif data begins, and leaves out the letters that JPEG files have in front of it.
+fn find_exif(data: &[u8]) -> Result<&[u8], EncodeError> {
+    let exif = data.strip_prefix(b"Exif\0\0").unwrap_or(data);
+    if exif.starts_with(b"II*\0") || exif.starts_with(b"MM\0*") {
+        Ok(exif)
+    } else {
+        Err(EncodeError::Invalid("the Exif data does not begin with `II` or `MM`"))
+    }
+}
+
+/// What a file says about each image.
+fn image_properties(width: u32, height: u32, info: &StreamInfo) -> Vec<NewProperty> {
+    vec![
+        NewProperty::size(width, height),
+        NewProperty::channels(info),
+        NewProperty::av1_config(info),
+    ]
+}
+
+/// The quantizer for a quality from 0 to 100.
+fn quantizer(quality: u8) -> u8 {
+    let quantizer = (u32::from(100 - quality.min(100)) * 255 + 50) / 100;
+    quantizer.max(1) as u8
+}

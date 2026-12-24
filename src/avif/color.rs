@@ -21,28 +21,35 @@ impl Conversion {
     fn new(color: &ColorInfo) -> Result<Self> {
         let (red, blue) = match color.matrix {
             0 => return Ok(Conversion::Planes),
-            1 => (0.2126, 0.0722),
-            // Without information, BT.601 is the rule for AVIF.
-            2 | 5 | 6 => (0.299, 0.114),
-            4 => (0.30, 0.11),
-            7 => (0.212, 0.087),
             8 => return Ok(Conversion::Weights([[-1.0, 1.0], [1.0, 0.0], [-1.0, -1.0]])),
-            9 => (0.2627, 0.0593),
-            // The weights follow from the color primaries.
-            12 => match color.primaries {
-                1 => (0.2126, 0.0722),
-                9 => (0.2627, 0.0593),
-                12 => (0.228975, 0.079287),
-                _ => return Err(DecodeError::Unsupported("these color primaries")),
-            },
             16 => return Ok(Conversion::LosslessYCgCo),
-            _ => return Err(DecodeError::Unsupported("these matrix coefficients")),
+            _ => luma_weights(color)?,
         };
         let green = 1.0 - red - blue;
         let (from_cb, from_cr) = (2.0 * (1.0 - blue), 2.0 * (1.0 - red));
         let in_green = [-from_cb * blue / green, -from_cr * red / green];
         Ok(Conversion::Weights([[0.0, from_cr], in_green, [from_cb, 0.0]]))
     }
+}
+
+/// How much red and blue count for luma. Green is the rest.
+pub(super) fn luma_weights(color: &ColorInfo) -> Result<(f64, f64)> {
+    Ok(match color.matrix {
+        1 => (0.2126, 0.0722),
+        // Without information, BT.601 is the rule for AVIF.
+        2 | 5 | 6 => (0.299, 0.114),
+        4 => (0.30, 0.11),
+        7 => (0.212, 0.087),
+        9 => (0.2627, 0.0593),
+        // The weights follow from the color primaries.
+        12 => match color.primaries {
+            1 => (0.2126, 0.0722),
+            9 => (0.2627, 0.0593),
+            12 => (0.228975, 0.079287),
+            _ => return Err(DecodeError::Unsupported("these color primaries")),
+        },
+        _ => return Err(DecodeError::Unsupported("these matrix coefficients")),
+    })
 }
 
 /// How many bits the samples have after the conversion to RGB.

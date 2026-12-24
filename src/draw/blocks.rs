@@ -268,8 +268,6 @@ impl<'a> Painter<'a> {
         let (above, left) = self.neighbors(block, plane);
         let have_above = above.is_some() || row > block.row >> shift_y;
         let have_left = left.is_some() || column > block.column >> shift_x;
-        predictor.have_above = have_above;
-        predictor.have_left = have_left;
 
         let part_row = row - (self.superblock.0 >> shift_y);
         let part_column = column - (self.superblock.1 >> shift_x);
@@ -282,47 +280,22 @@ impl<'a> Painter<'a> {
         let frame_size = &self.drawing.header.size;
         let end_x = (frame_size.mi_cols * 4) >> shift_x;
         let end_y = (frame_size.mi_rows * 4) >> shift_y;
-        let base = 1 << (bit_depth - 1);
+        // How many samples there are on a side. None of them can lie outside of the frame.
+        let count = |is_there: bool, is_longer: bool, length: usize, rest: usize| {
+            (length * usize::from(is_there) * (1 + usize::from(is_longer))).min(rest)
+        };
+        let above_count = count(have_above, have_above_right, width, end_x - x);
+        let left_count = count(have_left, have_below_left, height, end_y - y);
 
         if part_row == 0 && have_above {
             // The line above belongs to another task.
-            let count = if have_above_right { 2 * width } else { width };
-            let end = ((x + count).min(end_x) << shift_x).div_ceil(4);
+            let end = ((x + above_count) << shift_x).div_ceil(4);
             if self.known_above < end {
                 self.known_above =
                     self.drawing.take_line(self.index, self.planes, self.known_above, end);
             }
         }
-        let samples = &self.planes[plane];
-
-        let edge = predictor.above_mut();
-        if have_above {
-            let count = if have_above_right { 2 * width } else { width };
-            let count = count.min(end_x - x).min(edge.len());
-            let row = samples.row(y - 1, x..x + count);
-            edge[..count].copy_from_slice(row);
-            edge[count..].fill(row[count - 1]);
-        } else {
-            edge.fill(if have_left { samples[(y, x - 1)] } else { base - 1 });
-        }
-        let edge = predictor.left_mut();
-        if have_left {
-            let count = if have_below_left { 2 * height } else { height };
-            let count = count.min(end_y - y).min(edge.len());
-            for (i, value) in edge[..count].iter_mut().enumerate() {
-                *value = samples[(y + i, x - 1)];
-            }
-            let last = edge[count - 1];
-            edge[count..].fill(last);
-        } else {
-            edge.fill(if have_above { samples[(y - 1, x)] } else { base + 1 });
-        }
-        predictor.set_corner(match (have_above, have_left) {
-            (true, true) => samples[(y - 1, x - 1)],
-            (true, false) => samples[(y - 1, x)],
-            (false, true) => samples[(y, x - 1)],
-            (false, false) => base,
-        });
+        predictor.load_edges(&self.planes[plane], (y, x), above_count, left_count);
 
         let output = &mut self.planes[plane];
         let stride = output.stride();
