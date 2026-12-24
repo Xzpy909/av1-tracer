@@ -5,6 +5,7 @@ mod block;
 mod cdf;
 mod decoder;
 mod error;
+mod filter;
 mod frame;
 mod grid;
 mod header;

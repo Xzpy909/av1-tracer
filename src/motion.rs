@@ -48,8 +48,15 @@ pub(crate) fn save_motion(
     if header.frame_type.is_intra() {
         return motion;
     }
-    // How far in the past each reference frame lies
-    let distances = header.order_hints.map(|h| sequence.relative_distance(header.order_hint, h));
+    // Whether each reference frame is in the past, and how far. At exactly half of the range of the
+    // order hints, a frame is in the past but has no distance.
+    let current = header.order_hint;
+    let references = header.order_hints.map(|hint| {
+        let distance = sequence.relative_distance(current, hint);
+        let is_usable = (1..=MAX_FRAME_DISTANCE).contains(&distance);
+        let is_past = sequence.relative_distance(hint, current) < 0;
+        (is_past, if is_usable { distance as u8 } else { 0 })
+    });
     for row in 0..rows {
         let saved = motion.row_mut(row, 0..columns);
         let blocks = blocks.row(2 * row + 1, 0..2 * columns);
@@ -58,10 +65,9 @@ pub(crate) fn save_motion(
                 if reference <= INTRA_FRAME {
                     continue;
                 }
-                let distance = distances[reference as usize];
+                let (is_past, distance) = references[reference as usize];
                 let is_small = mv.row.unsigned_abs() <= LIMIT && mv.col.unsigned_abs() <= LIMIT;
-                if distance > 0 && is_small {
-                    let distance = if distance > MAX_FRAME_DISTANCE { 0 } else { distance as u8 };
+                if is_past && is_small {
                     *saved = SavedMotion { mv, distance };
                 }
             }

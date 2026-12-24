@@ -4,6 +4,7 @@ use crate::bits::BitReader;
 use crate::block::BlockInfo;
 use crate::cdf::Cdfs;
 use crate::error::{DecodeError, Result};
+use crate::filter::finish_planes;
 use crate::frame::{Frame, Picture, Reference};
 use crate::grid::Grid;
 use crate::header::{
@@ -139,7 +140,7 @@ impl Decoder {
     }
 
     fn finish_frame(&mut self, current: Current) {
-        let Some(decoded) = current.decoded else { return };
+        let Some(mut decoded) = current.decoded else { return };
         let segments = current.setup.segments(&decoded.blocks);
         let Setup { sequence, header, cdfs, .. } = current.setup;
         let mut cdfs = match current.final_cdfs {
@@ -153,7 +154,7 @@ impl Decoder {
             bit_depth: sequence.info.bit_depth,
             layout: sequence.info.layout,
             color: sequence.info.color,
-            planes: decoded.planes,
+            planes: finish_planes(&sequence, &header, &mut decoded),
         });
         if header.show_frame {
             self.output.push(Frame { picture: picture.clone() });

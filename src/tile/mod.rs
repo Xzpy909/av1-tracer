@@ -28,7 +28,7 @@ use coefficients::Levels;
 use compensation::Predictions;
 use inter_modes::{Compound, InterIntra, MotionMode};
 use palette::Palettes;
-pub(crate) use restoration::RestorationUnit;
+pub(crate) use restoration::{RestorationFilter, RestorationUnit};
 use std::ops::Range;
 
 /// What all tiles of a frame have in common.
