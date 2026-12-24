@@ -7,7 +7,10 @@
 use crate::frame::Picture;
 use crate::grid::Grid;
 use crate::header::{ChromaMix, FilmGrain, ScalingCurve};
+use crate::pool::Pool;
+use crate::predict::inter::to_i16;
 use crate::tables::noise::GAUSSIAN;
+use std::sync::{Arc, OnceLock};
 
 /// The width and height of the noise patterns.
 const PATTERN_WIDTH: usize = 82;
@@ -19,71 +22,128 @@ const BLOCK_SIZE: usize = 32;
 /// The number of the color matrix of RGB video, where all planes have the same range.
 const MATRIX_IDENTITY: u8 = 0;
 
-/// Gives a copy of the picture with film grain.
-pub(crate) fn add_grain(picture: &Picture, grain: &FilmGrain) -> Picture {
-    let (width, height) = (picture.size.upscaled_width, picture.size.height);
-    let bit_depth = picture.bit_depth;
-    let depth_shift = bit_depth - 8;
-    let range = NoiseRange::new(bit_depth);
-
-    let luma_pattern = make_luma_pattern(grain, range);
-    let offsets = random_offsets(grain.seed, width, height);
-    let (min, max_luma, max_chroma) = if grain.limited_range {
-        let is_rgb = picture.color.matrix == MATRIX_IDENTITY;
-        (16 << depth_shift, 235 << depth_shift, if is_rgb { 235 } else { 240 } << depth_shift)
-    } else {
-        let max = (256 << depth_shift) - 1;
-        (0, max, max)
-    };
-
-    let mut output = picture.clone();
-    for (plane, samples) in output.planes.iter_mut().enumerate() {
-        let has_own_curve = plane == 0 || !grain.chroma_from_luma;
-        let curve = match plane {
-            0 => &grain.luma_curve,
-            _ if grain.chroma_from_luma => &grain.luma_curve,
-            _ => &grain.chroma_curves[plane - 1],
-        };
-        if curve.is_empty() && has_own_curve {
-            continue;
-        }
-        let shifts = if plane > 0 { picture.layout.shifts() } else { (0, 0) };
-        let chroma_pattern;
-        let pattern = if plane > 0 {
-            chroma_pattern = make_chroma_pattern(grain, plane - 1, &luma_pattern, shifts, range);
-            &chroma_pattern
-        } else {
-            &luma_pattern
-        };
-        let noise = Noise { pattern, offsets: &offsets, shifts, overlap: grain.overlap, range };
-        let scaling = scaling_table(curve, bit_depth);
-        let shift = u32::from(grain.scaling_shift);
-        let max = if plane > 0 { max_chroma } else { max_luma };
-        let (width, height) = picture.size.plane_size(shifts.0, shifts.1);
-
-        let mut noise_row = vec![0; width + BLOCK_SIZE];
-        let mut brightness = vec![0; width];
-        for y in 0..height {
-            noise.fill_row(y, &mut noise_row);
-            let row = samples.row_mut(y, 0..width);
-            if plane > 0 {
-                let luma = picture.planes[0].row(y << shifts.1, 0..picture.size.upscaled_width);
-                average_luma(luma, shifts.0, &mut brightness);
-                if !grain.chroma_from_luma {
-                    let mix = &grain.chroma_mix[plane - 1];
-                    mix_brightness(&mut brightness, row, mix, bit_depth);
-                }
-            } else {
-                brightness.copy_from_slice(row);
-            }
-            for ((sample, &noise), &brightness) in row.iter_mut().zip(&noise_row).zip(&brightness) {
-                let strength = i32::from(scaling[usize::from(brightness)]);
-                let noise = round(strength * i32::from(noise), shift);
-                *sample = (i32::from(*sample) + noise).clamp(min, max) as u16;
-            }
-        }
+/// Gives a copy of the picture with film grain, which is made by tasks for the pool.
+pub(crate) fn add_grain(picture: &Arc<Picture>, grain: &FilmGrain, pool: &Pool) -> Arc<Picture> {
+    let output = Arc::new(picture.new_like(pool.queue()));
+    let job = Arc::new(Job {
+        source: picture.clone(),
+        output: output.clone(),
+        grain: *grain,
+        planes: OnceLock::new(),
+    });
+    for band in 0..output.band_count() {
+        let job = job.clone();
+        pool.add(Box::new(move |_| job.fill_band(band)));
     }
     output
+}
+
+/// A picture that gets film grain.
+struct Job {
+    source: Arc<Picture>,
+    output: Arc<Picture>,
+    grain: FilmGrain,
+    /// What to add to each plane, as soon as the first task has made it.
+    planes: OnceLock<Vec<Option<PlaneNoise>>>,
+}
+
+/// The number of values that a sample with 12 bits can have.
+const MAX_VALUES: usize = 4096;
+
+/// The noise for a plane.
+struct PlaneNoise {
+    noise: Noise,
+    /// How strong it is for each value of a sample.
+    scaling: Box<[u8; MAX_VALUES]>,
+    max: i16,
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        // Without a panic, all bands are finished now.
+        self.output.fail();
+    }
+}
+
+impl Job {
+    fn make_noise(&self) -> Vec<Option<PlaneNoise>> {
+        let Job { source, grain, .. } = self;
+        let bit_depth = source.bit_depth;
+        let range = NoiseRange::new(bit_depth);
+        let luma_pattern = make_luma_pattern(grain, range);
+        let offsets = random_offsets(grain.seed, source.size.upscaled_width, source.size.height);
+        let make = |plane: usize| {
+            let has_own_curve = plane == 0 || !grain.chroma_from_luma;
+            let curve = match plane {
+                0 => &grain.luma_curve,
+                _ if grain.chroma_from_luma => &grain.luma_curve,
+                _ => &grain.chroma_curves[plane - 1],
+            };
+            if curve.is_empty() && has_own_curve {
+                return None;
+            }
+            let shifts = source.shifts(plane);
+            let pattern = match plane {
+                0 => luma_pattern.clone(),
+                _ => make_chroma_pattern(grain, plane - 1, &luma_pattern, shifts, range),
+            };
+            let max = match (grain.limited_range, plane) {
+                (false, _) => (256 << (bit_depth - 8)) - 1,
+                (true, 1..) if source.color.matrix != MATRIX_IDENTITY => 240 << (bit_depth - 8),
+                _ => 235 << (bit_depth - 8),
+            };
+            let offsets = offsets.clone();
+            Some(PlaneNoise {
+                noise: Noise { pattern, offsets, shifts, overlap: grain.overlap, range },
+                scaling: scaling_table(curve, bit_depth),
+                max,
+            })
+        };
+        (0..source.layout.planes()).map(make).collect()
+    }
+
+    fn fill_band(&self, band: usize) {
+        let Job { source, output, grain, .. } = self;
+        let input = source.band(band);
+        let planes = self.planes.get_or_init(|| self.make_noise());
+        let min = if grain.limited_range { 16 << (source.bit_depth - 8) } else { 0 };
+        let shift = u32::from(grain.scaling_shift);
+        let mut outputs = Vec::with_capacity(input.len());
+        for (plane, noise) in planes.iter().enumerate() {
+            let (shift_x, shift_y) = source.shifts(plane);
+            let (width, height) = source.size.plane_size(shift_x, shift_y);
+            let rows = source.band_rows(band, shift_y);
+            let mut samples = output.band_buffer(rows.clone(), input[plane].columns());
+            let Some(PlaneNoise { noise, scaling, max }) = noise else {
+                samples.data_mut().copy_from_slice(input[plane].data());
+                outputs.push(samples);
+                continue;
+            };
+            let mut noise_row = vec![0; width + BLOCK_SIZE];
+            let mut brightness = vec![0; width];
+            for y in rows.start..rows.end.min(height) {
+                noise.fill_row(y, &mut noise_row);
+                let row = input[plane].row(y, 0..width);
+                if plane > 0 {
+                    let luma = input[0].row(y << shift_y, 0..source.size.upscaled_width);
+                    average_luma(luma, shift_x, &mut brightness);
+                    if !grain.chroma_from_luma {
+                        let mix = &grain.chroma_mix[plane - 1];
+                        mix_brightness(&mut brightness, row, mix, source.bit_depth);
+                    }
+                } else {
+                    brightness.copy_from_slice(row);
+                }
+                for value in &mut brightness {
+                    *value = u16::from(scaling[usize::from(*value) % MAX_VALUES]);
+                }
+                let output = samples.row_mut(y, 0..width);
+                add_noise(row, output, &noise_row, &brightness, shift, (min, *max));
+            }
+            outputs.push(samples);
+        }
+        output.finish_band(band, outputs);
+    }
 }
 
 /// The smallest and the largest value of the noise.
@@ -220,16 +280,16 @@ fn random_offsets(seed: u16, width: usize, height: usize) -> Vec<Vec<(usize, usi
 }
 
 /// The noise for a whole plane, put together from parts of a pattern.
-struct Noise<'a> {
-    pattern: &'a Grid<i16>,
-    offsets: &'a [Vec<(usize, usize)>],
+struct Noise {
+    pattern: Grid<i16>,
+    offsets: Vec<Vec<(usize, usize)>>,
     shifts: (usize, usize),
     /// Whether blocks are blended at their edges.
     overlap: bool,
     range: NoiseRange,
 }
 
-impl Noise<'_> {
+impl Noise {
     /// The noise for a row of the plane. The output has room for a whole block at the end.
     fn fill_row(&self, y: usize, output: &mut [i16]) {
         let block_height = BLOCK_SIZE >> self.shifts.1;
@@ -282,7 +342,7 @@ fn blend_weights(shift: usize, distance: usize) -> (i32, i32) {
 }
 
 /// How strong the noise is for each value of a sample.
-fn scaling_table(curve: &ScalingCurve, bit_depth: u8) -> Vec<u8> {
+fn scaling_table(curve: &ScalingCurve, bit_depth: u8) -> Box<[u8; MAX_VALUES]> {
     let points = curve.points();
     let mut table = [0; 257];
     if let (Some(first), Some(last)) = (points.first(), points.last()) {
@@ -306,7 +366,29 @@ fn scaling_table(curve: &ScalingCurve, bit_depth: u8) -> Vec<u8> {
         let (start, end) = (i32::from(table[index]), i32::from(table[index + 1]));
         (start + round((end - start) * rest, shift)) as u8
     };
-    (0..256 << shift).map(between).collect()
+    let mut values = Box::new([0; MAX_VALUES]);
+    for (value, output) in values[..256 << shift].iter_mut().enumerate() {
+        *output = between(value);
+    }
+    values
+}
+
+/// Adds the noise to a row of samples, and limits them.
+fn add_noise(
+    samples: &[u16],
+    output: &mut [u16],
+    noise: &[i16],
+    strengths: &[u16],
+    shift: u32,
+    (min, max): (i16, i16),
+) {
+    let half = 1 << shift >> 1;
+    let noise = noise.iter().zip(strengths);
+    for ((output, &sample), (&noise, &strength)) in output.iter_mut().zip(samples).zip(noise) {
+        let product = i32::from(strength as i16) * i32::from(noise);
+        let noise = to_i16((product + half) >> (shift & 15));
+        *output = (sample as i16 + noise).max(min).min(max) as u16;
+    }
 }
 
 /// The luma samples at the places of the color samples.
@@ -315,8 +397,12 @@ fn average_luma(luma: &[u16], shift_x: usize, output: &mut [u16]) {
         output.copy_from_slice(luma);
         return;
     }
-    for (output, pair) in output.iter_mut().zip(luma.chunks(2)) {
-        *output = (pair[0] + pair[pair.len() - 1] + 1) >> 1;
+    let pairs = luma.chunks_exact(2);
+    if let ([last], Some(output)) = (pairs.remainder(), output.last_mut()) {
+        *output = *last;
+    }
+    for (output, pair) in output.iter_mut().zip(pairs) {
+        *output = (pair[0] + pair[1] + 1) >> 1;
     }
 }
 
@@ -324,9 +410,11 @@ fn average_luma(luma: &[u16], shift_x: usize, output: &mut [u16]) {
 fn mix_brightness(brightness: &mut [u16], samples: &[u16], mix: &ChromaMix, bit_depth: u8) {
     let max = (1 << bit_depth) - 1;
     let offset = mix.offset << (bit_depth - 8);
+    let (luma, chroma) = (mix.luma as i16, mix.chroma as i16);
     for (brightness, &sample) in brightness.iter_mut().zip(samples) {
-        let sum = i32::from(*brightness) * mix.luma + i32::from(sample) * mix.chroma;
-        *brightness = ((sum >> 6) + offset).clamp(0, max) as u16;
+        let sum = i32::from(*brightness as i16) * i32::from(luma)
+            + i32::from(sample as i16) * i32::from(chroma);
+        *brightness = to_i16((sum >> 6) + offset).clamp(0, max) as u16;
     }
 }
 
@@ -356,10 +444,9 @@ mod tests {
                 *value = x as i16;
             }
         }
-        let offsets = [vec![(0, 0), (15, 3)]];
+        let offsets = vec![vec![(0, 0), (15, 3)]];
         let range = NoiseRange::new(8);
-        let noise =
-            Noise { pattern: &pattern, offsets: &offsets, shifts: (0, 0), overlap: true, range };
+        let noise = Noise { pattern, offsets, shifts: (0, 0), overlap: true, range };
         let mut row = [0; 64];
         noise.fill_row(5, &mut row);
         assert_eq!(row[..3], [9, 10, 11]);

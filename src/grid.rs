@@ -8,6 +8,7 @@ use std::ops::{Index, IndexMut, Range};
 pub(crate) struct Grid<T> {
     data: Vec<T>,
     stride: usize,
+    /// Where the array starts. With a border around the frame this can be a wrapped negative number.
     first_row: usize,
     first_column: usize,
 }
@@ -22,9 +23,43 @@ impl<T: Copy> Grid<T> {
         }
     }
 
+    /// The same for the columns of a frame with a border on both sides. The rows are not known yet:
+    /// `move_to` sets the first one.
+    pub fn with_border(rows: usize, columns: usize, border: usize, value: T) -> Self {
+        let stride = columns + 2 * border;
+        let first_column = 0usize.wrapping_sub(border);
+        Grid { data: vec![value; rows * stride], stride, first_row: 0, first_column }
+    }
+
+    /// Uses the array for other rows, which start `border` rows before `row`.
+    pub fn move_to(&mut self, row: usize, border: usize) {
+        self.first_row = row.wrapping_sub(border);
+    }
+
+    /// The place of a value in `data`. The position may lie in the border.
     #[inline]
-    fn index(&self, row: usize, column: usize) -> usize {
-        (row - self.first_row) * self.stride + (column - self.first_column)
+    pub fn index(&self, row: usize, column: usize) -> usize {
+        let row = row.wrapping_sub(self.first_row);
+        row.wrapping_mul(self.stride).wrapping_add(column.wrapping_sub(self.first_column))
+    }
+
+    /// All values, row after row.
+    pub fn data(&self) -> &[T] {
+        &self.data
+    }
+
+    pub fn data_mut(&mut self) -> &mut [T] {
+        &mut self.data
+    }
+
+    /// Makes an array from its values.
+    pub fn from_data(rows: Range<usize>, columns: Range<usize>, data: Vec<T>) -> Self {
+        debug_assert_eq!(data.len(), rows.len() * columns.len());
+        Grid { data, stride: columns.len(), first_row: rows.start, first_column: columns.start }
+    }
+
+    pub fn into_data(self) -> Vec<T> {
+        self.data
     }
 
     pub fn columns(&self) -> Range<usize> {
@@ -70,13 +105,6 @@ impl<T: Copy> Grid<T> {
             self.row_mut(row, columns.clone()).fill(value);
         }
     }
-
-    /// Copies all values of a smaller array to the same positions here.
-    pub fn copy_from(&mut self, part: &Grid<T>) {
-        for row in part.rows() {
-            self.row_mut(row, part.columns()).copy_from_slice(part.row(row, part.columns()));
-        }
-    }
 }
 
 impl<T: Copy> Index<(usize, usize)> for Grid<T> {
@@ -85,14 +113,14 @@ impl<T: Copy> Index<(usize, usize)> for Grid<T> {
     /// The value at a row and column.
     #[inline]
     fn index(&self, (row, column): (usize, usize)) -> &T {
-        &self.data[Grid::index(self, row, column)]
+        &self.data[self.index(row, column)]
     }
 }
 
 impl<T: Copy> IndexMut<(usize, usize)> for Grid<T> {
     #[inline]
     fn index_mut(&mut self, (row, column): (usize, usize)) -> &mut T {
-        let index = Grid::index(self, row, column);
+        let index = self.index(row, column);
         &mut self.data[index]
     }
 }
@@ -102,14 +130,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parts() {
-        let mut whole = Grid::new(0..4, 0..6, 0);
+    fn positions() {
         let mut part = Grid::new(2..4, 3..6, 1);
         part[(3, 5)] = 7;
         part.fill(2..3, 3..5, 9);
-        whole.copy_from(&part);
-        assert_eq!(whole.row(1, 0..6), [0, 0, 0, 0, 0, 0]);
-        assert_eq!(whole.row(2, 0..6), [0, 0, 0, 9, 9, 1]);
-        assert_eq!(whole.tail(3, 2), [0, 1, 1, 7]);
+        assert_eq!(part.row(2, 3..6), [9, 9, 1]);
+        assert_eq!(part.tail(3, 4), [1, 7]);
+    }
+
+    #[test]
+    fn border() {
+        let mut grid = Grid::with_border(4, 3, 2, 0);
+        grid.move_to(0, 1);
+        grid[(0, 0)] = 5;
+        assert_eq!(grid.index(0, 0), 7 + 2);
+        assert_eq!(grid.index(0usize.wrapping_sub(1), 0usize.wrapping_sub(2)), 0);
+        grid.move_to(64, 1);
+        assert_eq!(grid[(64, 0)], 5);
     }
 }

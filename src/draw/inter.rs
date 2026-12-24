@@ -1,16 +1,16 @@
 //! Predicting blocks from other frames, or from an earlier part of the same frame.
 
-use super::inter_modes::{Compound, MotionMode};
-use super::residual::IntraMode;
-use super::{Block, Tile};
+use super::blocks::{IntraMode, Painter};
+use super::Drawing;
 use crate::block::{mode, BlockInfo, BlockSize, TxSize};
-use crate::frame::Reference;
-use crate::header::{SequenceHeader, INTRA_FRAME};
+use crate::frame::Picture;
+use crate::header::INTRA_FRAME;
 use crate::predict::blend::{self, Mask};
 use crate::predict::inter::{
     predict, Buffers, Motion, Rounding, Source, ToPrediction, ToSamples, MAX_SIZE,
 };
 use crate::predict::warp::Warp;
+use crate::tile::{Compound, MotionMode, PlannedBlock, WarpSamples};
 
 /// Space for predictions that will be combined.
 pub(super) struct Predictions {
@@ -44,9 +44,13 @@ struct Area {
     height: usize,
 }
 
-impl<'a> Tile<'a> {
-    /// Predicts all planes of a block.
-    pub(super) fn predict_inter(&mut self, block: &Block) {
+impl Painter<'_> {
+    /// Predicts all planes of a block. If it is warped, this takes the next samples.
+    pub fn predict_inter<'s>(
+        &mut self,
+        block: &PlannedBlock,
+        warp_samples: &mut impl Iterator<Item = &'s WarpSamples>,
+    ) {
         let size = block.info.size;
         let warp = match block.motion_mode {
             MotionMode::Warped => {
@@ -54,12 +58,13 @@ impl<'a> Tile<'a> {
                     block.row * 4 + size.height() / 2 - 1,
                     block.column * 4 + size.width() / 2 - 1,
                 );
-                Warp::estimate(center, block.info.mv[0], block.warp_samples.as_slice())
+                let samples = warp_samples.next().map_or(&[][..], WarpSamples::as_slice);
+                Warp::estimate(center, block.info.mv[0], samples)
             }
             _ => None,
         };
         for plane in 0..if block.has_chroma { 3 } else { 1 } {
-            let (shift_x, shift_y) = self.shifts(plane);
+            let (shift_x, shift_y) = self.drawing.shifts(plane);
             let plane_size = if plane > 0 { block.uv_size } else { size };
             let area = Area {
                 plane,
@@ -87,7 +92,7 @@ impl<'a> Tile<'a> {
                 let first_column = (block.column >> shift_x) << shift_x;
                 for (r, y) in (0..area.height).step_by(own_height).enumerate() {
                     for (c, x) in (0..area.width).step_by(own_width).enumerate() {
-                        let source = self.output.blocks[(first_row + r, first_column + c)];
+                        let source = self.drawing.blocks[(first_row + r, first_column + c)];
                         let part = Area {
                             row: area.row + y,
                             column: area.column + x,
@@ -108,8 +113,8 @@ impl<'a> Tile<'a> {
     }
 
     /// Whether all blocks that share an area of a color plane are predicted from other frames.
-    fn are_all_inter(&self, block: &Block, area: Area) -> bool {
-        let (shift_x, shift_y) = self.shifts(area.plane);
+    fn are_all_inter(&self, block: &PlannedBlock, area: Area) -> bool {
+        let (shift_x, shift_y) = self.drawing.shifts(area.plane);
         let row = (block.row >> shift_y) << shift_y;
         let column = (block.column >> shift_x) << shift_x;
         (row..row + ((area.height / 4) << shift_y)).all(|row| {
@@ -122,16 +127,22 @@ impl<'a> Tile<'a> {
 
     /// Predicts an area with the reference frames and vectors of `source`, which usually is the
     /// block itself.
-    fn predict_area(&mut self, block: &Block, source: &BlockInfo, area: Area, warp: Option<&Warp>) {
-        let bit_depth = self.frame.sequence.info.bit_depth;
-        let shifts = self.shifts(area.plane);
+    fn predict_area(
+        &mut self,
+        block: &PlannedBlock,
+        source: &BlockInfo,
+        area: Area,
+        warp: Option<&Warp>,
+    ) {
+        let bit_depth = self.drawing.sequence.info.bit_depth;
+        let shifts = self.drawing.shifts(area.plane);
         let size = (area.width, area.height);
         let predictions = &mut self.predictions;
         let buffers = &mut predictions.buffers;
-        let grid = &mut self.output.planes[area.plane];
+        let grid = &mut self.planes[area.plane];
         let stride = grid.stride();
         let output = grid.tail_mut(area.row, area.column);
-        let predictor = Predictor { tile: self.frame, block, source, area, shifts, warp };
+        let predictor = Predictor { drawing: self.drawing, block, source, area, shifts, warp };
 
         if !source.is_compound() {
             let rounding = ToSamples::new(bit_depth);
@@ -170,7 +181,7 @@ impl<'a> Tile<'a> {
                 return;
             }
             Compound::Distance => {
-                let weights = self.frame.distance_weights(source.references);
+                let weights = self.drawing.distance_weights(source.references);
                 blend::mix(parts, weights, bit_depth, output, stride, area.width);
                 return;
             }
@@ -187,17 +198,19 @@ impl<'a> Tile<'a> {
     }
 
     /// Mixes the edges of a block with predictions that use the vectors of its neighbors.
-    fn mix_with_neighbors(&mut self, block: &Block, plane_size: BlockSize, area: Area) {
+    fn mix_with_neighbors(&mut self, block: &PlannedBlock, plane_size: BlockSize, area: Area) {
         let size = block.info.size;
-        let frame_size = &self.frame.header.size;
-        let (shift_x, shift_y) = self.shifts(area.plane);
-        if block.above.is_some() && plane_size >= BlockSize::B8x8 {
+        let frame_size = &self.drawing.header.size;
+        let (shift_x, shift_y) = self.drawing.shifts(area.plane);
+        if self.block_at(block.row.checked_sub(1), Some(block.column)).is_some()
+            && plane_size >= BlockSize::B8x8
+        {
             let limit = (size.width_log2() - 2).min(4);
             let end = (block.column + size.width4()).min(frame_size.mi_cols);
             let mut column = block.column;
             let mut count = 0;
             while count < limit && column < end {
-                let other = self.output.blocks[(block.row - 1, column | 1)];
+                let other = self.drawing.blocks[(block.row - 1, column | 1)];
                 let step = other.size.width4().clamp(2, 16);
                 if !other.is_intra() {
                     count += 1;
@@ -212,13 +225,13 @@ impl<'a> Tile<'a> {
                 column += step;
             }
         }
-        if block.left.is_some() {
+        if self.block_at(Some(block.row), block.column.checked_sub(1)).is_some() {
             let limit = (size.height_log2() - 2).min(4);
             let end = (block.row + size.height4()).min(frame_size.mi_rows);
             let mut row = block.row;
             let mut count = 0;
             while count < limit && row < end {
-                let other = self.output.blocks[(row | 1, block.column - 1)];
+                let other = self.drawing.blocks[(row | 1, block.column - 1)];
                 let step = other.size.height4().clamp(2, 16);
                 if !other.is_intra() {
                     count += 1;
@@ -235,16 +248,22 @@ impl<'a> Tile<'a> {
         }
     }
 
-    fn mix_with_neighbor(&mut self, block: &Block, other: &BlockInfo, area: Area, is_above: bool) {
-        let shifts = self.shifts(area.plane);
+    fn mix_with_neighbor(
+        &mut self,
+        block: &PlannedBlock,
+        other: &BlockInfo,
+        area: Area,
+        is_above: bool,
+    ) {
+        let shifts = self.drawing.shifts(area.plane);
         let predictions = &mut self.predictions;
         let predictor =
-            Predictor { tile: self.frame, block, source: other, area, shifts, warp: None };
-        let rounding = ToSamples::new(self.frame.sequence.info.bit_depth);
+            Predictor { drawing: self.drawing, block, source: other, area, shifts, warp: None };
+        let rounding = ToSamples::new(self.drawing.sequence.info.bit_depth);
         let samples = &mut predictions.other;
         predictor.predict_block(0, &mut predictions.buffers, rounding, samples, area.width);
         let samples = &samples[..area.width * area.height];
-        let grid = &mut self.output.planes[area.plane];
+        let grid = &mut self.planes[area.plane];
         let stride = grid.stride();
         let output = grid.tail_mut(area.row, area.column);
         let size = (area.width, area.height);
@@ -256,8 +275,8 @@ impl<'a> Tile<'a> {
     }
 
     /// Copies a block from an earlier part of the frame.
-    fn copy_block(&mut self, block: &Block, area: Area) {
-        let (shift_x, shift_y) = self.shifts(area.plane);
+    fn copy_block(&mut self, block: &PlannedBlock, area: Area) {
+        let (shift_x, shift_y) = self.drawing.shifts(area.plane);
         let mv = block.info.mv[0];
         // In units of 1/16 sample. Only color planes can have fractions, which are always 1/2.
         let (row, column) =
@@ -267,11 +286,18 @@ impl<'a> Tile<'a> {
         let first_column = (area.column as i32 + (column >> 4)) as usize;
         let columns = first_column..first_column + area.width + half_x;
         let width = columns.len();
-        let grid = &mut self.output.planes[area.plane];
+        let first_line = self.drawing.first_line(self.index, shift_y);
+        let picture = &self.drawing.picture;
+        let grid = &mut self.planes[area.plane];
         let copy = &mut self.predictions.other;
         copy.resize(MAX_SIZE * MAX_SIZE + 2 * MAX_SIZE + 1, 0);
         for (y, copy) in copy.chunks_exact_mut(width).take(area.height + half_y).enumerate() {
-            copy.copy_from_slice(grid.row(first_row + y, columns.clone()));
+            let row = first_row + y;
+            let source = match row >= first_line {
+                true => &*grid,
+                false => &picture.band(picture.band_of(row, shift_y))[area.plane],
+            };
+            copy.copy_from_slice(source.row(row, columns.clone()));
         }
         for y in 0..area.height {
             let output = grid.row_mut(area.row + y, area.column..area.column + area.width);
@@ -287,8 +313,8 @@ impl<'a> Tile<'a> {
 
 /// Predicts an area from one of the reference frames of a block.
 struct Predictor<'a, 'b> {
-    tile: &'a super::FrameContext<'a>,
-    block: &'b Block,
+    drawing: &'a Drawing,
+    block: &'b PlannedBlock,
     /// The block whose vectors are used.
     source: &'b BlockInfo,
     area: Area,
@@ -296,17 +322,15 @@ struct Predictor<'a, 'b> {
     warp: Option<&'b Warp>,
 }
 
-impl Predictor<'_, '_> {
-    fn reference(&self, list: usize) -> Option<(usize, &Reference)> {
+impl<'a> Predictor<'a, '_> {
+    fn reference(&self, list: usize) -> Option<(usize, &'a Picture)> {
         let reference = self.source.references[list];
         let index = usize::try_from(reference).ok()?;
-        Some((index, self.tile.references[index]?))
+        Some((index, self.drawing.references[index].as_deref()?))
     }
 
-    fn plane<'r>(&self, reference: &'r Reference) -> Source<'r> {
-        let picture = &reference.picture;
-        let (width, height) = picture.size.plane_size(self.shifts.0, self.shifts.1);
-        Source { samples: &picture.planes[self.area.plane], width, height }
+    fn plane<'r>(&self, picture: &'r Picture) -> Source<'r> {
+        Source::new(picture, self.area.plane)
     }
 
     /// Predicts the area, and warps it if necessary.
@@ -321,12 +345,12 @@ impl Predictor<'_, '_> {
         let Some((index, reference)) = self.reference(list) else { return };
         let area = self.area;
         let is_global = matches!(self.block.info.mode, mode::GLOBAL_MV | mode::GLOBAL_GLOBAL_MV);
-        let warp = if area.width < 8 || area.height < 8 || self.tile.header.integer_mv {
+        let warp = if area.width < 8 || area.height < 8 || self.drawing.header.integer_mv {
             None
         } else if self.warp.is_some() {
             self.warp
-        } else if is_global && !self.tile.scales[index].is_scaled() {
-            self.tile.global_warps[index].as_ref()
+        } else if is_global && !self.drawing.scales[index].is_scaled() {
+            self.drawing.global_warps[index].as_ref()
         } else {
             None
         };
@@ -336,7 +360,7 @@ impl Predictor<'_, '_> {
                 (area.row, area.column),
                 (area.width, area.height),
                 self.shifts,
-                self.tile.sequence.info.bit_depth,
+                self.drawing.sequence.info.bit_depth,
                 rounding,
                 output,
                 stride,
@@ -364,20 +388,20 @@ impl Predictor<'_, '_> {
             mv: self.source.mv[list],
             shift_x: self.shifts.0,
             shift_y: self.shifts.1,
-            scale: self.tile.scales[index],
+            scale: self.drawing.scales[index],
             filters: self.source.filters,
         };
-        let bit_depth = self.tile.sequence.info.bit_depth;
+        let bit_depth = self.drawing.sequence.info.bit_depth;
         predict(&self.plane(reference), &motion, bit_depth, buffers, rounding, output, stride);
     }
 }
 
-impl super::FrameContext<'_> {
+impl Drawing {
     /// Weights for two predictions, depending on how far away their frames are. The sum is 16.
     fn distance_weights(&self, references: [i8; 2]) -> [i32; 2] {
         const WEIGHTS: [[i32; 2]; 4] = [[9, 7], [11, 5], [12, 4], [13, 3]];
         const LIMITS: [[i32; 2]; 3] = [[2, 3], [2, 5], [2, 7]];
-        let sequence: &SequenceHeader = self.sequence;
+        let sequence = &self.sequence;
         let [second, first] = references.map(|reference| {
             let hint = self.header.order_hints[reference.max(INTRA_FRAME) as usize];
             sequence.relative_distance(hint, self.header.order_hint).abs().min(31)

@@ -446,6 +446,7 @@ impl<'a> Track<'a> {
         let mut decoder = Decoder::new();
         decoder.set_max_samples(options.max_pixels);
         decoder.set_image(0, None);
+        decoder.set_threads(options.threads);
         decoder
     }
 

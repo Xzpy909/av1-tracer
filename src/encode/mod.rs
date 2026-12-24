@@ -260,13 +260,8 @@ fn encode_key_frame(frame: &Frame, sequence: &SequenceHeader, mut header: FrameH
         }
     }
 
-    let picture = Picture {
-        size,
-        bit_depth,
-        layout: sequence.info.layout,
-        color: sequence.info.color,
-        planes: rebuilt.planes,
-    };
+    let StreamInfo { bit_depth, layout, color, .. } = sequence.info;
+    let picture = Picture::from_planes(size, bit_depth, layout, color, rebuilt.planes);
     let mut data = Vec::new();
     write_obu(ObuKind::TemporalDelimiter, &[], &mut data);
     write_obu(ObuKind::SequenceHeader, &headers::write_sequence(sequence), &mut data);

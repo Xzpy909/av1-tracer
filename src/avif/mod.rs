@@ -20,15 +20,20 @@ mod boxes;
 mod color;
 mod raster;
 
-use crate::decoder::Decoder;
+use crate::decoder::{default_threads, Decoder};
 use crate::error::{DecodeError, Result};
-use crate::frame::Frame;
-use crate::header::{ChromaLayout, ColorInfo};
+use crate::frame::{Frame, Picture};
+use crate::header::{ChromaLayout, ColorInfo, FrameSize};
 use crate::obu::{read_obu, ObuKind};
+use crate::pool::in_parallel;
 use boxes::{Colors, Item, Kind, Meta, Property, Reader, Transform};
 use color::Alpha;
 use raster::{Raster, Sample};
+use std::borrow::Cow;
 use std::sync::Arc;
+
+/// A plane of an image.
+type Samples = crate::grid::Grid<u16>;
 
 pub use animation::{Animation, AnimationFrame, Frames};
 
@@ -46,6 +51,9 @@ pub struct Options {
     pub apply_transforms: bool,
     /// How to enlarge the color planes, which are often smaller than the image.
     pub upsampling: Upsampling,
+    /// Largest number of threads to use, by default one per CPU core. Use 1 if the program already
+    /// decodes several files at once. The result does not depend on it.
+    pub threads: usize,
 }
 
 impl Default for Options {
@@ -55,6 +63,7 @@ impl Default for Options {
             eight_bit: false,
             apply_transforms: true,
             upsampling: Upsampling::default(),
+            threads: default_threads(),
         }
     }
 }
@@ -330,13 +339,16 @@ impl<'m, 'a> MainImage<'m, 'a> {
 
     fn decode(&self, options: &Options) -> Result<Image> {
         let alpha = self.alpha();
-        // The color planes and the alpha plane are independent, so the order does not matter.
-        let frame = self.decode_item(self.item, options)?;
-        let alpha = match &alpha {
-            None => None,
-            Some(Layers::Item(item)) => Some(self.decode_item(item, options)?),
-            Some(Layers::Tiles(tiles)) => Some(self.decode_grid(self.item, tiles, options)?),
+        // The color planes and the alpha plane are independent.
+        let parts = [Some(Layers::Item(self.item)), alpha];
+        let decode = |part| match part {
+            Layers::Item(item) => self.decode_item(item, options),
+            Layers::Tiles(tiles) => self.decode_grid(self.item, &tiles, options),
         };
+        let parts = parts.into_iter().flatten().collect();
+        let mut frames = in_parallel(options.threads, parts, decode).into_iter();
+        let frame = frames.next().ok_or(DecodeError::Invalid("the image has no data"))??;
+        let alpha = frames.next().transpose()?;
         let (color, icc_profile) = self.colors()?;
         let color = color.unwrap_or(frame.color());
         let transforms: Vec<_> = self.transforms().filter(|_| options.apply_transforms).collect();
@@ -351,7 +363,10 @@ impl<'m, 'a> MainImage<'m, 'a> {
     /// Decodes an image that is stored as AV1, or as a grid of such images.
     fn decode_item(&self, item: &Item, options: &Options) -> Result<Frame> {
         match &item.kind {
-            b"av01" => decode_av1(self.meta, item, &self.meta.data(item)?, options.max_pixels),
+            b"av01" => {
+                let data = self.meta.data(item)?;
+                decode_av1(self.meta, item, &data, options.max_pixels, options.threads)
+            }
             b"grid" => {
                 let tiles = self.meta.references(b"dimg", item.id).iter();
                 let tiles = tiles.map(|&id| self.meta.item(id)).collect::<Result<Vec<_>>>()?;
@@ -372,33 +387,63 @@ impl<'m, 'a> MainImage<'m, 'a> {
         if grid.width.saturating_mul(grid.height) > options.max_pixels {
             return Err(DecodeError::Unsupported("the image is larger than allowed"));
         }
+        if tiles.iter().any(|tile| &tile.kind != b"av01") {
+            return Err(DecodeError::Unsupported("tiles that are not AV1 images"));
+        }
         let mut whole = None;
-        let mut first = None;
-        for (i, (tile, data)) in tiles.iter().zip(self.meta.tile_data(tiles)?).enumerate() {
-            if &tile.kind != b"av01" {
-                return Err(DecodeError::Unsupported("tiles that are not AV1 images"));
+        let mut first: Option<Frame> = None;
+        let mut data = tiles.iter().zip(self.meta.tile_data(tiles)?).enumerate();
+        // Reading a tile takes one thread, so it is best to decode some at the same time. Not all
+        // of them, because this keeps their samples in memory.
+        let count = options.threads.clamp(1, 16).min(tiles.len());
+        let threads = options.threads.div_ceil(count);
+        loop {
+            let group: Vec<_> = data.by_ref().take(count).collect();
+            if group.is_empty() {
+                break;
             }
-            let tile = decode_av1(self.meta, tile, &data, options.max_pixels)?;
-            let first = first.get_or_insert_with(|| tile.clone());
-            let format =
-                |frame: &Frame| (frame.width(), frame.height(), frame.bit_depth(), frame.layout());
-            if format(&tile) != format(first) {
-                return Err(DecodeError::Invalid("the tiles of the image do not fit together"));
-            }
-            grid.check_tile(first)?;
-            let whole = whole.get_or_insert_with(|| first.new_like(grid.width, grid.height));
-            let (row, column) = (i / grid.columns, i % grid.columns);
-            for (plane, output) in tile.planes().zip(&mut whole.planes) {
-                let (top, left) = (row * plane.height(), column * plane.width());
-                let width = plane.width().min(output.columns().end - left);
-                for (y, samples) in (top..output.rows().end).zip(plane.rows()) {
-                    output.row_mut(y, left..left + width).copy_from_slice(&samples[..width]);
+            let decode = |(i, (tile, data)): (usize, (&&Item, Cow<[u8]>))| {
+                (i, decode_av1(self.meta, tile, &data, options.max_pixels, threads))
+            };
+            for (i, tile) in in_parallel(count, group, decode) {
+                let tile = tile?;
+                let first = first.get_or_insert_with(|| tile.clone());
+                let format = |frame: &Frame| {
+                    (frame.width(), frame.height(), frame.bit_depth(), frame.layout())
+                };
+                if format(&tile) != format(first) {
+                    return Err(DecodeError::Invalid("the tiles of the image do not fit together"));
+                }
+                grid.check_tile(first)?;
+                let size = FrameSize::new(grid.width, grid.height);
+                let whole = whole.get_or_insert_with(|| empty_planes(size, first.layout()));
+                let (row, column) = (i / grid.columns, i % grid.columns);
+                for (plane, output) in tile.planes().zip(whole) {
+                    let (top, left) = (row * plane.height(), column * plane.width());
+                    let width = plane.width().min(output.columns().end - left);
+                    for (y, samples) in (top..output.rows().end).zip(plane.rows()) {
+                        output.row_mut(y, left..left + width).copy_from_slice(&samples[..width]);
+                    }
                 }
             }
         }
-        let picture = whole.ok_or(DecodeError::Invalid("the image has no tiles"))?;
-        Ok(Frame { picture: Arc::new(picture) })
+        let (Some(planes), Some(first)) = (whole, first) else {
+            return Err(DecodeError::Invalid("the image has no tiles"));
+        };
+        let size = FrameSize::new(grid.width, grid.height);
+        let (depth, layout, color) = (first.bit_depth(), first.layout(), first.color());
+        Ok(Frame { picture: Arc::new(Picture::from_planes(size, depth, layout, color, planes)) })
     }
+}
+
+/// Makes room for the samples of an image.
+fn empty_planes(size: FrameSize, layout: ChromaLayout) -> Vec<Samples> {
+    let planes = (0..layout.planes()).map(|plane| {
+        let (shift_x, shift_y) = if plane > 0 { layout.shifts() } else { (0, 0) };
+        let (width, height) = size.plane_size(shift_x, shift_y);
+        Samples::new(0..height, 0..width, 0)
+    });
+    planes.collect()
 }
 
 /// The images for the transparency.
@@ -454,10 +499,17 @@ impl Grid {
 }
 
 /// Decodes the data of an image that is stored as AV1.
-fn decode_av1(meta: &Meta, item: &Item, data: &[u8], max_pixels: usize) -> Result<Frame> {
+fn decode_av1(
+    meta: &Meta,
+    item: &Item,
+    data: &[u8],
+    max_pixels: usize,
+    threads: usize,
+) -> Result<Frame> {
     meta.check_properties(item)?;
     let mut decoder = Decoder::new();
     decoder.set_max_samples(max_pixels);
+    decoder.set_threads(threads);
     let (mut operating_point, mut layer, mut headers) = (0, None, &[][..]);
     for property in meta.properties(item) {
         match *property {
@@ -505,7 +557,7 @@ fn finish(
 ) -> Result<Image> {
     let depth = color::rgb_depth(frame.layout(), frame.bit_depth(), &settings.color);
     let bit_depth = if options.eight_bit { 8 } else { depth };
-    let format = Format { bit_depth, upsampling: options.upsampling };
+    let format = Format { bit_depth, upsampling: options.upsampling, threads: options.threads };
     if bit_depth == 8 {
         finish_with(frame, alpha, settings, format, Pixels::U8)
     } else {
@@ -516,6 +568,7 @@ fn finish(
 struct Format {
     bit_depth: u8,
     upsampling: Upsampling,
+    threads: usize,
 }
 
 fn finish_with<T: Sample>(
@@ -532,8 +585,7 @@ fn finish_with<T: Sample>(
         return Err(DecodeError::Unsupported("so many rotations and other changes"));
     }
     let alpha = alpha.map(Alpha::new).transpose()?;
-    let mut raster: Raster<T> =
-        color::to_rgb(frame, alpha, &color, format.bit_depth, format.upsampling)?;
+    let mut raster: Raster<T> = color::to_rgb(frame, alpha, &color, &format)?;
     for transform in transforms {
         raster = raster.apply(transform)?;
     }

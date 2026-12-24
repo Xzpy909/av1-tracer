@@ -331,6 +331,15 @@ impl SequenceHeader {
         self.info.layout.planes()
     }
 
+    /// The width and height of a superblock in luma samples.
+    pub fn superblock_size(&self) -> usize {
+        if self.superblock_128 {
+            128
+        } else {
+            64
+        }
+    }
+
     /// How far `a` lies after `b` in display order. Order hints wrap around, so the result is only
     /// right for frames that are close to each other.
     pub fn relative_distance(&self, a: u32, b: u32) -> i32 {
