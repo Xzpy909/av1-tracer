@@ -18,8 +18,8 @@ pub enum DecodeError {
 impl fmt::Display for DecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            DecodeError::Invalid(what) => write!(f, "invalid AV1 data: {what}"),
-            DecodeError::Unsupported(what) => write!(f, "unsupported AV1 data: {what}"),
+            DecodeError::Invalid(what) => write!(f, "invalid data: {what}"),
+            DecodeError::Unsupported(what) => write!(f, "not supported: {what}"),
             DecodeError::MissingReference => write!(f, "an earlier frame is missing"),
         }
     }
