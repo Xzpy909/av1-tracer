@@ -4,6 +4,10 @@ use crate::block::Mv;
 use crate::frame::Picture;
 use crate::tables::interpolation::SUBPEL_FILTERS;
 
+/// The number of the filter for smooth areas. The usual one has the number 0.
+pub(crate) const SMOOTH: u8 = 1;
+/// The number of the filter that keeps the most detail.
+pub(crate) const SHARP: u8 = 2;
 /// The number of the filter that mixes the two closest samples.
 pub(crate) const BILINEAR: u8 = 3;
 

@@ -31,8 +31,7 @@
 //! Damaged files give errors, never a panic. After an error in a video, decoding can go on with the next
 //! packet.
 //!
-//! [`Encoder`] turns frames into packets, and [`IvfWriter`] puts these into a file. So far every frame
-//! is a key frame, so videos are much larger than they have to be.
+//! [`Encoder`] turns frames into packets, and [`IvfWriter`] puts these into a file.
 
 pub mod avif;
 mod bits;

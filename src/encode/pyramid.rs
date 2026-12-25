@@ -45,6 +45,22 @@ impl SmallPlane {
         &self.data[((row + border) * self.stride as isize + column + border) as usize..]
     }
 
+    /// Whether a block is inside of the plane and its border. The block has a position and a size,
+    /// and needs some more samples on each side.
+    #[inline]
+    pub fn has_block(
+        &self,
+        (row, column): (isize, isize),
+        (width, height): (usize, usize),
+        more: usize,
+    ) -> bool {
+        let is_inside = |start: isize, length: usize, end: usize| {
+            start >= more as isize - BORDER as isize
+                && start + (length + more) as isize <= (end + BORDER) as isize
+        };
+        is_inside(row, height, self.height) && is_inside(column, width, self.width)
+    }
+
     /// The same plane in half of the size. Each sample is the average of four.
     fn half(&self) -> Self {
         SmallPlane::new(self.width.div_ceil(2), self.height.div_ceil(2), |y, output| {
@@ -128,6 +144,20 @@ mod tests {
         assert_eq!(plane.tail(-7, -9)[0], 0);
         assert_eq!(plane.tail(5, 20)[..3], [70; 3]);
         assert_eq!(plane.tail(12 + BORDER as isize, 2)[0], 122);
+        // Blocks with 16x8 samples in the corners, and those that are one sample further outside
+        let (last, border) =
+            ((13 + BORDER as isize - 8, 21 + BORDER as isize - 16), BORDER as isize);
+        for (place, is_inside) in [
+            ((-border, -border), true),
+            ((-border - 1, 0), false),
+            ((0, -border - 1), false),
+            (last, true),
+            ((last.0 + 1, 0), false),
+            ((0, last.1 + 1), false),
+        ] {
+            assert_eq!(plane.has_block(place, (16, 8), 0), is_inside, "{place:?}");
+        }
+        assert!(!plane.has_block(last, (16, 8), 1) && plane.has_block((0, 0), (16, 8), 1));
         let half = &pyramid.planes[1];
         assert_eq!((half.width, half.height), (11, 7));
         // The averages of 0, 1, 10, 11 and of 120, 121 and the row below, which repeats them

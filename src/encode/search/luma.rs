@@ -23,12 +23,10 @@ const TRIED_MODES: usize = 4;
 const PLAIN_MODES: [u8; 5] = [mode::DC, mode::SMOOTH, mode::SMOOTH_V, mode::SMOOTH_H, mode::PAETH];
 
 impl Search<'_> {
-    /// Finds the best mode, transform size and levels for the luma samples of a block. Returns
-    /// the cost, or infinity if it is more than the limit.
+    /// Finds the best mode, transform size and levels for the luma samples of a block, after
+    /// `rank_luma_modes`. Returns the cost, or infinity if it is more than the limit.
     pub(super) fn search_luma(&mut self, block: &mut PlannedBlock, limit: f32) -> f32 {
         let mut candidates = std::mem::take(&mut self.candidates);
-        self.rank_luma_modes(block, &mut candidates);
-
         // Looks closer at the best ones.
         candidates.truncate(TRIED_MODES);
         let size = block.size.max_tx_size();
@@ -73,13 +71,29 @@ impl Search<'_> {
         });
     }
 
-    /// Estimates the costs of the luma modes, and sorts them with the best one first.
-    pub(super) fn rank_luma_modes(
+    /// Estimates the costs of the luma modes, and sorts them with the best one first. Returns the
+    /// lowest estimate. It is infinite if all modes seem to cost more than the limit, which can
+    /// be known before all of them have been compared.
+    pub(super) fn rank_luma_modes(&mut self, block: &PlannedBlock, limit: f32) -> f32 {
+        let mut candidates = std::mem::take(&mut self.candidates);
+        candidates.clear();
+        self.add_luma_modes(block, limit, &mut candidates);
+        candidates.sort_by(|a, b| a.estimate.total_cmp(&b.estimate));
+        let best = candidates[0].estimate;
+        self.candidates = candidates;
+        if best < limit {
+            best
+        } else {
+            f32::INFINITY
+        }
+    }
+
+    fn add_luma_modes(
         &mut self,
         block: &PlannedBlock,
+        limit: f32,
         candidates: &mut Vec<Candidate>,
     ) {
-        candidates.clear();
         let size = block.size.max_tx_size();
         let around = self.predictor(block, 0, (block.row, block.column), size);
         let add = |s: &mut Self, candidates: &mut Vec<Candidate>, mode: IntraMode| {
@@ -87,6 +101,10 @@ impl Search<'_> {
         };
         for mode in PLAIN_MODES {
             add(self, candidates, IntraMode { mode, ..IntraMode::default() });
+        }
+        // The other modes are rarely that much better.
+        if candidates.iter().all(|candidate| candidate.estimate > 1.5 * limit) {
+            return;
         }
         if self.frame.allows_filter_intra(block.size) {
             for filter in 0..5 {
@@ -114,7 +132,6 @@ impl Search<'_> {
                 }
             }
         }
-        candidates.sort_by(|a, b| a.estimate.total_cmp(&b.estimate));
     }
 
     fn estimate_luma_mode(
@@ -128,7 +145,7 @@ impl Search<'_> {
             writer.filter_intra(block, mode);
         });
         let sum = self.estimate_prediction(0, (block.row, block.column), mode, around);
-        Candidate { mode, bits, estimate: bits + sum * self.frame.estimate_prices[0] }
+        Candidate { mode, bits, estimate: bits + sum * self.quality.estimate_prices[0] }
     }
 
     /// Predicts an area into `self.prediction`.

@@ -7,6 +7,7 @@ mod restoration;
 pub(super) use restoration::UnitFilters;
 
 use super::plan::Plan;
+use super::quality::Quality;
 use super::search::squared_error;
 use crate::block::{BlockInfo, TxSize};
 use crate::cdf::Cdfs;
@@ -62,10 +63,7 @@ pub(super) struct Filters<'a> {
     /// The samples to encode.
     pub source: &'a [Grid<u16>],
     pub grids: BlockGrids,
-    /// By how much the squared error of luma samples has to go down for each bit.
-    pub bit_price: f32,
-    /// How much a squared error counts, for luma and color.
-    pub weights: [f32; 2],
+    pub quality: Quality,
     pub threads: usize,
 }
 

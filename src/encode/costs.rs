@@ -121,22 +121,22 @@ impl Default for PlaneCosts {
     }
 }
 
-impl LevelCosts {
-    /// `bits` is what a bit costs, for luma and color.
-    pub fn new(cdfs: &Cdfs, bits: [f32; 2]) -> Self {
-        let mut costs = LevelCosts {
-            bits,
+impl Default for LevelCosts {
+    fn default() -> Self {
+        LevelCosts {
+            bits: [0.0; 2],
             sizes: Default::default(),
             ranges: Box::new([[[[0.0; 13]; 21]; 2]; 4]),
             counts: [[[[0.0; 12]; 2]; 2]; 7],
             signs: [[[0.0; 2]; 3]; 2],
-        };
-        costs.update(cdfs);
-        costs
+        }
     }
+}
 
-    /// Looks at the probabilities again.
-    pub fn update(&mut self, cdfs: &Cdfs) {
+impl LevelCosts {
+    /// Works out the costs. `bits` is what a bit costs, for luma and color.
+    pub fn update(&mut self, cdfs: &Cdfs, bits: [f32; 2]) {
+        self.bits = bits;
         let parts = self.bits.map(|bit| bit * (1.0 / PARTS as f32));
         let fill = |costs: &mut [f32], cdf: &[u16], plane: usize| {
             for (value, cost) in costs.iter_mut().enumerate().take(cdf.len() - 1) {

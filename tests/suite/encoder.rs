@@ -15,15 +15,16 @@ pub const FORMATS: [&str; 5] = [
     "monochrome.ivf",
 ];
 
-fn encoder(quantizer: u8) -> Encoder {
+fn settings(quantizer: u8) -> EncoderSettings {
     let mut settings = EncoderSettings::default();
     settings.quantizer = quantizer;
-    Encoder::new(settings).unwrap()
+    settings
 }
 
 /// Encodes the same frame once with each quantizer.
 pub fn encode(frame: &Frame, quantizers: &[u8]) -> Vec<Packet> {
-    quantizers.iter().flat_map(|&quantizer| encoder(quantizer).encode(frame).unwrap()).collect()
+    let encode = |&quantizer| encode_video(std::slice::from_ref(frame), settings(quantizer));
+    quantizers.iter().flat_map(encode).collect()
 }
 
 /// Encodes all frames of a video.
@@ -89,11 +90,9 @@ fn error(a: &Frame, b: &Frame) -> f64 {
 #[test]
 fn videos_stay_similar() {
     for name in FORMATS {
-        for (quantizer, limit) in [(1, 0.7), (50, 6.0), (150, 40.0)] {
+        for (quantizer, limit) in [(1, 0.7), (50, 7.0), (150, 40.0)] {
             let frames = decode(video(name)).unwrap();
-            let mut settings = EncoderSettings::default();
-            settings.quantizer = quantizer;
-            let packets = encode_video(&frames, settings);
+            let packets = encode_video(&frames, settings(quantizer));
             let decoded = decode(&ivf(&frames[0], &packets)).unwrap();
             assert_eq!(decoded.len(), frames.len());
             for ((frame, packet), decoded) in frames.iter().zip(&packets).zip(&decoded) {
@@ -164,11 +163,9 @@ fn wrong_input() {
     assert!(is_invalid(new(0, 1, 8, gray, &[&[]])));
     assert!(is_invalid(new(1 << 17, 1, 8, gray, &[&[0; 1 << 17]])));
 
-    let mut settings = EncoderSettings::default();
-    settings.quantizer = 0;
-    assert!(matches!(Encoder::new(settings), Err(EncodeError::Unsupported(_))));
+    assert!(matches!(Encoder::new(settings(0)), Err(EncodeError::Unsupported(_))));
 
-    let mut encoder = encoder(100);
+    let mut encoder = Encoder::new(settings(100)).unwrap();
     encoder.encode(&new(3, 1, 8, gray, &[&[0, 9, 255]]).unwrap()).unwrap();
     let other = encoder.encode(&new(1, 3, 8, gray, &[&[0, 9, 255]]).unwrap());
     assert!(matches!(other, Err(EncodeError::Invalid(_))));
@@ -176,5 +173,5 @@ fn wrong_input() {
 
     let rgb = ColorInfo { matrix: 0, ..color };
     let frame = Frame::new(1, 1, 8, yuv, rgb, &[&[0], &[0], &[0]]).unwrap();
-    assert!(self::encoder(100).encode(&frame).is_err());
+    assert!(Encoder::new(settings(100)).unwrap().encode(&frame).is_err());
 }

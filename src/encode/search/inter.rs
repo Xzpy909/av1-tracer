@@ -1,22 +1,28 @@
 //! Choosing how to predict a block from other frames.
 
-use super::transform::{squared_error, TRIED_TYPES};
+use super::prediction::{Predictor, Room};
+use super::transform::squared_error;
 use super::{Search, WHOLE};
 use crate::block::{mode, BlockInfo, Mv, TxSize};
 use crate::encode::estimate::estimate;
-use crate::encode::frame::FrameContext;
-use crate::encode::motion::Offset;
+use crate::encode::motion::{refine, Offset};
 use crate::encode::plan::{parts, InterMode, Mark, ModeContexts, PlannedBlock};
 use crate::header::NONE;
-use crate::predict::blend;
-use crate::predict::inter::{predict, Buffers, Motion, Scale, Source, ToPrediction, ToSamples};
-use crate::tile::candidates::{Candidates, Located};
+use crate::predict::inter::{SHARP, SMOOTH};
+use crate::predict::warp::Warp;
+use crate::tile::candidates::{Candidates, Located, Surroundings};
+use crate::tile::MotionMode;
 use crate::transform::TxType;
 
-/// So many ways to predict a block are tried after looking at the estimates.
-const TRIED_WAYS: usize = 2;
-/// So many ways get a closer look before that.
+/// So many ways to predict a block are measured with a transform.
 const MEASURED_WAYS: usize = 4;
+/// So many of them are used to encode it, to see which one is the best.
+const TRIED_WAYS: usize = 2;
+/// Blocks are only predicted from the samples around them if the estimate for this is at most so
+/// many times as high as the one for other frames.
+const INTRA_FACTOR: f32 = 1.3;
+/// The number of transform types to try for each block.
+const TRIED_TYPES: usize = 2;
 
 /// A way to predict a block, and an estimate of what it costs.
 #[derive(Clone, Copy)]
@@ -31,9 +37,7 @@ pub(super) struct Way {
 
 /// Room for choosing how to predict blocks from other frames.
 pub(super) struct InterSearch {
-    pub buffers: Buffers,
-    /// Two predictions with more precision than samples.
-    parts: [Vec<i16>; 2],
+    room: Room,
     ways: Vec<Way>,
     /// The motion that was found last for each reference frame and each 8x8 luma samples of the
     /// superblock.
@@ -42,12 +46,7 @@ pub(super) struct InterSearch {
 
 impl Default for InterSearch {
     fn default() -> Self {
-        InterSearch {
-            buffers: Buffers::default(),
-            parts: [vec![0; 64 * 64], vec![0; 64 * 64]],
-            ways: Vec::new(),
-            found: Box::new([[None; 64]; 8]),
-        }
+        InterSearch { room: Room::default(), ways: Vec::new(), found: Box::new([[None; 64]; 8]) }
     }
 }
 
@@ -68,23 +67,24 @@ impl Search<'_> {
     /// cost, or infinity if it is more than the limit.
     pub(super) fn search_all_modes(&mut self, block: PlannedBlock, limit: f32) -> f32 {
         let mut ways = std::mem::take(&mut self.inter.ways);
-        self.rank_ways(&block, &mut ways);
+        let estimate = self.rank_ways(&block, &mut ways);
+        let is_intra_likely = self.rank_luma_modes(&block, INTRA_FACTOR * estimate).is_finite();
         let area = self.block_area(&block, 0..self.planes.len());
         let mut comparison = self.compare(area, WHOLE, limit);
         for way in ways.iter().take(TRIED_WAYS) {
             let block = PlannedBlock { inter: Some(way.mode), ..block };
             self.attempt(&mut comparison, (), |s, limit| s.encode_inter(block, way.bits, limit));
         }
-        let estimate = ways[0].estimate;
         self.inter.ways = ways;
-        if self.is_intra_likely(&block, estimate) {
+        if is_intra_likely {
             self.attempt(&mut comparison, (), |s, limit| s.encode_intra(block, limit));
         }
         self.settle(&comparison)
     }
 
-    /// Finds ways to predict a block, with the best ones first.
-    fn rank_ways(&mut self, block: &PlannedBlock, ways: &mut Vec<Way>) {
+    /// Finds ways to predict a block, with the best ones first. Returns the lowest estimate of the
+    /// costs before looking closer.
+    fn rank_ways(&mut self, block: &PlannedBlock, ways: &mut Vec<Way>) -> f32 {
         ways.clear();
         let inter = self.frame.inter.expect("there are reference frames");
         let mut vectors = [Mv::ZERO; 8];
@@ -99,6 +99,9 @@ impl Search<'_> {
                 predicted: [Mv::ZERO; 2],
                 index: 0,
                 filters: [0; 2],
+                motion_mode: MotionMode::Simple,
+                motion_modes: self.count_motion_modes(block, name),
+                warp: None,
                 contexts,
             };
             self.add_way(block, known, ways);
@@ -113,7 +116,8 @@ impl Search<'_> {
             vectors[name as usize] = mv;
             self.add_new_way(block, &candidates, InterMode { mv: [mv, Mv::ZERO], ..known }, ways);
         }
-        for &references in &inter.pairs {
+        let is_small = block.size.width().min(block.size.height()) < 8;
+        for &references in inter.pairs.iter().filter(|_| !is_small) {
             let candidates = self.find_candidates(block, references);
             let contexts = ModeContexts::new(&candidates);
             let known = InterMode {
@@ -123,6 +127,9 @@ impl Search<'_> {
                 predicted: [Mv::ZERO; 2],
                 index: 0,
                 filters: [0; 2],
+                motion_mode: MotionMode::Simple,
+                motion_modes: 1,
+                warp: None,
                 contexts,
             };
             self.add_way(block, known, ways);
@@ -149,10 +156,18 @@ impl Search<'_> {
             }
         }
         ways.sort_by(|a, b| a.estimate.total_cmp(&b.estimate));
+        let is_pair = |way: &&Way| way.mode.references[1] != NONE;
+        if let Some(&pair) = ways.iter().take(MEASURED_WAYS).find(is_pair) {
+            self.refine_pair(block, pair, ways);
+            ways.sort_by(|a, b| a.estimate.total_cmp(&b.estimate));
+        }
 
         // Looks closer at the best ones.
+        let estimate = ways[0].estimate;
         ways.truncate(MEASURED_WAYS);
         for way in ways.iter_mut() {
+            self.choose_filters(block, way);
+            self.choose_motion_mode(block, way);
             let block = PlannedBlock { inter: Some(way.mode), ..*block };
             self.predict_inter_apart(&block);
             let size = block.size.max_tx_size();
@@ -160,13 +175,132 @@ impl Search<'_> {
             way.estimate = way.bits + self.measure_transform(&block, 0, place, size);
         }
         ways.sort_by(|a, b| a.estimate.total_cmp(&b.estimate));
+        estimate
+    }
+
+    /// Looks for better vectors for a block with two reference frames. Each one is improved while
+    /// the other one stays the same.
+    fn refine_pair(&mut self, block: &PlannedBlock, way: Way, ways: &mut Vec<Way>) {
+        let candidates = self.find_candidates(block, way.mode.references);
+        let mut mode = InterMode { filters: [0; 2], ..way.mode };
+        let predicted = candidates.vectors(0);
+        let has_eighths = self.frame.header.high_precision_mv;
+        let steps = if has_eighths { &[8, 4, 2, 1][..] } else { &[8, 4, 2] };
+        for list in 0..2 {
+            let start = mode.mv[list];
+            mode.mv[list] = refine(start, steps, |mv| {
+                mode.mv[list] = mv;
+                let bits = self.count_bits(|writer| writer.new_vector(mv, predicted[list]));
+                self.predict_inter_apart(&PlannedBlock { inter: Some(mode), ..*block });
+                bits + self.estimate_apart(block) * self.quality.estimate_prices[0]
+            });
+        }
+        if mode.mv != way.mode.mv {
+            self.add_new_way(block, &candidates, mode, ways);
+        }
+    }
+
+    /// Finds the best interpolation filters for a way to predict a block.
+    fn choose_filters(&mut self, block: &PlannedBlock, way: &mut Way) {
+        if self.frame.header.interpolation.is_some() || !way.mode.has_filters(block.size) {
+            return;
+        }
+        let count_bits = |s: &mut Self, mode: InterMode| {
+            s.count_bits(|writer| {
+                let neighbors = writer.neighbors(block);
+                writer.filters(block.size, &mode, &neighbors);
+            })
+        };
+        let other_bits = way.bits - count_bits(self, way.mode);
+        let lists = if way.mode.references[1] == NONE { 1 } else { 2 };
+        for direction in 0..2 {
+            // Between whole samples there is nothing to filter.
+            let is_whole =
+                way.mode.mv[..lists].iter().all(|mv| [mv.row, mv.col][direction] & 7 == 0);
+            for filter in [SMOOTH, SHARP] {
+                let mut mode = way.mode;
+                mode.filters[direction] = filter;
+                let bits = other_bits + count_bits(self, mode);
+                let difference = if is_whole {
+                    way.difference
+                } else {
+                    self.predict_inter_apart(&PlannedBlock { inter: Some(mode), ..*block });
+                    self.estimate_apart(block)
+                };
+                let estimate = bits + difference * self.quality.estimate_prices[0];
+                if estimate < way.estimate {
+                    *way = Way { mode, bits, difference, estimate };
+                }
+            }
+        }
     }
 
     fn find_candidates(&self, block: &PlannedBlock, references: [i8; 2]) -> Candidates {
         let info = BlockInfo { size: block.size, references, ..BlockInfo::default() };
         let located = Located { row: block.row, column: block.column, info: &info };
-        let (rows, columns) = (&self.tile_rows, &self.columns);
-        self.frame.surroundings(rows, columns, &self.blocks).find_candidates(located)
+        self.surroundings().find_candidates(located)
+    }
+
+    /// The blocks that are already decided.
+    fn surroundings(&self) -> Surroundings<'_> {
+        self.frame.surroundings(&self.tile_rows, &self.columns, &self.blocks)
+    }
+
+    /// How many motion modes there are for a block with one reference frame.
+    fn count_motion_modes(&self, block: &PlannedBlock, name: i8) -> u8 {
+        let info = BlockInfo { size: block.size, references: [name, NONE], ..BlockInfo::default() };
+        let located = Located { row: block.row, column: block.column, info: &info };
+        let surroundings = self.surroundings();
+        let header = self.frame.header;
+        if !header.motion_mode_switchable
+            || block.size.width().min(block.size.height()) < 8
+            || !surroundings.has_inter_neighbors(located)
+        {
+            1
+        } else if surroundings.find_warp_samples(located).as_slice().is_empty()
+            || !header.warped_motion
+        {
+            2
+        } else {
+            3
+        }
+    }
+
+    /// Finds the best motion mode for a way to predict a block.
+    fn choose_motion_mode(&mut self, block: &PlannedBlock, way: &mut Way) {
+        let simple = way.mode;
+        for motion_mode in [MotionMode::Overlapped, MotionMode::Warped] {
+            if motion_mode as u8 >= simple.motion_modes {
+                break;
+            }
+            let mut mode = InterMode { motion_mode, ..simple };
+            if motion_mode == MotionMode::Warped {
+                let block = PlannedBlock { inter: Some(mode), ..*block };
+                let info = block.info();
+                let located = Located { row: block.row, column: block.column, info: &info };
+                let samples = self.surroundings().find_warp_samples(located);
+                let center = (
+                    block.row * 4 + block.size.height() / 2 - 1,
+                    block.column * 4 + block.size.width() / 2 - 1,
+                );
+                mode.warp = Warp::estimate(center, mode.mv[0], samples.as_slice());
+                if mode.warp.is_none() {
+                    break;
+                }
+                mode.filters = [0; 2];
+            }
+            let block = PlannedBlock { inter: Some(mode), ..*block };
+            let bits = self.count_bits(|writer| {
+                writer.is_inter(&block);
+                writer.inter_mode(&block, &mode);
+            });
+            self.predict_inter_apart(&block);
+            let difference = self.estimate_apart(&block);
+            let estimate = bits + difference * self.quality.estimate_prices[0];
+            if estimate < way.estimate {
+                *way = Way { mode, bits, difference, estimate };
+            }
+        }
     }
 
     /// Adds a way with new vectors. The candidate for which they need the fewest bits is chosen.
@@ -201,7 +335,7 @@ impl Search<'_> {
             self.predict_inter_apart(&block);
             self.estimate_apart(&block)
         });
-        let estimate = bits + difference * self.frame.estimate_prices[0];
+        let estimate = bits + difference * self.quality.estimate_prices[0];
         ways.push(Way { mode, bits, difference, estimate });
     }
 
@@ -214,20 +348,14 @@ impl Search<'_> {
         estimate(samples, predicted, (width, height), self.frame.sequence.info.bit_depth)
     }
 
-    /// Whether it makes sense to try to predict a block from the samples around it.
-    fn is_intra_likely(&mut self, block: &PlannedBlock, estimate: f32) -> bool {
-        let mut candidates = std::mem::take(&mut self.candidates);
-        self.rank_luma_modes(block, &mut candidates);
-        let best = candidates[0].estimate;
-        self.candidates = candidates;
-        best < 1.5 * estimate
-    }
-
     /// Predicts the luma samples of a block into `self.prediction`.
     pub(super) fn predict_inter_apart(&mut self, block: &PlannedBlock) {
-        let width = block.size.width();
-        let output = &mut self.prediction[..];
-        predict_plane(self.frame, &mut self.inter, block, 0, output, width);
+        let mut predictor = Predictor {
+            frame: self.frame,
+            surroundings: self.frame.surroundings(&self.tile_rows, &self.columns, &self.blocks),
+            room: &mut self.inter.room,
+        };
+        predictor.predict_plane(block, 0, &mut self.prediction[..], block.size.width());
     }
 
     /// Encodes a block that is predicted from other frames. `mode_bits` is the cost of the mode.
@@ -245,7 +373,12 @@ impl Search<'_> {
             let samples = &mut self.planes[plane];
             let stride = samples.stride();
             let output = samples.tail_mut(row * 4, column * 4);
-            predict_plane(self.frame, &mut self.inter, &block, plane, output, stride);
+            let mut predictor = Predictor {
+                frame: self.frame,
+                surroundings: self.frame.surroundings(&self.tile_rows, &self.columns, &self.blocks),
+                room: &mut self.inter.room,
+            };
+            predictor.predict_plane(&block, plane, output, stride);
         }
         let error_without = self.error(&block);
         let (place, size) = ((block.row, block.column), block.size.max_tx_size());
@@ -298,7 +431,7 @@ impl Search<'_> {
                     squared_error(source.row(y, columns.clone()), samples.row(y, columns.clone()))
                 })
                 .sum();
-            total += error as f32 * self.frame.weights[plane.min(1)];
+            total += error as f32 * self.quality.weights[plane.min(1)];
         }
         total
     }
@@ -369,7 +502,10 @@ impl Search<'_> {
         let shifts = self.frame.shifts(plane);
         let mut outcome = Outcome::default();
         for (place, size) in block.transforms(plane, shifts, &self.frame.header.size) {
-            let kind = self.type_of_luma(block, (place.0 << shifts.1, place.1 << shifts.0), start);
+            let luma_place = |i: usize, first: usize, shift: usize| (i << shift).max(first);
+            let row = luma_place(place.0, block.row, shifts.1);
+            let column = luma_place(place.1, block.column, shifts.0);
+            let kind = self.type_of_luma(block, (row, column), start);
             outcome.add(self.encode_rest(block, plane, place, size, kind).0);
         }
         outcome
@@ -404,7 +540,7 @@ impl Search<'_> {
         self.coder.subtract(samples, (predicted.tail(y, x), predicted.stride()), size);
         let coded = self.choose_levels(block, plane, place, size, color_type, TRIED_TYPES);
         let count = self.add_levels(plane, place, size, coded.kind);
-        let weight = self.frame.weights[plane.min(1)];
+        let weight = self.quality.weights[plane.min(1)];
         (Outcome { bits: coded.bits * weight, gain: coded.gain * weight }, count)
     }
 
@@ -418,7 +554,7 @@ impl Search<'_> {
             for ((row, column), size) in block.transforms(plane, shifts, &self.frame.header.size) {
                 let (kind, levels) = plan.transform();
                 let output = samples.tail_mut(row * 4, column * 4);
-                let quantizer = &self.frame.quantizers[plane];
+                let quantizer = &self.quality.quantizers[plane];
                 self.coder.rebuild(kind, size, quantizer, levels, output, stride);
             }
         }
@@ -439,49 +575,4 @@ impl Outcome {
         self.bits += other.bits;
         self.gain += other.gain;
     }
-}
-
-/// Predicts a plane of a block from one or two other frames.
-fn predict_plane(
-    frame: &FrameContext,
-    search: &mut InterSearch,
-    block: &PlannedBlock,
-    plane: usize,
-    output: &mut [u16],
-    stride: usize,
-) {
-    let (Some(context), Some(inter)) = (frame.inter, &block.inter) else { return };
-    let (shift_x, shift_y) = frame.shifts(plane);
-    let size = block.plane_size(plane);
-    let (width, height) = (size.width(), size.height());
-    let motion = Motion {
-        row: (block.row >> shift_y) * 4,
-        column: (block.column >> shift_x) * 4,
-        width,
-        height,
-        mv: inter.mv[0],
-        shift_x,
-        shift_y,
-        scale: Scale::NONE,
-        filters: inter.filters,
-    };
-    let picture = |list: usize| {
-        let reference = context.references[inter.references[list] as usize].as_ref();
-        &*reference.expect("blocks only use frames that exist").reference.picture
-    };
-    let bit_depth = frame.sequence.info.bit_depth;
-    let buffers = &mut search.buffers;
-    if inter.references[1] == NONE {
-        let source = Source::new(picture(0), plane);
-        let rounding = ToSamples::new(bit_depth);
-        predict(&source, &motion, bit_depth, buffers, rounding, output, stride);
-        return;
-    }
-    for (list, part) in search.parts.iter_mut().enumerate() {
-        let source = Source::new(picture(list), plane);
-        let motion = Motion { mv: inter.mv[list], ..motion };
-        predict(&source, &motion, bit_depth, buffers, ToPrediction, part, width);
-    }
-    let parts = [&search.parts[0], &search.parts[1]].map(|part| &part[..width * height]);
-    blend::mix(parts, [8, 8], bit_depth, output, stride, width);
 }

@@ -1,9 +1,10 @@
 //! What the encoder has decided about the blocks of a tile, until it is written.
 
-use crate::block::{BlockInfo, BlockSize, Mv, TxSize};
+use crate::block::{mode, BlockInfo, BlockSize, Mv, TxSize};
 use crate::header::FrameSize;
 use crate::predict::intra::IntraMode;
-use crate::tile::Partition;
+use crate::predict::warp::Warp;
+use crate::tile::{MotionMode, Partition};
 use crate::transform::TxType;
 use std::ops::Range;
 
@@ -58,7 +59,22 @@ pub(super) struct InterMode {
     pub index: u8,
     /// Interpolation filters in the vertical and horizontal direction.
     pub filters: [u8; 2],
+    pub motion_mode: MotionMode,
+    /// How many motion modes there are to choose from.
+    pub motion_modes: u8,
+    /// How a warped block is distorted.
+    pub warp: Option<Warp>,
     pub contexts: ModeContexts,
+}
+
+impl InterMode {
+    /// Whether the interpolation filters can be chosen. Warped blocks and those that move with the
+    /// whole frame always have the same.
+    pub fn has_filters(&self, size: BlockSize) -> bool {
+        let is_large = size.width().min(size.height()) >= 8;
+        let is_global = is_large && matches!(self.mode, mode::GLOBAL_MV | mode::GLOBAL_GLOBAL_MV);
+        !is_global && self.motion_mode != MotionMode::Warped
+    }
 }
 
 /// Selects the probabilities for the mode of an inter block. This comes from the search for

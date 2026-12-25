@@ -9,10 +9,12 @@
 use crate::block::TxSize;
 use crate::transform::{Kernel, TxType, ADST_ORDER, ANGLES, COSINES};
 use std::f32::consts::SQRT_2;
-use std::slice::ChunksExact;
 
 /// Transforms blocks, and has room for the results.
 pub(super) struct ForwardTransform {
+    size: TxSize,
+    /// Which kernels have been used for the columns.
+    done: [bool; 4],
     /// The results for each type, one after the other. The most are needed for 12 types with 16x16
     /// samples.
     coefficients: Box<[f32; 12 * 16 * 16]>,
@@ -29,6 +31,8 @@ const SCALES: [f32; 9] =
 impl Default for ForwardTransform {
     fn default() -> Self {
         ForwardTransform {
+            size: TxSize::T4x4,
+            done: [false; 4],
             coefficients: Box::new([0.0; 12 * 16 * 16]),
             between: Box::new([0.0; 2 * 32 * 32]),
         }
@@ -36,38 +40,43 @@ impl Default for ForwardTransform {
 }
 
 impl ForwardTransform {
-    /// Transforms the differences of a block, which are given row after row, in several ways. The
-    /// results are the coefficients for each type. They come column after column, without those
-    /// for high frequencies that AV1 does not store. The columns are as high as the block, but at
-    /// most 32. The numbers are 8 times as large as those of a transform that keeps the sum of the
-    /// squares.
-    pub fn run(
-        &mut self,
-        size: TxSize,
-        kinds: &[TxType],
-        differences: &[i16],
-    ) -> ChunksExact<'_, f32> {
-        let (width, height) = (size.width(), size.height());
+    /// Prepares to transform another block.
+    pub fn start(&mut self, size: TxSize) {
+        self.size = size;
+        self.done = [false; 4];
+    }
+
+    /// Transforms the differences of the block, which are given row after row, in a certain way.
+    /// `number` is the place for the results, which are the coefficients. They come column after
+    /// column, without those for high frequencies that AV1 does not store. The columns are as high
+    /// as the block, but at most 32. The numbers are 8 times as large as those of a transform that
+    /// keeps the sum of the squares.
+    pub fn run(&mut self, kind: TxType, differences: &[i16], number: usize) -> &[f32] {
+        let (width, height) = (self.size.width(), self.size.height());
         let coded_height = height.min(32);
         let length = width * coded_height;
         let coded_length = width.min(32) * coded_height;
-        let mut done = [false; 4];
-        for (kind, results) in kinds.iter().zip(self.coefficients.chunks_exact_mut(coded_length)) {
-            let (columns, rows) = kind.kernels();
-            // Several types share the same transform of the columns.
-            let slot = match columns {
-                Kernel::Dct => 0,
-                Kernel::Identity => 1,
-                Kernel::Adst => 2,
-                Kernel::FlipAdst | Kernel::WalshHadamard => 3,
-            };
-            let between = &mut self.between[slot * length..][..length];
-            if !std::mem::replace(&mut done[slot], true) {
-                transform_all_columns(columns, differences, (width, height), between);
-            }
-            transform_all_rows(rows, between, (width, height), results);
+        let (columns, rows) = kind.kernels();
+        // Several types share the same transform of the columns.
+        let slot = match columns {
+            Kernel::Dct => 0,
+            Kernel::Identity => 1,
+            Kernel::Adst => 2,
+            Kernel::FlipAdst | Kernel::WalshHadamard => 3,
+        };
+        let between = &mut self.between[slot * length..][..length];
+        if !std::mem::replace(&mut self.done[slot], true) {
+            transform_all_columns(columns, differences, (width, height), between);
         }
-        self.coefficients[..kinds.len() * coded_length].chunks_exact(coded_length)
+        let results = &mut self.coefficients[number * coded_length..][..coded_length];
+        transform_all_rows(rows, between, (width, height), results);
+        results
+    }
+
+    /// The results for the type with a certain number.
+    pub fn results(&self, number: usize) -> &[f32] {
+        let length = self.size.width().min(32) * self.size.height().min(32);
+        &self.coefficients[number * length..][..length]
     }
 }
 
@@ -435,7 +444,8 @@ mod tests {
                     .collect();
                 let mut coefficients = Coefficients::default();
                 let shift = [0, 0, 0, 0, 0, 1, 1, 2, 2][width_log2 + height_log2 - 4];
-                let results = forward.run(size, &[kind], &differences).next().unwrap();
+                forward.start(size);
+                let results = forward.run(kind, &differences, 0);
                 for (value, &result) in coefficients.values.iter_mut().zip(results) {
                     *value = (result / (1 << shift) as f32).round() as i32;
                 }

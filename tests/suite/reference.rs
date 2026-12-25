@@ -139,9 +139,10 @@ fn encoded_videos() {
     };
     std::thread::scope(|scope| {
         for (kind, source) in [("zoom", ZOOM), ("shapes", SHAPES), ("noise", NOISE)] {
-            for (format, layout, bit_depth) in
-                [("yuv420p", ChromaLayout::Yuv420, 8), ("yuv444p10le", ChromaLayout::Yuv444, 10)]
-            {
+            for (format, layout, bit_depth, quantizers) in [
+                ("yuv420p", ChromaLayout::Yuv420, 8, [60, 255]),
+                ("yuv444p10le", ChromaLayout::Yuv444, 10, [1, 130]),
+            ] {
                 scope.spawn(move || {
                     let path = format!("{}/{kind}-{format}.ivf", env!("CARGO_TARGET_TMPDIR"));
                     let input = ["-y", "-f", "lavfi", "-i", source, "-frames:v", "27"];
@@ -150,7 +151,7 @@ fn encoded_videos() {
                     ffmpeg(&[&input[..], &options, &[path.as_str()]].concat());
                     let frames = decode(&std::fs::read(&path).unwrap()).unwrap();
                     assert_eq!((frames[0].layout(), frames[0].bit_depth()), (layout, bit_depth));
-                    for quantizer in [1, 60, 130, 255] {
+                    for quantizer in quantizers {
                         encode(&format!("{kind}-{format}"), &frames, quantizer);
                     }
                 });

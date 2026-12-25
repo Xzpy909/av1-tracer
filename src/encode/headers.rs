@@ -175,7 +175,13 @@ pub(super) fn write_frame(w: &mut BitWriter, header: &FrameHeader, sequence: &Se
     write_quantization(w, &header.quantization, sequence);
     w.flag(false); // segmentation_enabled
     if header.quantization.base_index > 0 {
-        w.flag(false); // delta_q_present
+        w.flag(header.deltas.quantizer);
+        if header.deltas.quantizer {
+            w.bits(u32::from(header.deltas.quantizer_shift), 2);
+            if !header.intrabc {
+                w.flag(false); // delta_lf_present
+            }
+        }
     }
     if !header.coded_lossless {
         write_loop_filter(w, &header.loop_filter, sequence.planes());
@@ -406,6 +412,8 @@ mod tests {
             header.cdef.chroma[1] = CdefStrength { primary: 7, secondary: 1 };
             header.tx_mode = TxMode::Select;
             header.reduced_tx_set = true;
+            header.deltas.quantizer = true;
+            header.deltas.quantizer_shift = 2;
             check(&header);
             use RestorationKind::{SelfGuided, Switchable, Wiener};
             let off = RestorationKind::None;

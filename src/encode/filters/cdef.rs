@@ -70,7 +70,7 @@ impl Filters<'_> {
                 errors.extend(more);
             }
         }
-        let (cdef, chosen) = choose_strengths(&errors, self.bit_price);
+        let (cdef, chosen) = choose_strengths(&errors, self.quality.bit_price);
         header.cdef = Cdef { damping: header.cdef.damping, ..cdef };
         for (area, choice) in areas.into_iter().zip(chosen) {
             choices[area] = choice as i8;
@@ -110,7 +110,7 @@ impl Filters<'_> {
                     filter.apply(block, samples, &mut output, width);
                     *sum += match plane {
                         0 => texture_error(&source, &output, frame.sequence.info.bit_depth),
-                        _ => squared_error(&source, &output) as f32 * self.weights[1],
+                        _ => squared_error(&source, &output) as f32 * self.quality.weights[1],
                     };
                 }
             }

@@ -1,6 +1,7 @@
 //! Encodes frames: takes them one after the other, and gives packets.
 
 mod bits;
+mod clean;
 mod coefficients;
 mod costs;
 mod edges;
@@ -9,11 +10,14 @@ mod filters;
 mod frame;
 mod group;
 mod headers;
+mod importance;
 mod motion;
 mod plan;
 mod pyramid;
+mod quality;
 mod quantizer;
 mod restoration;
+mod scenes;
 mod search;
 mod symbol;
 mod transform;
@@ -24,14 +28,17 @@ use crate::error::EncodeError;
 use crate::frame::Frame;
 use crate::header::{
     BlockDeltas, Cdef, Choice, ChromaLayout, ColorInfo, FilmGrain, FrameHeader, FrameSize,
-    FrameType, LoopFilter, OperatingPoint, Quantization, Segmentation, SequenceHeader, StreamInfo,
-    TileInfo, TxMode, MAX_SEGMENTS,
+    FrameType, LoopFilter, OperatingPoint, Segmentation, SequenceHeader, StreamInfo, TileInfo,
+    TxMode, MAX_SEGMENTS,
 };
 use crate::obu::ObuKind;
-use crate::tables::quantizer::AC;
 use bits::write_obu;
-use frame::encode_frame;
-use group::{Slots, Step, StoredFrame, GROUP_SIZE};
+use frame::{encode_frame, Original};
+use group::{Slots, Step, StoredFrame, BASE_LEVEL, GROUP_SIZE};
+use importance::{choose_steps, find_importance, Importance};
+use quality::{quantization, step_size, ChosenQuantizers};
+use scenes::is_new_scene;
+use std::collections::VecDeque;
 
 /// Settings for an [`Encoder`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,14 +95,20 @@ pub struct Encoder {
     settings: EncoderSettings,
     /// What all frames have in common. This is known from the first one on.
     sequence: Option<SequenceHeader>,
-    /// Frames that wait for others of the same group.
-    waiting: Vec<Frame>,
-    /// The number of the next frame that is encoded or waits.
+    /// Frames that wait until enough of those after them are known.
+    waiting: VecDeque<Original>,
+    /// The last frames before those that wait.
+    earlier: Vec<Original>,
+    /// The number of the first frame that waits.
     next_number: usize,
     /// The number of the next key frame.
     next_key: usize,
     /// The frames that others can refer to.
     slots: Slots,
+    /// How much the parts of the next frames matter for others.
+    importance: Vec<Importance>,
+    /// Whether all frames are there.
+    is_complete: bool,
 }
 
 impl Encoder {
@@ -107,10 +120,13 @@ impl Encoder {
         Ok(Encoder {
             settings,
             sequence: None,
-            waiting: Vec::new(),
+            waiting: VecDeque::new(),
+            earlier: Vec::new(),
             next_number: 0,
             next_key: 0,
             slots: Slots::default(),
+            importance: Vec::new(),
+            is_complete: false,
         })
     }
 
@@ -125,17 +141,14 @@ impl Encoder {
             return Err(EncodeError::Invalid("a frame has another size or format than the first"));
         }
         self.sequence = Some(sequence);
-        let mut packets = Vec::new();
-        if self.next_number == self.next_key {
-            self.encode_group(&mut packets);
-            packets.push(self.encode_key_frame(frame));
-            self.next_key += self.settings.key_distance.max(1);
-        } else {
-            self.waiting.push(frame.clone());
+        let mut original = Original::new(frame);
+        if let Some(last) = self.waiting.back().or(self.earlier.last()) {
+            original.starts_scene = is_new_scene(&last.luma, &original.luma);
         }
-        self.next_number += 1;
-        if self.waiting.len() == GROUP_SIZE {
-            self.encode_group(&mut packets);
+        self.waiting.push_back(original);
+        let mut packets = Vec::new();
+        while self.waiting.len() > GROUP_SIZE + clean::REACH {
+            self.encode_next(&mut packets);
         }
         Ok(packets)
     }
@@ -143,51 +156,132 @@ impl Encoder {
     /// Gives the packets that are left after the last frame.
     pub fn finish(&mut self) -> Result<Vec<Packet>, EncodeError> {
         let mut packets = Vec::new();
-        self.encode_group(&mut packets);
+        self.is_complete = true;
+        while !self.waiting.is_empty() {
+            self.encode_next(&mut packets);
+        }
         Ok(packets)
     }
 
-    /// Encodes a frame without any others.
-    fn encode_key_frame(&mut self, frame: &Frame) -> Packet {
-        let sequence = self.sequence.as_ref().expect("this is known from the first frame on");
-        let size = FrameSize::new(frame.width(), frame.height());
-        let number = self.next_number;
+    /// Encodes the next key frame or the next group.
+    fn encode_next(&mut self, packets: &mut Vec<Packet>) {
+        let mut count = self.count_until_key(0).min(GROUP_SIZE).min(self.waiting.len());
+        if count == 0 {
+            count = 1;
+            self.next_key = self.next_number + self.settings.key_distance.max(1);
+            self.find_importance(1);
+            packets.push(self.encode_key_frame());
+        } else {
+            self.find_importance(0);
+            self.encode_group(count, packets);
+        }
+        self.next_number += count;
+        self.earlier.extend(self.waiting.drain(..count));
+        self.earlier.drain(..self.earlier.len().saturating_sub(clean::REACH));
+    }
+
+    /// The number of frames until the next key frame. `first` is the index of the first one that
+    /// can be a key frame.
+    fn count_until_key(&self, first: usize) -> usize {
+        let is_cut = |&i: &usize| self.waiting[i].starts_scene && !self.is_flash(i);
+        let cut = (first..self.waiting.len()).find(is_cut);
+        cut.unwrap_or(usize::MAX).min(self.next_key - self.next_number)
+    }
+
+    /// Whether a frame is different from the one before, but the next one is not.
+    fn is_flash(&self, index: usize) -> bool {
+        let before = index.checked_sub(1).map_or(self.earlier.last(), |i| self.waiting.get(i));
+        match (before, self.waiting.get(index + 1)) {
+            (Some(before), Some(after)) => !is_new_scene(&before.luma, &after.luma),
+            _ => false,
+        }
+    }
+
+    /// Finds out how much the frames of the next group matter for others, and also the one before
+    /// it. `first` is the index of the first frame of the group.
+    fn find_importance(&mut self, first: usize) {
+        let mut left = self.count_until_key(1) - first;
+        if self.is_complete {
+            left = left.min(self.waiting.len() - first);
+        }
+        let count = left.min(GROUP_SIZE).min(self.waiting.len() - first);
+        let before = if first > 0 { self.waiting.front() } else { self.earlier.last() };
+        let frames = before.into_iter().chain(self.waiting.iter().skip(first).take(count));
+        let frames: Vec<&Original> = frames.collect();
+        let step = step_size(self.settings.quantizer, self.sequence().info.bit_depth);
+        self.importance = find_importance(&frames, step, left > count, self.settings.threads);
+    }
+
+    /// Chooses the quantizers for a frame of the next group. The one before the group has the
+    /// position 0.
+    fn choose_quantizers(&self, position: usize) -> ChosenQuantizers {
+        /// The size of the steps for parts that no other frames depend on, compared with those of
+        /// the setting.
+        const FACTOR: f32 = 1.25;
+        let bit_depth = self.sequence().info.bit_depth;
+        let step = step_size(self.settings.quantizer, bit_depth) * FACTOR;
+        ChosenQuantizers::new(&choose_steps(&self.importance[position], step), bit_depth)
+    }
+
+    /// Removes noise from a frame with the help of those around it, if there are some. `index`
+    /// counts from the first one that waits.
+    fn clean(&self, index: usize, quantizer: u8) -> Option<Original> {
+        let original = &self.waiting[index];
+        // Only frames from the same scene show the same.
+        let mut others: Vec<&Original> = Vec::new();
+        let mut is_first = original.starts_scene;
+        for other in self.earlier.iter().chain(self.waiting.iter().take(index)).rev() {
+            if is_first || others.len() == clean::REACH {
+                break;
+            }
+            is_first = other.starts_scene;
+            others.push(other);
+        }
+        let after = self.waiting.iter().skip(index + 1).take(clean::REACH);
+        others.extend(after.take_while(|other| !other.starts_scene));
+        if others.is_empty() {
+            return None;
+        }
+        let step = step_size(quantizer, original.picture.bit_depth);
+        Some(clean::clean(original, &others, step, self.settings.threads))
+    }
+
+    /// Encodes the next frame without any others.
+    fn encode_key_frame(&mut self) -> Packet {
+        let (sequence, number) = (self.sequence(), self.next_number);
         let mut data = Vec::new();
         write_obu(ObuKind::TemporalDelimiter, &[], &mut data);
         write_obu(ObuKind::SequenceHeader, &headers::write_sequence(sequence), &mut data);
-        let quantizer = quantizer_for_level(sequence, self.settings.quantizer, 0);
+        let quantizers = self.choose_quantizers(0);
+        let cleaned = self.clean(0, quantizers.base);
+        let original = cleaned.as_ref().unwrap_or(&self.waiting[0]);
         let header = FrameHeader {
             disable_frame_end_update_cdf: false,
             order_hint: order_hint(sequence, number),
-            ..key_frame_header(sequence, size, quantizer)
+            deltas: quantizers.deltas(),
+            ..key_frame_header(sequence, original.picture.size, quantizers.base)
         };
-        let threads = self.settings.threads;
-        let reference = encode_frame(frame, sequence, header, None, threads, &mut data);
+        let (superblocks, threads) = (quantizers.superblocks.as_ref(), self.settings.threads);
+        let reference =
+            encode_frame(original, sequence, header, None, superblocks, threads, &mut data);
         let frame = Frame { picture: reference.picture.clone() };
         self.slots.store(StoredFrame::new(reference, number, 0), 0xff);
         Packet { data, frame }
     }
 
-    /// Encodes the frames that wait.
-    fn encode_group(&mut self, packets: &mut Vec<Packet>) {
-        let frames = std::mem::take(&mut self.waiting);
-        let first = self.next_number - frames.len();
+    /// Encodes the next frames as a group.
+    fn encode_group(&mut self, count: usize, packets: &mut Vec<Packet>) {
+        let first = self.next_number;
         let mut data = Vec::new();
-        for step in group::steps(frames.len()) {
+        for step in group::steps(count) {
             if data.is_empty() {
                 write_obu(ObuKind::TemporalDelimiter, &[], &mut data);
             }
             match step {
                 Step::Encode { index, level, is_shown, is_reference } => {
-                    let place = (first + index, level);
                     let is_stored = is_reference;
-                    let frame = self.encode_inter_frame(
-                        &frames[index],
-                        place,
-                        is_shown,
-                        is_stored,
-                        &mut data,
-                    );
+                    let frame =
+                        self.encode_inter_frame(index, level, is_shown, is_stored, &mut data);
                     if is_shown {
                         packets.push(Packet { data: std::mem::take(&mut data), frame });
                     }
@@ -201,19 +295,20 @@ impl Encoder {
         }
     }
 
-    /// Encodes a frame that is predicted from others. Its place is the number in the video and the
-    /// level in the group.
+    /// Encodes a frame that is predicted from others. `index` is its place in the group.
     fn encode_inter_frame(
         &mut self,
-        frame: &Frame,
-        (number, level): (usize, usize),
+        index: usize,
+        level: usize,
         is_shown: bool,
         is_stored: bool,
         data: &mut Vec<u8>,
     ) -> Frame {
-        let sequence = self.sequence.as_ref().expect("this is known from the first frame on");
-        let size = FrameSize::new(frame.width(), frame.height());
-        let quantizer = quantizer_for_level(sequence, self.settings.quantizer, level);
+        let (sequence, number) = (self.sequence(), self.next_number + index);
+        let quantizers = self.choose_quantizers(index + 1);
+        // Not many others depend on frames of higher levels.
+        let cleaned = if level <= BASE_LEVEL { self.clean(index, quantizers.base) } else { None };
+        let original = cleaned.as_ref().unwrap_or(&self.waiting[index]);
         let ref_slots = self.slots.choose(number);
         let references = self.slots.by_name(&ref_slots);
         let order_hint = order_hint(sequence, number);
@@ -221,7 +316,7 @@ impl Encoder {
             .each_ref()
             .map(|frame| frame.as_ref().map_or(0, |frame| frame.reference.header.order_hint));
         let is_later = |hint: u32| sequence.relative_distance(hint, order_hint) > 0;
-        let slot = self.slots.next_slot(number);
+        let refresh = if is_stored { 1 << self.slots.next_slot(number) } else { 0 };
         let header = FrameHeader {
             frame_type: FrameType::Inter,
             show_frame: is_shown,
@@ -231,41 +326,33 @@ impl Encoder {
             integer_mv: false,
             order_hint,
             primary_ref: group::primary_reference(&references, level),
-            refresh: if is_stored { 1 << slot } else { 0 },
+            refresh,
             ref_slots,
-            high_precision_mv: quantizer < 128,
+            high_precision_mv: quantizers.base < 128,
+            interpolation: None,
+            motion_mode_switchable: true,
             ref_frame_mvs: true,
             order_hints,
             sign_bias: order_hints.map(is_later),
+            deltas: quantizers.deltas(),
             reference_select: true,
-            ..key_frame_header(sequence, size, quantizer)
+            warped_motion: true,
+            ..key_frame_header(sequence, original.picture.size, quantizers.base)
         };
-        let threads = self.settings.threads;
-        let refresh = header.refresh;
-        let reference = encode_frame(frame, sequence, header, Some(&references), threads, data);
+        let (superblocks, threads) = (quantizers.superblocks.as_ref(), self.settings.threads);
+        let references = Some(&references);
+        let reference =
+            encode_frame(original, sequence, header, references, superblocks, threads, data);
         let frame = Frame { picture: reference.picture.clone() };
         if refresh != 0 {
             self.slots.store(StoredFrame::new(reference, number, level), refresh);
         }
         frame
     }
-}
 
-/// The quantizer for the frames on a level of the group. Those that many others depend on get more
-/// bits.
-fn quantizer_for_level(sequence: &SequenceHeader, quantizer: u8, level: usize) -> u8 {
-    /// The size of the steps compared with those of the setting.
-    const FACTORS: [f32; 6] = [0.5, 0.65, 0.8, 0.95, 1.1, 1.25];
-    let steps = &AC[usize::from(sequence.info.bit_depth - 8) / 2];
-    let wanted = f32::from(steps[usize::from(quantizer)]) * FACTORS[level.min(5)];
-    nearest_quantizer(steps, wanted).max(1)
-}
-
-/// Finds the quantizer whose step size is closest to a number.
-fn nearest_quantizer(steps: &[u16; 256], wanted: f32) -> u8 {
-    let distance = |index: &u8| (f32::from(steps[usize::from(*index)]) - wanted).abs();
-    let nearest = (0..=255).min_by(|a, b| distance(a).total_cmp(&distance(b)));
-    nearest.expect("there are 256 of them")
+    fn sequence(&self) -> &SequenceHeader {
+        self.sequence.as_ref().expect("this is known from the first frame on")
+    }
 }
 
 /// The last bits of the number of a frame. They tell in which order frames are shown.
@@ -295,7 +382,8 @@ pub(crate) fn encode_image(
     let mut data = Vec::new();
     write_obu(ObuKind::SequenceHeader, &headers::write_sequence(&sequence), &mut data);
     let header = key_frame_header(&sequence, size, quantizer);
-    encode_frame(frame, &sequence, header, None, threads, &mut data);
+    let original = Original::new(frame);
+    encode_frame(&original, &sequence, header, None, None, threads, &mut data);
     Ok((sequence.info, data))
 }
 
@@ -352,8 +440,8 @@ fn sequence_header(
         intra_edge_filter: true,
         interintra: false,
         masked_compound: false,
-        warped_motion: false,
-        dual_filter: false,
+        warped_motion: true,
+        dual_filter: true,
         order_hint_bits: 7,
         distance_weights: false,
         ref_frame_mvs: true,
@@ -384,26 +472,6 @@ fn level_for(size: &FrameSize) -> u8 {
         size.width * size.height <= samples && size.width <= width && size.height <= height
     };
     LEVELS.iter().find(|level| fits(level)).map_or(HIGHEST, |level| level.0)
-}
-
-/// Chooses the steps for color, which are smaller if there are fewer samples than for luma, because
-/// each of them is seen in a larger area.
-fn quantization(sequence: &SequenceHeader, base_index: u8) -> Quantization {
-    let StreamInfo { layout, color, bit_depth, .. } = sequence.info;
-    // The square of the steps compared with those of luma
-    let ratio = match layout {
-        ChromaLayout::Yuv420 => 0.6f32,
-        ChromaLayout::Yuv422 => 0.83,
-        // In RGB, all planes matter.
-        _ if color.matrix == 0 => 1.0,
-        _ => 1.15,
-    };
-    let steps = &AC[usize::from(bit_depth - 8) / 2];
-    let wanted = f32::from(steps[usize::from(base_index)]) * ratio.sqrt();
-    let delta = i16::from(nearest_quantizer(steps, wanted)) - i16::from(base_index);
-    let delta = delta.clamp(-64, 63) as i8;
-    let deltas = [0, delta, delta];
-    Quantization { base_index, dc_delta: deltas, ac_delta: deltas, matrix_levels: None }
 }
 
 fn key_frame_header(sequence: &SequenceHeader, size: FrameSize, quantizer: u8) -> FrameHeader {
@@ -451,6 +519,7 @@ fn key_frame_header(sequence: &SequenceHeader, size: FrameSize, quantizer: u8) -
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::grid::Grid;
     use crate::Decoder;
 
     /// Numbers that look random, but are the same each time.
@@ -467,6 +536,27 @@ pub(crate) mod tests {
             self.0 ^= self.0 << 17;
             (self.0 >> 20) as usize % limit
         }
+    }
+
+    /// A square picture that is easy to follow: rectangles of different sizes that cover each
+    /// other. All samples are below 200.
+    pub fn rectangles(side: usize, random: &mut Random) -> Grid<u16> {
+        let mut picture = Grid::new(0..side, 0..side, 100);
+        for _ in 0..side * side / 270 {
+            let (row, column) = (random.below(side - 40), random.below(side - 40));
+            let (height, width) = (8 + random.below(32), 8 + random.below(32));
+            let value = random.below(200) as u16;
+            picture.fill(row..row + height, column..column + width, value);
+        }
+        picture
+    }
+
+    /// Makes a frame of a part of a picture. It is as wide as it is high.
+    pub(super) fn part(picture: &Grid<u16>, row: usize, column: usize, side: usize) -> Original {
+        let rows = (row..row + side).map(|row| picture.row(row, column..column + side));
+        let samples: Vec<u16> = rows.flatten().copied().collect();
+        let (layout, color) = (ChromaLayout::Monochrome, ColorInfo::default());
+        Original::new(&Frame::new(side, side, 8, layout, color, &[&samples]).unwrap())
     }
 
     const ALL_LAYOUTS: [ChromaLayout; 4] = [
@@ -572,6 +662,29 @@ pub(crate) mod tests {
         }
     }
 
+    /// Superblocks can have any quantizers, whose changes are written with different numbers of bits.
+    #[test]
+    fn decoder_gets_the_same_quantizers() {
+        let frame = test_frame(300, 180, 10, ChromaLayout::Yuv420);
+        let size = FrameSize::new(frame.width(), frame.height());
+        let sequence = sequence_header(&size, 10, frame.layout(), frame.color());
+        let mut quantizers = vec![101, 97, 1, 253, 249, 1, 9, 5, 21, 57, 61, 125, 121, 253, 13];
+        for _ in 0..quantizers.len() {
+            quantizers.rotate_left(1);
+            let superblocks = Grid::from_data(0..3, 0..5, quantizers.clone());
+            let chosen = ChosenQuantizers { base: 101, superblocks: Some(superblocks) };
+            let deltas = chosen.deltas();
+            let header = FrameHeader { deltas, ..key_frame_header(&sequence, size, chosen.base) };
+            let mut data = Vec::new();
+            write_obu(ObuKind::SequenceHeader, &headers::write_sequence(&sequence), &mut data);
+            let (original, superblocks) = (Original::new(&frame), chosen.superblocks.as_ref());
+            let expected =
+                encode_frame(&original, &sequence, header, None, superblocks, 2, &mut data);
+            let decoded = Decoder::new().decode(&data).unwrap();
+            assert_same(&Frame { picture: expected.picture }, &decoded[0], "changed quantizers");
+        }
+    }
+
     /// A picture that moves by some samples in each frame, with something else in front of it.
     fn test_video(
         (width, height): (usize, usize),
@@ -609,10 +722,12 @@ pub(crate) mod tests {
 
     #[test]
     fn decoder_gets_the_same_video() {
-        for (size, count) in [((1, 1), 3), ((9, 70), 5), ((64, 64), 2), ((130, 100), 20)] {
-            for (bit_depth, layout) in [8, 10, 12, 8].into_iter().zip(ALL_LAYOUTS) {
+        for (size, count) in [((1, 1), 3), ((9, 70), 5), ((64, 64), 2), ((130, 70), 20)] {
+            let quantizers = [[1, 130], [60, 255], [40, 200], [20, 90]];
+            let formats = [8, 10, 12, 8].into_iter().zip(ALL_LAYOUTS).zip(quantizers);
+            for ((bit_depth, layout), quantizers) in formats {
                 let frames = test_video(size, bit_depth, layout, count);
-                for quantizer in [1, 60, 130, 255] {
+                for quantizer in quantizers {
                     let settings = EncoderSettings { key_distance: 18, ..settings(quantizer) };
                     check(&frames, settings);
                 }

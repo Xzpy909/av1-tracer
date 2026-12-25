@@ -2,6 +2,7 @@
 //! frames, so that long distances are no problem.
 
 use super::pyramid::{difference, Pyramid, SmallPlane};
+use crate::block::Mv;
 use crate::grid::Grid;
 
 /// How far something moves down and to the right, in whole samples.
@@ -52,6 +53,81 @@ fn compare_copies(
     found
 }
 
+/// The largest number of steps with whole samples.
+const MAX_STEPS: usize = 24;
+
+/// A block, and the best place in another frame so far.
+pub(super) struct WholeSamples<'a> {
+    /// The position and the size of the block in samples.
+    pub place: (isize, isize),
+    pub size: (usize, usize),
+    pub current: &'a SmallPlane,
+    pub reference: &'a SmallPlane,
+    /// New vectors are written as differences from this one.
+    pub predicted: Mv,
+    /// The cost of a difference between samples, and of a bit.
+    pub prices: (f32, f32),
+    pub offset: Offset,
+    pub cost: f32,
+}
+
+impl WholeSamples<'_> {
+    /// Looks at another place, and keeps it if it is better.
+    pub fn attempt(&mut self, offset: Offset) {
+        let (offset_y, offset_x) = (offset.0 as isize, offset.1 as isize);
+        let (y, x) = (self.place.0 + offset_y, self.place.1 + offset_x);
+        // The filters between samples need some more on each side.
+        if !self.reference.has_block((y, x), self.size, 8) {
+            return;
+        }
+        let samples = (self.current.tail(self.place.0, self.place.1), self.current.stride);
+        let other = (self.reference.tail(y, x), self.reference.stride);
+        let bits = |offset: i32, predicted: i16| {
+            let difference = (offset - i32::from(predicted >> 3)).unsigned_abs();
+            (1 + 2 * (difference + 1).ilog2()) as f32
+        };
+        let bits = bits(offset.0, self.predicted.row) + bits(offset.1, self.predicted.col);
+        let cost =
+            difference(samples, other, self.size) as f32 * self.prices.0 + bits * self.prices.1;
+        if cost < self.cost {
+            (self.offset, self.cost) = (offset, cost);
+        }
+    }
+
+    /// Goes step by step to better places nearby.
+    pub fn improve(&mut self) {
+        for _ in 0..MAX_STEPS {
+            let (y, x) = self.offset;
+            for (step_y, step_x) in [(-1, 0), (0, -1), (0, 1), (1, 0)] {
+                self.attempt((y + step_y, x + step_x));
+            }
+            if self.offset == (y, x) {
+                break;
+            }
+        }
+    }
+}
+
+/// Looks for a better vector nearby. `price` gives the cost of a vector.
+pub(super) fn refine(start: Mv, steps: &[i16], mut price: impl FnMut(Mv) -> f32) -> Mv {
+    let mut best = (price(start), start);
+    for &step in steps {
+        let center = best.1;
+        let mut attempt = |row: i16, col: i16| {
+            let mv = Mv { row: center.row + row, col: center.col + col };
+            let cost = price(mv);
+            if cost < best.0 {
+                best = (cost, mv);
+            }
+            cost
+        };
+        let is_above = attempt(-step, 0) < attempt(step, 0);
+        let is_left = attempt(0, -step) < attempt(0, step);
+        attempt(if is_above { -step } else { step }, if is_left { -step } else { step });
+    }
+    best.1
+}
+
 /// A block, and the best place in the other frame so far.
 struct Block<'a> {
     row: usize,
@@ -72,9 +148,14 @@ impl<'a> Block<'a> {
     /// Looks at another place, and keeps it if it is better.
     fn attempt(&mut self, offset: Offset) {
         let (y, x) = ((self.row * SIZE) as isize, (self.column * SIZE) as isize);
+        let place = (y + offset.0 as isize, x + offset.1 as isize);
+        // The motion of other blocks can lead too far away.
+        if !self.reference.has_block(place, (SIZE, SIZE), 0) {
+            return;
+        }
         let samples = (self.current.tail(y, x), self.current.stride);
-        let other = self.reference.tail(y + offset.0 as isize, x + offset.1 as isize);
-        let cost = difference(samples, (other, self.reference.stride), (SIZE, SIZE))
+        let other = (self.reference.tail(place.0, place.1), self.reference.stride);
+        let cost = difference(samples, other, (SIZE, SIZE))
             // Without a clear difference, things do not move.
             + (offset.0.unsigned_abs() + offset.1.unsigned_abs()).min(16);
         if cost < self.cost {
@@ -125,34 +206,27 @@ impl<'a> Block<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::encode::tests::Random;
-    use crate::header::FrameSize;
+    use crate::encode::tests::{part, rectangles, Random};
+
+    /// Guesses that lead too far out of the frame are ignored.
+    #[test]
+    fn motion_has_limits() {
+        let frame = part(&rectangles(64, &mut Random::new(1)), 0, 0, 64);
+        let plane = &frame.luma.planes[0];
+        for guess in [(80, 0), (-80, 0), (0, 80), (0, -80)] {
+            let found = compare_copies(plane, plane, Some(&Grid::new(0..4, 0..4, guess)));
+            assert!(found.data().iter().all(|&offset| offset == (0, 0)));
+        }
+    }
 
     /// Finds the motion of a picture that has moved as a whole.
     #[test]
     fn finds_large_motion() {
-        const SIDE: usize = 320;
-        let mut random = Random::new(1);
-        // Spots of different sizes
-        let mut picture = Grid::new(0..2 * SIDE, 0..2 * SIDE, 100u16);
-        for _ in 0..1500 {
-            let (row, column) = (random.below(2 * SIDE - 40), random.below(2 * SIDE - 40));
-            let (height, width) = (8 + random.below(32), 8 + random.below(32));
-            let value = random.below(256) as u16;
-            picture.fill(row..row + height, column..column + width, value);
-        }
-        let part = |row: usize, column: usize| {
-            let mut part = Grid::new(0..SIDE, 0..SIDE, 0);
-            for y in 0..SIDE {
-                part.row_mut(y, 0..SIDE)
-                    .copy_from_slice(picture.row(row + y, column..column + SIDE));
-            }
-            Pyramid::new(&part, &FrameSize::new(SIDE, SIDE), 8)
-        };
+        let picture = rectangles(640, &mut Random::new(1));
         for (y, x) in [(0, 0), (3, -2), (-40, 26), (90, -100)] {
-            let current = part(150, 150);
-            let reference = part((150 - y) as usize, (150 - x) as usize);
-            let guesses = guess_motion(&current, &reference);
+            let current = part(&picture, 150, 150, 320);
+            let reference = part(&picture, (150 - y) as usize, (150 - x) as usize, 320);
+            let guesses = guess_motion(&current.luma, &reference.luma);
             // Blocks close to the edges can have moved out of the frame, and some have only one color.
             let blocks = (8..12).flat_map(|row| (8..12).map(move |column| (row, column)));
             let is_close = |&place: &(usize, usize)| {

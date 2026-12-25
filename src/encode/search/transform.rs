@@ -10,7 +10,7 @@ use crate::encode::transform::ForwardTransform;
 use crate::predict::cfl::{luma_end, LumaChanges};
 use crate::predict::intra::{EdgeFilter, IntraPredictor};
 use crate::tile::coefficients::{type_for_mode, Class};
-use crate::transform::{Coefficients, Transform, TxType};
+use crate::transform::{Coefficients, Kernel, Transform, TxType};
 
 /// So many types of transforms are tried for the final choice after looking at the estimates.
 pub(super) const TRIED_TYPES: usize = 2;
@@ -140,7 +140,7 @@ impl Search<'_> {
 
         let levels = &self.plan.levels[self.plan.levels.len() - count..];
         let output = self.planes[plane].tail_mut(y, x);
-        let quantizer = &self.frame.quantizers[plane];
+        let quantizer = &self.quality.quantizers[plane];
         self.coder.rebuild(coded.kind, size, quantizer, levels, output, stride);
         let mut error = 0;
         for i in 0..height {
@@ -148,7 +148,7 @@ impl Search<'_> {
             error += squared_error(source, &output[i * stride..][..width]);
         }
         self.known.mark(plane, place, (size.width4(), size.height4()));
-        (error as f32 + coded.bits) * self.frame.weights[plane.min(1)]
+        (error as f32 + coded.bits) * self.quality.weights[plane.min(1)]
     }
 
     /// Adds the levels that were chosen last to the plan. Returns how many there are.
@@ -209,29 +209,54 @@ impl Search<'_> {
             _ => &[TxType::DctDct],
         };
         let coder = &mut self.coder;
-        let quantizer = &self.frame.quantizers[plane];
+        let quantizer = &self.quality.quantizers[plane];
         coder.levels.clear();
-        // Looks closer only at the types that seem to be the best ones.
+        let empty = self.costs.for_transform(size, plane, 0).all_zero[zero_context][1];
+        let mut best = Coded { kind: TxType::DctDct, bits: empty, gain: 0.0 };
         let differences = &coder.differences[..size.width() * size.height()];
-        let results = coder.forward.run(size, types, differences);
+        coder.forward.start(size);
+        // Looks closer only at the types that seem to be the best ones.
         let has_choice = plane == 0 && types.len() > 1;
         coder.ranking.clear();
-        for (i, (&kind, coefficients)) in types.iter().zip(results.clone()).enumerate() {
+        let mut rank = |i: usize| {
+            let coefficients = coder.forward.run(types[i], differences, i);
             let (mut estimate, mut type_bits) = (0.0, 0.0);
             if has_choice {
                 let mut counter = BitCounter::default();
-                write_tx_type(&mut counter, &mut self.cdfs, size, kind, context);
-                type_bits = counter.bits() * self.frame.bit_price;
-                estimate = quantizer.estimate(coefficients) * self.frame.bit_price + type_bits;
+                write_tx_type(&mut counter, &mut self.cdfs, size, types[i], context);
+                type_bits = counter.bits() * self.quality.bit_price;
+                estimate = quantizer.estimate(coefficients) * self.quality.bit_price + type_bits;
             }
             coder.ranking.push((estimate, type_bits, i));
+            estimate
+        };
+        let kernels = |i: usize| types[i].kernels();
+        if types.len() < 12 {
+            (0..types.len()).for_each(|i| {
+                rank(i);
+            });
+        } else {
+            // First the best way to transform the columns, and then the one for the rows
+            let mut best = (f32::INFINITY, 0);
+            for i in (0..types.len()).filter(|&i| kernels(i).1 == Kernel::Dct) {
+                let estimate = rank(i);
+                if estimate < best.0 {
+                    best = (estimate, i);
+                }
+            }
+            let columns = kernels(best.1).0;
+            let is_open = |&i: &usize| {
+                kernels(i).0 == columns && kernels(i).1 != Kernel::Dct
+                    || types[i] == TxType::Identity
+            };
+            for i in (0..types.len()).filter(is_open) {
+                rank(i);
+            }
         }
         coder.ranking.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-        let empty = self.costs.for_transform(size, plane, 0).all_zero[zero_context][1];
-        let mut best = Coded { kind: TxType::DctDct, bits: empty, gain: 0.0 };
         for &(_, type_bits, i) in coder.ranking.iter().take(tried_types) {
             let kind = types[i];
-            let coefficients = results.clone().nth(i).expect("there is one for each type");
+            let coefficients = coder.forward.results(i);
             let order = Order::new(size, kind);
             let class = usize::from(order.class != Class::Both);
             let costs = self.costs.for_transform(size, plane, class);

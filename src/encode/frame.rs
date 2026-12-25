@@ -8,7 +8,7 @@ use super::headers;
 use super::motion::{guess_motion, Guesses};
 use super::plan::{Plan, Square};
 use super::pyramid::Pyramid;
-use super::quantizer::Quantizer;
+use super::quality::Quality;
 use super::search::{RowEnd, Search, SearchedRow, SUPERBLOCK_LOG2};
 use super::symbol::SymbolEncoder;
 use super::writer::BlockWriter;
@@ -27,11 +27,57 @@ use crate::tile::restoration::Previous;
 use std::ops::Range;
 use std::sync::Arc;
 
-/// By how much the squared error has to go down for each bit, if the steps between two levels have
-/// the size 1.
-const BIT_PRICE: f32 = 0.086;
-/// The same for each unit of `estimate`.
-const ESTIMATE_PRICE: f32 = 0.4;
+/// A frame to encode.
+pub(super) struct Original {
+    /// The samples. The planes are filled up to whole superblocks with those at the edges.
+    pub picture: Picture,
+    /// Copies for finding motion.
+    pub luma: Pyramid,
+    /// Whether this frame shows something else than the one before.
+    pub starts_scene: bool,
+}
+
+impl Original {
+    pub fn new(frame: &Frame) -> Self {
+        let size = FrameSize::new(frame.width(), frame.height());
+        let planes = frame.planes().enumerate().map(|(i, plane)| {
+            let (shift_x, shift_y) = if i > 0 { frame.layout().shifts() } else { (0, 0) };
+            let height = (size.mi_rows * 4).next_multiple_of(64) >> shift_y;
+            let width = (size.mi_cols * 4).next_multiple_of(64) >> shift_x;
+            let mut output = Grid::new(0..height, 0..width, 0);
+            for y in 0..height {
+                let samples = plane.row(y.min(plane.height() - 1));
+                let (inside, outside) = output.row_mut(y, 0..width).split_at_mut(samples.len());
+                inside.copy_from_slice(samples);
+                outside.fill(samples[samples.len() - 1]);
+            }
+            output
+        });
+        let (planes, bit_depth) = (planes.collect(), frame.bit_depth());
+        Self::from_picture(Picture::from_planes(
+            size,
+            bit_depth,
+            frame.layout(),
+            frame.color(),
+            planes,
+        ))
+    }
+
+    /// The same frame with other samples.
+    pub fn with_planes(&self, planes: Vec<Grid<u16>>) -> Self {
+        let &Picture { size, bit_depth, layout, color, .. } = &self.picture;
+        Self::from_picture(Picture::from_planes(size, bit_depth, layout, color, planes))
+    }
+
+    fn from_picture(picture: Picture) -> Self {
+        let luma = Pyramid::new(&picture.band(0)[0], &picture.size, picture.bit_depth);
+        Original { picture, luma, starts_scene: false }
+    }
+
+    pub fn planes(&self) -> &[Grid<u16>] {
+        self.picture.band(0)
+    }
+}
 
 /// What all parts of a frame have in common.
 #[derive(Clone, Copy)]
@@ -42,15 +88,8 @@ pub(super) struct FrameContext<'a> {
     pub source: &'a [Grid<u16>],
     /// The probabilities at the start of each tile.
     pub cdfs: &'a Cdfs,
-    /// One for each plane.
-    pub quantizers: &'a [Quantizer],
-    /// By how much the squared error of luma samples has to go down for each bit.
-    pub bit_price: f32,
-    /// The same for each unit of `estimate`, which is about how much a prediction is off. For
-    /// luma and color.
-    pub estimate_prices: [f32; 2],
-    /// How much a squared error counts, for luma and color.
-    pub weights: [f32; 2],
+    /// The quantizer of each superblock, if they are not all the same.
+    pub quantizers: Option<&'a Grid<u8>>,
     /// What is known about other frames, if blocks can be predicted from them.
     pub inter: Option<&'a InterContext<'a>>,
 }
@@ -66,7 +105,7 @@ pub(super) struct InterContext<'a> {
     /// The motion that is expected from earlier frames.
     motion_field: Option<Grid<SavedMotion>>,
     /// The luma samples of the frame to encode.
-    pub luma: Pyramid,
+    pub luma: &'a Pyramid,
     /// How things have moved, for each name.
     pub guesses: [Option<Guesses>; 8],
 }
@@ -112,10 +151,9 @@ impl<'a> InterContext<'a> {
         sequence: &SequenceHeader,
         header: &FrameHeader,
         references: &'a References,
-        luma: &Grid<u16>,
+        luma: &'a Pyramid,
         threads: usize,
     ) -> Self {
-        let luma = Pyramid::new(luma, &header.size, sequence.info.bit_depth);
         let mut names: Vec<i8> = Vec::new();
         let number = |name: i8| references[name as usize].as_ref().map(|frame| frame.number);
         for name in LAST_FRAME..=ALTREF_FRAME {
@@ -125,7 +163,7 @@ impl<'a> InterContext<'a> {
         }
         let found = in_parallel(threads, names.clone(), |name| {
             let reference = references[name as usize].as_ref()?;
-            Some(guess_motion(&luma, &reference.luma))
+            Some(guess_motion(luma, &reference.luma))
         });
         let mut guesses = [const { None }; 8];
         for (&name, found) in names.iter().zip(found) {
@@ -149,41 +187,33 @@ impl<'a> InterContext<'a> {
 /// Encodes a frame, and adds it to the data. If there are reference frames, blocks can be
 /// predicted from them. Returns what the decoder gets.
 pub(super) fn encode_frame(
-    frame: &Frame,
+    original: &Original,
     sequence: &SequenceHeader,
     mut header: FrameHeader,
     references: Option<&References>,
+    quantizers: Option<&Grid<u8>>,
     threads: usize,
     data: &mut Vec<u8>,
 ) -> Reference {
     let size = header.size;
-    let source = fill_up(frame, &size);
-    let bit_depth = sequence.info.bit_depth;
-    let quantizers: Vec<Quantizer> = (0..sequence.planes())
-        .map(|plane| Quantizer::new(&header.quantization, plane, bit_depth))
-        .collect();
-    let steps = [0, sequence.planes() - 1].map(|plane| quantizers[plane].step());
-    let bit_price = BIT_PRICE * steps[0].powi(2);
+    let source = original.planes();
     let primary = header.primary_ref.and_then(|i| references?[i + 1].as_ref());
     let mut cdfs = match primary {
         Some(primary) => primary.reference.cdfs.clone(),
         None => Cdfs::new(header.quantization.base_index),
     };
-    let inter = references
-        .map(|references| InterContext::new(sequence, &header, references, &source[0], threads));
+    let inter = references.map(|references| {
+        InterContext::new(sequence, &header, references, &original.luma, threads)
+    });
     let context = FrameContext {
         sequence,
         header: &header,
-        source: &source,
+        source,
         cdfs: &cdfs,
-        quantizers: &quantizers,
-        bit_price,
-        estimate_prices: steps.map(|step| ESTIMATE_PRICE * steps[0].powi(2) / step),
-        // A bit has to bring as much for the color planes, whose steps can be smaller.
-        weights: [1.0, (steps[0] / steps[1]).powi(2)],
+        quantizers,
         inter: inter.as_ref(),
     };
-    let mut planes = source.clone();
+    let mut planes = source.to_vec();
     let mut tiles = Vec::new();
     let mut grids = BlockGrids::new(&size);
     for rows in header.tiles.row_starts.windows(2) {
@@ -194,8 +224,8 @@ pub(super) fn encode_frame(
             tiles.push((rows, columns, plans));
         }
     }
-    let weights = context.weights;
-    let filters = Filters { sequence, source: &source, grids, bit_price, weights, threads };
+    let quality = Quality::of_frame(sequence, &header);
+    let filters = Filters { sequence, source, grids, quality, threads };
     let mut filtered_header = header.clone();
     let chosen = filters.run(&mut filtered_header, context.cdfs, &mut planes);
     let blocks = filters.grids.blocks;
@@ -276,6 +306,7 @@ fn write_tile(
     let mut levels = Default::default();
     let mut above = vec![Edge::default(); columns.len().div_ceil(size)];
     let mut previous = [Previous::default(); 3];
+    let mut quantizer = frame.header.quantization.base_index;
     for (row, plan) in rows.clone().step_by(size).zip(plans) {
         let mut edges = Edges::default();
         let mut plan = plan.read();
@@ -284,6 +315,8 @@ fn write_tile(
             let place = (row, column);
             let units = &filters.restoration;
             frame.write_restoration_units(place, units, &mut previous, &mut symbols, &mut cdfs);
+            let next =
+                frame.quantizers.map_or(quantizer, |indices| indices[(row / size, column / size)]);
             let mut writer = BlockWriter {
                 frame,
                 symbols: &mut symbols,
@@ -292,31 +325,17 @@ fn write_tile(
                 surroundings: frame.surroundings(rows, columns, blocks),
                 levels: &mut levels,
                 cdef: u32::try_from(filters.cdef[(row / size, column / size)]).ok(),
+                quantizers: Some([quantizer, next]),
             };
             writer.square(Square { row, column, log2: SUPERBLOCK_LOG2 }, &mut plan);
+            // A superblock without any coefficients does not change it.
+            if writer.quantizers.is_none() {
+                quantizer = next;
+            }
             *above = edges.above;
         }
     }
     (symbols.finish(), cdfs)
-}
-
-/// Copies the samples of a frame. The planes are filled up to whole superblocks with the samples
-/// at the edges.
-fn fill_up(frame: &Frame, size: &FrameSize) -> Vec<Grid<u16>> {
-    let planes = frame.planes().enumerate().map(|(i, plane)| {
-        let (shift_x, shift_y) = if i > 0 { frame.layout().shifts() } else { (0, 0) };
-        let height = (size.mi_rows * 4).next_multiple_of(64) >> shift_y;
-        let width = (size.mi_cols * 4).next_multiple_of(64) >> shift_x;
-        let mut output = Grid::new(0..height, 0..width, 0);
-        for y in 0..height {
-            let samples = plane.row(y.min(plane.height() - 1));
-            let (inside, outside) = output.row_mut(y, 0..width).split_at_mut(samples.len());
-            inside.copy_from_slice(samples);
-            outside.fill(samples[samples.len() - 1]);
-        }
-        output
-    });
-    planes.collect()
 }
 
 /// Puts the header and the tiles of a frame together.

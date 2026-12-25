@@ -1,60 +1,90 @@
 //! Quick estimates of how much it takes to encode differences.
 
-/// Eight values that are processed at once.
+/// So many values are transformed at once: two squares of 8x8.
+const COUNT: usize = 128;
+
+/// Eight values that are next to each other in two squares of 4x4.
 type Row = [i16; 8];
+
+/// Samples, and how far apart their rows are.
+type Samples<'a> = (&'a [u16], usize);
 
 /// Adds up the sizes of the coefficients after a Hadamard transform, which is similar to the real
 /// ones, but much faster. The differences between the samples and their prediction are transformed
 /// in squares of 8x8, or 4x4 if one of the sides is shorter.
 pub(super) fn estimate(
-    (samples, stride): (&[u16], usize),
-    (predicted, predicted_stride): (&[u16], usize),
-    (width, height): (usize, usize),
+    samples: Samples,
+    predicted: Samples,
+    size: (usize, usize),
     bit_depth: u8,
 ) -> f32 {
     // The numbers have only 16 bits.
     let shift = u32::from(bit_depth.max(10) - 10);
-    let mut total = 0;
-    if width.min(height) >= 8 {
-        for y in (0..height).step_by(8) {
-            let samples: [&[u16]; 8] = rows(samples, stride, y, width);
-            let predicted: [&[u16]; 8] = rows(predicted, predicted_stride, y, width);
-            for x in (0..width).step_by(8) {
-                let mut values = [[0; 8]; 8];
-                for (row, (a, b)) in values.iter_mut().zip(samples.iter().zip(predicted)) {
-                    subtract::<8>(row, &a[x..x + 8], &b[x..x + 8], shift);
-                }
-                total += sum_of_coefficients(values);
+    if size.0.min(size.1) >= 8 {
+        (estimate_large(samples, predicted, size, shift) << shift) as f32 / 8.0
+    } else {
+        (estimate_small(samples, predicted, size, shift) << shift) as f32 / 4.0
+    }
+}
+
+/// The sum for squares of 8x8.
+fn estimate_large(
+    (samples, stride): Samples,
+    (predicted, predicted_stride): Samples,
+    (width, height): (usize, usize),
+    shift: u32,
+) -> u32 {
+    let mut values = [0; COUNT];
+    let (mut used, mut total) = (0, 0);
+    for y in (0..height).step_by(8) {
+        for x in (0..width).step_by(8) {
+            for (i, row) in values[used..used + 64].chunks_exact_mut(8).enumerate() {
+                let a = &samples[(y + i) * stride + x..];
+                let b = &predicted[(y + i) * predicted_stride + x..];
+                subtract::<8>(row, a, b, shift);
+            }
+            used += 64;
+            if used == COUNT {
+                total += transform_large(&values);
+                used = 0;
             }
         }
-        return (total << shift) as f32 / 8.0;
     }
+    if used > 0 {
+        values[used..].fill(0);
+        total += transform_large(&values);
+    }
+    total
+}
+
+/// The sum for squares of 4x4.
+fn estimate_small(
+    (samples, stride): Samples,
+    (predicted, predicted_stride): Samples,
+    (width, height): (usize, usize),
+    shift: u32,
+) -> u32 {
     // Two squares are transformed together: first those next to each other, then the ones below.
     let (columns, step) = if width > 4 { (8, 4) } else { (4, 8) };
+    let mut total = 0;
     for y in (0..height).step_by(step) {
         for x in (0..width).step_by(columns) {
-            let mut values = [[0; 8]; 4];
-            for (i, row) in values.iter_mut().enumerate() {
+            let mut rows = [[0; 8]; 4];
+            for (i, row) in rows.iter_mut().enumerate() {
                 for (half, part) in row.chunks_exact_mut(4).enumerate() {
                     let (y, x) =
                         if width > 4 { (y + i, x + 4 * half) } else { (y + i + 4 * half, x) };
                     if y < height {
-                        let a = &samples[y * stride + x..][..4];
-                        let b = &predicted[y * predicted_stride + x..][..4];
+                        let a = &samples[y * stride + x..];
+                        let b = &predicted[y * predicted_stride + x..];
                         subtract::<4>(part, a, b, shift);
                     }
                 }
             }
-            total += sum_of_coefficients(values);
+            total += transform_small(rows);
         }
     }
-    (total << shift) as f32 / 4.0
-}
-
-/// The next rows from `y` on.
-#[inline(always)]
-fn rows<const N: usize>(samples: &[u16], stride: usize, y: usize, width: usize) -> [&[u16]; N] {
-    std::array::from_fn(|i| &samples[(y + i) * stride..][..width])
+    total
 }
 
 #[inline(always)]
@@ -65,40 +95,69 @@ fn subtract<const N: usize>(output: &mut [i16], a: &[u16], b: &[u16], shift: u32
     }
 }
 
-/// Transforms a square of 8x8 values, or two of 4x4 next to each other, and adds up the sizes of
-/// the results.
-#[inline(always)]
-fn sum_of_coefficients<const N: usize>(mut rows: [Row; N]) -> u32 {
-    let mut distance = N / 2;
-    while distance > 0 {
-        combine_rows(&mut rows, distance);
-        distance /= 2;
+/// Transforms two squares of 8x8 values that follow each other, and adds up the sizes of the
+/// results.
+fn transform_large(values: &[i16; COUNT]) -> u32 {
+    // Each step combines the values from both halves, and puts the results next to each other. So
+    // the next step takes those that are half as far apart. First, both squares are mixed.
+    let mut values = interleave(values);
+    for _ in 0..5 {
+        values = interleave(&combine(&values));
     }
-    // Turns columns into rows. Two squares are mixed by this, but values from both never get into
+    let (a, b) = values.split_at(COUNT / 2);
+    sum_of_last_step(a, b)
+}
+
+/// The sums of the values from both halves, and then their differences.
+#[inline(always)]
+fn combine(values: &[i16; COUNT]) -> [i16; COUNT] {
+    let mut output = [0; COUNT];
+    let (sums, differences) = output.split_at_mut(COUNT / 2);
+    let (a, b) = values.split_at(COUNT / 2);
+    for i in 0..COUNT / 2 {
+        sums[i] = a[i].wrapping_add(b[i]);
+        differences[i] = a[i].wrapping_sub(b[i]);
+    }
+    output
+}
+
+/// Puts the values from the second half between those from the first one.
+#[inline(always)]
+fn interleave(values: &[i16; COUNT]) -> [i16; COUNT] {
+    let mut output = [0; COUNT];
+    let (a, b) = values.split_at(COUNT / 2);
+    for i in 0..COUNT / 2 {
+        output[2 * i] = a[i];
+        output[2 * i + 1] = b[i];
+    }
+    output
+}
+
+/// The last step would give a + b and a - b. The sum of their sizes is twice the larger one of a
+/// and b.
+#[inline(always)]
+fn sum_of_last_step(a: &[i16], b: &[i16]) -> u32 {
+    let larger = |(a, b): (&i16, &i16)| u32::from(a.unsigned_abs().max(b.unsigned_abs()));
+    2 * a.iter().zip(b).map(larger).sum::<u32>()
+}
+
+/// Transforms two squares of 4x4 values next to each other, and adds up the sizes of the results.
+fn transform_small(mut rows: [Row; 4]) -> u32 {
+    combine_rows(&mut rows, 2);
+    combine_rows(&mut rows, 1);
+    // Turns columns into rows. Both squares are mixed by this, but values from both never get into
     // the same column.
     for _ in 0..3 {
-        rows = interleave(&rows);
+        rows = interleave_rows(&rows);
     }
-    distance = N / 2;
-    while distance > 1 {
-        combine_rows(&mut rows, distance);
-        distance /= 2;
-    }
-    // The last step would give a + b and a - b. The sum of their sizes is twice the larger one of
-    // a and b.
-    let mut total = 0;
-    for pair in rows.chunks_exact(2) {
-        for (a, b) in pair[0].iter().zip(&pair[1]) {
-            total += u32::from(a.unsigned_abs().max(b.unsigned_abs()));
-        }
-    }
-    2 * total
+    combine_rows(&mut rows, 2);
+    sum_of_last_step(&rows[0], &rows[1]) + sum_of_last_step(&rows[2], &rows[3])
 }
 
 /// Replaces each two rows at a distance with their sum and their difference.
 #[inline(always)]
-fn combine_rows<const N: usize>(rows: &mut [Row; N], distance: usize) {
-    for i in (0..N).filter(|i| i & distance == 0) {
+fn combine_rows(rows: &mut [Row; 4], distance: usize) {
+    for i in (0..4).filter(|i| i & distance == 0) {
         let (a, b) = (rows[i], rows[i + distance]);
         for j in 0..8 {
             rows[i][j] = a[j].wrapping_add(b[j]);
@@ -107,12 +166,12 @@ fn combine_rows<const N: usize>(rows: &mut [Row; N], distance: usize) {
     }
 }
 
-/// Puts the values from the first half of the rows between those from the second half.
+/// Puts the values from the second half of the rows between those from the first one.
 #[inline(always)]
-fn interleave<const N: usize>(rows: &[Row; N]) -> [Row; N] {
-    let mut output = [[0; 8]; N];
-    for i in 0..N / 2 {
-        let (a, b) = (rows[i], rows[i + N / 2]);
+fn interleave_rows(rows: &[Row; 4]) -> [Row; 4] {
+    let mut output = [[0; 8]; 4];
+    for i in 0..2 {
+        let (a, b) = (rows[i], rows[i + 2]);
         for j in 0..4 {
             output[2 * i][2 * j] = a[j];
             output[2 * i][2 * j + 1] = b[j];

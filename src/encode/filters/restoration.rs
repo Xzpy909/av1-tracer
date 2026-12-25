@@ -43,7 +43,7 @@ impl Filters<'_> {
             }
             let mut restored = samples.clone();
             units.restore(deblocked, samples, &mut restored, &mut buffers);
-            let price = self.bit_price / self.weights[plane.min(1)];
+            let price = self.quality.bit_prices()[plane.min(1)];
             let filters = search.choose(&units, &filters, &mut restored, cdfs, price);
             *samples = restored;
             filters

@@ -10,12 +10,14 @@ mod chroma;
 mod inter;
 mod luma;
 mod motion;
+mod prediction;
 mod transform;
 
 use super::costs::{BitCounter, LevelCosts, Rehearsal};
 use super::edges::{Edge, Edges};
 use super::frame::FrameContext;
 use super::plan::{Mark, Plan, PlannedBlock, Square};
+use super::quality::Quality;
 use super::writer::BlockWriter;
 use crate::block::{BlockInfo, BlockSize};
 use crate::cdf::Cdfs;
@@ -66,6 +68,8 @@ pub(super) struct Search<'a> {
     known: KnownParts,
     edges: Edges,
     cdfs: Box<Cdfs>,
+    /// How well the superblock should look.
+    quality: Quality,
     costs: LevelCosts,
     plan: Plan,
     /// The blocks that are decided, if there are reference frames. The rows above are there too.
@@ -165,7 +169,8 @@ impl<'a> Search<'a> {
             known: KnownParts::new(frame.shifts(1), &frame.header.size),
             edges: Edges::default(),
             cdfs: Box::new(frame.cdfs.clone()),
-            costs: LevelCosts::new(frame.cdfs, frame.weights.map(|w| frame.bit_price / w)),
+            quality: Quality::of_frame(frame.sequence, frame.header),
+            costs: LevelCosts::default(),
             plan: Plan::default(),
             blocks,
             coder: TransformCoder::default(),
@@ -213,7 +218,6 @@ impl<'a> Search<'a> {
             self.edges.above = end.edges[i];
             if i == 0 {
                 self.cdfs = end.cdfs.take().expect("the first superblocks are done");
-                self.costs.update(&self.cdfs);
             }
             for (plane, (samples, line)) in self.planes.iter_mut().zip(&end.lines).enumerate() {
                 let width = 64 >> self.frame.shifts(plane).0;
@@ -266,6 +270,11 @@ impl<'a> Search<'a> {
         let tile_end = (self.tile_rows.end, self.columns.end);
         self.known.start((square.row, square.column), SUPERBLOCK, tile_end);
         self.inter.found.fill([None; 64]);
+        if let Some(quantizers) = self.frame.quantizers {
+            let index = quantizers[(square.row / SUPERBLOCK, square.column / SUPERBLOCK)];
+            self.quality = Quality::of_superblock(self.frame.sequence, self.frame.header, index);
+        }
+        self.costs.update(&self.cdfs, self.quality.bit_prices());
         self.search_square(square, f32::INFINITY);
 
         // Lets the probabilities adapt to what has been decided.
@@ -278,10 +287,10 @@ impl<'a> Search<'a> {
             surroundings: self.frame.surroundings(&self.tile_rows, &self.columns, &self.blocks),
             levels: &mut self.levels,
             cdef: None,
+            quantizers: None,
         };
         writer.square(square, &mut self.plan.read_from(start));
         debug_assert_eq!(self.edges, after);
-        self.costs.update(&self.cdfs);
     }
 
     /// Finds the best way to split a square. Returns its cost, or infinity if all ways cost more
@@ -330,10 +339,22 @@ impl<'a> Search<'a> {
             // Hardly anything is left to improve.
             return false;
         }
+        let whole = tries.comparison.cost;
         if tries.square.log2 == 3 {
+            // Quarters are only of use if halves are better than the whole block.
+            self.try_partition(tries, Horizontal, 1.0);
+            self.try_partition(tries, Vertical, 1.0);
+            if tries.comparison.cost < whole {
+                self.try_partition(tries, Split, 1.0);
+            }
             return false;
         }
-        self.try_partition(tries, Split, 1.0);
+        let quarters = self.try_partition(tries, Split, 1.0);
+        // Halves are rarely the best way if quarters are much better than the block.
+        let factor = [0.8, 0.85, 0.9][tries.square.log2 - 4];
+        if whole.is_finite() && quarters < factor * whole {
+            return false;
+        }
         self.try_partition(tries, Horizontal, 1.0);
         self.try_partition(tries, Vertical, 1.0);
         true
@@ -370,7 +391,8 @@ impl<'a> Search<'a> {
             return false;
         }
         let is_large = tries.square.log2 == 4;
-        let bits_per_sample = whole / self.frame.bit_price / (1 << (2 * tries.square.log2)) as f32;
+        let bits_per_sample =
+            whole / self.quality.bit_price / (1 << (2 * tries.square.log2)) as f32;
         if is_large || bits_per_sample >= 2.0 {
             // This may cost more than the block, to find out how much more it is.
             let quarters = self.try_partition(tries, Split, 1.2);
@@ -435,13 +457,10 @@ impl<'a> Search<'a> {
     fn allows(&self, square: Square, partition: Partition) -> bool {
         let (has_rows, has_columns) = square.has_halves(&self.frame.header.size);
         let (shift_x, shift_y) = self.frame.shifts(1);
-        let min_side = if self.frame.inter.is_some() { 3 } else { 2 };
         let fits = || {
             partition.parts().iter().all(|part| {
-                let (width, height) = (square.log2 - part.width, square.log2 - part.height);
-                let size = BlockSize::from_log2(width, height);
-                width.min(height) >= min_side
-                    && size.is_some_and(|size| size.subsampled(shift_x, shift_y).is_some())
+                BlockSize::from_log2(square.log2 - part.width, square.log2 - part.height)
+                    .is_some_and(|size| size.subsampled(shift_x, shift_y).is_some())
             })
         };
         match partition {
@@ -508,6 +527,7 @@ impl<'a> Search<'a> {
             tx_splits: 0,
         };
         if self.frame.inter.is_none() {
+            self.rank_luma_modes(&block, f32::INFINITY);
             return self.encode_intra(block, limit);
         }
         let start = self.plan.mark();
@@ -518,8 +538,8 @@ impl<'a> Search<'a> {
         cost
     }
 
-    /// Encodes a block with the best way to predict it from the samples around it. Returns its
-    /// cost, or infinity if that is more than the limit.
+    /// Encodes a block with the best way to predict it from the samples around it, after
+    /// `rank_luma_modes`. Returns its cost, or infinity if that is more than the limit.
     fn encode_intra(&mut self, mut block: PlannedBlock, limit: f32) -> f32 {
         let index = self.plan.blocks.len();
         let first_transform = self.plan.transforms.len();
@@ -553,8 +573,9 @@ impl<'a> Search<'a> {
             surroundings: self.frame.surroundings(&self.tile_rows, &self.columns, &self.blocks),
             levels: &mut self.levels,
             cdef: None,
+            quantizers: None,
         });
-        counter.bits() * self.frame.bit_price
+        counter.bits() * self.quality.bit_price
     }
 
     fn square_area(&self, square: Square) -> Area {

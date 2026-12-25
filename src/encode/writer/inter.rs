@@ -12,7 +12,7 @@ use crate::header::{
 use crate::tile::neighbors::Neighbors;
 
 impl<S: SymbolSink> BlockWriter<'_, S> {
-    fn neighbors(&self, block: &PlannedBlock) -> Neighbors {
+    pub fn neighbors(&self, block: &PlannedBlock) -> Neighbors {
         self.surroundings.neighbors(block.row, block.column)
     }
 
@@ -27,7 +27,8 @@ impl<S: SymbolSink> BlockWriter<'_, S> {
         let neighbors = self.neighbors(block);
         self.references(block.size, inter.references, &neighbors);
         self.motion(inter);
-        self.filters(inter, &neighbors);
+        self.motion_mode(block.size, inter);
+        self.filters(block.size, inter, &neighbors);
     }
 
     /// Writes one or two reference frames.
@@ -134,6 +135,17 @@ impl<S: SymbolSink> BlockWriter<'_, S> {
         }
     }
 
+    /// Writes how the samples of a block move, if there is a choice.
+    pub fn motion_mode(&mut self, size: BlockSize, inter: &InterMode) {
+        let modes = &mut self.cdfs.modes;
+        let mode = inter.motion_mode as usize;
+        match inter.motion_modes {
+            0 | 1 => {}
+            2 => self.symbols.symbol(mode, &mut modes.use_obmc[size as usize]),
+            _ => self.symbols.symbol(mode, &mut modes.motion_mode[size as usize]),
+        }
+    }
+
     /// Writes the difference between a vector and its candidate.
     pub fn new_vector(&mut self, mv: Mv, predicted: Mv) {
         let row = i32::from(mv.row) - i32::from(predicted.row);
@@ -150,8 +162,8 @@ impl<S: SymbolSink> BlockWriter<'_, S> {
     }
 
     /// Writes the interpolation filters.
-    fn filters(&mut self, inter: &InterMode, neighbors: &Neighbors) {
-        if self.frame.header.interpolation.is_some() {
+    pub fn filters(&mut self, size: BlockSize, inter: &InterMode, neighbors: &Neighbors) {
+        if self.frame.header.interpolation.is_some() || !inter.has_filters(size) {
             return;
         }
         for direction in 0..if self.frame.sequence.dual_filter { 2 } else { 1 } {
