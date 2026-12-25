@@ -4,7 +4,7 @@ use super::matrix::Matrices;
 use super::quantizer::Quantizer;
 use crate::grid::Grid;
 use crate::header::{
-    ChromaLayout, FrameHeader, Quantization, Segmentation, SequenceHeader, StreamInfo, MAX_SEGMENTS,
+    ChromaLayout, FrameHeader, Quantization, Segmentation, SequenceHeader, MAX_SEGMENTS,
 };
 use crate::tables::quantizer::AC;
 
@@ -214,38 +214,64 @@ fn unit(bit_depth: u8) -> f32 {
     f32::from(8u16 << (bit_depth - 8))
 }
 
-/// Chooses the steps for color, which are smaller if there are fewer samples than for luma, because
-/// each of them is seen in a larger area.
+/// Chooses the steps for color.
 pub(super) fn quantization(sequence: &SequenceHeader, base_index: u8) -> Quantization {
-    let StreamInfo { layout, color, bit_depth, .. } = sequence.info;
-    // The square of the steps compared with those of luma
-    let ratio = match layout {
-        ChromaLayout::Yuv420 => 0.6f32,
-        ChromaLayout::Yuv422 => 0.83,
-        // In RGB, all planes matter.
-        _ if color.matrix == 0 => 1.0,
-        _ => 1.15,
+    let ratios = match sequence.info.layout {
+        _ if is_rgb(sequence) => RGB_RATIOS,
+        // If there are fewer samples than for luma, each of them is seen in a larger area.
+        ChromaLayout::Yuv420 => [0.6; 2],
+        ChromaLayout::Yuv422 => [0.83; 2],
+        _ => [1.15; 2],
     };
-    let wanted = step_size(base_index, bit_depth) * ratio.sqrt();
-    let delta = i16::from(nearest_quantizer(wanted, bit_depth)) - i16::from(base_index);
-    let delta = delta.clamp(-64, 63) as i8;
-    let deltas = [0, delta, delta];
+    with_color_steps(sequence, base_index, ratios)
+}
+
+/// `ratios` compare the squares of the steps for both color planes with those for luma.
+fn with_color_steps(sequence: &SequenceHeader, base_index: u8, ratios: [f32; 2]) -> Quantization {
+    let bit_depth = sequence.info.bit_depth;
+    let [u, v] = ratios.map(|ratio| {
+        let wanted = step_size(base_index, bit_depth) * ratio.sqrt();
+        let delta = i16::from(nearest_quantizer(wanted, bit_depth)) - i16::from(base_index);
+        delta.clamp(-64, 63) as i8
+    });
+    let deltas = [0, u, v];
     Quantization { base_index, dc_delta: deltas, ac_delta: deltas, matrix_levels: None }
 }
 
-/// Chooses the quantizer matrices of an image. They would do harm in frames that others are
-/// predicted from. `has_repeats` tells whether parts of the image come again in other places.
-pub(super) fn matrix_levels(info: &StreamInfo, has_repeats: bool) -> [u8; 3] {
-    let has_fine_color = info.layout == ChromaLayout::Yuv444 && info.color.matrix != 0;
-    let color = match has_fine_color {
+/// Chooses the steps for color and the quantizer matrices of an image. Matrices would do harm in
+/// frames that others are predicted from. `has_repeats` tells whether parts of the image come again
+/// in other places.
+pub(super) fn image_quantization(
+    sequence: &SequenceHeader,
+    base_index: u8,
+    has_repeats: bool,
+) -> Quantization {
+    if has_repeats {
         // These are most often letters and symbols, and their color has hard edges.
-        _ if has_repeats => 15,
-        // People see less detail in color. Without some of the samples, most of that is lost
-        // anyway, and in RGB, all planes matter.
-        true => 6,
-        false => 10,
+        let usual = quantization(sequence, base_index);
+        return Quantization { matrix_levels: Some([10, 15, 15]), ..usual };
+    }
+    // The larger the steps are, the more it matters that at least the coarse structures are right.
+    let luma = 16.0 - 2.0 * step_size(base_index, sequence.info.bit_depth).log2();
+    let luma = luma.round().clamp(1.0, 15.0) as u8;
+    // People see less detail in color, above all between blue and yellow.
+    let (ratios, color) = match sequence.info.layout {
+        _ if is_rgb(sequence) => (RGB_RATIOS, luma),
+        // Without some of the samples, most of the detail is lost anyway.
+        ChromaLayout::Yuv420 => ([0.6, 0.42], 10),
+        ChromaLayout::Yuv422 => ([0.83; 2], 10),
+        _ => ([2.0, 1.6], 6),
     };
-    [10, color, color]
+    let matrix_levels = Some([luma, color, color]);
+    Quantization { matrix_levels, ..with_color_steps(sequence, base_index, ratios) }
+}
+
+/// Compares the squares of the steps for blue and red with those for green, which takes the place of
+/// luma in RGB. Green is by far the brightest of them, and blue the darkest.
+const RGB_RATIOS: [f32; 2] = [3.6, 2.0];
+
+fn is_rgb(sequence: &SequenceHeader) -> bool {
+    sequence.info.color.matrix == 0
 }
 
 #[cfg(test)]
@@ -311,6 +337,24 @@ mod tests {
             }
         }
         assert_eq!(quality.line_error((0, 0), (24, 0), &source, &samples), 0.0);
+    }
+
+    #[test]
+    fn images_have_matrices() {
+        let choose = |matrix, quantizer, has_repeats| {
+            let color = ColorInfo { matrix, ..ColorInfo::default() };
+            let size = FrameSize::new(64, 64);
+            let sequence = sequence_header(&size, 8, ChromaLayout::Yuv444, color);
+            image_quantization(&sequence, quantizer, has_repeats)
+        };
+        let levels = |quantizer| choose(1, quantizer, false).matrix_levels.expect("some")[0];
+        // The steps for fine structures grow faster than those for coarse ones.
+        assert_eq!([1, 30, 60, 120, 190, 255].map(levels), [15, 12, 10, 8, 4, 1]);
+        let [photo, letters, rgb] = [(1, false), (1, true), (0, false)]
+            .map(|(matrix, has_repeats)| choose(matrix, 100, has_repeats).ac_delta);
+        // Color needs the smallest steps in letters. In RGB, green matters by far the most.
+        assert!(photo[1] > photo[2] && photo[2] > letters[2] && letters[2] == letters[1]);
+        assert!(rgb[1] > rgb[2] && rgb[2] > photo[2]);
     }
 
     #[test]

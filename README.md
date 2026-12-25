@@ -39,8 +39,8 @@ Not supported:
 The encoder makes AVIF images and videos with 8, 10 and 12 bits, in all chroma layouts. dav1d and
 libaom decode its videos to exactly the frames that it expects, and libavif reads its images with
 everything in them. If all encoders get the same time and the results should look equally good,
-videos are 3 to 8 % smaller than those from SVT-AV1 and libaom, and photos have about the same size
-as those from libaom with `tune=iq`, see [Speed and size](#speed-and-size).
+videos are 3 to 8 % smaller than those from SVT-AV1 and libaom, and photos are 3 % smaller than
+those from libaom with `tune=iq`, see [Speed and size](#speed-and-size).
 
 ## Use
 
@@ -109,7 +109,7 @@ let file = avif::encode(&image, &options)?;
 
 For other colors and for more than 8 bits, fill in the fields of `Image` yourself. The options also
 have XMP, the size of the color planes, and the number of bits to store. With 10 bits, files are
-about 2 % smaller at the same quality, even if the image has only 8.
+about 3 % smaller at the same quality, even if the image has only 8.
 
 A video needs frames that consist of planes:
 
@@ -199,11 +199,11 @@ clips that were not used while the encoder was developed. The clips have 65 fram
 
 | Compared with | Time | Same SSIMULACRA2 | Same Butteraugli | Same PSNR |
 | --- | ---: | ---: | ---: | ---: |
-| Photos and drawings (4:4:4): libaom, speed 6 | 5.0 times | -5.6 % | -9.8 % | -16.5 % |
-| Photos and drawings (4:4:4): libaom, speed 5 | 0.91 times | +0.9 % | -5.0 % | -10.3 % |
-| Photos and drawings (4:4:4): libaom, speed 3 | 0.33 times | +5.2 % | -1.0 % | -4.3 % |
-| Photos and drawings (4:2:0): libaom, speed 6 | 4.6 times | -6.7 % | -11.9 % | -16.8 % |
-| Photos and drawings (4:2:0): libaom, speed 5 | 0.89 times | -0.1 % | -6.9 % | -10.4 % |
+| Photos and drawings (4:4:4): libaom, speed 6 | 4.9 times | -9.1 % | -13.8 % | -12.4 % |
+| Photos and drawings (4:4:4): libaom, speed 5 | 0.89 times | -2.7 % | -9.1 % | -6.0 % |
+| Photos and drawings (4:4:4): libaom, speed 3 | 0.32 times | +1.5 % | -5.2 % | +0.3 % |
+| Photos and drawings (4:2:0): libaom, speed 6 | 4.6 times | -9.9 % | -13.4 % | -12.9 % |
+| Photos and drawings (4:2:0): libaom, speed 5 | 0.89 times | -3.4 % | -8.2 % | -6.2 % |
 | Screenshots (4:4:4): libaom, speed 6 | 8.8 times | -26.1 % | -26.5 % | -25.6 % |
 | Screenshots (4:4:4): libaom, speed 3 | 1.1 times | -8.5 % | -10.4 % | -8.2 % |
 | Videos: libaom, speed 4 | 1.9 times | -10.1 % | -11.3 % | +7.8 % |

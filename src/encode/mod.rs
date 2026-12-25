@@ -43,7 +43,7 @@ use bits::write_obu;
 use frame::{encode_frame, Original, Sources};
 use group::{Slots, GROUP_SIZE};
 use palette::has_few_colors;
-use quality::{matrix_levels, quantization, segmentation, step_size, FrameQuality};
+use quality::{image_quantization, quantization, segmentation, step_size, FrameQuality};
 use repeats::Repeats;
 use scenes::is_new_scene;
 use search::SUPERBLOCK_LOG2;
@@ -296,17 +296,25 @@ pub(crate) fn encode_image(
     write_obu(ObuKind::SequenceHeader, &headers::write_sequence(&sequence), &mut data);
     let original = Original::new(frame);
     let bit_depth = frame.bit_depth();
-    let step = step_size(quantizer, bit_depth);
+    let mut step = step_size(quantizer, bit_depth);
     let threads = &Threads::new(threads);
-    let mut weights = visibility::weights(&original);
     let repeats = Repeats::find(&original, threads);
+    // Repeated parts are most often letters and symbols, and texture hides less there.
+    let masking = if repeats.is_some() { visibility::USUAL } else { visibility::STRONG };
+    let mut weights = visibility::weights(&original, masking);
     if let Some(repeats) = &repeats {
         repeats.raise_weights(&original, &mut weights, threads);
+    } else {
+        // Strong matrices make most of the steps larger. This makes up for it, so that a quantizer
+        // means about the same quality for all images.
+        step = step.min(10.0 * (step / 10.0).powf(0.92));
     }
     let quality = FrameQuality::new(step, weights, bit_depth);
     let mut header = key_frame_header(&sequence, size, quality.base);
     header.segmentation = segmentation(quality.base, quality.base, bit_depth);
-    header.quantization.matrix_levels = Some(matrix_levels(&sequence.info, repeats.is_some()));
+    header.quantization = image_quantization(&sequence, quality.base, repeats.is_some());
+    // This keeps more detail at the edges between blocks.
+    header.loop_filter.sharpness = 7;
     header.intrabc = repeats.is_some();
     header.screen_content = repeats.is_some() || has_few_colors(&original);
     let sources = repeats.map_or(Sources::Nowhere, Sources::SameFrame);
@@ -377,7 +385,7 @@ fn sequence_header(
         superres: false,
         cdef: true,
         restoration: true,
-        separate_uv_delta_q: false,
+        separate_uv_delta_q: layout != ChromaLayout::Monochrome,
     }
 }
 
@@ -665,7 +673,8 @@ pub(crate) mod tests {
         let sequence = SequenceHeader { screen_content: Choice::PerFrame, ..sequence };
         let original = Original::new(frame);
         let step = step_size(quantizer, bit_depth);
-        let quality = FrameQuality::new(step, visibility::weights(&original), bit_depth);
+        let quality =
+            FrameQuality::new(step, visibility::weights(&original, visibility::USUAL), bit_depth);
         let header = FrameHeader {
             screen_content: tools != Tools::Usual,
             intrabc: tools == Tools::Copies,

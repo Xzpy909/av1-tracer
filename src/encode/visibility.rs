@@ -4,9 +4,14 @@ use super::frame::Original;
 use super::quality::WEIGHT_SIZE;
 use crate::grid::Grid;
 
+/// How strongly texture hides errors, as a power of its variance.
+pub(super) const USUAL: f32 = 0.3;
+/// The same for photos and drawings.
+pub(super) const STRONG: f32 = 0.35;
+
 /// How much errors matter in each 8x8 luma samples, compared with those in blocks with a usual
 /// amount of texture.
-pub(super) fn weights(original: &Original) -> Grid<f32> {
+pub(super) fn weights(original: &Original, masking: f32) -> Grid<f32> {
     let size = &original.picture.size;
     let plane = &original.luma.planes[0];
     let (rows, columns) = (size.height.div_ceil(WEIGHT_SIZE), size.width.div_ceil(WEIGHT_SIZE));
@@ -18,6 +23,7 @@ pub(super) fn weights(original: &Original) -> Grid<f32> {
             // Blocks with an edge have a smooth part too, where errors are easier to see.
             let half = WEIGHT_SIZE / 2;
             let parts = [0, half, half * plane.stride, half * plane.stride + half];
+            let visibility = |variance: f32| ((variance + 12.0) / 112.0).powf(-masking);
             let parts =
                 parts.map(|start| visibility(variance(&samples[start..], plane.stride, half)));
             let whole = visibility(variance(samples, plane.stride, WEIGHT_SIZE));
@@ -25,11 +31,6 @@ pub(super) fn weights(original: &Original) -> Grid<f32> {
         }
     }
     output
-}
-
-/// How much errors matter if the samples have a certain variance.
-fn visibility(variance: f32) -> f32 {
-    ((variance + 12.0) / 112.0).powf(-0.3)
 }
 
 /// The variance of the samples in a square.
@@ -62,7 +63,7 @@ mod tests {
                 _ => 100,
             };
         }
-        let weights = weights(&part(&picture, 0, 0, 60));
+        let weights = weights(&part(&picture, 0, 0, 60), USUAL);
         assert_eq!((weights.rows(), weights.columns()), (0..8, 0..8));
         let row: Vec<f32> = weights.row(1, 0..8).to_vec();
         assert!(row[0] > 1.5 && row[0] == row[2] && row[0] == row[4] && row[0] == row[7]);
