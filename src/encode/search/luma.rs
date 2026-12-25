@@ -1,8 +1,10 @@
 //! Choosing how to predict and transform the luma samples of a block.
 
+use super::palette::PaletteChoice;
 use super::{Around, Comparison, Search, LUMA};
 use crate::block::{mode, TxSize};
 use crate::encode::estimate::estimate;
+use crate::encode::palette::Palette;
 use crate::encode::plan::PlannedBlock;
 use crate::encode::writer::has_angles;
 use crate::predict::intra::IntraMode;
@@ -41,8 +43,28 @@ impl Search<'_> {
         let chosen = *chosen.expect("there are several modes");
         self.candidates = candidates;
 
+        let palettes = self.find_palettes(block, 0, chosen.estimate);
         let mut comparison = self.compare(self.block_area(block, 0..1), LUMA, limit);
-        let mut tx_size = block.tx_size;
+        self.try_luma(&mut comparison, block, chosen.mode, chosen.bits, None);
+        for PaletteChoice { palette, bits } in palettes {
+            let block = block.with_palette(0, &palette);
+            self.try_luma(&mut comparison, &block, block.luma, bits, Some(&palette));
+        }
+        *block = comparison.best.unwrap_or(*block);
+        self.settle(&comparison)
+    }
+
+    /// Encodes the luma samples of a block in a certain way, with several sizes of transforms.
+    /// `mode_bits` is what the mode costs, with everything about the palette if there is one.
+    fn try_luma(
+        &mut self,
+        comparison: &mut Comparison<PlannedBlock>,
+        block: &PlannedBlock,
+        luma: IntraMode,
+        mode_bits: f32,
+        palette: Option<&Palette>,
+    ) {
+        let mut tx_size = block.size.max_tx_size();
         for i in 0..3 {
             if i > 0 {
                 if tx_size == TxSize::T4x4 {
@@ -50,25 +72,13 @@ impl Search<'_> {
                 }
                 tx_size = tx_size.split();
             }
-            self.try_luma(&mut comparison, block, &chosen, tx_size);
+            let block = PlannedBlock { luma, tx_size, ..*block };
+            self.attempt(comparison, block, |s, limit| {
+                s.plan.palettes.extend(palette.cloned());
+                let bits = mode_bits + s.count_bits(|writer| writer.tx_size(&block));
+                bits + s.encode_plane(&block, 0, limit - bits)
+            });
         }
-        *block = comparison.best.unwrap_or(*block);
-        self.settle(&comparison)
-    }
-
-    /// Encodes the luma samples of a block in a certain way.
-    fn try_luma(
-        &mut self,
-        comparison: &mut Comparison<PlannedBlock>,
-        block: &PlannedBlock,
-        candidate: &Candidate,
-        tx_size: TxSize,
-    ) {
-        let block = PlannedBlock { luma: candidate.mode, tx_size, ..*block };
-        self.attempt(comparison, block, |s, limit| {
-            let bits = candidate.bits + s.count_bits(|writer| writer.tx_size(&block));
-            bits + s.encode_plane(&block, 0, limit - bits)
-        });
     }
 
     /// Estimates the costs of the luma modes, and sorts them with the best one first. Returns the
@@ -142,6 +152,7 @@ impl Search<'_> {
     ) -> Candidate {
         let bits = self.count_bits(|writer| {
             writer.luma_mode(block, mode);
+            writer.luma_palette(&PlannedBlock { luma: mode, ..*block }, None);
             writer.filter_intra(block, mode);
         });
         let sum = self.estimate_prediction(0, (block.row, block.column), mode, around);

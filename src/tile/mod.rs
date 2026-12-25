@@ -10,7 +10,7 @@ pub(crate) mod coefficients;
 mod inter_modes;
 pub(crate) mod modes;
 pub(crate) mod neighbors;
-mod palette;
+pub(crate) mod palette;
 mod plan;
 pub(crate) mod restoration;
 

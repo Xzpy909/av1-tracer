@@ -10,6 +10,7 @@ mod chroma;
 mod inter;
 mod luma;
 mod motion;
+mod palette;
 mod prediction;
 mod transform;
 
@@ -518,6 +519,7 @@ impl<'a> Search<'a> {
             luma: IntraMode::default(),
             chroma: IntraMode::default(),
             cfl_alpha: [0; 2],
+            palette_sizes: [0; 2],
             skip: false,
             skip_mode: false,
             segment: self.quality.segment,
@@ -559,7 +561,7 @@ impl<'a> Search<'a> {
     /// Encodes a block with the best way to predict it from the samples around it, after
     /// `rank_luma_modes`. Returns its cost, or infinity if that is more than the limit.
     fn encode_intra(&mut self, mut block: PlannedBlock, limit: f32) -> f32 {
-        let index = self.plan.blocks.len();
+        let (start, index) = (self.plan.mark(), self.plan.blocks.len());
         let first_transform = self.plan.transforms.len();
         self.plan.blocks.push(block);
         let mut cost = 0.0;
@@ -583,6 +585,12 @@ impl<'a> Search<'a> {
         });
         self.plan.blocks[index] = block;
         self.edges.finish_block(&block, self.frame.shifts(1));
+        let palettes = self.plan.read_from(start).palettes(&block);
+        for (plane, palette) in palettes.into_iter().enumerate() {
+            if let Some(palette) = palette {
+                self.edges.keep_colors(&block, plane, palette);
+            }
+        }
         cost
     }
 

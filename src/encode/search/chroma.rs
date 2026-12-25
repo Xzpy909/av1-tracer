@@ -1,7 +1,9 @@
 //! Choosing how to predict the color samples of a block.
 
+use super::palette::PaletteChoice;
 use super::{Around, Candidate, Comparison, Search, CHROMA};
 use crate::block::mode;
+use crate::encode::palette::Palette;
 use crate::encode::plan::PlannedBlock;
 use crate::encode::writer::allows_cfl;
 use crate::predict::intra::IntraMode;
@@ -15,6 +17,7 @@ impl Search<'_> {
     pub(super) fn search_chroma(&mut self, block: &mut PlannedBlock, limit: f32) -> f32 {
         let mut candidates = std::mem::take(&mut self.candidates);
         self.rank_chroma_modes(block, &mut candidates);
+        let palettes = self.find_palettes(block, 1, candidates[0].estimate);
 
         let mut comparison = self.compare(self.block_area(block, 1..3), CHROMA, limit);
         if allows_cfl(block.size) {
@@ -22,26 +25,33 @@ impl Search<'_> {
                 let chroma = IntraMode { mode: mode::CFL, ..IntraMode::default() };
                 let block = PlannedBlock { chroma, cfl_alpha, ..*block };
                 let bits = self.count_bits(|writer| writer.chroma_mode(&block));
-                self.try_chroma(&mut comparison, block, bits);
+                self.try_chroma(&mut comparison, block, bits, None);
             }
         }
         for candidate in candidates.iter().take(TRIED_MODES) {
             let block = PlannedBlock { chroma: candidate.mode, ..*block };
-            self.try_chroma(&mut comparison, block, candidate.bits);
+            self.try_chroma(&mut comparison, block, candidate.bits, None);
+        }
+        for PaletteChoice { palette, bits } in palettes {
+            let block = block.with_palette(1, &palette);
+            self.try_chroma(&mut comparison, block, bits, Some(&palette));
         }
         self.candidates = candidates;
         *block = comparison.best.unwrap_or(*block);
         self.settle(&comparison)
     }
 
-    /// Encodes the color samples of a block. `bits` is what the mode costs.
+    /// Encodes the color samples of a block. `bits` is what the mode costs, with everything about
+    /// the palette if there is one.
     fn try_chroma(
         &mut self,
         comparison: &mut Comparison<PlannedBlock>,
         block: PlannedBlock,
         bits: f32,
+        palette: Option<&Palette>,
     ) {
         self.attempt(comparison, block, |s, limit| {
+            s.plan.palettes.extend(palette.cloned());
             let first = bits + s.encode_plane(&block, 1, limit - bits);
             first + s.encode_plane(&block, 2, limit - first)
         });
@@ -71,7 +81,10 @@ impl Search<'_> {
         around: &[Around; 2],
     ) -> Candidate {
         let block = PlannedBlock { chroma: mode, ..*block };
-        let bits = self.count_bits(|writer| writer.chroma_mode(&block));
+        let bits = self.count_bits(|writer| {
+            writer.chroma_mode(&block);
+            writer.chroma_palette(&block, None);
+        });
         let (shift_x, shift_y) = self.frame.shifts(1);
         let place = (block.row >> shift_y, block.column >> shift_x);
         let sum = self.estimate_prediction(1, place, mode, &around[0])

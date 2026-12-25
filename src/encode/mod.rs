@@ -13,6 +13,7 @@ mod headers;
 mod importance;
 mod matrix;
 mod motion;
+mod palette;
 mod plan;
 mod pyramid;
 mod quality;
@@ -38,6 +39,7 @@ use bits::write_obu;
 use frame::{encode_frame, Original};
 use group::{Slots, Step, StoredFrame, BASE_LEVEL, GROUP_SIZE};
 use importance::{find_importance, Importance};
+use palette::has_few_colors;
 use quality::{matrix_levels, quantization, segmentation, step_size, FrameQuality, WEIGHT_SIZE};
 use scenes::is_new_scene;
 use std::collections::VecDeque;
@@ -407,6 +409,7 @@ pub(crate) fn encode_image(
     let mut header = key_frame_header(&sequence, size, quality.base);
     header.segmentation = segmentation(quality.base, quality.base, bit_depth);
     header.quantization.matrix_levels = Some(matrix_levels(&sequence.info));
+    header.screen_content = has_few_colors(&original);
     encode_frame(&original, &sequence, header, None, &quality, threads, &mut data);
     Ok((sequence.info, data))
 }
@@ -683,6 +686,79 @@ pub(crate) mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Something like letters and windows with few colors on a background that changes slowly.
+    fn text_frame(width: usize, height: usize, bit_depth: u8, layout: ChromaLayout) -> Frame {
+        let mut random = Random::new((width + height) as u64);
+        let max = (1 << bit_depth) - 1;
+        let mut value = || random.below(max + 1) as u16;
+        // For each kind of area, up to nine colors
+        let colors: Vec<[[u16; 3]; 9]> =
+            (0..6).map(|_| [(); 9].map(|_| [value(), value(), value()])).collect();
+        let planes: Vec<Vec<u16>> = (0..layout.planes())
+            .map(|plane| {
+                let (shift_x, shift_y) = if plane > 0 { layout.shifts() } else { (0, 0) };
+                let (width, height) = FrameSize::new(width, height).plane_size(shift_x, shift_y);
+                let sample = |i: usize| {
+                    let (x, y) = ((i % width) << shift_x, (i / width) << shift_y);
+                    let kind = (x / 48 + y / 40 * 3) % 7;
+                    if kind == 6 {
+                        return ((x + y) * max / 1000 + plane * max / 5).min(max) as u16;
+                    }
+                    let stroke = (x * 7 + y / 9 * 5) % 23 / (3 + kind) + (y * 3 + x / 5) % 17 / 9;
+                    colors[kind][stroke.min(3 + kind)][plane]
+                };
+                (0..width * height).map(sample).collect()
+            })
+            .collect();
+        let planes: Vec<&[u16]> = planes.iter().map(Vec::as_slice).collect();
+        Frame::new(width, height, bit_depth, layout, ColorInfo::default(), &planes).unwrap()
+    }
+
+    /// Encodes a frame as an image, whose blocks can have palettes if `screen_content` is set. Makes
+    /// sure that the decoder gets the same samples as the encoder, and returns the size.
+    fn check_text(frame: &Frame, quantizer: u8, screen_content: bool) -> usize {
+        let size = FrameSize::new(frame.width(), frame.height());
+        let bit_depth = frame.bit_depth();
+        let sequence = sequence_header(&size, bit_depth, frame.layout(), frame.color());
+        let sequence = SequenceHeader { screen_content: Choice::PerFrame, ..sequence };
+        let original = Original::new(frame);
+        let step = step_size(quantizer, bit_depth);
+        let quality = FrameQuality::new(step, visibility::weights(&original), bit_depth);
+        let header =
+            FrameHeader { screen_content, ..key_frame_header(&sequence, size, quality.base) };
+        let mut data = Vec::new();
+        write_obu(ObuKind::SequenceHeader, &headers::write_sequence(&sequence), &mut data);
+        let expected = encode_frame(&original, &sequence, header, None, &quality, 2, &mut data);
+        let decoded = Decoder::new().decode(&data).unwrap();
+        let (width, height, layout) = (frame.width(), frame.height(), frame.layout());
+        let name = format!("{width}x{height} {layout:?} with {bit_depth} bits, {quantizer}");
+        assert_same(&Frame { picture: expected.picture }, &decoded[0], &name);
+        data.len()
+    }
+
+    #[test]
+    fn decoder_gets_the_same_text() {
+        for (width, height) in [(16, 16), (9, 30), (68, 90), (250, 170)] {
+            for bit_depth in [8, 10, 12] {
+                for layout in ALL_LAYOUTS {
+                    let frame = text_frame(width, height, bit_depth, layout);
+                    for quantizer in [1, 90, 200] {
+                        check_text(&frame, quantizer, true);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn palettes_make_text_small() {
+        for layout in ALL_LAYOUTS {
+            let frame = text_frame(250, 170, 8, layout);
+            let [with, without] = [true, false].map(|allowed| check_text(&frame, 60, allowed));
+            assert!(with * 2 < without, "{layout:?}: {with} of {without}");
         }
     }
 

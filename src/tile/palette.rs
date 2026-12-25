@@ -105,18 +105,7 @@ impl Tile<'_> {
         let left = block.neighbors.left.map_or(0, |b| usize::from(b.palette_sizes[plane]));
         let above_colors = &self.above.palettes[plane][self.above.index(0, block.column)];
         let left_colors = &self.left.palettes[plane][self.left.index(0, block.row)];
-        let mut all = [0; 16];
-        all[..above].copy_from_slice(&above_colors[..above]);
-        all[above..above + left].copy_from_slice(&left_colors[..left]);
-        all[..above + left].sort_unstable();
-        let mut count = 0;
-        for i in 0..above + left {
-            if count == 0 || all[i] != all[count - 1] {
-                all[count] = all[i];
-                count += 1;
-            }
-        }
-        (all, count)
+        merge_colors(&above_colors[..above], &left_colors[..left])
     }
 
     /// Reads the palette for the last plane, which may be in any order.
@@ -192,7 +181,7 @@ impl Tile<'_> {
             let last = (diagonal + 1).saturating_sub(visible_height);
             for x in (last..=first).rev() {
                 let y = diagonal - x;
-                let (order, context) = color_order(map, x, y);
+                let (order, context) = color_order(&map[..], 64, x, y);
                 let symbol = self.symbols.symbol_of(colors, &mut cdfs[context]);
                 map[y * 64 + x] = order[symbol];
             }
@@ -209,20 +198,39 @@ impl Tile<'_> {
     }
 }
 
+/// Puts the colors of two blocks together, in ascending order. The second result is the number of
+/// colors.
+pub(crate) fn merge_colors(above: &[u16], left: &[u16]) -> ([u16; 16], usize) {
+    let mut all = [0; 16];
+    let total = above.len() + left.len();
+    all[..above.len()].copy_from_slice(above);
+    all[above.len()..total].copy_from_slice(left);
+    all[..total].sort_unstable();
+    let mut count = 0;
+    for i in 0..total {
+        if count == 0 || all[i] != all[count - 1] {
+            all[count] = all[i];
+            count += 1;
+        }
+    }
+    (all, count)
+}
+
 /// Sorts the colors so that those of the samples around come first. The second result depends on
-/// how many of these samples have the same color.
-fn color_order(map: &[u8; 64 * 64], x: usize, y: usize) -> ([u8; 8], usize) {
+/// how many of these samples have the same color. `map` has the index of each sample in rows of
+/// `stride`.
+pub(crate) fn color_order(map: &[u8], stride: usize, x: usize, y: usize) -> ([u8; 8], usize) {
     // Up to three colors with their weights, in the order of their numbers
     let mut scores = [0u8; 8];
-    let at = y * 64 + x;
+    let at = y * stride + x;
     if x > 0 {
         scores[usize::from(map[at - 1])] += 2;
     }
     if x > 0 && y > 0 {
-        scores[usize::from(map[at - 65])] += 1;
+        scores[usize::from(map[at - stride - 1])] += 1;
     }
     if y > 0 {
-        scores[usize::from(map[at - 64])] += 2;
+        scores[usize::from(map[at - stride])] += 2;
     }
     let mut order = [0, 1, 2, 3, 4, 5, 6, 7];
     for i in 0..3 {
@@ -247,7 +255,7 @@ fn color_order(map: &[u8; 64 * 64], x: usize, y: usize) -> ([u8; 8], usize) {
 }
 
 /// How many bits are needed for numbers below `value`.
-fn ceil_log2(value: u32) -> u32 {
+pub(crate) fn ceil_log2(value: u32) -> u32 {
     match value {
         0 | 1 => 0,
         _ => 32 - (value - 1).leading_zeros(),

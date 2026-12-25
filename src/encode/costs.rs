@@ -60,7 +60,7 @@ impl BitCounter {
 
 impl SymbolSink for BitCounter {
     #[inline(always)]
-    fn symbol(&mut self, value: usize, cdf: &mut [u16]) {
+    fn symbol_of(&mut self, _: usize, value: usize, cdf: &mut [u16]) {
         self.total += size(value, cdf);
     }
 
@@ -76,8 +76,8 @@ pub(super) struct Rehearsal;
 
 impl SymbolSink for Rehearsal {
     #[inline(always)]
-    fn symbol(&mut self, value: usize, cdf: &mut [u16]) {
-        adapt(cdf, cdf.len() - 1, value);
+    fn symbol_of(&mut self, count: usize, value: usize, cdf: &mut [u16]) {
+        adapt(cdf, count, value);
     }
 
     #[inline(always)]

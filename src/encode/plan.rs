@@ -1,5 +1,6 @@
 //! What the encoder has decided about the blocks of a tile, until it is written.
 
+use super::palette::Palette;
 use crate::block::{mode, BlockInfo, BlockSize, Mv, TxSize};
 use crate::header::FrameSize;
 use crate::predict::intra::IntraMode;
@@ -14,6 +15,8 @@ pub(super) struct Plan {
     /// How each square is split. The ones inside of a square follow directly after it.
     pub partitions: Vec<Partition>,
     pub blocks: Vec<PlannedBlock>,
+    /// The palettes of all blocks. If a block has two, that for luma is the first.
+    pub palettes: Vec<Palette>,
     /// The transforms of all blocks. Those that start outside of the frame are left out.
     pub transforms: Vec<PlannedTransform>,
     /// The levels of all transforms, in the order of the scan.
@@ -38,6 +41,8 @@ pub(super) struct PlannedBlock {
     pub chroma: IntraMode,
     /// How strongly the color planes follow luma, in units of 1/8.
     pub cfl_alpha: [i8; 2],
+    /// The number of colors in the palettes for luma and for the color planes, or zero.
+    pub palette_sizes: [u8; 2],
     /// Whether there are no coefficients at all.
     pub skip: bool,
     /// Whether the block is the average of the two closest frames, without any further details.
@@ -107,6 +112,7 @@ pub(super) struct PlannedTransform {
 pub(super) struct Mark {
     partitions: usize,
     blocks: usize,
+    palettes: usize,
     transforms: usize,
     levels: usize,
 }
@@ -118,6 +124,7 @@ impl PlannedBlock {
             size: self.size,
             mode: self.luma.mode,
             uv_mode: self.chroma.mode,
+            palette_sizes: self.palette_sizes,
             skip: self.skip,
             skip_mode: self.skip_mode,
             segment_id: self.segment,
@@ -151,6 +158,27 @@ impl PlannedBlock {
         } else {
             self.size
         }
+    }
+
+    /// The width and height of the part of a plane that is inside of the frame.
+    pub fn visible_size(
+        &self,
+        plane: usize,
+        (shift_x, shift_y): (usize, usize),
+        frame_size: &FrameSize,
+    ) -> (usize, usize) {
+        let size = self.plane_size(plane);
+        let columns = (frame_size.mi_cols - self.column) * 4;
+        let rows = (frame_size.mi_rows - self.row) * 4;
+        (size.width().min(columns >> shift_x), size.height().min(rows >> shift_y))
+    }
+
+    /// The same block with a palette for luma, or for the color planes if `plane` is not 0.
+    pub fn with_palette(&self, plane: usize, palette: &Palette) -> Self {
+        let mut block = *self;
+        block.palette_sizes[plane.min(1)] = palette.colors.len() as u8;
+        *if plane == 0 { &mut block.luma } else { &mut block.chroma } = IntraMode::default();
+        block
     }
 
     /// The number of planes that belong to the block, given how many there are.
@@ -240,6 +268,7 @@ impl Plan {
         Mark {
             partitions: self.partitions.len(),
             blocks: self.blocks.len(),
+            palettes: self.palettes.len(),
             transforms: self.transforms.len(),
             levels: self.levels.len(),
         }
@@ -249,6 +278,7 @@ impl Plan {
     pub fn truncate(&mut self, mark: Mark) {
         self.partitions.truncate(mark.partitions);
         self.blocks.truncate(mark.blocks);
+        self.palettes.truncate(mark.palettes);
         self.transforms.truncate(mark.transforms);
         self.levels.truncate(mark.levels);
     }
@@ -257,6 +287,7 @@ impl Plan {
     pub fn remove(&mut self, start: Mark, end: Mark) {
         self.partitions.drain(start.partitions..end.partitions);
         self.blocks.drain(start.blocks..end.blocks);
+        self.palettes.drain(start.palettes..end.palettes);
         self.transforms.drain(start.transforms..end.transforms);
         self.levels.drain(start.levels..end.levels);
     }
@@ -276,6 +307,7 @@ impl Plan {
         PlanReader {
             partitions: &self.partitions[mark.partitions..],
             blocks: &self.blocks[mark.blocks..],
+            palettes: &self.palettes[mark.palettes..],
             transforms: &self.transforms[mark.transforms..],
             levels: &self.levels[mark.levels..],
         }
@@ -285,6 +317,7 @@ impl Plan {
         PlanReader {
             partitions: &self.partitions,
             blocks: &self.blocks,
+            palettes: &self.palettes,
             transforms: &self.transforms,
             levels: &self.levels,
         }
@@ -295,6 +328,7 @@ impl Plan {
 pub(super) struct PlanReader<'a> {
     partitions: &'a [Partition],
     blocks: &'a [PlannedBlock],
+    palettes: &'a [Palette],
     transforms: &'a [PlannedTransform],
     levels: &'a [i32],
 }
@@ -313,6 +347,11 @@ impl<'a> PlanReader<'a> {
 
     pub fn block(&mut self) -> &'a PlannedBlock {
         take(&mut self.blocks)
+    }
+
+    /// The palettes of a block for luma and for the color planes.
+    pub fn palettes(&mut self, block: &PlannedBlock) -> [Option<&'a Palette>; 2] {
+        block.palette_sizes.map(|size| (size > 0).then(|| take(&mut self.palettes)))
     }
 
     /// The type of the next transform, and its levels.

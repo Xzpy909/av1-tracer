@@ -128,6 +128,12 @@ impl FrameContext<'_> {
         self.sequence.filter_intra && size.width().max(size.height()) <= 32
     }
 
+    /// Whether blocks of a size can have palettes.
+    pub fn allows_palettes(&self, size: BlockSize) -> bool {
+        let largest_side = size.width().max(size.height());
+        self.header.screen_content && size >= BlockSize::B8x8 && largest_side <= 64
+    }
+
     /// Whether blocks of a size can be the average of the two closest frames, without any further
     /// details.
     pub fn allows_skip_mode(&self, size: BlockSize) -> bool {

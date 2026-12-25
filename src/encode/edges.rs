@@ -1,9 +1,11 @@
 //! What blocks leave behind for those below and to the right of them.
 
+use super::palette::Palette;
 use super::plan::PlannedBlock;
 use crate::block::{mode, BlockSize, TxSize};
 use crate::tile::coefficients::{sign_context, zero_context};
 use crate::tile::modes::{mode_context, predict_segment, split_context};
+use crate::tile::palette::merge_colors;
 
 /// What the blocks along an edge of a superblock leave behind. There is one entry for every 4
 /// samples of a plane. The values at the start stand for places outside of the tile.
@@ -23,6 +25,11 @@ pub(super) struct Edge {
     chroma_modes: [u8; 16],
     skips: [bool; 16],
     segments: [Option<u8>; 16],
+    /// The number of colors in the palettes for luma and for the color planes.
+    palette_sizes: [[u8; 16]; 2],
+    /// The colors in luma and in the first color plane, for every 8 luma samples. Smaller blocks
+    /// have no palettes.
+    palettes: [[[u16; 8]; 8]; 2],
 }
 
 impl Default for Edge {
@@ -36,6 +43,8 @@ impl Default for Edge {
             chroma_modes: [mode::DC; 16],
             skips: [false; 16],
             segments: [None; 16],
+            palette_sizes: [[0; 16]; 2],
+            palettes: [[[0; 8]; 8]; 2],
         }
     }
 }
@@ -70,6 +79,39 @@ impl Edges {
     pub fn predict_segment(&self, (row, column): (usize, usize)) -> (u8, usize) {
         let [above, left] = [self.above.segments[column % 16], self.left.segments[row % 16]];
         predict_segment(above, left, self.corner_segments[row % 16])
+    }
+
+    /// Selects probabilities by whether the blocks above and to the left have luma palettes.
+    pub fn palette_context(&self, (row, column): (usize, usize)) -> usize {
+        let above = self.above.palette_sizes[0][column % 16] > 0;
+        let left = self.left.palette_sizes[0][row % 16] > 0;
+        usize::from(above) + usize::from(left)
+    }
+
+    /// The colors of the blocks above and to the left in luma or in the first color plane, and
+    /// their number.
+    pub fn known_colors(&self, (row, column): (usize, usize), plane: usize) -> ([u16; 16], usize) {
+        let colors = |edge: &Edge, position: usize| {
+            let count = usize::from(edge.palette_sizes[plane][position % 16]);
+            (edge.palettes[plane][position % 16 / 2], count)
+        };
+        let (above, above_count) = colors(&self.above, column);
+        let (left, left_count) = colors(&self.left, row);
+        // Those above are not used across superblocks.
+        let above_count = if row % 16 == 0 { 0 } else { above_count };
+        merge_colors(&above[..above_count], &left[..left_count])
+    }
+
+    /// Keeps the colors of a block, for luma if `plane` is 0 and otherwise for the first color
+    /// plane.
+    pub fn keep_colors(&mut self, block: &PlannedBlock, plane: usize, palette: &Palette) {
+        let mut colors = [0; 8];
+        for (value, color) in colors.iter_mut().zip(&palette.colors) {
+            *value = color[0];
+        }
+        let (rows, columns) = (block.size.height4() / 2, block.size.width4() / 2);
+        self.above.palettes[plane][block.column % 16 / 2..][..columns].fill(colors);
+        self.left.palettes[plane][block.row % 16 / 2..][..rows].fill(colors);
     }
 
     /// Selects probabilities for the luma mode, by the modes above and to the left.
@@ -166,6 +208,9 @@ impl Edges {
             edge.luma_modes[range.clone()].fill(info.mode);
             edge.skips[range.clone()].fill(info.skip);
             edge.segments[range.clone()].fill(Some(block.segment));
+            for (sizes, size) in edge.palette_sizes.iter_mut().zip(block.palette_sizes) {
+                sizes[range.clone()].fill(size);
+            }
             let intra_tx_side = if info.is_inter { side } else { tx_side };
             edge.intra_tx_sizes[range.clone()].fill(intra_tx_side as u8);
             if !info.is_inter || info.skip {

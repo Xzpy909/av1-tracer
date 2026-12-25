@@ -1,6 +1,7 @@
 //! Writing blocks, in the order of the specification.
 
 mod inter;
+mod palette;
 
 use super::coefficients::{CoefficientWriter, TypeContext};
 use super::edges::Edges;
@@ -95,7 +96,16 @@ impl<S: SymbolSink> BlockWriter<'_, S> {
                 if block.has_chroma {
                     self.chroma_mode(block);
                 }
+                let palettes = plan.palettes(block);
+                self.luma_palette(block, palettes[0]);
+                self.chroma_palette(block, palettes[1]);
                 self.filter_intra(block, block.luma);
+                for (plane, palette) in palettes.into_iter().enumerate() {
+                    if let Some(palette) = palette {
+                        self.palette_indices(block, plane, palette);
+                        self.edges.keep_colors(block, plane, palette);
+                    }
+                }
                 self.tx_size(block);
             }
         }
@@ -181,7 +191,8 @@ impl<S: SymbolSink> BlockWriter<'_, S> {
 
     /// Writes whether a luma block with the mode for averages is predicted in another way.
     pub fn filter_intra(&mut self, block: &PlannedBlock, mode: IntraMode) {
-        if mode.mode != mode::DC || !self.frame.allows_filter_intra(block.size) {
+        let is_possible = mode.mode == mode::DC && block.palette_sizes[0] == 0;
+        if !is_possible || !self.frame.allows_filter_intra(block.size) {
             return;
         }
         let modes = &mut self.cdfs.modes;

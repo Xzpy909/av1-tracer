@@ -4,9 +4,15 @@ use crate::symbol::adapt;
 
 /// Something that takes the symbols of a tile one after the other.
 pub(super) trait SymbolSink {
-    /// Takes a symbol that can have as many values as the row has numbers, except for the last
-    /// one, which counts its uses.
-    fn symbol(&mut self, value: usize, cdf: &mut [u16]);
+    /// Takes a symbol that can have `count` values. The row can have room for more. Its last
+    /// number counts how often it has been used.
+    fn symbol_of(&mut self, count: usize, value: usize, cdf: &mut [u16]);
+
+    /// Takes a symbol that can have as many values as the row has room for.
+    #[inline(always)]
+    fn symbol(&mut self, value: usize, cdf: &mut [u16]) {
+        self.symbol_of(cdf.len() - 1, value, cdf);
+    }
 
     /// Takes a flag that is true with the probability `part` / 32768, without adapting anything.
     fn flag_with(&mut self, value: bool, part: u32);
@@ -121,8 +127,7 @@ impl SymbolEncoder {
 
 impl SymbolSink for SymbolEncoder {
     #[inline(always)]
-    fn symbol(&mut self, value: usize, cdf: &mut [u16]) {
-        let count = cdf.len() - 1;
+    fn symbol_of(&mut self, count: usize, value: usize, cdf: &mut [u16]) {
         debug_assert!(value < count, "{value} of {count}");
         let scale = self.range >> 8;
         let start = |symbol: usize| {

@@ -104,6 +104,9 @@ impl Search<'_> {
 
     /// Predicts the area of a transform.
     fn predict(&mut self, block: &PlannedBlock, plane: usize, place: (usize, usize), size: TxSize) {
+        if block.palette_sizes[plane.min(1)] > 0 {
+            return self.draw_palette(block, plane, place, size);
+        }
         let mode = if plane > 0 { block.chroma } else { block.luma };
         let (mut predictor, filter) = self.predictor(block, plane, place, size);
         let is_cfl = plane > 0 && mode.mode == mode::CFL;
