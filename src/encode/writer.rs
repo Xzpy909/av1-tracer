@@ -1,0 +1,200 @@
+//! Writing blocks, in the order of the specification.
+
+use super::coefficients::CoefficientWriter;
+use super::edges::Edges;
+use super::plan::{PlanReader, PlannedBlock, Square};
+use super::symbol::SymbolSink;
+use super::FrameContext;
+use crate::block::{mode, BlockSize};
+use crate::cdf::Cdfs;
+use crate::header::TxMode;
+use crate::predict::intra::IntraMode;
+use crate::tile::coefficients::{mode_for_type, Levels};
+use crate::tile::{split_probability, Partition};
+
+/// Writes what is known about blocks. With another receiver for the symbols, this can also count
+/// how many bits something takes, or let the probabilities adapt.
+pub(super) struct BlockWriter<'a, S> {
+    pub frame: &'a FrameContext<'a>,
+    pub symbols: &'a mut S,
+    pub cdfs: &'a mut Cdfs,
+    pub edges: &'a mut Edges,
+    /// Room for levels, see `CoefficientWriter`.
+    pub levels: &'a mut Levels,
+    /// Which directional filter to use for the superblock. The first block with coefficients
+    /// takes it.
+    pub cdef: Option<u32>,
+}
+
+impl<S: SymbolSink> BlockWriter<'_, S> {
+    /// Writes a square with all blocks inside of it.
+    pub fn square(&mut self, square: Square, plan: &mut PlanReader) {
+        let frame_size = &self.frame.header.size;
+        if !square.is_inside(frame_size) {
+            return;
+        }
+        let partition = plan.partition();
+        self.partition(square, partition);
+        if partition == Partition::Split && square.log2 > 3 {
+            square.quarters().into_iter().for_each(|quarter| self.square(quarter, plan));
+            return;
+        }
+        square.blocks(partition, frame_size).for_each(|_| self.block(plan));
+    }
+
+    /// Writes how a square is split.
+    pub fn partition(&mut self, square: Square, partition: Partition) {
+        let (has_rows, has_columns) = square.has_halves(&self.frame.header.size);
+        if !has_rows && !has_columns {
+            return;
+        }
+        let log2 = square.log2;
+        let context = self.edges.partition_context((square.row, square.column), log2);
+        let modes = &mut self.cdfs.modes;
+        let cdf: &mut [u16] = match log2 {
+            3 => &mut modes.partition_8[context],
+            _ => &mut modes.partition_16_to_64[log2 - 4][context],
+        };
+        if has_rows && has_columns {
+            self.symbols.symbol(partition as usize, cdf);
+        } else {
+            let is_split = partition == Partition::Split;
+            self.symbols.flag_with(is_split, split_probability(cdf, has_columns));
+        }
+    }
+
+    fn block(&mut self, plan: &mut PlanReader) {
+        let block = plan.block();
+        self.skip(block);
+        if !block.skip {
+            if let Some(index) = self.cdef.take() {
+                self.symbols.bits(index, u32::from(self.frame.header.cdef.bits));
+            }
+        }
+        self.luma_mode(block, block.luma);
+        if block.has_chroma {
+            self.chroma_mode(block);
+        }
+        self.filter_intra(block, block.luma);
+        self.tx_size(block);
+        self.transforms(block, plan);
+        self.edges.finish_block(block, self.frame.shifts(1));
+    }
+
+    /// Writes whether a block has no coefficients.
+    pub fn skip(&mut self, block: &PlannedBlock) {
+        let context = self.edges.skip_context((block.row, block.column));
+        self.symbols.flag(block.skip, &mut self.cdfs.modes.skip[context]);
+    }
+
+    pub fn luma_mode(&mut self, block: &PlannedBlock, mode: IntraMode) {
+        let [above, left] = self.edges.mode_contexts((block.row, block.column));
+        let cdf = &mut self.cdfs.modes.intra_frame_y_mode[above][left];
+        self.symbols.symbol(usize::from(mode.mode), cdf);
+        self.angle_delta(block.size, mode);
+    }
+
+    fn angle_delta(&mut self, size: BlockSize, mode: IntraMode) {
+        if has_angles(size) && mode::is_directional(mode.mode) {
+            let cdf = &mut self.cdfs.modes.angle_delta[usize::from(mode.mode - mode::V)];
+            self.symbols.symbol((mode.angle_delta + 3) as usize, cdf);
+        }
+    }
+
+    pub fn chroma_mode(&mut self, block: &PlannedBlock) {
+        let (luma, mode) = (usize::from(block.luma.mode), usize::from(block.chroma.mode));
+        let modes = &mut self.cdfs.modes;
+        if allows_cfl(block.size) {
+            self.symbols.symbol(mode, &mut modes.uv_mode_with_cfl[luma]);
+        } else {
+            self.symbols.symbol(mode, &mut modes.uv_mode_without_cfl[luma]);
+        }
+        if block.chroma.mode == mode::CFL {
+            self.cfl_alphas(block.cfl_alpha);
+        }
+        self.angle_delta(block.size, block.chroma);
+    }
+
+    /// Writes by how much the color planes follow luma. At least one number must not be zero.
+    pub fn cfl_alphas(&mut self, alphas: [i8; 2]) {
+        let modes = &mut self.cdfs.modes;
+        // Zero, minus or plus
+        let signs = alphas.map(|alpha| match alpha {
+            0 => 0,
+            ..0 => 1,
+            _ => 2,
+        });
+        self.symbols.symbol(signs[0] * 3 + signs[1] - 1, &mut modes.cfl_sign);
+        for i in 0..2 {
+            if signs[i] > 0 {
+                let context = (signs[i] - 1) * 3 + signs[1 - i];
+                let size = usize::from(alphas[i].unsigned_abs());
+                self.symbols.symbol(size - 1, &mut modes.cfl_alpha[context]);
+            }
+        }
+    }
+
+    /// Writes whether a luma block with the mode for averages is predicted in another way.
+    pub fn filter_intra(&mut self, block: &PlannedBlock, mode: IntraMode) {
+        if mode.mode != mode::DC || !self.frame.allows_filter_intra(block.size) {
+            return;
+        }
+        let modes = &mut self.cdfs.modes;
+        self.symbols.flag(mode.filter.is_some(), &mut modes.filter_intra[block.size as usize]);
+        if let Some(filter) = mode.filter {
+            self.symbols.symbol(filter, &mut modes.filter_intra_mode);
+        }
+    }
+
+    /// Writes how often the largest luma transform is split.
+    pub fn tx_size(&mut self, block: &PlannedBlock) {
+        if self.frame.header.tx_mode != TxMode::Select || block.size == BlockSize::B4x4 {
+            return;
+        }
+        let largest = block.size.max_tx_size();
+        let depth = usize::from(block.tx_size != largest)
+            + usize::from(block.tx_size != largest && block.tx_size != largest.split());
+        let context = self.edges.tx_size_context((block.row, block.column), largest);
+        let modes = &mut self.cdfs.modes;
+        match block.size.max_tx_depth() {
+            0 | 1 => self.symbols.symbol(depth, &mut modes.tx_depth_8[context]),
+            n => self.symbols.symbol(depth, &mut modes.tx_depth_16_to_64[n - 2][context]),
+        }
+    }
+
+    /// Writes the coefficients of a block, if it has some.
+    fn transforms(&mut self, block: &PlannedBlock, plan: &mut PlanReader) {
+        let frame_size = &self.frame.header.size;
+        let mode = mode_for_type(block.luma.mode, block.luma.filter);
+        for plane in 0..block.planes(self.frame.sequence.planes()) {
+            let shifts = self.frame.shifts(plane);
+            let size = block.plane_tx_size(plane);
+            for place in block.transforms(plane, shifts, frame_size) {
+                let (kind, levels) = plan.transform();
+                let mut value = 0;
+                if !block.skip {
+                    let mut writer = CoefficientWriter {
+                        symbols: self.symbols,
+                        cdfs: self.cdfs,
+                        levels: self.levels,
+                    };
+                    let mode = (plane == 0).then_some(mode);
+                    let contexts = self.edges.coefficient_contexts(block, plane, place, size);
+                    value = writer.write(size, kind, levels, mode, contexts);
+                }
+                let end = self.frame.plane_end4(plane);
+                self.edges.set_coefficients(plane, place, size, end, value);
+            }
+        }
+    }
+}
+
+/// Whether the angles of directional modes can be changed.
+pub(super) fn has_angles(size: BlockSize) -> bool {
+    size >= BlockSize::B8x8
+}
+
+/// Whether color can be predicted from luma.
+pub(super) fn allows_cfl(size: BlockSize) -> bool {
+    size.width().max(size.height()) <= 32
+}

@@ -2,6 +2,53 @@
 
 use crate::symbol::adapt;
 
+/// Something that takes the symbols of a tile one after the other.
+pub(super) trait SymbolSink {
+    /// Takes a symbol that can have as many values as the row has numbers, except for the last
+    /// one, which counts its uses.
+    fn symbol(&mut self, value: usize, cdf: &mut [u16]);
+
+    /// Takes a flag that is true with the probability `part` / 32768, without adapting anything.
+    fn flag_with(&mut self, value: bool, part: u32);
+
+    #[inline(always)]
+    fn flag(&mut self, value: bool, cdf: &mut [u16; 3]) {
+        self.symbol(usize::from(value), cdf);
+    }
+
+    /// Takes a bit whose two values are equally likely.
+    #[inline]
+    fn bit(&mut self, value: bool) {
+        self.flag_with(value, 1 << 14);
+    }
+
+    /// Takes a number of `count` bits.
+    fn bits(&mut self, value: u32, count: u32) {
+        for i in (0..count).rev() {
+            self.bit(value >> i & 1 == 1);
+        }
+    }
+
+    /// Takes a number below `limit`, where the smaller numbers may take one bit less.
+    fn below(&mut self, value: u32, limit: u32) {
+        let width = 32 - limit.leading_zeros();
+        let short = (1 << width) - limit;
+        if value < short {
+            self.bits(value, width - 1);
+        } else {
+            self.bits(value + short, width);
+        }
+    }
+
+    /// Takes a number whose length comes first, as that many zeros. It must be below 2^20 - 1.
+    fn golomb(&mut self, value: u32) {
+        debug_assert!(value < (1 << 20) - 1);
+        let length = (value + 1).ilog2();
+        self.bits(0, length);
+        self.bits(value + 1, length + 1);
+    }
+}
+
 /// Writes symbols whose probabilities adapt to the values written so far. `SymbolDecoder` reads
 /// them again.
 pub(super) struct SymbolEncoder {
@@ -60,10 +107,21 @@ impl SymbolEncoder {
         self.bytes.extend_from_slice(&value.to_be_bytes()[8 - count..]);
     }
 
-    /// Writes a symbol that can have as many values as the row has numbers, except for the last
-    /// one, which counts its uses.
+    /// The bytes with all symbols. After the bits that are needed there is a one, and only zeros
+    /// follow it.
+    pub fn finish(mut self) -> Vec<u8> {
+        // The first number in the range that ends like this
+        let half = 1 << (OPEN_BITS - 1);
+        let bits = (self.low + half - 1) >> OPEN_BITS << 1 | 1;
+        let count = self.held + 1;
+        self.push(bits << (count.next_multiple_of(8) - count), count.div_ceil(8) as usize);
+        self.bytes
+    }
+}
+
+impl SymbolSink for SymbolEncoder {
     #[inline(always)]
-    pub fn symbol(&mut self, value: usize, cdf: &mut [u16]) {
+    fn symbol(&mut self, value: usize, cdf: &mut [u16]) {
         let count = cdf.len() - 1;
         debug_assert!(value < count, "{value} of {count}");
         let scale = self.range >> 8;
@@ -77,52 +135,14 @@ impl SymbolEncoder {
         adapt(cdf, count, value);
     }
 
-    #[inline(always)]
-    pub fn flag(&mut self, value: bool, cdf: &mut [u16; 3]) {
-        self.symbol(usize::from(value), cdf);
-    }
-
-    /// Writes a flag that is true with the probability `part` / 32768, without adapting anything.
     #[inline]
-    pub fn flag_with(&mut self, value: bool, part: u32) {
+    fn flag_with(&mut self, value: bool, part: u32) {
         let middle = (((self.range >> 8) * (part >> 6)) >> 1) + 4;
         if value {
             self.narrow(0, middle);
         } else {
             self.narrow(middle, self.range);
         }
-    }
-
-    /// Writes a bit whose two values are equally likely.
-    #[inline]
-    pub fn bit(&mut self, value: bool) {
-        self.flag_with(value, 1 << 14);
-    }
-
-    /// Writes a number of `count` bits.
-    pub fn bits(&mut self, value: u32, count: u32) {
-        for i in (0..count).rev() {
-            self.bit(value >> i & 1 == 1);
-        }
-    }
-
-    /// Writes a number whose length comes first, as that many zeros. It must be below 2^20 - 1.
-    pub fn golomb(&mut self, value: u32) {
-        debug_assert!(value < (1 << 20) - 1);
-        let length = (value + 1).ilog2();
-        self.bits(0, length);
-        self.bits(value + 1, length + 1);
-    }
-
-    /// The bytes with all symbols. After the bits that are needed there is a one, and only zeros
-    /// follow it.
-    pub fn finish(mut self) -> Vec<u8> {
-        // The first number in the range that ends like this
-        let half = 1 << (OPEN_BITS - 1);
-        let bits = (self.low + half - 1) >> OPEN_BITS << 1 | 1;
-        let count = self.held + 1;
-        self.push(bits << (count.next_multiple_of(8) - count), count.div_ceil(8) as usize);
-        self.bytes
     }
 }
 

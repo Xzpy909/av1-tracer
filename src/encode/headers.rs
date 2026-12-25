@@ -2,8 +2,8 @@
 
 use super::bits::BitWriter;
 use crate::header::{
-    Choice, ChromaLayout, ChromaPosition, FrameHeader, FrameType, LoopFilter, Quantization,
-    SequenceHeader, StreamInfo, TileInfo, TileLimits, TxMode,
+    Cdef, Choice, ChromaLayout, ChromaPosition, FrameHeader, FrameType, LoopFilter, Quantization,
+    Restoration, RestorationKind, SequenceHeader, StreamInfo, TileInfo, TileLimits, TxMode,
 };
 
 /// Primaries, transfer function and matrix of sRGB without a conversion. With these numbers, the
@@ -119,8 +119,8 @@ fn write_color(w: &mut BitWriter, info: &StreamInfo) {
     }
 }
 
-/// Writes the header of a key frame that is shown. It does not use segments, changes of the
-/// quantizer between blocks, or filters other than the one for block edges.
+/// Writes the header of a key frame that is shown. It does not use segments or changes of the
+/// quantizer between blocks.
 pub(super) fn write_frame(w: &mut BitWriter, header: &FrameHeader, sequence: &SequenceHeader) {
     debug_assert!(header.frame_type == FrameType::Key && header.show_frame);
     if !sequence.reduced_still_picture {
@@ -158,6 +158,12 @@ pub(super) fn write_frame(w: &mut BitWriter, header: &FrameHeader, sequence: &Se
     }
     if !header.coded_lossless {
         write_loop_filter(w, &header.loop_filter, sequence.planes());
+        if sequence.cdef {
+            write_cdef(w, &header.cdef, sequence.planes());
+        }
+        if sequence.restoration {
+            write_restoration(w, &header.restoration, sequence);
+        }
         w.flag(header.tx_mode == TxMode::Select);
     }
     w.flag(header.reduced_tx_set);
@@ -226,12 +232,53 @@ fn write_loop_filter(w: &mut BitWriter, filter: &LoopFilter, planes: usize) {
     }
 }
 
+fn write_cdef(w: &mut BitWriter, cdef: &Cdef, planes: usize) {
+    w.bits(u32::from(cdef.damping) - 3, 2);
+    w.bits(u32::from(cdef.bits), 2);
+    for (luma, chroma) in cdef.luma.iter().zip(&cdef.chroma).take(1 << cdef.bits) {
+        for strength in [luma, chroma].into_iter().take(planes.min(2)) {
+            w.bits(u32::from(strength.primary), 4);
+            // There is no strength of 3.
+            w.bits(u32::from(strength.secondary.min(3)), 2);
+        }
+    }
+}
+
+fn write_restoration(w: &mut BitWriter, planes: &[Restoration; 3], sequence: &SequenceHeader) {
+    let planes = &planes[..sequence.planes()];
+    for plane in planes {
+        w.bits(
+            match plane.kind {
+                RestorationKind::None => 0,
+                RestorationKind::Switchable => 1,
+                RestorationKind::Wiener => 2,
+                RestorationKind::SelfGuided => 3,
+            },
+            2,
+        );
+    }
+    let is_used = |plane: &Restoration| plane.kind != RestorationKind::None;
+    if !planes.iter().any(is_used) {
+        return;
+    }
+    let size = planes[0].unit_size_log2;
+    if !sequence.superblock_128 {
+        w.flag(size > 6);
+    }
+    if size > 6 {
+        w.flag(size > 7);
+    }
+    if sequence.info.layout == ChromaLayout::Yuv420 && planes[1..].iter().any(is_used) {
+        w.flag(planes[1].unit_size_log2 < size);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::bits::BitReader;
     use crate::encode::{key_frame_header, sequence_header};
-    use crate::header::{ColorInfo, FrameSize, ParsedHeader};
+    use crate::header::{CdefStrength, ColorInfo, FrameSize, ParsedHeader};
 
     const COLOR: ColorInfo = ColorInfo {
         primaries: 9,
@@ -293,9 +340,27 @@ mod tests {
             };
             header.loop_filter.levels = [0, 5, 63, 1];
             header.loop_filter.sharpness = 7;
+            header.cdef = Cdef { damping: 6, bits: 1, ..Cdef::default() };
+            header.cdef.luma[0] = CdefStrength { primary: 15, secondary: 4 };
+            header.cdef.luma[1] = CdefStrength { primary: 0, secondary: 2 };
+            header.cdef.chroma[1] = CdefStrength { primary: 7, secondary: 1 };
             header.tx_mode = TxMode::Select;
             header.reduced_tx_set = true;
             check(&header);
+            use RestorationKind::{SelfGuided, Switchable, Wiener};
+            let off = RestorationKind::None;
+            for sizes in [(6, 6), (7, 7), (8, 8), (7, 6), (8, 7)] {
+                // Color planes can only have another size if they are filtered.
+                let kinds: &[_] = match sizes.0 == sizes.1 {
+                    true => &[(Wiener, off, off), (off, SelfGuided, Switchable)],
+                    false => &[(off, SelfGuided, Switchable), (Wiener, Wiener, off)],
+                };
+                for &(luma, u, v) in kinds {
+                    header.restoration = [(luma, sizes.0), (u, sizes.1), (v, sizes.1)]
+                        .map(|(kind, unit_size_log2)| Restoration { kind, unit_size_log2 });
+                    check(&header);
+                }
+            }
         }
     }
 }

@@ -2,14 +2,22 @@
 
 mod bits;
 mod coefficients;
+mod costs;
+mod edges;
+mod estimate;
+mod filters;
 mod headers;
+mod plan;
 mod quantizer;
+mod restoration;
+mod search;
 mod symbol;
-mod tile;
 mod transform;
+mod writer;
 
-use crate::block::BlockInfo;
+use crate::block::BlockSize;
 use crate::cdf::Cdfs;
+use crate::decoder::default_threads;
 use crate::error::EncodeError;
 use crate::frame::{Frame, Picture};
 use crate::grid::Grid;
@@ -19,10 +27,19 @@ use crate::header::{
     TileInfo, TxMode, MAX_SEGMENTS,
 };
 use crate::obu::ObuKind;
+use crate::pool::{in_parallel, Shared};
+use crate::tables::quantizer::AC;
+use crate::tile::restoration::Previous;
 use bits::{write_obu, BitWriter};
+use edges::{Edge, Edges};
+use filters::{BlockGrids, ChosenFilters, Filters};
+use plan::{Plan, Square};
 use quantizer::Quantizer;
+use search::{RowEnd, Search, SearchedRow, SUPERBLOCK_LOG2};
+use std::ops::Range;
 use std::sync::Arc;
-use tile::{FrameContext, Rebuilt, TileEncoder};
+use symbol::SymbolEncoder;
+use writer::BlockWriter;
 
 /// Settings for an [`Encoder`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,13 +48,22 @@ pub struct EncoderSettings {
     /// How much detail may be lost, from 1 to 255. The smaller the number, the better the frames
     /// look, and the more data they need. The default is 100.
     pub quantizer: u8,
+    /// Largest number of threads to use, by default one per CPU core. The result does not depend
+    /// on it.
+    pub threads: usize,
 }
 
 impl Default for EncoderSettings {
     fn default() -> Self {
-        EncoderSettings { quantizer: 100 }
+        EncoderSettings { quantizer: 100, threads: default_threads() }
     }
 }
+
+/// By how much the squared error has to go down for each bit, if the steps between two levels have
+/// the size 1.
+const BIT_PRICE: f32 = 0.086;
+/// The same for each unit of `estimate`.
+const ESTIMATE_PRICE: f32 = 0.4;
 
 /// A piece of an encoded video, for one frame.
 #[derive(Clone, Debug)]
@@ -51,8 +77,7 @@ pub struct Packet {
 
 /// Encodes AV1 video.
 ///
-/// This is at its beginning: every frame is a key frame, and the files are much larger than they
-/// have to be.
+/// So far every frame is a key frame, so the files are much larger than they have to be.
 ///
 /// ```
 /// use av1_tracer::{ChromaLayout, ColorInfo, Encoder, EncoderSettings, Frame};
@@ -96,7 +121,7 @@ impl Encoder {
         let header = key_frame_header(&sequence, size, self.settings.quantizer);
         let mut data = Vec::new();
         write_obu(ObuKind::TemporalDelimiter, &[], &mut data);
-        let frame = encode_key_frame(frame, &sequence, header, &mut data);
+        let frame = encode_key_frame(frame, &sequence, header, self.settings.threads, &mut data);
         self.sequence = Some(sequence);
         Ok(vec![Packet { data, frame }])
     }
@@ -112,6 +137,7 @@ impl Encoder {
 pub(crate) fn encode_image(
     frame: &Frame,
     quantizer: u8,
+    threads: usize,
 ) -> Result<(StreamInfo, Vec<u8>), EncodeError> {
     let size = FrameSize::new(frame.width(), frame.height());
     check_color(frame.layout(), &frame.color())?;
@@ -124,7 +150,8 @@ pub(crate) fn encode_image(
         ..sequence
     };
     let mut data = Vec::new();
-    encode_key_frame(frame, &sequence, key_frame_header(&sequence, size, quantizer), &mut data);
+    let header = key_frame_header(&sequence, size, quantizer);
+    encode_key_frame(frame, &sequence, header, threads, &mut data);
     Ok((sequence.info, data))
 }
 
@@ -177,8 +204,8 @@ fn sequence_header(
         height_bits: bits(size.height),
         frame_ids: None,
         superblock_128: false,
-        filter_intra: false,
-        intra_edge_filter: false,
+        filter_intra: true,
+        intra_edge_filter: true,
         interintra: false,
         masked_compound: false,
         warped_motion: false,
@@ -189,8 +216,8 @@ fn sequence_header(
         screen_content: Choice::Off,
         integer_mv: Choice::PerFrame,
         superres: false,
-        cdef: false,
-        restoration: false,
+        cdef: true,
+        restoration: true,
         separate_uv_delta_q: false,
     }
 }
@@ -213,6 +240,28 @@ fn level_for(size: &FrameSize) -> u8 {
         size.width * size.height <= samples && size.width <= width && size.height <= height
     };
     LEVELS.iter().find(|level| fits(level)).map_or(HIGHEST, |level| level.0)
+}
+
+/// Chooses the steps for color, which are smaller if there are fewer samples than for luma, because
+/// each of them is seen in a larger area.
+fn quantization(sequence: &SequenceHeader, base_index: u8) -> Quantization {
+    let StreamInfo { layout, color, bit_depth, .. } = sequence.info;
+    // The square of the steps compared with those of luma
+    let ratio = match layout {
+        ChromaLayout::Yuv420 => 0.6f32,
+        ChromaLayout::Yuv422 => 0.83,
+        // In RGB, all planes matter.
+        _ if color.matrix == 0 => 1.0,
+        _ => 1.15,
+    };
+    let steps = &AC[usize::from(bit_depth - 8) / 2];
+    let wanted = f32::from(steps[usize::from(base_index)]) * ratio.sqrt();
+    let distance = |index: &u8| (f32::from(steps[usize::from(*index)]) - wanted).abs();
+    let nearest = (0..=255).min_by(|a, b| distance(a).total_cmp(&distance(b)));
+    let delta = i16::from(nearest.unwrap_or(base_index)) - i16::from(base_index);
+    let delta = delta.clamp(-64, 63) as i8;
+    let deltas = [0, delta, delta];
+    Quantization { base_index, dc_delta: deltas, ac_delta: deltas, matrix_levels: None }
 }
 
 fn key_frame_header(sequence: &SequenceHeader, size: FrameSize, quantizer: u8) -> FrameHeader {
@@ -239,7 +288,7 @@ fn key_frame_header(sequence: &SequenceHeader, size: FrameSize, quantizer: u8) -
         order_hints: [0; 8],
         sign_bias: [false; 8],
         tiles: TileInfo::fewest(&size, sequence.superblock_128),
-        quantization: Quantization { base_index: quantizer, ..Quantization::default() },
+        quantization: quantization(sequence, quantizer),
         segmentation: Segmentation::default(),
         deltas: BlockDeltas::default(),
         lossless: [false; MAX_SEGMENTS],
@@ -247,7 +296,7 @@ fn key_frame_header(sequence: &SequenceHeader, size: FrameSize, quantizer: u8) -
         loop_filter: LoopFilter { delta_enabled: false, ..LoopFilter::default() },
         cdef: Cdef::default(),
         restoration: Default::default(),
-        tx_mode: TxMode::Largest,
+        tx_mode: TxMode::Select,
         reference_select: false,
         skip_mode: None,
         warped_motion: false,
@@ -257,43 +306,177 @@ fn key_frame_header(sequence: &SequenceHeader, size: FrameSize, quantizer: u8) -
     }
 }
 
+/// What all parts of a frame have in common.
+#[derive(Clone, Copy)]
+struct FrameContext<'a> {
+    sequence: &'a SequenceHeader,
+    header: &'a FrameHeader,
+    /// The samples to encode. The planes are filled up to whole superblocks.
+    source: &'a [Grid<u16>],
+    /// The probabilities at the start of each tile.
+    cdfs: &'a Cdfs,
+    /// One for each plane.
+    quantizers: &'a [Quantizer],
+    /// By how much the squared error of luma samples has to go down for each bit.
+    bit_price: f32,
+    /// The same for each unit of `estimate`, which is about how much a prediction is off. For
+    /// luma and color.
+    estimate_prices: [f32; 2],
+    /// How much a squared error counts, for luma and color.
+    weights: [f32; 2],
+}
+
+impl FrameContext<'_> {
+    /// How much smaller a plane is than luma, as powers of two.
+    fn shifts(&self, plane: usize) -> (usize, usize) {
+        self.sequence.shifts(plane)
+    }
+
+    /// The last row and column of a plane plus one, in units of 4 samples of the plane.
+    fn plane_end4(&self, plane: usize) -> (usize, usize) {
+        let (shift_x, shift_y) = self.shifts(plane);
+        (self.header.size.mi_rows >> shift_y, self.header.size.mi_cols >> shift_x)
+    }
+
+    /// Whether luma blocks of a size can predict samples from others in the same block.
+    fn allows_filter_intra(&self, size: BlockSize) -> bool {
+        self.sequence.filter_intra && size.width().max(size.height()) <= 32
+    }
+}
+
 /// Adds a frame and everything that a decoder needs to know before it. Returns what the decoder gets.
 fn encode_key_frame(
     frame: &Frame,
     sequence: &SequenceHeader,
     mut header: FrameHeader,
+    threads: usize,
     data: &mut Vec<u8>,
 ) -> Frame {
     let size = header.size;
     let source = fill_up(frame, &size);
-    let mut rebuilt = Rebuilt {
-        planes: source.clone(),
-        blocks: Grid::new(0..size.mi_rows, 0..size.mi_cols, BlockInfo::default()),
-    };
     let bit_depth = sequence.info.bit_depth;
     let quantizers: Vec<Quantizer> = (0..sequence.planes())
         .map(|plane| Quantizer::new(&header.quantization, plane, bit_depth))
         .collect();
+    let steps = [0, sequence.planes() - 1].map(|plane| quantizers[plane].step());
+    let bit_price = BIT_PRICE * steps[0].powi(2);
     let context = FrameContext {
         sequence,
         header: &header,
         source: &source,
         cdfs: &Cdfs::new(header.quantization.base_index),
         quantizers: &quantizers,
+        bit_price,
+        estimate_prices: steps.map(|step| ESTIMATE_PRICE * steps[0].powi(2) / step),
+        // A bit has to bring as much for the color planes, whose steps can be smaller.
+        weights: [1.0, (steps[0] / steps[1]).powi(2)],
     };
+    let mut planes = source.clone();
     let mut tiles = Vec::new();
+    let mut grids = BlockGrids::new(&size);
     for rows in header.tiles.row_starts.windows(2) {
         for columns in header.tiles.column_starts.windows(2) {
             let (rows, columns) = (rows[0]..rows[1], columns[0]..columns[1]);
-            tiles.push(TileEncoder::new(&context, rows, columns, &mut rebuilt).encode());
+            let plans = search_tile(&context, &rows, &columns, threads, &mut planes);
+            plans.iter().for_each(|plan| grids.add(plan));
+            tiles.push((rows, columns, plans));
         }
     }
+    let weights = context.weights;
+    let filters = Filters { sequence, source: &source, grids, bit_price, weights, threads };
+    let mut filtered_header = header.clone();
+    let chosen = filters.run(&mut filtered_header, context.cdfs, &mut planes);
+    let context = FrameContext { header: &filtered_header, ..context };
+    let tiles: Vec<Vec<u8>> = tiles
+        .iter()
+        .map(|(rows, columns, plans)| write_tile(&context, rows, columns, plans, &chosen))
+        .collect();
+    header = filtered_header;
 
     let StreamInfo { bit_depth, layout, color, .. } = sequence.info;
-    let picture = Picture::from_planes(size, bit_depth, layout, color, rebuilt.planes);
+    let picture = Picture::from_planes(size, bit_depth, layout, color, planes);
     write_obu(ObuKind::SequenceHeader, &headers::write_sequence(sequence), data);
     write_obu(ObuKind::Frame, &join_tiles(sequence, &mut header, &tiles), data);
     Frame { picture: Arc::new(picture) }
+}
+
+/// Lets the next row know if a thread panics, so that it does not wait forever.
+struct FailureGuard<'a>(&'a Shared<RowEnd>);
+
+impl Drop for FailureGuard<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.fail();
+        }
+    }
+}
+
+/// Decides how to encode the blocks of a tile, and copies the result to the planes of the frame.
+/// Returns a plan for each row of superblocks.
+fn search_tile(
+    frame: &FrameContext,
+    rows: &Range<usize>,
+    columns: &Range<usize>,
+    threads: usize,
+    planes: &mut [Grid<u16>],
+) -> Vec<Plan> {
+    let starts: Vec<usize> = rows.clone().step_by(1 << (SUPERBLOCK_LOG2 - 2)).collect();
+    let ends: Vec<Shared<RowEnd>> = starts.iter().map(|_| Shared::default()).collect();
+    // Each row stays two superblocks behind the one above.
+    let results = in_parallel(threads, starts.iter().enumerate().collect(), |(i, &row)| {
+        let _guard = FailureGuard(&ends[i]);
+        let above = i.checked_sub(1).map(|i| &ends[i]);
+        Search::new(frame, row, rows.clone(), columns.clone()).run(above, &ends[i])
+    });
+    let copy = |(&row, result): (&usize, SearchedRow)| {
+        for (plane, (output, samples)) in planes.iter_mut().zip(&result.planes).enumerate() {
+            let start = (row * 4) >> frame.shifts(plane).1;
+            for y in start..samples.rows().end {
+                output
+                    .row_mut(y, samples.columns())
+                    .copy_from_slice(samples.row(y, samples.columns()));
+            }
+        }
+        result.plan
+    };
+    starts.iter().zip(results).map(copy).collect()
+}
+
+/// Writes the blocks of a tile, and gives its bytes.
+fn write_tile(
+    frame: &FrameContext,
+    rows: &Range<usize>,
+    columns: &Range<usize>,
+    plans: &[Plan],
+    filters: &ChosenFilters,
+) -> Vec<u8> {
+    let size = 1 << (SUPERBLOCK_LOG2 - 2);
+    let mut symbols = SymbolEncoder::new();
+    let mut cdfs = Box::new(frame.cdfs.clone());
+    let mut levels = Default::default();
+    let mut above = vec![Edge::default(); columns.len().div_ceil(size)];
+    let mut previous = [Previous::default(); 3];
+    for (row, plan) in rows.clone().step_by(size).zip(plans) {
+        let mut edges = Edges::default();
+        let mut plan = plan.read();
+        for (column, above) in columns.clone().step_by(size).zip(&mut above) {
+            edges.above = *above;
+            let place = (row, column);
+            let units = &filters.restoration;
+            frame.write_restoration_units(place, units, &mut previous, &mut symbols, &mut cdfs);
+            let mut writer = BlockWriter {
+                frame,
+                symbols: &mut symbols,
+                cdfs: &mut cdfs,
+                edges: &mut edges,
+                levels: &mut levels,
+                cdef: u32::try_from(filters.cdef[(row / size, column / size)]).ok(),
+            };
+            writer.square(Square { row, column, log2: SUPERBLOCK_LOG2 }, &mut plan);
+            *above = edges.above;
+        }
+    }
+    symbols.finish()
 }
 
 /// Copies the samples of a frame. The planes are filled up to whole superblocks with the samples
@@ -403,7 +586,7 @@ pub(crate) mod tests {
 
     /// Encodes a frame, and makes sure that the decoder gets the same one as the encoder.
     fn check(frame: &Frame, quantizer: u8) -> Packet {
-        let mut encoder = Encoder::new(EncoderSettings { quantizer }).unwrap();
+        let mut encoder = Encoder::new(EncoderSettings { quantizer, threads: 2 }).unwrap();
         let mut packets = encoder.encode(frame).unwrap();
         packets.extend(encoder.finish().unwrap());
         let [packet] = <[Packet; 1]>::try_from(packets).unwrap();

@@ -1,46 +1,26 @@
 //! Writing transform coefficients.
 
-use super::symbol::SymbolEncoder;
-use crate::block::{BlockSize, TxSize};
+use super::costs::size_context;
+use super::symbol::SymbolSink;
+use crate::block::TxSize;
 use crate::cdf::Cdfs;
-use crate::tile::coefficients::{
-    scan_for, sign_context, type_set, zero_context, Class, Levels, BORDER,
-};
+use crate::tile::coefficients::{scan_for, type_set, Class, Levels, BORDER};
 use crate::transform::TxType;
 
-/// The quantized coefficients of a transform block.
-pub(super) struct QuantizedBlock {
-    pub size: TxSize,
-    pub kind: TxType,
-    /// Column after column, like the coefficients.
-    pub levels: Box<[i32; 32 * 32]>,
-    /// How many there are, counted to the last one that is not zero.
-    pub count: usize,
-}
-
-impl Default for QuantizedBlock {
-    fn default() -> Self {
-        QuantizedBlock {
-            size: TxSize::T4x4,
-            kind: TxType::DctDct,
-            levels: Box::new([0; 32 * 32]),
-            count: 0,
-        }
-    }
-}
-
-/// The order of the coefficients in a block.
-struct Order {
-    class: Class,
+/// The order of the coefficients of a transform.
+#[derive(Clone, Copy)]
+pub(super) struct Order {
+    pub class: Class,
     scan: &'static [u16],
     width_log2: usize,
     height_log2: usize,
 }
 
 /// Where a coefficient is.
-struct Place {
-    x: usize,
-    y: usize,
+#[derive(Clone, Copy)]
+pub(super) struct Place {
+    pub x: usize,
+    pub y: usize,
     /// What the place adds to the context for the level up to 3.
     base: usize,
     /// The same for the part above it.
@@ -48,7 +28,7 @@ struct Place {
 }
 
 impl Order {
-    fn new(size: TxSize, kind: TxType) -> Self {
+    pub fn new(size: TxSize, kind: TxType) -> Self {
         Order {
             class: Class::new(kind),
             scan: scan_for(size),
@@ -57,12 +37,19 @@ impl Order {
         }
     }
 
+    /// The same order. If `class` is a constant, the compiler can make faster code for it.
+    #[inline(always)]
+    pub fn with_class(self, class: Class) -> Self {
+        Order { class, ..self }
+    }
+
     /// The number of coefficients that can be written.
-    fn area_log2(&self) -> usize {
+    pub fn area_log2(&self) -> usize {
         self.width_log2 + self.height_log2
     }
 
-    fn place(&self, i: usize) -> Place {
+    #[inline(always)]
+    pub fn place(&self, i: usize) -> Place {
         let range = |is_near: bool| if is_near { 7 } else { 14 };
         match self.class {
             Class::Both => {
@@ -86,107 +73,109 @@ impl Order {
             }
         }
     }
-}
 
-impl QuantizedBlock {
-    /// Counts the coefficients after `levels` has changed. Gives the number of columns and rows
-    /// that have some.
-    pub fn count_levels(&mut self) -> (usize, usize) {
-        let order = Order::new(self.size, self.kind);
-        let (mut columns, mut rows) = (0, 0);
-        self.count = 0;
-        for i in 0..1 << order.area_log2() {
-            let Place { x, y, .. } = order.place(i);
-            if self.levels[(x << order.height_log2) + y] != 0 {
-                self.count = i + 1;
-                (columns, rows) = (columns.max(x + 1), rows.max(y + 1));
-            }
+    /// The index of a place in a list of coefficients, which are stored column after column.
+    #[inline(always)]
+    pub fn index(&self, place: Place) -> usize {
+        (place.x << self.height_log2) + place.y
+    }
+
+    /// The same for a number in the order of the scan.
+    #[inline(always)]
+    pub fn index_of(&self, i: usize) -> usize {
+        match self.class {
+            Class::Both => usize::from(self.scan[i]) & 1023,
+            Class::Rows => i,
+            Class::Columns => self.index(self.place(i)),
         }
-        (columns, rows)
+    }
+
+    /// The index of a place in `Levels`.
+    #[inline(always)]
+    pub fn level_index(&self, place: Place) -> usize {
+        place.x * self.stride() + place.y
+    }
+
+    fn stride(&self) -> usize {
+        (1 << self.height_log2) + BORDER
+    }
+
+    /// Selects probabilities for a level that is not the last one: for the part up to 3, and for
+    /// the part above it.
+    #[inline(always)]
+    pub fn contexts(&self, i: usize, place: Place, levels: &Levels) -> (usize, usize) {
+        let (near, all) = levels.around(self.level_index(place), self.stride(), self.class);
+        let base = match self.class {
+            Class::Both if i == 0 => 0,
+            _ => ((all + 1) >> 1).min(4) + place.base,
+        };
+        (base, ((near + 1) >> 1).min(6) + if i == 0 { 0 } else { place.range })
+    }
+
+    /// The same for the last level. All others count as zero.
+    #[inline(always)]
+    pub fn last_contexts(&self, i: usize, place: Place) -> (usize, usize) {
+        let area = 1 << self.area_log2();
+        match i {
+            0 => (0, 0),
+            _ if i <= area / 8 => (1, place.range),
+            _ if i <= area / 4 => (2, place.range),
+            _ => (3, place.range),
+        }
     }
 }
 
-/// What the levels of a transform block are written with.
-pub(super) struct CoefficientWriter<'a> {
-    pub symbols: &'a mut SymbolEncoder,
+/// What the levels of a transform are written with.
+pub(super) struct CoefficientWriter<'a, S> {
+    pub symbols: &'a mut S,
     pub cdfs: &'a mut Cdfs,
-    /// Room for levels. All are zero between two blocks.
+    /// Room for levels. All are zero between two transforms.
     pub levels: &'a mut Levels,
 }
 
-impl CoefficientWriter<'_> {
-    /// Writes the coefficients of a transform block that is a part of the area of a block.
-    /// `above` and `left` are what the blocks there leave behind. Returns the same for this one.
+impl<S: SymbolSink> CoefficientWriter<'_, S> {
+    /// Writes the levels of a transform, which are given up to the last one that is not zero.
+    /// `luma_mode` selects the probabilities for the type of luma transforms. Returns what the
+    /// transform leaves behind for the next ones.
     pub fn write(
         &mut self,
-        block: &QuantizedBlock,
-        area: BlockSize,
-        plane: usize,
-        luma_mode: u8,
-        (above, left): (&[u8], &[u8]),
+        size: TxSize,
+        kind: TxType,
+        levels: &[i32],
+        luma_mode: Option<u8>,
+        (zero_context, sign_context): (usize, usize),
     ) -> u8 {
-        let QuantizedBlock { size, kind, count, .. } = *block;
-        let size_context = (size.shorter() + size.longer()).div_ceil(2);
-        let is_chroma = usize::from(plane > 0);
-        let context = zero_context(area, plane, size, above, left);
-        let all_zero = &mut self.cdfs.coeffs.all_zero[size_context][context];
-        self.symbols.flag(count == 0, all_zero);
-        if count == 0 {
+        let size_context = size_context(size);
+        let is_chroma = usize::from(luma_mode.is_none());
+        let all_zero = &mut self.cdfs.coeffs.all_zero[size_context][zero_context];
+        self.symbols.flag(levels.is_empty(), all_zero);
+        if levels.is_empty() {
             return 0;
         }
-        if plane == 0 {
-            self.write_tx_type(size, kind, luma_mode);
+        if let Some(mode) = luma_mode {
+            write_tx_type(self.symbols, self.cdfs, size, kind, mode);
         }
         let order = Order::new(size, kind);
-        self.write_count(count, size_context, is_chroma, &order);
-
-        let stride = (1 << order.height_log2) + BORDER;
-        let level_at = |place: &Place| block.levels[(place.x << order.height_log2) + place.y];
-        for i in 0..count {
-            let place = order.place(i);
-            let level = level_at(&place).unsigned_abs().min(15) as usize;
-            self.levels.set(place.x * stride + place.y, level);
-        }
-        self.write_levels(count, size_context, is_chroma, &order);
+        self.write_count(levels.len(), size_context, is_chroma, &order);
+        self.write_sizes(levels, size_context, is_chroma, &order);
 
         // Signs and very large levels follow in the opposite order.
-        let mut total = 0;
-        let mut dc_category = 0;
-        for i in 0..count {
-            let place = order.place(i);
-            self.levels.set(place.x * stride + place.y, 0);
-            let level = level_at(&place);
+        for (i, &level) in levels.iter().enumerate() {
+            self.levels.set(order.level_index(order.place(i)), 0);
             if level == 0 {
                 continue;
             }
             if i == 0 {
-                let context = sign_context(above, left);
-                self.symbols.flag(level < 0, &mut self.cdfs.coeffs.dc_sign[is_chroma][context]);
-                dc_category = if level < 0 { 1 } else { 2 };
+                let cdf = &mut self.cdfs.coeffs.dc_sign[is_chroma][sign_context];
+                self.symbols.flag(level < 0, cdf);
             } else {
                 self.symbols.bit(level < 0);
             }
-            let level = level.unsigned_abs();
-            if level >= 15 {
-                self.symbols.golomb(level - 15);
+            if level.unsigned_abs() >= 15 {
+                self.symbols.golomb(level.unsigned_abs() - 15);
             }
-            total += level;
         }
-        total.min(63) as u8 | dc_category << 6
-    }
-
-    /// Writes which transform a luma block uses, if there is a choice.
-    fn write_tx_type(&mut self, size: TxSize, kind: TxType, mode: u8) {
-        let set = type_set(size, false, false);
-        let modes = &mut self.cdfs.modes;
-        let (square, mode) = (size.shorter(), usize::from(mode));
-        let cdf: &mut [u16] = match set.len() {
-            1 => return,
-            7 => &mut modes.intra_tx_type_1[square][mode],
-            _ => &mut modes.intra_tx_type_2[square][mode],
-        };
-        let number = set.iter().position(|&other| other == kind).unwrap_or(0);
-        self.symbols.symbol(number, cdf);
+        summary(levels)
     }
 
     /// Writes how many coefficients there are.
@@ -216,43 +205,40 @@ impl CoefficientWriter<'_> {
         self.symbols.bits(low as u32, bits - 1);
     }
 
-    /// Writes the levels up to 15 from the last one to the first.
-    fn write_levels(&mut self, count: usize, size_context: usize, is_chroma: usize, order: &Order) {
+    /// Writes the levels without their signs, up to 15 and from the last one to the first.
+    fn write_sizes(
+        &mut self,
+        levels: &[i32],
+        size_context: usize,
+        is_chroma: usize,
+        order: &Order,
+    ) {
         let coeffs = &mut self.cdfs.coeffs;
-        let range_cdfs = &mut coeffs.coeff_br[size_context.min(3)][is_chroma];
-        let area = 1 << order.area_log2();
-        let stride = (1 << order.height_log2) + BORDER;
-        let last = count - 1;
-        for i in (0..count).rev() {
+        let ranges = &mut coeffs.coeff_br[size_context.min(3)][is_chroma];
+        let last = levels.len() - 1;
+        for (i, level) in levels.iter().enumerate().rev() {
+            let level = level.unsigned_abs().min(15) as usize;
             let place = order.place(i);
-            let index = place.x * stride + place.y;
-            let level = usize::from(self.levels.get(index) & 255);
-            let (near, all) = self.levels.around(index, stride, order.class);
-            let mut range_context = if i == 0 { 0 } else { place.range };
-            if i == last {
+            let range_context = if i == last {
                 // The last coefficient cannot be zero, so it has its own probabilities.
-                let context = match last {
-                    0 => 0,
-                    _ if last <= area / 8 => 1,
-                    _ if last <= area / 4 => 2,
-                    _ => 3,
-                };
+                let (context, range_context) = order.last_contexts(i, place);
                 let cdf = &mut coeffs.coeff_base_eob[size_context][is_chroma][context];
                 self.symbols.symbol(level.min(3) - 1, cdf);
+                range_context
             } else {
-                let context = match order.class {
-                    Class::Both if i == 0 => 0,
-                    _ => ((all + 1) >> 1).min(4) + place.base,
-                };
+                let (context, range_context) = order.contexts(i, place, self.levels);
                 let cdf = &mut coeffs.coeff_base[size_context][is_chroma][context];
                 self.symbols.symbol(level.min(3), cdf);
-                range_context += ((near + 1) >> 1).min(6);
+                range_context
+            };
+            if level > 0 {
+                self.levels.set(order.level_index(place), level);
             }
             // Up to four steps of up to 3 for the part above 3
             let mut rest = level.saturating_sub(3);
             for _ in 0..if level >= 3 { 4 } else { 0 } {
                 let part = rest.min(3);
-                self.symbols.symbol(part, &mut range_cdfs[range_context]);
+                self.symbols.symbol(part, &mut ranges[range_context]);
                 rest -= part;
                 if part < 3 {
                     break;
@@ -260,4 +246,36 @@ impl CoefficientWriter<'_> {
             }
         }
     }
+}
+
+/// Writes which transform a luma block uses, if there is a choice.
+pub(super) fn write_tx_type(
+    symbols: &mut impl SymbolSink,
+    cdfs: &mut Cdfs,
+    size: TxSize,
+    kind: TxType,
+    mode: u8,
+) {
+    let set = type_set(size, false, false);
+    let (square, mode) = (size.shorter(), usize::from(mode));
+    let cdf: &mut [u16] = match set.len() {
+        1 => return,
+        7 => &mut cdfs.modes.intra_tx_type_1[square][mode],
+        _ => &mut cdfs.modes.intra_tx_type_2[square][mode],
+    };
+    let number = set.iter().position(|&other| other == kind).unwrap_or(0);
+    symbols.symbol(number, cdf);
+}
+
+/// What a transform with some levels leaves behind for the next ones: the sum of the levels in
+/// bits 0 to 5 (at most 63). Bits 6 and 7 are 1 if the first level is negative, and 2 if it is
+/// positive.
+pub(super) fn summary(levels: &[i32]) -> u8 {
+    let total = levels.iter().fold(0u32, |sum, level| sum.saturating_add(level.unsigned_abs()));
+    let sign = match levels.first() {
+        Some(1..) => 2,
+        Some(0) | None => 0,
+        Some(_) => 1,
+    };
+    total.min(63) as u8 | sign << 6
 }
