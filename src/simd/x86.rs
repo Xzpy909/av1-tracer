@@ -390,7 +390,8 @@ macro_rules! shorts {
     ($($shorts:ident, $ints:ident {
         store: $store:ident,
         limits: $max:ident, $min:ident, $set:ident,
-        others: $shift:ident, $abs:ident,
+        others: $shift:ident, $shift_unsigned:ident, $abs:ident,
+        masks: $above:ident, $and:ident, $replace:ident, $is_zero:ident,
         interleave: $low:ident, $high:ident,
         multiply: $multiply:ident,
     })*) => {$(
@@ -414,6 +415,11 @@ macro_rules! shorts {
             }
 
             #[inline(always)]
+            fn shift_right_unsigned(self, bits: u32) -> Self {
+                run!($shorts($shift_unsigned(self.0, _mm_cvtsi32_si128(bits as i32))))
+            }
+
+            #[inline(always)]
             fn abs(self) -> Self {
                 run!($shorts($abs(self.0)))
             }
@@ -421,6 +427,26 @@ macro_rules! shorts {
             #[inline(always)]
             fn max(self, other: Self) -> Self {
                 run!($shorts($max(self.0, other.0)))
+            }
+
+            #[inline(always)]
+            fn is_above(self, other: Self) -> Self {
+                $above(self, other)
+            }
+
+            #[inline(always)]
+            fn and(self, mask: Self) -> Self {
+                run!($shorts($and(self.0, mask.0)))
+            }
+
+            #[inline(always)]
+            fn replace(self, mask: Self, other: Self) -> Self {
+                $replace(self, mask, other)
+            }
+
+            #[inline(always)]
+            fn is_zero(self) -> bool {
+                $is_zero(self)
             }
 
             #[inline(always)]
@@ -439,21 +465,24 @@ shorts! {
     Shorts8, Ints4 {
         store: store_shorts8,
         limits: _mm_max_epi16, _mm_min_epi16, _mm_set1_epi16,
-        others: _mm_sra_epi16, _mm_abs_epi16,
+        others: _mm_sra_epi16, _mm_srl_epi16, _mm_abs_epi16,
+        masks: is_short_above8, _mm_and_si128, replace_shorts8, is_zero8,
         interleave: _mm_unpacklo_epi16, _mm_unpackhi_epi16,
         multiply: _mm_madd_epi16,
     }
     Shorts16, Ints8 {
         store: store_shorts16,
         limits: _mm256_max_epi16, _mm256_min_epi16, _mm256_set1_epi16,
-        others: _mm256_sra_epi16, _mm256_abs_epi16,
+        others: _mm256_sra_epi16, _mm256_srl_epi16, _mm256_abs_epi16,
+        masks: is_short_above16, _mm256_and_si256, replace_shorts16, is_zero16,
         interleave: _mm256_unpacklo_epi16, _mm256_unpackhi_epi16,
         multiply: _mm256_madd_epi16,
     }
     Shorts32, Ints16 {
         store: store_shorts32,
         limits: _mm512_max_epi16, _mm512_min_epi16, _mm512_set1_epi16,
-        others: _mm512_sra_epi16, _mm512_abs_epi16,
+        others: _mm512_sra_epi16, _mm512_srl_epi16, _mm512_abs_epi16,
+        masks: is_short_above32, _mm512_and_si512, replace_shorts32, is_zero32,
         interleave: _mm512_unpacklo_epi16, _mm512_unpackhi_epi16,
         multiply: _mm512_madd_epi16,
     }
@@ -669,6 +698,52 @@ fn store_samples8(values: Ints8, output: &mut [u16; 8]) {
 #[inline(always)]
 fn store_samples16(values: Ints16, output: &mut [u16; 16]) {
     run!(_mm256_storeu_si256(output.as_mut_ptr().cast(), _mm512_cvtepi32_epi16(values.0)))
+}
+
+#[inline(always)]
+fn is_short_above8(a: Shorts8, b: Shorts8) -> Shorts8 {
+    run!(Shorts8(_mm_cmpgt_epi16(a.0, b.0)))
+}
+
+#[inline(always)]
+fn is_short_above16(a: Shorts16, b: Shorts16) -> Shorts16 {
+    run!(Shorts16(_mm256_cmpgt_epi16(a.0, b.0)))
+}
+
+#[inline(always)]
+fn is_short_above32(a: Shorts32, b: Shorts32) -> Shorts32 {
+    run!(Shorts32(_mm512_movm_epi16(_mm512_cmpgt_epi16_mask(a.0, b.0))))
+}
+
+#[inline(always)]
+fn replace_shorts8(values: Shorts8, mask: Shorts8, others: Shorts8) -> Shorts8 {
+    run!(Shorts8(_mm_blendv_epi8(values.0, others.0, mask.0)))
+}
+
+#[inline(always)]
+fn replace_shorts16(values: Shorts16, mask: Shorts16, others: Shorts16) -> Shorts16 {
+    run!(Shorts16(_mm256_blendv_epi8(values.0, others.0, mask.0)))
+}
+
+#[inline(always)]
+fn replace_shorts32(values: Shorts32, mask: Shorts32, others: Shorts32) -> Shorts32 {
+    // Takes each bit from the second vector if it is set in the first one, or else from the third.
+    run!(Shorts32(_mm512_ternarylogic_epi32::<0xCA>(mask.0, others.0, values.0)))
+}
+
+#[inline(always)]
+fn is_zero8(values: Shorts8) -> bool {
+    run!(_mm_testz_si128(values.0, values.0) == 1)
+}
+
+#[inline(always)]
+fn is_zero16(values: Shorts16) -> bool {
+    run!(_mm256_testz_si256(values.0, values.0) == 1)
+}
+
+#[inline(always)]
+fn is_zero32(values: Shorts32) -> bool {
+    run!(_mm512_test_epi32_mask(values.0, values.0) == 0)
 }
 
 #[inline(always)]
@@ -889,4 +964,54 @@ fn alternate16(first: __m256i, second: __m256i) -> __m256i {
 #[inline(always)]
 fn alternate32(first: __m512i, second: __m512i) -> __m512i {
     run!(_mm512_mask_blend_epi16(0xAAAA_AAAA, first, second))
+}
+
+/// Adds up the absolute differences between two blocks whose rows have `W` bytes: 4, 8, or a
+/// multiple of 16. The height is even. All processors have the instructions for this.
+#[inline]
+pub(crate) fn add_up_differences<const W: usize>(
+    (a, a_stride): (&[u8], usize),
+    (b, b_stride): (&[u8], usize),
+    height: usize,
+) -> u32 {
+    let needed = |stride: usize| (height - 1).saturating_mul(stride).saturating_add(W);
+    assert!(height % 2 == 0 && a.len() >= needed(a_stride) && b.len() >= needed(b_stride));
+    let (a, b) = (a.as_ptr(), b.as_ptr());
+    // SAFETY: All rows are inside of the slices, as the check above makes sure.
+    unsafe {
+        let mut sum = _mm_setzero_si128();
+        for y in (0..height).step_by(if W < 16 { 2 } else { 1 }) {
+            let (a, b) = (a.add(y * a_stride), b.add(y * b_stride));
+            if W < 16 {
+                // Two rows
+                let (next_a, next_b) = (a.add(a_stride), b.add(b_stride));
+                let load = if W == 4 { load_pair::<4> } else { load_pair::<8> };
+                sum = _mm_add_epi64(sum, _mm_sad_epu8(load(a, next_a), load(b, next_b)));
+            } else {
+                for x in (0..W).step_by(16) {
+                    let (a, b) = (a.add(x).cast(), b.add(x).cast());
+                    let part = _mm_sad_epu8(_mm_loadu_si128(a), _mm_loadu_si128(b));
+                    sum = _mm_add_epi64(sum, part);
+                }
+            }
+        }
+        _mm_cvtsi128_si32(_mm_add_epi64(sum, _mm_unpackhi_epi64(sum, sum))) as u32
+    }
+}
+
+/// Loads `W` bytes from two places, which is 4 or 8.
+///
+/// # Safety
+///
+/// Both places need that many bytes.
+#[inline(always)]
+unsafe fn load_pair<const W: usize>(a: *const u8, b: *const u8) -> __m128i {
+    // SAFETY: see above
+    unsafe {
+        if W == 4 {
+            _mm_unpacklo_epi32(_mm_loadu_si32(a.cast()), _mm_loadu_si32(b.cast()))
+        } else {
+            _mm_unpacklo_epi64(_mm_loadl_epi64(a.cast()), _mm_loadl_epi64(b.cast()))
+        }
+    }
 }

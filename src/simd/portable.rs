@@ -384,6 +384,15 @@ impl<const L: usize> Shorts for Vector<[i16; 2], L> {
     }
 
     #[inline(always)]
+    fn shift_right_unsigned(self, bits: u32) -> Self {
+        let mut result = self.0;
+        for value in result.as_flattened_mut() {
+            *value = (*value as u16 >> bits) as i16;
+        }
+        Vector(result)
+    }
+
+    #[inline(always)]
     fn abs(self) -> Self {
         vector!(|i| [self.0[i][0].wrapping_abs(), self.0[i][1].wrapping_abs()])
     }
@@ -391,6 +400,36 @@ impl<const L: usize> Shorts for Vector<[i16; 2], L> {
     #[inline(always)]
     fn max(self, other: Self) -> Self {
         vector!(|i| [self.0[i][0].max(other.0[i][0]), self.0[i][1].max(other.0[i][1])])
+    }
+
+    #[inline(always)]
+    fn is_above(self, other: Self) -> Self {
+        vector!(|i| {
+            let ([a, b], [c, d]) = (self.0[i], other.0[i]);
+            [-i16::from(a > c), -i16::from(b > d)]
+        })
+    }
+
+    #[inline(always)]
+    fn and(self, mask: Self) -> Self {
+        vector!(|i| [self.0[i][0] & mask.0[i][0], self.0[i][1] & mask.0[i][1]])
+    }
+
+    #[inline(always)]
+    fn replace(self, mask: Self, other: Self) -> Self {
+        vector!(|i| {
+            let ([a, b], [c, d], [m, n]) = (self.0[i], other.0[i], mask.0[i]);
+            [a & !m | c & m, b & !n | d & n]
+        })
+    }
+
+    #[inline(always)]
+    fn is_zero(self) -> bool {
+        let mut all = 0;
+        for value in self.0.as_flattened() {
+            all |= value;
+        }
+        all == 0
     }
 
     #[inline(always)]
@@ -425,4 +464,48 @@ fn transpose<T: Copy + Default, const L: usize>(rows: &mut [Vector<T, L>]) {
         }
     }
     *rows = columns;
+}
+
+/// Adds up the absolute differences between two blocks whose rows have `W` bytes: 4, 8, or a
+/// multiple of 16. The height is even.
+#[cfg(any(test, not(target_arch = "x86_64")))]
+#[inline]
+pub(crate) fn add_up_differences<const W: usize>(
+    (a, a_stride): (&[u8], usize),
+    (b, b_stride): (&[u8], usize),
+    height: usize,
+) -> u32 {
+    let mut total = 0;
+    for y in 0..height {
+        let (a, b) = (&a[y * a_stride..][..W], &b[y * b_stride..][..W]);
+        for x in 0..W {
+            total += u32::from(a[x].abs_diff(b[x]));
+        }
+    }
+    total
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+    use crate::encode::tests::Random;
+    use crate::simd::x86;
+
+    #[test]
+    fn differences_match() {
+        let mut random = Random::new(1);
+        let mut samples = || (0..70 * 32).map(|_| random.below(256) as u8).collect::<Vec<_>>();
+        let (a, b) = (samples(), samples());
+        let blocks = [(&a[..], 67), (&b[3..], 70)];
+        macro_rules! check {
+            ($($width:literal)*) => {$(
+                for height in [2, 8, 30] {
+                    let expected = add_up_differences::<$width>(blocks[0], blocks[1], height);
+                    let sum = x86::add_up_differences::<$width>(blocks[0], blocks[1], height);
+                    assert_eq!(sum, expected, "{} {height}", $width);
+                }
+            )*};
+        }
+        check!(4 8 16 32 64);
+    }
 }

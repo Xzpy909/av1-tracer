@@ -14,12 +14,14 @@ mod twice;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) use portable::add_up_differences;
 pub(crate) use portable::Portable;
 use std::ops::{Add, Deref, DerefMut, Mul, Neg, Sub};
 #[cfg(target_arch = "x86_64")]
 pub(crate) use twice::Twice;
 #[cfg(target_arch = "x86_64")]
-pub(crate) use x86::{Level, Xmm, Ymm, Zmm};
+pub(crate) use x86::{add_up_differences, Level, Xmm, Ymm, Zmm};
 
 /// The instructions of a processor for vectors of one size.
 ///
@@ -145,8 +147,18 @@ pub(crate) trait Shorts: Copy + Add<Output = Self> + Sub<Output = Self> {
     fn clamp(self, lowest: i16, highest: i16) -> Self;
     /// Divides by a power of two, and rounds down.
     fn shift_right(self, bits: u32) -> Self;
+    /// The same for numbers from 0 to 65535.
+    fn shift_right_unsigned(self, bits: u32) -> Self;
     fn abs(self) -> Self;
     fn max(self, other: Self) -> Self;
+    /// Compares each number: sets all bits of those that are larger than the others, and none of
+    /// the rest. The result can be used as a mask.
+    fn is_above(self, other: Self) -> Self;
+    fn and(self, mask: Self) -> Self;
+    /// Takes the numbers from the other vector where the mask is set.
+    fn replace(self, mask: Self, other: Self) -> Self;
+    /// Whether all numbers are zero.
+    fn is_zero(self) -> bool;
     /// Takes numbers from both vectors in turns. The first result has the first 4 of each part, and
     /// the second the last 4.
     fn interleave(self, other: Self) -> [Self; 2];

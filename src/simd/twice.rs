@@ -302,6 +302,11 @@ impl<T: Shorts> Shorts for Twice<T> {
     }
 
     #[inline(always)]
+    fn shift_right_unsigned(self, bits: u32) -> Self {
+        Twice(self.0.shift_right_unsigned(bits), self.1.shift_right_unsigned(bits))
+    }
+
+    #[inline(always)]
     fn abs(self) -> Self {
         Twice(self.0.abs(), self.1.abs())
     }
@@ -309,6 +314,26 @@ impl<T: Shorts> Shorts for Twice<T> {
     #[inline(always)]
     fn max(self, other: Self) -> Self {
         Twice(self.0.max(other.0), self.1.max(other.1))
+    }
+
+    #[inline(always)]
+    fn is_above(self, other: Self) -> Self {
+        Twice(self.0.is_above(other.0), self.1.is_above(other.1))
+    }
+
+    #[inline(always)]
+    fn and(self, mask: Self) -> Self {
+        Twice(self.0.and(mask.0), self.1.and(mask.1))
+    }
+
+    #[inline(always)]
+    fn replace(self, mask: Self, other: Self) -> Self {
+        Twice(self.0.replace(mask.0, other.0), self.1.replace(mask.1, other.1))
+    }
+
+    #[inline(always)]
+    fn is_zero(self) -> bool {
+        self.0.is_zero() && self.1.is_zero()
     }
 
     #[inline(always)]
