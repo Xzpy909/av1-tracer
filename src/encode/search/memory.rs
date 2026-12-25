@@ -6,6 +6,7 @@
 use super::SUPERBLOCK;
 use crate::block::{BlockSize, Mv};
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 /// The base 2 logarithm of the largest width and height of blocks that this is for.
 const SIZE_LOG2: usize = 5;
@@ -17,7 +18,7 @@ pub(super) type Motion = ([i8; 2], [Mv; 2], [u8; 2]);
 
 /// How much the luma samples of a superblock are off, for all kinds of motion that have been tried.
 pub(super) struct Memory {
-    results: HashMap<u128, Results>,
+    results: HashMap<u128, Results, BuildHasherDefault<KeyHasher>>,
     /// The lowest result of all for each square of 8x8 samples, row by row.
     lowest: [f32; 64],
 }
@@ -30,9 +31,34 @@ struct Results {
     squares: [f32; SIZE * SIZE / 4],
 }
 
+/// Mixes the bits of a key. The usual way is made for keys that come from others, and is slower.
+#[derive(Default)]
+struct KeyHasher(u64);
+
+impl Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("keys are numbers");
+    }
+
+    #[inline]
+    fn write_u128(&mut self, key: u128) {
+        // Both halves of a product depend on all bits of its factors.
+        let mix = |a: u64, b: u64| {
+            let product = u128::from(a) * u128::from(b);
+            product as u64 ^ (product >> 64) as u64
+        };
+        let half = mix(key as u64 ^ 0x9E37_79B9_7F4A_7C15, 0xD6E8_FEB8_6659_FD93);
+        self.0 = mix(half ^ (key >> 64) as u64, 0xA076_1D64_78BD_642F);
+    }
+}
+
 impl Default for Memory {
     fn default() -> Self {
-        Memory { results: HashMap::new(), lowest: [f32::INFINITY; 64] }
+        Memory { results: HashMap::default(), lowest: [f32::INFINITY; 64] }
     }
 }
 
@@ -46,8 +72,17 @@ impl Memory {
     /// Adds up the results for a block, if all of them are known.
     pub fn find(&self, place: (usize, usize), size: BlockSize, motion: Motion) -> Option<f32> {
         let results = self.results.get(&key(place, motion))?;
-        let is_known = squares(place, size, SIZE).all(|i| results.known >> i & 1 == 1);
-        is_known.then(|| squares(place, size, SIZE).map(|i| results.squares[i]).sum())
+        let mut sum = 0.0;
+        for y in 0..size.height() / 8 {
+            for x in 0..size.width() / 8 {
+                let i = (place.0 % SIZE / 2 + y) * SIZE / 2 + place.1 % SIZE / 2 + x;
+                if results.known >> i & 1 == 0 {
+                    return None;
+                }
+                sum += results.squares[i];
+            }
+        }
+        Some(sum)
     }
 
     /// Keeps the results for a block, which come row by row.
