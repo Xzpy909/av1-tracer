@@ -232,9 +232,7 @@ impl Frame {
         if !(1..=65536).contains(&width) || !(1..=65536).contains(&height) {
             return Err(EncodeError::Invalid("the width and height must be from 1 to 65536"));
         }
-        if ![8, 10, 12].contains(&bit_depth) {
-            return Err(EncodeError::Invalid("samples must have 8, 10 or 12 bits"));
-        }
+        check_bit_depth(bit_depth)?;
         if planes.len() != layout.planes() {
             return Err(EncodeError::Invalid("the layout needs another number of planes"));
         }
@@ -255,6 +253,34 @@ impl Frame {
             grids.push(grid);
         }
         let picture = Picture::from_planes(size, bit_depth, layout, color, grids);
+        Ok(Frame { picture: Arc::new(picture) })
+    }
+
+    /// The same frame with another number of bits per sample: 8, 10 or 12.
+    ///
+    /// With fewer bits, the values are rounded. Going back from more bits gives the same frame
+    /// again.
+    pub fn with_bit_depth(&self, bit_depth: u8) -> Result<Frame, EncodeError> {
+        check_bit_depth(bit_depth)?;
+        if bit_depth == self.bit_depth() {
+            return Ok(self.clone());
+        }
+        let Picture { size, layout, color, .. } = *self.picture;
+        let convert = |has_middle| {
+            converted_values((self.bit_depth(), bit_depth), color.full_range, has_middle)
+        };
+        // RGB has no color planes with gray in the middle.
+        let values = [convert(false), convert(color.matrix != 0)];
+        let planes = self.planes().enumerate().map(|(i, plane)| {
+            let values = &values[i.min(1)];
+            let mut output = Grid::new(0..plane.height(), 0..plane.width(), 0);
+            for (y, row) in plane.rows().enumerate() {
+                let converted = row.iter().map(|&sample| values[usize::from(sample)]);
+                output.row_mut(y, 0..row.len()).iter_mut().zip(converted).for_each(|(o, s)| *o = s);
+            }
+            output
+        });
+        let picture = Picture::from_planes(size, bit_depth, layout, color, planes.collect());
         Ok(Frame { picture: Arc::new(picture) })
     }
 
@@ -297,6 +323,26 @@ impl Frame {
             let (width, height) = self.picture.size.plane_size(shift_x, shift_y);
             Plane { picture: &self.picture, index, shift_y, width, height }
         })
+    }
+}
+
+/// What becomes of each value of a sample if the number of bits changes from the first to the second
+/// one. `has_middle` is for planes where the value in the middle stands for no color.
+fn converted_values((from, to): (u8, u8), is_full_range: bool, has_middle: bool) -> Vec<u16> {
+    let max = |bits: u8| f32::from((1u16 << bits) - 1);
+    let middle = |bits: u8| if has_middle { f32::from(1u16 << (bits - 1)) } else { 0.0 };
+    let scale = match is_full_range {
+        true => max(to) / max(from),
+        false => (f32::from(to) - f32::from(from)).exp2(),
+    };
+    let convert = |value: u16| (f32::from(value) - middle(from)) * scale + middle(to);
+    (0..1 << from).map(|value| convert(value).round().clamp(0.0, max(to)) as u16).collect()
+}
+
+pub(crate) fn check_bit_depth(bit_depth: u8) -> Result<(), EncodeError> {
+    match bit_depth {
+        8 | 10 | 12 => Ok(()),
+        _ => Err(EncodeError::Invalid("samples must have 8, 10 or 12 bits")),
     }
 }
 
@@ -364,6 +410,38 @@ pub(crate) mod tests {
         };
         let size = FrameSize::new(width, height);
         Picture::from_planes(size, bit_depth, ChromaLayout::Monochrome, color, vec![samples])
+    }
+
+    #[test]
+    fn other_bit_depths() {
+        let values: Vec<u16> = (0..256).collect();
+        let samples = |frame: &Frame, plane| {
+            let plane = frame.planes().nth(plane).unwrap();
+            plane.rows().flatten().copied().collect::<Vec<u16>>()
+        };
+        // Whether all values are used, the matrix, and what some values of the planes are with 10
+        // bits
+        let cases = [
+            (false, 1, [(16, 64), (235, 940)], [(128, 512), (240, 960)]),
+            (true, 1, [(0, 0), (255, 1023)], [(128, 512), (1, 3)]),
+            (true, 0, [(0, 0), (255, 1023)], [(128, 514), (1, 4)]),
+        ];
+        for (full_range, matrix, first, second) in cases {
+            let color = ColorInfo { matrix, full_range, ..ColorInfo::default() };
+            let planes = [&values[..]; 3];
+            let frame = Frame::new(16, 16, 8, ChromaLayout::Yuv444, color, &planes).unwrap();
+            let with_10 = frame.with_bit_depth(10).unwrap();
+            for (plane, pairs) in [first, second, second].iter().enumerate() {
+                for &(value, expected) in pairs {
+                    assert_eq!(samples(&with_10, plane)[value], expected, "{value}, {plane}");
+                }
+                for bit_depth in [8, 10, 12] {
+                    let other = frame.with_bit_depth(bit_depth).unwrap();
+                    assert_eq!((other.bit_depth(), other.color()), (bit_depth, color));
+                    assert!(samples(&other.with_bit_depth(8).unwrap(), plane) == values);
+                }
+            }
+        }
     }
 
     #[test]

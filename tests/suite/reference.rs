@@ -134,6 +134,7 @@ fn encoded_videos() {
     let encode = |name: &str, frames: &[Frame], quantizer: u8| {
         let mut settings = EncoderSettings::default();
         (settings.quantizer, settings.key_distance) = (quantizer, 23);
+        settings.bit_depth = Some(frames[0].bit_depth());
         let packets = encode_video(frames, settings);
         compare_packets(&format!("{quantizer}-{name}"), &frames[0], &packets);
     };

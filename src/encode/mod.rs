@@ -30,7 +30,7 @@ mod writer;
 
 use crate::decoder::default_threads;
 use crate::error::EncodeError;
-use crate::frame::Frame;
+use crate::frame::{check_bit_depth, Frame};
 use crate::header::{
     skip_mode_references, BlockDeltas, Cdef, Choice, ChromaLayout, ColorInfo, FilmGrain,
     FrameHeader, FrameSize, FrameType, LoopFilter, OperatingPoint, Segmentation, SequenceHeader,
@@ -56,6 +56,10 @@ pub struct EncoderSettings {
     /// How much detail may be lost, from 1 to 255. The smaller the number, the better the frames
     /// look, and the more data they need. The default is 100.
     pub quantizer: u8,
+    /// How many bits each sample has in the video: 8, 10 or 12. By default there are as many as in
+    /// the frames, but at least 10. This makes videos about 5 % smaller at the same quality than
+    /// with 8, because less is lost by rounding.
+    pub bit_depth: Option<u8>,
     /// The largest number of frames from one key frame to the next. Players can only start at key
     /// frames, but they need much more data than others. The default is 240.
     pub key_distance: usize,
@@ -66,7 +70,12 @@ pub struct EncoderSettings {
 
 impl Default for EncoderSettings {
     fn default() -> Self {
-        EncoderSettings { quantizer: 100, key_distance: 240, threads: default_threads() }
+        EncoderSettings {
+            quantizer: 100,
+            bit_depth: None,
+            key_distance: 240,
+            threads: default_threads(),
+        }
     }
 }
 
@@ -76,7 +85,8 @@ impl Default for EncoderSettings {
 pub struct Packet {
     /// What a decoder needs. This is a temporal unit in the words of the AV1 specification.
     pub data: Vec<u8>,
-    /// The frame that every decoder gets from it, for example to compare it with the original.
+    /// The frame that every decoder gets from it, for example to compare it with the original. It
+    /// can have more bits per sample, see [`EncoderSettings::bit_depth`].
     pub frame: Frame,
 }
 
@@ -149,6 +159,7 @@ impl Encoder {
         if settings.quantizer == 0 {
             return Err(EncodeError::Unsupported("encoding without any loss"));
         }
+        settings.bit_depth.map_or(Ok(()), check_bit_depth)?;
         Ok(Encoder {
             settings,
             sequence: None,
@@ -168,7 +179,9 @@ impl Encoder {
     pub fn encode(&mut self, frame: &Frame) -> Result<Vec<Packet>, EncodeError> {
         let size = FrameSize::new(frame.width(), frame.height());
         check_color(frame.layout(), &frame.color())?;
-        let sequence = sequence_header(&size, frame.bit_depth(), frame.layout(), frame.color());
+        let bit_depth = self.settings.bit_depth.unwrap_or(frame.bit_depth().max(10));
+        let frame = &frame.with_bit_depth(bit_depth)?;
+        let sequence = sequence_header(&size, bit_depth, frame.layout(), frame.color());
         if self.sequence.as_ref().is_some_and(|first| *first != sequence) {
             return Err(EncodeError::Invalid("a frame has another size or format than the first"));
         }
@@ -696,9 +709,11 @@ pub(crate) mod tests {
         }
     }
 
-    /// Encodes frames, and makes sure that the decoder gets the same ones as the encoder.
+    /// Encodes frames without another bit depth, and makes sure that the decoder gets the same ones
+    /// as the encoder.
     fn check(frames: &[Frame], settings: EncoderSettings) -> Vec<Packet> {
         let first = &frames[0];
+        let settings = EncoderSettings { bit_depth: Some(first.bit_depth()), ..settings };
         let name = format!(
             "{} of {}x{} {:?} with {} bits, quantizer {}",
             frames.len(),

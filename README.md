@@ -39,8 +39,8 @@ Not supported:
 The encoder makes AVIF images and videos with 8, 10 and 12 bits, in all chroma layouts. dav1d and
 libaom decode its videos to exactly the frames that it expects, and libavif reads its images with
 everything in them. If they should look equally good, photos are about 20 % and screenshots about
-30 % smaller than those from libaom at speed 6, and videos are about 8 % smaller than those from
-libaom at speed 4. But it takes several times as long, see [Speed and size](#speed-and-size).
+30 % smaller than those from libaom at speed 6, and videos are about 9 % smaller than those from
+libaom at speed 4. But it takes longer, see [Speed and size](#speed-and-size).
 
 ## Use
 
@@ -108,7 +108,8 @@ let file = avif::encode(&image, &options)?;
 ```
 
 For other colors and for more than 8 bits, fill in the fields of `Image` yourself. The options also
-have XMP, the size of the color planes, and the number of bits to store.
+have XMP, the size of the color planes, and the number of bits to store. With 10 bits, files are
+about 2 % smaller at the same quality, even if the image has only 8.
 
 A video needs frames that consist of planes:
 
@@ -135,6 +136,10 @@ writer.finish()?;
 `packet.frame` is the frame that a decoder gets from the packet. Most packets come some frames later,
 because the encoder looks at what follows. There is a key frame at the start of each new scene, and
 at least every `settings.key_distance` frames.
+
+Videos have at least 10 bits per sample. This makes them about 5 % smaller at the same quality, even
+if the frames have only 8 bits, because less is lost by rounding. If a player needs 8 bits, set
+`settings.bit_depth`. `Frame::with_bit_depth` converts single frames.
 
 ### Threads
 
@@ -187,10 +192,10 @@ RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release
 
 Encoding an image takes about 3 seconds per megapixel on one thread. For photos, this is 6 to 7
 times as long as libaom takes at speed 6 for single images (`--allintra`). Encoding a video takes
-about 2.3 seconds per megapixel, which is 2.6 times as long as libaom takes at speed 4. But the
+about 2.1 seconds per megapixel, which is 1.4 times as long as libaom takes at speed 4. But the
 files are smaller if they should look equally good. The table shows how much, for 14 photos and
 drawings, 4 screenshots and 9 clips that were not used while the encoder was developed. The clips
-have 65 frames with about 640x270 pixels.
+have 65 frames with about 640x270 pixels, and all encoders store them with 10 bits per sample.
 
 SSIMULACRA2 and Butteraugli (3-norm) measure how different pictures look to people, and PSNR measures
 the mean squared error. People see errors in smooth areas better than in texture, so the encoder
@@ -203,8 +208,8 @@ the most, because their blocks can have a palette, or be copied from another pla
 | Photos and drawings (4:4:4): libaom 3.8, speed 6 | -21.0 % | -22.9 % | -3.8 % |
 | Photos and drawings (4:2:0): libaom 3.8, speed 6 | -20.5 % | -18.9 % | -4.3 % |
 | Screenshots (4:4:4): libaom 3.8, speed 6 | -31.7 % | -29.3 % | -22.0 % |
-| Videos: libaom 3.8, speed 4 | -8.0 % | -6.4 % | +7.3 % |
-| Videos: SVT-AV1 1.7, preset 5 | -7.0 % | -8.7 % | +10.9 % |
+| Videos: libaom 3.8, speed 4 | -9.1 % | -8.5 % | +5.2 % |
+| Videos: SVT-AV1 1.7, preset 5 | -11.1 % | -11.6 % | +5.9 % |
 
 ## Tests
 

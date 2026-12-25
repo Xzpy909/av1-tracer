@@ -1,15 +1,16 @@
 //! Encodes a video and writes an IVF file.
 //!
-//! Usage: `av1enc [--quantizer NUMBER] INPUT OUTPUT`. The input is a `.y4m` file, which holds raw
-//! video, and `-` stands for the standard input or output. FFmpeg can make such files, so this
-//! encodes any video:
+//! Usage: `av1enc [--quantizer NUMBER] [--bits NUMBER] INPUT OUTPUT`. The input is a `.y4m` file,
+//! which holds raw video, and `-` stands for the standard input or output. FFmpeg can make such
+//! files, so this encodes any video:
 //!
 //! ```text
 //! ffmpeg -i input.mp4 -strict -1 -f yuv4mpegpipe - | av1enc - output.ivf
 //! ```
 //!
 //! The quantizer is a number from 1 to 255. The smaller it is, the better the video looks, and the
-//! larger the file gets.
+//! larger the file gets. `--bits` changes the number of bits per sample to 8, 10 or 12. Without it,
+//! the output has as many as the input, but at least 10.
 
 use av1_tracer::{
     ChromaLayout, ChromaPosition, ColorInfo, Encoder, EncoderSettings, Frame, IvfWriter,
@@ -19,11 +20,14 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 
 fn main() -> Result<(), Box<dyn Error>> {
-    const USAGE: &str = "usage: av1enc [--quantizer NUMBER] INPUT OUTPUT";
+    const USAGE: &str = "usage: av1enc [--quantizer NUMBER] [--bits NUMBER] INPUT OUTPUT";
     let mut settings = EncoderSettings::default();
     let mut arguments = std::env::args().skip(1).peekable();
     if arguments.next_if_eq("--quantizer").is_some() {
         settings.quantizer = arguments.next().ok_or(USAGE)?.parse()?;
+    }
+    if arguments.next_if_eq("--bits").is_some() {
+        settings.bit_depth = Some(arguments.next().ok_or(USAGE)?.parse()?);
     }
     let input: Box<dyn Read> = match arguments.next().ok_or(USAGE)?.as_str() {
         "-" => Box::new(std::io::stdin().lock()),

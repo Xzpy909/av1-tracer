@@ -23,7 +23,8 @@ pub struct EncodeOptions {
     /// blurs the edges of colored areas.
     pub layout: Option<ChromaLayout>,
     /// How many bits each sample has in the file: 8, 10 or 12. By default there are as many as the
-    /// image has, or 12 if it has more.
+    /// image has, or 12 if it has more. With 10 instead of 8, files are about 2 % smaller at the
+    /// same quality, because less is lost by rounding.
     pub bit_depth: Option<u8>,
     /// Exif data, such as the settings of the camera. It begins with the letters `II` or `MM`,
     /// like the data from [`read_exif`](super::read_exif).

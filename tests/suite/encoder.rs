@@ -21,9 +21,13 @@ fn settings(quantizer: u8) -> EncoderSettings {
     settings
 }
 
-/// Encodes the same frame once with each quantizer.
+/// Encodes the same frame once with each quantizer. It keeps its number of bits per sample.
 pub fn encode(frame: &Frame, quantizers: &[u8]) -> Vec<Packet> {
-    let encode = |&quantizer| encode_video(std::slice::from_ref(frame), settings(quantizer));
+    let encode = |&quantizer| {
+        let mut settings = settings(quantizer);
+        settings.bit_depth = Some(frame.bit_depth());
+        encode_video(std::slice::from_ref(frame), settings)
+    };
     quantizers.iter().flat_map(encode).collect()
 }
 
@@ -98,8 +102,10 @@ fn videos_stay_similar() {
             for ((frame, packet), decoded) in frames.iter().zip(&packets).zip(&decoded) {
                 assert!(raw_samples(decoded) == raw_samples(&packet.frame), "{name}");
                 assert_eq!(decoded.color(), frame.color());
+                assert_eq!(decoded.bit_depth(), frame.bit_depth().max(10));
+                let decoded = decoded.with_bit_depth(frame.bit_depth()).unwrap();
                 let scale = f64::from(1u32 << (frame.bit_depth() - 8)).powi(2);
-                let error = error(frame, decoded) / scale;
+                let error = error(frame, &decoded) / scale;
                 assert!(error < limit, "{name} with quantizer {quantizer}: {error}");
             }
         }
@@ -164,6 +170,9 @@ fn wrong_input() {
     assert!(is_invalid(new(1 << 17, 1, 8, gray, &[&[0; 1 << 17]])));
 
     assert!(matches!(Encoder::new(settings(0)), Err(EncodeError::Unsupported(_))));
+    let mut with_9_bits = settings(100);
+    with_9_bits.bit_depth = Some(9);
+    assert!(matches!(Encoder::new(with_9_bits), Err(EncodeError::Invalid(_))));
 
     let mut encoder = Encoder::new(settings(100)).unwrap();
     encoder.encode(&new(3, 1, 8, gray, &[&[0, 9, 255]]).unwrap()).unwrap();
