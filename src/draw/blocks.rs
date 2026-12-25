@@ -2,26 +2,14 @@
 
 use super::inter::Predictions;
 use super::Drawing;
-use crate::block::{mode, BlockInfo, TxSize};
+use crate::block::{mode, neighbors, BlockInfo, TxSize};
 use crate::grid::Grid;
-use crate::predict::intra::{EdgeFilter, IntraPredictor};
+use crate::predict::cfl::{luma_end, LumaChanges};
+use crate::predict::intra::{EdgeFilter, IntraMode, IntraPredictor};
+use crate::predict::known::KnownParts;
 use crate::tile::{palette_areas, Plan, PlannedBlock, PlannedTransform};
 use crate::transform::{Coefficients, Transform};
 use std::ops::Range;
-
-/// How to predict an area from the samples around it.
-#[derive(Clone, Copy)]
-pub(super) struct IntraMode {
-    pub mode: u8,
-    /// Changes the angle of directional modes, in steps of 3 degrees.
-    pub angle_delta: i8,
-    /// Replaces the mode by one that predicts samples from others in the same area.
-    pub filter: Option<usize>,
-}
-
-/// Which parts of the superblock can be used to predict others, for one plane. Each bit stands for
-/// 4x4 samples. The first bit and the first row are for the samples around the superblock.
-type DecodedParts = [u64; 34];
 
 /// Makes the samples of a row of superblocks, before the filters.
 ///
@@ -37,9 +25,7 @@ pub(super) struct Painter<'a> {
     /// Where the current tile is.
     rows: Range<usize>,
     columns: Range<usize>,
-    /// Where the current superblock is.
-    superblock: (usize, usize),
-    decoded_parts: [DecodedParts; 3],
+    known: KnownParts,
     /// How much of the line above the row is there.
     known_above: usize,
 }
@@ -75,8 +61,7 @@ impl<'a> Painter<'a> {
             coefficients,
             rows: 0..0,
             columns: 0..0,
-            superblock: (0, 0),
-            decoded_parts: [[0; 34]; 3],
+            known: KnownParts::new(drawing.shifts(1), &drawing.header.size),
             known_above: if is_above_known { usize::MAX } else { 0 },
         }
     }
@@ -94,13 +79,12 @@ impl<'a> Painter<'a> {
         let mut is_first = true;
         for block in &plan.blocks {
             let superblock = (block.row & !(size - 1), block.column & !(size - 1));
-            if is_first || superblock != self.superblock {
+            if is_first || superblock != self.known.superblock {
                 if !is_first {
                     self.finish_superblock(size);
                 }
                 is_first = false;
-                self.superblock = superblock;
-                self.reset_decoded_parts(size);
+                self.known.start(superblock, size, (self.rows.end, self.columns.end));
             }
 
             if block.info.is_inter {
@@ -109,7 +93,7 @@ impl<'a> Painter<'a> {
                     let (shift_x, shift_y) = self.drawing.shifts(plane);
                     let size = if plane > 0 { block.uv_size } else { block.info.size };
                     let place = (block.row >> shift_y, block.column >> shift_x);
-                    self.mark_decoded(plane, place, (size.width4(), size.height4()));
+                    self.known.mark(plane, place, (size.width4(), size.height4()));
                 }
             }
             let mut palettes = None;
@@ -123,7 +107,7 @@ impl<'a> Painter<'a> {
                 let place = (usize::from(transform.row), usize::from(transform.column));
                 if !block.info.is_inter {
                     self.predict_transform(block, plane, place, size, palettes.as_ref());
-                    self.mark_decoded(plane, place, (size.width4(), size.height4()));
+                    self.known.mark(plane, place, (size.width4(), size.height4()));
                 }
                 if transform.count > 0 {
                     for coefficient in take(&mut coefficients, usize::from(transform.count)) {
@@ -138,40 +122,8 @@ impl<'a> Painter<'a> {
 
     /// Lets the row below use the last line of a superblock.
     fn finish_superblock(&self, size: usize) {
-        let columns = self.superblock.1..self.superblock.1 + size;
+        let columns = self.known.superblock.1..self.known.superblock.1 + size;
         self.drawing.hand_over_line(self.index, self.planes, columns);
-    }
-
-    /// At the start of a superblock, the parts above and to the left of it are known if they are
-    /// in the same tile. The ones below on the left are not.
-    fn reset_decoded_parts(&mut self, size: usize) {
-        let (row, column) = self.superblock;
-        for plane in 0..self.planes.len() {
-            let (shift_x, shift_y) = self.drawing.shifts(plane);
-            let width = (self.columns.end - column) >> shift_x;
-            let height = (self.rows.end - row) >> shift_y;
-            let parts = &mut self.decoded_parts[plane];
-            parts.fill(0);
-            // The bit for the corner, and `width` bits after it
-            parts[0] = (1 << (width.min((size >> shift_x) + 1) + 1)) - 1;
-            parts[1..=height.min(size >> shift_y)].fill(1);
-        }
-    }
-
-    /// Allows predicting others from an area. Everything is in units of 4 samples of the plane.
-    fn mark_decoded(
-        &mut self,
-        plane: usize,
-        (row, column): (usize, usize),
-        (width, height): (usize, usize),
-    ) {
-        let (shift_x, shift_y) = self.drawing.shifts(plane);
-        let y = row - (self.superblock.0 >> shift_y);
-        let x = column - (self.superblock.1 >> shift_x);
-        let bits = ((1 << width) - 1) << (x + 1);
-        for part in &mut self.decoded_parts[plane][y + 1..][..height] {
-            *part |= bits;
-        }
     }
 
     /// The block at a position, if it is in the current tile.
@@ -257,37 +209,22 @@ impl<'a> Painter<'a> {
         plane: usize,
         (row, column): (usize, usize),
         size: TxSize,
-        IntraMode { mode, angle_delta, filter }: IntraMode,
+        mode: IntraMode,
     ) {
         let (shift_x, shift_y) = self.drawing.shifts(plane);
         let bit_depth = self.drawing.sequence.info.bit_depth;
-        let (width, height) = (size.width(), size.height());
         let mut predictor = IntraPredictor::new(size.width_log2(), size.height_log2(), bit_depth);
 
         // The neighbors of this block. Those of the color planes can be further away.
-        let (above, left) = self.neighbors(block, plane);
+        let places = neighbors((block.row, block.column), (shift_x, shift_y));
+        let [above, left] = places.map(|(row, column)| self.block_at(row, column));
         let have_above = above.is_some() || row > block.row >> shift_y;
         let have_left = left.is_some() || column > block.column >> shift_x;
-
-        let part_row = row - (self.superblock.0 >> shift_y);
-        let part_column = column - (self.superblock.1 >> shift_x);
-        let parts = &self.decoded_parts[plane];
-        let is_decoded = |row: usize, column: usize| parts[row] >> column & 1 == 1;
-        let have_above_right = is_decoded(part_row, part_column + size.width4() + 1);
-        let have_below_left = is_decoded(part_row + size.height4() + 1, part_column);
+        let (above_count, left_count) =
+            self.known.samples_around(plane, (row, column), size, (have_above, have_left));
 
         let (y, x) = (row * 4, column * 4);
-        let frame_size = &self.drawing.header.size;
-        let end_x = (frame_size.mi_cols * 4) >> shift_x;
-        let end_y = (frame_size.mi_rows * 4) >> shift_y;
-        // How many samples there are on a side. None of them can lie outside of the frame.
-        let count = |is_there: bool, is_longer: bool, length: usize, rest: usize| {
-            (length * usize::from(is_there) * (1 + usize::from(is_longer))).min(rest)
-        };
-        let above_count = count(have_above, have_above_right, width, end_x - x);
-        let left_count = count(have_left, have_below_left, height, end_y - y);
-
-        if part_row == 0 && have_above {
+        if row == self.known.superblock.0 >> shift_y && have_above {
             // The line above belongs to another task.
             let end = ((x + above_count) << shift_x).div_ceil(4);
             if self.known_above < end {
@@ -297,39 +234,14 @@ impl<'a> Painter<'a> {
         }
         predictor.load_edges(&self.planes[plane], (y, x), above_count, left_count);
 
+        let edge_filter = || {
+            let is_smooth = [above, left].into_iter().flatten().any(|b| b.is_smooth(plane));
+            let filter = EdgeFilter::new(is_smooth, (y, x), size, self.known.plane_end(plane));
+            self.drawing.sequence.intra_edge_filter.then_some(filter)
+        };
         let output = &mut self.planes[plane];
         let stride = output.stride();
-        let output = output.tail_mut(y, x);
-        if let Some(filter) = filter {
-            predictor.predict_filtered(filter, output, stride);
-        } else if mode::is_directional(mode) {
-            const ANGLES: [i32; 8] = [90, 180, 45, 135, 113, 157, 203, 67];
-            let angle = ANGLES[usize::from(mode - mode::V)] + 3 * i32::from(angle_delta);
-            let filter = self.drawing.sequence.intra_edge_filter.then(|| EdgeFilter {
-                is_smooth: is_smooth(above, plane) || is_smooth(left, plane),
-                visible_width: width.min(end_x - x),
-                visible_height: height.min(end_y - y),
-            });
-            predictor.predict_directional(angle as usize, filter, output, stride);
-        } else {
-            predictor.predict(mode, output, stride);
-        }
-    }
-
-    /// The blocks above and to the left whose prediction modes matter for a plane.
-    fn neighbors(
-        &self,
-        block: &PlannedBlock,
-        plane: usize,
-    ) -> (Option<BlockInfo>, Option<BlockInfo>) {
-        // Color samples of small blocks belong to the last of them, at an odd position.
-        let (row, column) = (block.row, block.column);
-        let (shift_x, shift_y) = self.drawing.shifts(plane);
-        let first_row = row >> shift_y << shift_y;
-        let first_column = column >> shift_x << shift_x;
-        let above = self.block_at(first_row.checked_sub(1), Some(first_column + shift_x));
-        let left = self.block_at(Some(first_row + shift_y), first_column.checked_sub(1));
-        (above, left)
+        predictor.run(mode, edge_filter, output.tail_mut(y, x), stride);
     }
 
     /// Adds the differences between luma samples and their average to a color plane.
@@ -340,62 +252,16 @@ impl<'a> Painter<'a> {
         (row, column): (usize, usize),
         size: TxSize,
     ) {
-        let (shift_x, shift_y) = self.drawing.shifts(plane);
-        let (width, height) = (size.width(), size.height());
         let (luma, color) = self.planes.split_at_mut(1);
-        let luma = &luma[0];
-        let color = &mut color[plane - 1];
-
-        // Luma samples behind the last transform that starts inside the frame are not decoded.
         let frame_size = &self.drawing.header.size;
-        let end = |start: usize, count: usize, step: usize, limit: usize| {
-            (start + (limit - start).div_ceil(step) * step).min(start + count) * 4
-        };
-        let info = &block.info;
         let luma_size = if block.lossless { TxSize::T4x4 } else { block.tx_size };
-        let end_x = end(block.column, info.size.width4(), luma_size.width4(), frame_size.mi_cols);
-        let end_y = end(block.row, info.size.height4(), luma_size.height4(), frame_size.mi_rows);
-
-        // Averages of the luma samples at each place, in units of 1/8
-        let mut values = [0i32; 32 * 32];
-        let mut sum = 0;
-        for y in 0..height {
-            let luma_y = ((row * 4 + y) << shift_y).min(end_y - (1 << shift_y));
-            for x in 0..width {
-                let luma_x = ((column * 4 + x) << shift_x).min(end_x - (1 << shift_x));
-                let mut total = 0;
-                for dy in 0..=shift_y {
-                    for dx in 0..=shift_x {
-                        total += i32::from(luma[(luma_y + dy, luma_x + dx)]);
-                    }
-                }
-                let value = total << (3 - shift_x - shift_y);
-                values[y * width + x] = value;
-                sum += value;
-            }
-        }
-        let area_log2 = size.width_log2() + size.height_log2();
-        let average = (sum + (1 << area_log2 >> 1)) >> area_log2;
-        let alpha = i32::from(block.cfl_alpha[plane - 1]);
-        let max = (1 << self.drawing.sequence.info.bit_depth) - 1;
-        for (y, values) in values.chunks_exact(width).enumerate().take(height) {
-            let columns = column * 4..column * 4 + width;
-            for (sample, value) in color.row_mut(row * 4 + y, columns).iter_mut().zip(values) {
-                let change = alpha * (value - average);
-                // Rounded to the nearest number, and away from zero in the middle
-                let change = ((change.abs() + 32) >> 6) * change.signum();
-                *sample = (i32::from(*sample) + change).clamp(0, max) as u16;
-            }
-        }
-    }
-}
-
-/// Whether a block uses one of the smooth modes in a plane.
-fn is_smooth(block: Option<BlockInfo>, plane: usize) -> bool {
-    let smooth = mode::SMOOTH..=mode::SMOOTH_H;
-    match block {
-        Some(b) if plane == 0 => smooth.contains(&b.mode),
-        Some(b) => b.is_intra() && smooth.contains(&b.uv_mode),
-        None => false,
+        let end = luma_end((block.row, block.column), block.info.size, luma_size, frame_size);
+        let shifts = self.drawing.shifts(plane);
+        let changes = LumaChanges::new(&luma[0], (row, column), size, shifts, end);
+        let color = &mut color[plane - 1];
+        let stride = color.stride();
+        let output = color.tail_mut(row * 4, column * 4);
+        let alpha = block.cfl_alpha[plane - 1];
+        changes.add(alpha, output, stride, self.drawing.sequence.info.bit_depth);
     }
 }

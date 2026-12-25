@@ -3,6 +3,7 @@
 use super::from_rgb::{alpha_plane, is_gray, stored_color, to_planes, Format};
 use super::write::{write_file, NewItem, NewProperty};
 use super::{Image, Pixels};
+use crate::decoder::default_threads;
 use crate::encode::encode_image;
 use crate::error::EncodeError;
 use crate::frame::Frame;
@@ -31,11 +32,21 @@ pub struct EncodeOptions {
     pub exif: Option<Vec<u8>>,
     /// XMP data, which is XML text.
     pub xmp: Option<Vec<u8>>,
+    /// Largest number of threads to use, by default one per CPU core. Use 1 if the program already
+    /// encodes several files at once. The result does not depend on it.
+    pub threads: usize,
 }
 
 impl Default for EncodeOptions {
     fn default() -> Self {
-        EncodeOptions { quality: 80, layout: None, bit_depth: None, exif: None, xmp: None }
+        EncodeOptions {
+            quality: 80,
+            layout: None,
+            bit_depth: None,
+            exif: None,
+            xmp: None,
+            threads: default_threads(),
+        }
     }
 }
 
@@ -127,7 +138,7 @@ fn encode_samples<T: Copy + PartialEq + Into<f32>>(
         let (width, height) = (width as usize, height as usize);
         let Format { layout, bit_depth, color } = *format;
         let frame = Frame::new(width, height, bit_depth, layout, color, &planes)?;
-        encode_image(&frame, quantizer(quality))
+        encode_image(&frame, quantizer(quality), options.threads)
     };
 
     let format = Format { layout, bit_depth, color: stored_color(&image.color) };

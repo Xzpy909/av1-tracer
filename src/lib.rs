@@ -1,4 +1,5 @@
-//! An AV1 video and AVIF image decoder in pure Rust, with no dependencies and no unsafe code.
+//! An AV1 video and AVIF image decoder and encoder in pure Rust, with no dependencies and no unsafe
+//! code.
 //!
 //! For images and animations, see [`avif`]. It can also encode images.
 //!
@@ -30,8 +31,8 @@
 //! Damaged files give errors, never a panic. After an error in a video, decoding can go on with the next
 //! packet.
 //!
-//! [`Encoder`] turns frames into packets, and [`IvfWriter`] puts these into a file. It is at its
-//! beginning: every frame is a key frame, and the files are much larger than they have to be.
+//! [`Encoder`] turns frames into packets, and [`IvfWriter`] puts these into a file. So far every frame
+//! is a key frame, so videos are much larger than they have to be.
 
 pub mod avif;
 mod bits;

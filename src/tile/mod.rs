@@ -11,7 +11,7 @@ mod inter_modes;
 pub(crate) mod modes;
 mod palette;
 mod plan;
-mod restoration;
+pub(crate) mod restoration;
 
 use crate::block::{BlockInfo, BlockSize, TxSize};
 use crate::cdf::Cdfs;
@@ -273,80 +273,29 @@ impl<'a> Tile<'a> {
             return Ok(());
         }
         let half = (1 << (log2 - 2)) >> 1;
-        let quarter = half / 2;
         let has_rows = row + half < size.mi_rows;
         let has_columns = column + half < size.mi_cols;
         let end = (size.mi_rows, size.mi_cols);
-
-        // Sizes with the sides halved once or twice
-        let block = |width: usize, height: usize| {
-            BlockSize::from_log2(log2 - width, log2 - height)
-                .ok_or(DecodeError::Invalid("block with impossible size"))
-        };
         let partition = if log2 < 3 {
             Partition::None
         } else {
             self.read_partition(row, column, log2, has_rows, has_columns)
         };
-        match partition {
-            Partition::None => self.decode_block(row, column, block(0, 0)?),
-            Partition::Horizontal => {
-                self.decode_block(row, column, block(0, 1)?)?;
-                if has_rows {
-                    self.decode_block(row + half, column, block(0, 1)?)?;
-                }
-                Ok(())
-            }
-            Partition::Vertical => {
-                self.decode_block(row, column, block(1, 0)?)?;
-                if has_columns {
-                    self.decode_block(row, column + half, block(1, 0)?)?;
-                }
-                Ok(())
-            }
-            Partition::Split => {
-                self.decode_partition(row, column, log2 - 1)?;
-                self.decode_partition(row, column + half, log2 - 1)?;
-                self.decode_partition(row + half, column, log2 - 1)?;
-                self.decode_partition(row + half, column + half, log2 - 1)
-            }
-            Partition::HorizontalA => {
-                self.decode_block(row, column, block(1, 1)?)?;
-                self.decode_block(row, column + half, block(1, 1)?)?;
-                self.decode_block(row + half, column, block(0, 1)?)
-            }
-            Partition::HorizontalB => {
-                self.decode_block(row, column, block(0, 1)?)?;
-                self.decode_block(row + half, column, block(1, 1)?)?;
-                self.decode_block(row + half, column + half, block(1, 1)?)
-            }
-            Partition::VerticalA => {
-                self.decode_block(row, column, block(1, 1)?)?;
-                self.decode_block(row + half, column, block(1, 1)?)?;
-                self.decode_block(row, column + half, block(1, 0)?)
-            }
-            Partition::VerticalB => {
-                self.decode_block(row, column, block(1, 0)?)?;
-                self.decode_block(row, column + half, block(1, 1)?)?;
-                self.decode_block(row + half, column + half, block(1, 1)?)
-            }
-            Partition::Horizontal4 => {
-                for i in 0..4 {
-                    if i < 3 || row + quarter * i < end.0 {
-                        self.decode_block(row + quarter * i, column, block(0, 2)?)?;
-                    }
-                }
-                Ok(())
-            }
-            Partition::Vertical4 => {
-                for i in 0..4 {
-                    if i < 3 || column + quarter * i < end.1 {
-                        self.decode_block(row, column + quarter * i, block(2, 0)?)?;
-                    }
-                }
-                Ok(())
+        if partition == Partition::Split {
+            self.decode_partition(row, column, log2 - 1)?;
+            self.decode_partition(row, column + half, log2 - 1)?;
+            self.decode_partition(row + half, column, log2 - 1)?;
+            return self.decode_partition(row + half, column + half, log2 - 1);
+        }
+        for part in partition.parts() {
+            let (row, column) = (row + part.row * half / 2, column + part.column * half / 2);
+            if row < end.0 && column < end.1 {
+                let size = BlockSize::from_log2(log2 - part.width, log2 - part.height);
+                let size = size.ok_or(DecodeError::Invalid("block with impossible size"))?;
+                self.decode_block(row, column, size)?;
             }
         }
+        Ok(())
     }
 
     fn read_partition(
@@ -599,7 +548,7 @@ pub(crate) fn split_probability(cdf: &[u16], has_columns: bool) -> u32 {
 }
 
 /// How a square is split into blocks. The variants with `A` and `B` split one of the halves again.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Partition {
     None,
     Horizontal,
@@ -611,4 +560,45 @@ pub(crate) enum Partition {
     VerticalB,
     Horizontal4,
     Vertical4,
+}
+
+/// A block that is a part of a square.
+#[derive(Clone, Copy)]
+pub(crate) struct Part {
+    /// The position in units of 1/4 of the square.
+    pub row: usize,
+    pub column: usize,
+    /// How often the width and height of the square are halved.
+    pub width: usize,
+    pub height: usize,
+}
+
+impl Partition {
+    /// The blocks of a square in their order. Those that start behind the end of the frame do not
+    /// exist.
+    pub fn parts(self) -> &'static [Part] {
+        const fn part(row: usize, column: usize, width: usize, height: usize) -> Part {
+            Part { row, column, width, height }
+        }
+        /// The halves of the square, and its quarters
+        const UPPER: Part = part(0, 0, 0, 1);
+        const LOWER: Part = part(2, 0, 0, 1);
+        const LEFT: Part = part(0, 0, 1, 0);
+        const RIGHT: Part = part(0, 2, 1, 0);
+        const QUARTERS: [Part; 4] =
+            [part(0, 0, 1, 1), part(0, 2, 1, 1), part(2, 0, 1, 1), part(2, 2, 1, 1)];
+        const PARTS: [&[Part]; 10] = [
+            &[part(0, 0, 0, 0)],
+            &[UPPER, LOWER],
+            &[LEFT, RIGHT],
+            &QUARTERS,
+            &[QUARTERS[0], QUARTERS[1], LOWER],
+            &[UPPER, QUARTERS[2], QUARTERS[3]],
+            &[QUARTERS[0], QUARTERS[2], RIGHT],
+            &[LEFT, QUARTERS[1], QUARTERS[3]],
+            &[part(0, 0, 0, 2), part(1, 0, 0, 2), part(2, 0, 0, 2), part(3, 0, 0, 2)],
+            &[part(0, 0, 2, 0), part(0, 1, 2, 0), part(0, 2, 2, 0), part(0, 3, 2, 0)],
+        ];
+        PARTS[self as usize]
+    }
 }

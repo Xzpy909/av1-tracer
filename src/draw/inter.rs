@@ -1,6 +1,6 @@
 //! Predicting blocks from other frames, or from an earlier part of the same frame.
 
-use super::blocks::{IntraMode, Painter};
+use super::blocks::Painter;
 use super::Drawing;
 use crate::block::{mode, BlockInfo, BlockSize, TxSize};
 use crate::frame::Picture;
@@ -9,6 +9,7 @@ use crate::predict::blend::{self, Mask};
 use crate::predict::inter::{
     predict, Buffers, Motion, Rounding, Source, ToPrediction, ToSamples, MAX_SIZE,
 };
+use crate::predict::intra::IntraMode;
 use crate::predict::warp::Warp;
 use crate::tile::{Compound, MotionMode, PlannedBlock, WarpSamples};
 
@@ -80,7 +81,7 @@ impl Painter<'_> {
             if let Some(inter_intra) = block.inter_intra {
                 let position = (area.row / 4, area.column / 4);
                 let size = TxSize::from_log2(plane_size.width_log2(), plane_size.height_log2());
-                let mode = IntraMode { mode: inter_intra.mode, angle_delta: 0, filter: None };
+                let mode = IntraMode { mode: inter_intra.mode, ..IntraMode::default() };
                 self.predict_intra(block, plane, position, size, mode);
             }
             let own_width = size.width() >> shift_x;

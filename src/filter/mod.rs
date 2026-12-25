@@ -3,11 +3,12 @@
 //! The edges between blocks are smoothed first. The other filters follow for a band of the frame,
 //! which lies a bit higher than the row of superblocks, because they also look at the samples below.
 
-mod cdef;
-mod deblock;
-mod restoration;
+pub(crate) mod cdef;
+pub(crate) mod deblock;
+pub(crate) mod restoration;
 mod superres;
 
+use crate::block::{BlockInfo, TxSize};
 use crate::draw::Drawing;
 use crate::grid::Grid;
 use crate::header::{FrameHeader, SequenceHeader};
@@ -15,6 +16,24 @@ use crate::tile::RestorationUnit;
 use deblock::Deblock;
 use restoration::Units;
 use std::ops::Range;
+
+/// A frame whose blocks are known, as the filters see it.
+#[derive(Clone, Copy)]
+pub(crate) struct CodedFrame<'a> {
+    pub sequence: &'a SequenceHeader,
+    pub header: &'a FrameHeader,
+    pub blocks: &'a Grid<BlockInfo>,
+    pub tx_sizes: &'a Grid<TxSize>,
+    /// The directional filter chosen for each 64x64 samples, or -1.
+    pub cdef: &'a Grid<i8>,
+}
+
+impl CodedFrame<'_> {
+    /// How much smaller a plane is than luma, as powers of two.
+    pub fn shifts(&self, plane: usize) -> (usize, usize) {
+        self.sequence.shifts(plane)
+    }
+}
 
 /// What the filters need to know about a frame.
 pub(crate) struct FrameFilters {
@@ -87,7 +106,8 @@ pub(crate) fn finish_band(
         outputs.push(output);
     }
     if filters.has_cdef {
-        cdef::filter_directions(drawing, band, deblocked, &mut outputs);
+        let rows = picture.band_rows(band, 0);
+        cdef::filter_directions(&drawing.coded(), rows, deblocked, &mut outputs);
     }
     let outputs = outputs.into_iter().zip(deblocked).enumerate();
     let finish = |(plane, (mut filtered, deblocked)): (usize, (Grid<u16>, &mut Grid<u16>))| {

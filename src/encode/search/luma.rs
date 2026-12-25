@@ -1,0 +1,157 @@
+//! Choosing how to predict and transform the luma samples of a block.
+
+use super::{Around, Comparison, Search, LUMA};
+use crate::block::{mode, TxSize};
+use crate::encode::estimate::estimate;
+use crate::encode::plan::PlannedBlock;
+use crate::encode::writer::has_angles;
+use crate::predict::intra::IntraMode;
+
+/// A mode with an estimate of what it costs.
+#[derive(Clone, Copy)]
+pub(super) struct Candidate {
+    pub mode: IntraMode,
+    /// The cost of the bits for the mode itself.
+    pub bits: f32,
+    pub estimate: f32,
+}
+
+/// So many modes are tried after looking at the estimates.
+const TRIED_MODES: usize = 4;
+
+/// The modes without a direction.
+const PLAIN_MODES: [u8; 5] = [mode::DC, mode::SMOOTH, mode::SMOOTH_V, mode::SMOOTH_H, mode::PAETH];
+
+impl Search<'_> {
+    /// Finds the best mode, transform size and levels for the luma samples of a block. Returns
+    /// the cost, or infinity if it is more than the limit.
+    pub(super) fn search_luma(&mut self, block: &mut PlannedBlock, limit: f32) -> f32 {
+        let mut candidates = std::mem::take(&mut self.candidates);
+        self.rank_luma_modes(block, &mut candidates);
+
+        // Looks closer at the best ones.
+        candidates.truncate(TRIED_MODES);
+        let size = block.size.max_tx_size();
+        let place = (block.row, block.column);
+        let around = self.predictor(block, 0, place, size);
+        for candidate in candidates.iter_mut() {
+            let block = PlannedBlock { luma: candidate.mode, ..*block };
+            self.predict_apart(candidate.mode, &around);
+            candidate.estimate = candidate.bits + self.measure_transform(&block, 0, place, size);
+        }
+        let chosen = candidates.iter().min_by(|a, b| a.estimate.total_cmp(&b.estimate));
+        let chosen = *chosen.expect("there are several modes");
+        self.candidates = candidates;
+
+        let mut comparison = self.compare(self.block_area(block, 0..1), LUMA, limit);
+        let mut tx_size = block.tx_size;
+        for i in 0..3 {
+            if i > 0 {
+                if tx_size == TxSize::T4x4 {
+                    break;
+                }
+                tx_size = tx_size.split();
+            }
+            self.try_luma(&mut comparison, block, &chosen, tx_size);
+        }
+        *block = comparison.best.unwrap_or(*block);
+        self.settle(&comparison)
+    }
+
+    /// Encodes the luma samples of a block in a certain way.
+    fn try_luma(
+        &mut self,
+        comparison: &mut Comparison<PlannedBlock>,
+        block: &PlannedBlock,
+        candidate: &Candidate,
+        tx_size: TxSize,
+    ) {
+        let block = PlannedBlock { luma: candidate.mode, tx_size, ..*block };
+        self.attempt(comparison, block, |s, limit| {
+            let bits = candidate.bits + s.count_bits(|writer| writer.tx_size(&block));
+            bits + s.encode_plane(&block, 0, limit - bits)
+        });
+    }
+
+    /// Estimates the costs of the luma modes, and sorts them with the best one first.
+    fn rank_luma_modes(&mut self, block: &PlannedBlock, candidates: &mut Vec<Candidate>) {
+        candidates.clear();
+        let size = block.size.max_tx_size();
+        let around = self.predictor(block, 0, (block.row, block.column), size);
+        let add = |s: &mut Self, candidates: &mut Vec<Candidate>, mode: IntraMode| {
+            candidates.push(s.estimate_luma_mode(block, mode, &around));
+        };
+        for mode in PLAIN_MODES {
+            add(self, candidates, IntraMode { mode, ..IntraMode::default() });
+        }
+        if self.frame.allows_filter_intra(block.size) {
+            for filter in 0..5 {
+                let filter = Some(filter);
+                add(self, candidates, IntraMode { mode: mode::DC, filter, angle_delta: 0 });
+            }
+        }
+        let first_direction = candidates.len();
+        for mode in mode::V..=mode::D67 {
+            add(self, candidates, IntraMode { mode, ..IntraMode::default() });
+        }
+        if has_angles(block.size) {
+            candidates[first_direction..].sort_by(|a, b| a.estimate.total_cmp(&b.estimate));
+            for i in 0..2 {
+                let mut best = candidates[first_direction + i];
+                for step in [2, 1] {
+                    let center = best.mode;
+                    for angle_delta in [center.angle_delta - step, center.angle_delta + step] {
+                        add(self, candidates, IntraMode { angle_delta, ..center });
+                        let last = candidates[candidates.len() - 1];
+                        if last.estimate < best.estimate {
+                            best = last;
+                        }
+                    }
+                }
+            }
+        }
+        candidates.sort_by(|a, b| a.estimate.total_cmp(&b.estimate));
+    }
+
+    fn estimate_luma_mode(
+        &mut self,
+        block: &PlannedBlock,
+        mode: IntraMode,
+        around: &Around,
+    ) -> Candidate {
+        let bits = self.count_bits(|writer| {
+            writer.luma_mode(block, mode);
+            writer.filter_intra(block, mode);
+        });
+        let sum = self.estimate_prediction(0, (block.row, block.column), mode, around);
+        Candidate { mode, bits, estimate: bits + sum * self.frame.estimate_prices[0] }
+    }
+
+    /// Predicts an area into `self.prediction`.
+    pub(super) fn predict_apart(&mut self, mode: IntraMode, (predictor, filter): &Around) {
+        let width = 1 << predictor.width_log2;
+        if mode::is_directional(mode.mode) {
+            // This can change the samples around the area.
+            predictor.clone().run(mode, || *filter, &mut self.prediction[..], width);
+        } else {
+            predictor.predict(mode, &mut self.prediction[..], width);
+        }
+    }
+
+    /// Predicts an area of a plane, and estimates how many coefficients the rest needs. The
+    /// position is in units of 4 samples of the plane.
+    pub(super) fn estimate_prediction(
+        &mut self,
+        plane: usize,
+        (row, column): (usize, usize),
+        mode: IntraMode,
+        around: &Around,
+    ) -> f32 {
+        self.predict_apart(mode, around);
+        let (width, height) = (1 << around.0.width_log2, 1 << around.0.height_log2);
+        let source = &self.frame.source[plane];
+        let samples = (source.tail(row * 4, column * 4), source.stride());
+        let predicted = (&self.prediction[..], width);
+        estimate(samples, predicted, (width, height), self.frame.sequence.info.bit_depth)
+    }
+}

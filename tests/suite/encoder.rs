@@ -97,6 +97,20 @@ fn videos_stay_similar() {
     }
 }
 
+#[test]
+fn any_number_of_threads() {
+    let source = &decode(video("intra.ivf")).unwrap()[0];
+    let encode = |threads| {
+        let mut settings = EncoderSettings::default();
+        settings.threads = threads;
+        Encoder::new(settings).unwrap().encode(source).unwrap().remove(0).data
+    };
+    let data = encode(1);
+    for threads in [0, 2, 3, 20] {
+        assert!(encode(threads) == data, "{threads} threads");
+    }
+}
+
 /// Larger frames have to be divided into tiles.
 #[test]
 fn tiles() {

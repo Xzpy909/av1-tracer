@@ -8,11 +8,11 @@ mod blocks;
 mod inter;
 
 use crate::block::{BlockInfo, TxSize};
-use crate::filter::{self, FilterBuffers, FrameFilters};
+use crate::filter::{self, CodedFrame, FilterBuffers, FrameFilters};
 use crate::frame::{Picture, BAND_OFFSET};
 use crate::grid::Grid;
 use crate::header::{FrameHeader, SequenceHeader};
-use crate::pool::{lock, wait, Pool, Queue};
+use crate::pool::{Pool, Queue, Shared};
 use crate::predict::inter::Scale;
 use crate::predict::warp::Warp;
 use crate::tile::{Decoded, Plan};
@@ -20,7 +20,7 @@ use crate::transform::Coefficients;
 use blocks::Painter;
 use inter::Predictions;
 use std::ops::Range;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
 
 /// How many lines above a row of superblocks the filters need, in addition to those that they
 /// change.
@@ -43,7 +43,7 @@ pub(crate) struct Drawing {
     pub cdef: Grid<i8>,
     pub filters: FrameFilters,
     /// What each row of superblocks leaves behind for the next one.
-    handovers: Vec<Handover>,
+    handovers: Vec<Shared<Handover>>,
     pub picture: Arc<Picture>,
     queue: Arc<Queue>,
 }
@@ -61,19 +61,12 @@ pub(crate) struct Scratch {
 /// What a row of superblocks leaves behind for the next one.
 #[derive(Default)]
 struct Handover {
-    state: Mutex<HandoverState>,
-    changed: Condvar,
-}
-
-#[derive(Default)]
-struct HandoverState {
     /// How much of the last line is there, in units of 4 luma samples.
     ready: usize,
     /// The last line of each plane before the filters.
     line: Vec<Vec<u16>>,
     /// The last lines of each plane, with all edges smoothed except for the one below.
     tail: Option<Vec<Vec<u16>>>,
-    has_failed: bool,
 }
 
 /// Lets the others know if a thread panics, so that they do not wait forever.
@@ -82,9 +75,7 @@ struct FailureGuard<'a>(&'a Drawing, usize);
 impl Drop for FailureGuard<'_> {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            let handover = &self.0.handovers[self.1];
-            lock(&handover.state).has_failed = true;
-            handover.changed.notify_all();
+            self.0.handovers[self.1].fail();
             self.0.picture.fail();
         }
     }
@@ -94,20 +85,6 @@ impl Drop for Drawing {
     fn drop(&mut self) {
         let grids = (std::mem::take(&mut self.blocks), std::mem::take(&mut self.tx_sizes));
         self.queue.keep_block_grids(grids);
-    }
-}
-
-impl Handover {
-    /// Waits for something in the state.
-    fn wait_for<T>(&self, mut find: impl FnMut(&mut HandoverState) -> Option<T>) -> T {
-        let mut state = lock(&self.state);
-        loop {
-            if let Some(found) = find(&mut state) {
-                return found;
-            }
-            assert!(!state.has_failed, "another thread of the decoder has panicked");
-            state = wait(&self.changed, state);
-        }
     }
 }
 
@@ -126,7 +103,7 @@ impl Drawing {
         let Decoded { blocks, tx_sizes, cdef, restoration, plans } = decoded;
         let drawing = Drawing {
             filters: FrameFilters::new(&sequence, &header, &restoration),
-            handovers: plans.iter().map(|_| Handover::default()).collect(),
+            handovers: plans.iter().map(|_| Shared::default()).collect(),
             sequence,
             header,
             references,
@@ -154,10 +131,17 @@ impl Drawing {
 
     /// How much smaller a plane is than luma, as powers of two.
     pub fn shifts(&self, plane: usize) -> (usize, usize) {
-        if plane > 0 {
-            self.sequence.info.layout.shifts()
-        } else {
-            (0, 0)
+        self.sequence.shifts(plane)
+    }
+
+    /// The frame as the filters see it.
+    pub fn coded(&self) -> CodedFrame<'_> {
+        CodedFrame {
+            sequence: &self.sequence,
+            header: &self.header,
+            blocks: &self.blocks,
+            tx_sizes: &self.tx_sizes,
+            cdef: &self.cdef,
         }
     }
 
@@ -202,14 +186,15 @@ impl Drawing {
         let step = lines.start / 4;
         let rows = step..lines.end / 4;
         let deblock = &self.filters.deblock;
-        deblock.smooth_vertical_edges(self, planes, rows.clone());
-        deblock.smooth_horizontal_edges(self, planes, step + 1..rows.end);
+        let frame = self.coded();
+        deblock.smooth_vertical_edges(&frame, planes, rows.clone());
+        deblock.smooth_horizontal_edges(&frame, planes, step + 1..rows.end);
         if !is_last {
             self.hand_over_tail(row, planes);
         }
         if !has_tail {
             self.take_tail(row, planes);
-            deblock.smooth_horizontal_edges(self, planes, step..step + 1);
+            deblock.smooth_horizontal_edges(&frame, planes, step..step + 1);
         }
         self.picture.finish_band(row, filter::finish_band(self, row, planes, filters));
     }
@@ -243,35 +228,34 @@ impl Drawing {
             return;
         };
         let columns = columns.start..columns.end.min(self.header.size.mi_cols);
-        let mut state = lock(&handover.state);
-        if state.line.is_empty() {
-            state.line = (0..planes.len()).map(|i| vec![0; self.coded_width(i)]).collect();
-        }
-        for (plane, (samples, line)) in planes.iter().zip(&mut state.line).enumerate() {
-            let (shift_x, shift_y) = self.shifts(plane);
-            let columns = (columns.start * 4) >> shift_x..(columns.end * 4) >> shift_x;
-            let last = (self.lines(row).end >> shift_y) - 1;
-            line[columns.clone()].copy_from_slice(samples.row(last, columns));
-        }
-        state.ready = columns.end;
-        drop(state);
-        handover.changed.notify_all();
+        handover.change(|handover| {
+            if handover.line.is_empty() {
+                handover.line = (0..planes.len()).map(|i| vec![0; self.coded_width(i)]).collect();
+            }
+            for (plane, (samples, line)) in planes.iter().zip(&mut handover.line).enumerate() {
+                let (shift_x, shift_y) = self.shifts(plane);
+                let columns = (columns.start * 4) >> shift_x..(columns.end * 4) >> shift_x;
+                let last = (self.lines(row).end >> shift_y) - 1;
+                line[columns.clone()].copy_from_slice(samples.row(last, columns));
+            }
+            handover.ready = columns.end;
+        });
     }
 
     /// Copies the last line of the row above, from where it is known to at least `end`. Returns
     /// how much is known now.
     fn take_line(&self, row: usize, planes: &mut [Grid<u16>], known: usize, end: usize) -> usize {
-        self.handovers[row - 1].wait_for(|state| {
-            if state.ready < end {
+        self.handovers[row - 1].wait_for(|handover| {
+            if handover.ready < end {
                 return None;
             }
-            for (plane, (samples, line)) in planes.iter_mut().zip(&state.line).enumerate() {
+            for (plane, (samples, line)) in planes.iter_mut().zip(&handover.line).enumerate() {
                 let (shift_x, shift_y) = self.shifts(plane);
-                let columns = (known * 4) >> shift_x..(state.ready * 4) >> shift_x;
+                let columns = (known * 4) >> shift_x..(handover.ready * 4) >> shift_x;
                 let above = (self.lines(row).start >> shift_y) - 1;
                 samples.row_mut(above, columns.clone()).copy_from_slice(&line[columns]);
             }
-            Some(state.ready)
+            Some(handover.ready)
         })
     }
 
@@ -286,13 +270,11 @@ impl Drawing {
             tail
         });
         let tail = tail.collect();
-        let handover = &self.handovers[row];
-        lock(&handover.state).tail = Some(tail);
-        handover.changed.notify_all();
+        self.handovers[row].change(|handover| handover.tail = Some(tail));
     }
 
     fn take_tail(&self, row: usize, planes: &mut [Grid<u16>]) {
-        let tail = self.handovers[row - 1].wait_for(|state| state.tail.take());
+        let tail = self.handovers[row - 1].wait_for(|handover| handover.tail.take());
         for (plane, (samples, tail)) in planes.iter_mut().zip(&tail).enumerate() {
             let shift_y = self.shifts(plane).1;
             let start = self.first_line(row, shift_y);

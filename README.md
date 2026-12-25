@@ -7,7 +7,8 @@
 
 # av1-tracer
 
-An AV1 video and AVIF image decoder in pure Rust, with no dependencies and no unsafe code.
+An AV1 video and AVIF image decoder and encoder in pure Rust, with no dependencies and no unsafe
+code.
 
 ## Status
 
@@ -35,10 +36,11 @@ Not supported:
   screens. If a file has a gain map, you get the normal image.
 - Colors with constant luminance, which hardly any file uses
 
-There is also the beginning of an encoder, for AVIF images and for videos, with 8, 10 and 12 bits and
-in all chroma layouts. dav1d and libaom decode its videos to exactly the frames that it expects, and
-libavif reads its images with everything in them. But so far the files are much larger than they have
-to be, every frame of a video is a key frame, and the encoder uses a single thread.
+The encoder makes AVIF images and videos with 8, 10 and 12 bits, in all chroma layouts. dav1d and
+libaom decode its videos to exactly the frames that it expects, and libavif reads its images with
+everything in them. Images are about 10 % smaller than those from libaom at speed 6 with the same
+quality, see [Speed and size](#speed-and-size). Videos are still much larger than they have to be,
+because every frame is a key frame.
 
 ## Use
 
@@ -134,9 +136,9 @@ writer.finish()?;
 
 ### Threads
 
-By default, there is one thread per CPU core. `Decoder::set_threads` and `avif::Options::threads`
-change that. The result does not depend on it. Use 1 if your program already decodes several files at
-once.
+By default, there is one thread per CPU core. `Decoder::set_threads`, `avif::Options::threads`,
+`EncoderSettings::threads` and `avif::EncodeOptions::threads` change that. The result does not depend
+on it. Use 1 if your program already works on several files at once.
 
 ### Examples
 
@@ -153,7 +155,7 @@ cargo run --release --example ppm2avif -- --quality 70 input.ppm output.avif
 cargo run --release --example av1enc -- --quantizer 60 input.y4m output.ivf
 ```
 
-## Speed
+## Speed and size
 
 Decoding 1920x1080 videos on a desktop computer, in frames per second:
 
@@ -177,6 +179,17 @@ AVX2, one thread is 12 to 42 % faster:
 ```
 RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release
 ```
+
+Encoding an image takes about 3 seconds per megapixel on one thread. This is about 7 times as long as
+libaom takes at speed 6 for single images (`--allintra`), but the files are smaller. The table shows
+how much smaller they are at the same quality, for 14 photos and drawings that were not used while
+the encoder was developed. One measure is the mean squared error (PSNR), and the other is SSIMULACRA2,
+which is closer to what people see. The numbers are averages over a range of qualities (BD-rate).
+
+| Color planes | Same PSNR | Same SSIMULACRA2 |
+| --- | ---: | ---: |
+| 4:4:4 | -10.6 % | -10.0 % |
+| 4:2:0 | -9.9 % | -10.3 % |
 
 ## Tests
 

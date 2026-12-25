@@ -9,13 +9,18 @@
 use crate::block::TxSize;
 use crate::transform::{Kernel, TxType, ADST_ORDER, ANGLES, COSINES};
 use std::f32::consts::SQRT_2;
+use std::slice::ChunksExact;
 
 /// Transforms blocks, and has room for the results.
 pub(super) struct ForwardTransform {
-    /// Column after column. The columns are as high as the block, but at most 32.
-    coefficients: Box<[f32; 32 * 32]>,
-    between: Box<[f32; 64 * 32]>,
+    /// The results for each type, one after the other.
+    coefficients: Box<[f32; ROOM]>,
+    /// The same after only the columns have been transformed, for each kernel.
+    between: Box<[f32; ROOM]>,
 }
+
+/// Enough for all types of a transform with 16x16 samples, and for half of one with 64x64.
+const ROOM: usize = 64 * 32;
 
 /// What the results have to be multiplied by, depending on the number of samples in the block. The
 /// index is the base 2 logarithm of that, minus 4.
@@ -24,45 +29,81 @@ const SCALES: [f32; 9] =
 
 impl Default for ForwardTransform {
     fn default() -> Self {
-        ForwardTransform {
-            coefficients: Box::new([0.0; 32 * 32]),
-            between: Box::new([0.0; 64 * 32]),
-        }
+        ForwardTransform { coefficients: Box::new([0.0; ROOM]), between: Box::new([0.0; ROOM]) }
     }
 }
 
 impl ForwardTransform {
-    /// Transforms the differences of a block, which are given row after row. The coefficients come
-    /// column after column, without those for high frequencies that AV1 does not store. They are 8
-    /// times as large as those of a transform that keeps the sum of the squares.
-    pub fn run(&mut self, size: TxSize, kind: TxType, differences: &[i16]) -> &[f32] {
+    /// Transforms the differences of a block, which are given row after row, in several ways. The
+    /// results are the coefficients for each type. They come column after column, without those
+    /// for high frequencies that AV1 does not store. The columns are as high as the block, but at
+    /// most 32. The numbers are 8 times as large as those of a transform that keeps the sum of the
+    /// squares.
+    pub fn run(
+        &mut self,
+        size: TxSize,
+        kinds: &[TxType],
+        differences: &[i16],
+    ) -> ChunksExact<'_, f32> {
         let (width, height) = (size.width(), size.height());
-        let (columns, rows) = kind.kernels();
-        let between = &mut self.between[..width * height.min(32)];
-        match (height, width) {
-            (4, 4) => transform_columns::<4, 4>(columns, differences, width, between),
-            (8, 4) => transform_columns::<8, 4>(columns, differences, width, between),
-            (16, 4) => transform_columns::<16, 4>(columns, differences, width, between),
-            (4, _) => transform_columns::<4, 8>(columns, differences, width, between),
-            (8, _) => transform_columns::<8, 8>(columns, differences, width, between),
-            (16, _) => transform_columns::<16, 8>(columns, differences, width, between),
-            (32, _) => transform_columns::<32, 8>(columns, differences, width, between),
-            _ => transform_columns::<64, 8>(columns, differences, width, between),
-        }
         let coded_height = height.min(32);
-        let output = &mut self.coefficients[..width.min(32) * coded_height];
-        let scale = SCALES[size.width_log2() + size.height_log2() - 4];
-        match (width, height) {
-            (4, 4) => transform_rows::<4, 4>(rows, between, coded_height, scale, output),
-            (8, 4) => transform_rows::<8, 4>(rows, between, coded_height, scale, output),
-            (16, 4) => transform_rows::<16, 4>(rows, between, coded_height, scale, output),
-            (4, _) => transform_rows::<4, 8>(rows, between, coded_height, scale, output),
-            (8, _) => transform_rows::<8, 8>(rows, between, coded_height, scale, output),
-            (16, _) => transform_rows::<16, 8>(rows, between, coded_height, scale, output),
-            (32, _) => transform_rows::<32, 8>(rows, between, coded_height, scale, output),
-            _ => transform_rows::<64, 8>(rows, between, coded_height, scale, output),
+        let length = width * coded_height;
+        let coded_length = width.min(32) * coded_height;
+        let mut done = [false; 4];
+        for (kind, results) in kinds.iter().zip(self.coefficients.chunks_exact_mut(coded_length)) {
+            let (columns, rows) = kind.kernels();
+            // Several types share the same transform of the columns.
+            let slot = match columns {
+                Kernel::Dct => 0,
+                Kernel::Identity => 1,
+                Kernel::Adst => 2,
+                Kernel::FlipAdst | Kernel::WalshHadamard => 3,
+            };
+            let between = &mut self.between[slot * length..][..length];
+            if !std::mem::replace(&mut done[slot], true) {
+                transform_all_columns(columns, differences, (width, height), between);
+            }
+            transform_all_rows(rows, between, (width, height), results);
         }
-        output
+        self.coefficients[..kinds.len() * coded_length].chunks_exact(coded_length)
+    }
+}
+
+fn transform_all_columns(
+    kernel: Kernel,
+    differences: &[i16],
+    (width, height): (usize, usize),
+    output: &mut [f32],
+) {
+    match (height, width) {
+        (4, 4) => transform_columns::<4, 4>(kernel, differences, width, output),
+        (8, 4) => transform_columns::<8, 4>(kernel, differences, width, output),
+        (16, 4) => transform_columns::<16, 4>(kernel, differences, width, output),
+        (4, _) => transform_columns::<4, 8>(kernel, differences, width, output),
+        (8, _) => transform_columns::<8, 8>(kernel, differences, width, output),
+        (16, _) => transform_columns::<16, 8>(kernel, differences, width, output),
+        (32, _) => transform_columns::<32, 8>(kernel, differences, width, output),
+        _ => transform_columns::<64, 8>(kernel, differences, width, output),
+    }
+}
+
+fn transform_all_rows(
+    kernel: Kernel,
+    input: &[f32],
+    (width, height): (usize, usize),
+    output: &mut [f32],
+) {
+    let scale = SCALES[(width.ilog2() + height.ilog2()) as usize - 4];
+    let height = height.min(32);
+    match (width, height) {
+        (4, 4) => transform_rows::<4, 4>(kernel, input, height, scale, output),
+        (8, 4) => transform_rows::<8, 4>(kernel, input, height, scale, output),
+        (16, 4) => transform_rows::<16, 4>(kernel, input, height, scale, output),
+        (4, _) => transform_rows::<4, 8>(kernel, input, height, scale, output),
+        (8, _) => transform_rows::<8, 8>(kernel, input, height, scale, output),
+        (16, _) => transform_rows::<16, 8>(kernel, input, height, scale, output),
+        (32, _) => transform_rows::<32, 8>(kernel, input, height, scale, output),
+        _ => transform_rows::<64, 8>(kernel, input, height, scale, output),
     }
 }
 
@@ -369,7 +410,9 @@ mod tests {
         {
             let size = TxSize::from_log2(width_log2, height_log2);
             let (width, height) = (size.width(), size.height());
-            for kind in kinds {
+            // The largest transforms have only one type.
+            let kinds = if width.max(height) == 64 { &kinds[..1] } else { &kinds };
+            for &kind in kinds {
                 let (columns, rows) = kind.kernels();
                 let fits = |kernel, length| match kernel {
                     Kernel::Dct => true,
@@ -390,7 +433,7 @@ mod tests {
                     .collect();
                 let mut coefficients = Coefficients::default();
                 let shift = [0, 0, 0, 0, 0, 1, 1, 2, 2][width_log2 + height_log2 - 4];
-                let results = forward.run(size, kind, &differences);
+                let results = forward.run(size, &[kind], &differences).next().unwrap();
                 for (value, &result) in coefficients.values.iter_mut().zip(results) {
                     *value = (result / (1 << shift) as f32).round() as i32;
                 }
