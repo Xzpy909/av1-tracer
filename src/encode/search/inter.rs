@@ -479,22 +479,20 @@ impl Search<'_> {
         });
 
         self.predict_inter(&block);
-        let error_without = self.error(&block);
         let (place, size) = ((block.row, block.column), block.size.max_tx_size());
         let mut outcome = self.encode_tree(&mut block, place, size, 0);
         for plane in 1..planes {
             outcome.add(self.encode_color(&block, plane, start));
         }
-        let mut cost = mode_bits;
-        if outcome.bits - outcome.gain + skip_bits[0] < skip_bits[1] {
+        let costs = [outcome.cost() + skip_bits[0], outcome.first_error + skip_bits[1]];
+        if costs[0] < costs[1] {
             self.rebuild(&block, start);
-            cost += skip_bits[0] + outcome.bits + self.error(&block);
         } else {
             self.plan.truncate(start);
             self.edges = edges;
             (block.skip, block.tx_splits) = (true, 0);
-            cost += skip_bits[1] + error_without;
         }
+        let cost = mode_bits + costs[0].min(costs[1]);
         if cost >= limit {
             return f32::INFINITY;
         }
@@ -594,14 +592,14 @@ impl Search<'_> {
         let (edges_after, middle) = (self.edges, self.plan.mark());
         self.edges = edges;
         let bits = self.count_bits(|writer| writer.tx_split(block, place, size, depth, true));
-        let mut split = Outcome { bits, gain: 0.0 };
+        let mut split = Outcome { bits, ..Outcome::default() };
         for (i, (place, part)) in parts(place, size).enumerate() {
             split.add(match depth {
                 0 => self.encode_tree(block, place, part, i + 1),
                 _ => self.encode_part(block, place, part),
             });
         }
-        if split.bits - split.gain < whole.bits - whole.gain {
+        if split.cost() < whole.cost() {
             block.tx_splits |= 1 << number;
             self.plan.remove(start, middle);
             return split;
@@ -672,7 +670,40 @@ impl Search<'_> {
         self.coder.subtract(samples, (predicted.tail(y, x), predicted.stride()), size);
         let coded = self.choose_levels(block, plane, place, size, color_type, TRIED_TYPES);
         let count = self.add_levels(plane, place, size, coded.kind);
-        (Outcome { bits: coded.bits, gain: coded.gain }, count)
+        let area = (size.width4(), size.height4());
+        let first_error = self.error_cost(plane, place, area) * coded.visibility[0];
+        let error = match count {
+            0 => first_error,
+            _ => {
+                self.error_with_levels(plane, place, size, coded.kind, count) * coded.visibility[1]
+            }
+        };
+        (Outcome { bits: coded.bits, first_error, error }, count)
+    }
+
+    /// What the errors in the area of a transform cost after its levels are added, which are the
+    /// last ones in the plan. This does not change the samples yet.
+    fn error_with_levels(
+        &mut self,
+        plane: usize,
+        place: (usize, usize),
+        size: TxSize,
+        kind: TxType,
+        count: usize,
+    ) -> f32 {
+        let width = size.width();
+        let samples = &self.planes[plane];
+        let rows = samples.tail(place.0 * 4, place.1 * 4).chunks(samples.stride());
+        for (output, row) in self.prediction.chunks_exact_mut(width).zip(rows).take(size.height()) {
+            output.copy_from_slice(&row[..width]);
+        }
+        let levels = &self.plan.levels[self.plan.levels.len() - count..];
+        let quantizer = &self.quality.quantizers()[plane];
+        let matrix = self.quality.matrices(plane).get(size, kind);
+        let output = &mut self.prediction[..];
+        self.coder.rebuild(kind, size, (quantizer, matrix), levels, output, width);
+        let lines = self.prediction.chunks_exact(width);
+        self.error_cost_of(lines, plane, place, (size.width4(), size.height4()))
     }
 
     /// Adds the levels of a block to its prediction.
@@ -698,13 +729,20 @@ impl Search<'_> {
 struct Outcome {
     /// The cost of all bits.
     bits: f32,
-    /// By how much the levels make the cost of the error smaller.
-    gain: f32,
+    /// What the error of the prediction would cost without any levels.
+    first_error: f32,
+    /// What the rest of the error costs.
+    error: f32,
 }
 
 impl Outcome {
     fn add(&mut self, other: Self) {
         self.bits += other.bits;
-        self.gain += other.gain;
+        self.first_error += other.first_error;
+        self.error += other.error;
+    }
+
+    fn cost(&self) -> f32 {
+        self.bits + self.error
     }
 }

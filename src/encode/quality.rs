@@ -234,12 +234,17 @@ pub(super) fn quantization(sequence: &SequenceHeader, base_index: u8) -> Quantiz
 }
 
 /// Chooses the quantizer matrices of an image. They would do harm in frames that others are
-/// predicted from.
-pub(super) fn matrix_levels(info: &StreamInfo) -> [u8; 3] {
-    // People see less detail in color. Without some of the samples, most of that is lost anyway,
-    // and in RGB, all planes matter.
+/// predicted from. `has_repeats` tells whether parts of the image come again in other places.
+pub(super) fn matrix_levels(info: &StreamInfo, has_repeats: bool) -> [u8; 3] {
     let has_fine_color = info.layout == ChromaLayout::Yuv444 && info.color.matrix != 0;
-    let color = if has_fine_color { 6 } else { 10 };
+    let color = match has_fine_color {
+        // These are most often letters and symbols, and their color has hard edges.
+        _ if has_repeats => 15,
+        // People see less detail in color. Without some of the samples, most of that is lost
+        // anyway, and in RGB, all planes matter.
+        true => 6,
+        false => 10,
+    };
     [10, color, color]
 }
 

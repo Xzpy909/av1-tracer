@@ -486,7 +486,7 @@ pub(crate) fn encode_image(
     let quality = FrameQuality::new(step, weights, bit_depth);
     let mut header = key_frame_header(&sequence, size, quality.base);
     header.segmentation = segmentation(quality.base, quality.base, bit_depth);
-    header.quantization.matrix_levels = Some(matrix_levels(&sequence.info));
+    header.quantization.matrix_levels = Some(matrix_levels(&sequence.info, repeats.is_some()));
     header.intrabc = repeats.is_some();
     header.screen_content = repeats.is_some() || has_few_colors(&original);
     let sources = repeats.map_or(Sources::Nowhere, Sources::SameFrame);

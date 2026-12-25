@@ -46,6 +46,18 @@ const SUPERBLOCK: usize = 1 << (SUPERBLOCK_LOG2 - 2);
 /// So many rows of blocks above a superblock can have motion vectors for the ones inside.
 const ROWS_ABOVE: usize = 8;
 
+/// How much time to spend on a frame.
+#[derive(Clone, Copy)]
+struct Effort {
+    /// For predictions from the same frame, so many luma modes are measured after looking at the
+    /// estimates.
+    measured_modes: usize,
+    /// So many of these are tried then.
+    tried_modes: usize,
+    /// How much it has to be worth to split a square in a certain way, as a logarithm.
+    lowest_worth: f32,
+}
+
 /// What a row of superblocks leaves behind for the next one in the same tile.
 #[derive(Default)]
 pub(super) struct RowEnd {
@@ -66,6 +78,7 @@ pub(super) struct Search<'a> {
     row: usize,
     tile_rows: Range<usize>,
     columns: Range<usize>,
+    effort: Effort,
 
     /// The samples that the decoder will get, before the filters. They start one line above the
     /// row.
@@ -147,6 +160,20 @@ struct Tries {
     parts: [[f32; 4]; 4],
 }
 
+impl Effort {
+    fn new(frame: &FrameContext) -> Self {
+        let (measured_modes, tried_modes, lowest_worth) = match frame.inter {
+            Some(_) => (4, 1, 0.0),
+            // The weights come from images without copies, so they often misjudge these.
+            None if frame.copies.is_some() => (6, 2, -4.0),
+            None if frame.sequence.info.still_picture => (6, 2, 0.0),
+            // All frames up to the next key frame build on this one.
+            None => (8, 4, -2.0),
+        };
+        Effort { measured_modes, tried_modes, lowest_worth }
+    }
+}
+
 impl<'a> Search<'a> {
     /// Prepares to go through a row of superblocks.
     pub fn new(
@@ -185,6 +212,7 @@ impl<'a> Search<'a> {
             inter: InterSearch::default(),
             saved: Default::default(),
             whole_cost: 0.0,
+            effort: Effort::new(frame),
             frame,
             row,
             tile_rows,
@@ -324,16 +352,7 @@ impl<'a> Search<'a> {
         let slot = SUPERBLOCK_LOG2 - square.log2;
         let comparison = self.compare(self.square_area(square), slot, limit);
         let mut tries = Tries { square, comparison, parts: [[f32::INFINITY; 4]; 4] };
-        let goes_on = if self.frame.inter.is_some() {
-            self.split_inter(&mut tries)
-        } else if square.log2 > 4 {
-            self.split_large(&mut tries)
-        } else {
-            self.split_small(&mut tries)
-        };
-        if goes_on && square.has_halves(&self.frame.header.size) == (true, true) {
-            self.try_uneven_parts(&mut tries);
-        }
+        self.split(&mut tries);
         self.whole_cost = tries.parts[Partition::None as usize][0];
         let cost = self.settle(&tries.comparison);
         if self.frame.has_vectors() && cost < f32::INFINITY && !tries.comparison.is_current {
@@ -350,86 +369,43 @@ impl<'a> Search<'a> {
         }
     }
 
-    /// Tries a square of an inter frame as a single block, and then splits it if this is worth
-    /// trying. Returns whether there may be still better ways.
-    fn split_inter(&mut self, tries: &mut Tries) -> bool {
+    /// Tries a square as a single block, and then splits it in all ways that are worth trying.
+    fn split(&mut self, tries: &mut Tries) {
         use Partition::{Horizontal, None, Split, Vertical};
         let square = tries.square;
-        self.expect_all_references(square);
-        self.try_partition(tries, None, 1.0);
+        let is_inter = self.frame.inter.is_some();
+        if is_inter {
+            self.expect_all_references(square);
+        }
+        self.try_partition(tries, None);
         let whole = tries.comparison.cost;
         let worth = match tries.comparison.is_current {
             true => {
                 let block = self.plan.blocks_from(tries.comparison.start)[0];
                 self.guess_worth(square, &block, whole)
             }
-            // At the edge of the frame, large squares are rarely split into halves.
-            false => Worth { quarters: true, others: square.log2 < SUPERBLOCK_LOG2 },
+            // The block costs more than the limit. If anything helps, this is most often quarters.
+            false if self.allows(square, None) => Worth { quarters: true, others: false },
+            // At the edge of an inter frame, large squares are rarely split into halves.
+            false => Worth { quarters: true, others: !is_inter || square.log2 < SUPERBLOCK_LOG2 },
         };
         if worth.quarters && square.log2 > 3 {
-            self.try_partition(tries, Split, 1.0);
-            self.expect_references_of_quarters(square);
-        }
-        if !worth.others {
-            return false;
-        }
-        self.try_partition(tries, Horizontal, 1.0);
-        self.try_partition(tries, Vertical, 1.0);
-        if square.log2 == 3 && tries.comparison.cost < whole {
-            // Quarters are only of use if halves are better than the whole block.
-            self.try_partition(tries, Split, 1.0);
-        }
-        square.log2 > 3
-    }
-
-    /// Tries to split a square with 64 or 32 samples on each side into quarters, and then other
-    /// ways if there are few blocks. Large blocks are rare, so most often this is quicker than
-    /// starting with them. Returns whether there may be still better ways.
-    fn split_large(&mut self, tries: &mut Tries) -> bool {
-        use Partition::{Horizontal, None, Split, Vertical};
-        self.try_partition(tries, Split, 1.0);
-        let is_whole = tries.square.has_halves(&self.frame.header.size) == (true, true);
-        let is_small = tries.square.log2 == 5;
-        let blocks = self.plan.blocks_from(tries.comparison.start).len();
-        if is_whole && blocks > if is_small { 6 } else { 4 } {
-            return false;
-        }
-        self.try_partition(tries, None, 1.0);
-        if is_small || !is_whole {
-            self.try_partition(tries, Horizontal, 1.0);
-            self.try_partition(tries, Vertical, 1.0);
-        }
-        is_small
-    }
-
-    /// Tries a square with 16 or 8 samples on each side as a single block, and then split into
-    /// halves or quarters. Returns whether there may be still better ways.
-    fn split_small(&mut self, tries: &mut Tries) -> bool {
-        use Partition::{Horizontal, None, Split, Vertical};
-        let whole = self.try_partition(tries, None, 1.0);
-        let is_current = tries.comparison.is_current;
-        if is_current && self.plan.sum_from(tries.comparison.start) <= 3 {
-            // Hardly anything is left to improve.
-            return false;
-        }
-        let is_large = tries.square.log2 == 4;
-        let bits_per_sample = whole / BIT_PRICE / (1 << (2 * tries.square.log2)) as f32;
-        if is_large || bits_per_sample >= 2.0 {
-            // This may cost more than the block, to find out how much more it is.
-            let quarters = self.try_partition(tries, Split, 1.2);
-            // Halves are rarely the best way if quarters are much better or worse than the block.
-            if is_large
-                && whole < f32::INFINITY
-                && !(quarters > 0.9 * whole && quarters < f32::INFINITY)
-            {
-                return false;
+            self.try_partition(tries, Split);
+            if is_inter {
+                self.expect_references_of_quarters(square);
             }
         }
-        if is_large || bits_per_sample >= 1.5 {
-            self.try_partition(tries, Horizontal, 1.0);
-            self.try_partition(tries, Vertical, 1.0);
+        if !worth.others {
+            return;
         }
-        is_large
+        self.try_partition(tries, Horizontal);
+        self.try_partition(tries, Vertical);
+        if square.log2 > 3 {
+            self.try_uneven_parts(tries);
+        } else if tries.comparison.cost < whole {
+            // Quarters are only of use if halves are better than the whole block.
+            self.try_partition(tries, Split);
+        }
     }
 
     /// Tries to split a square into three or four parts that are not all squares, if what is known
@@ -448,17 +424,17 @@ impl<'a> Search<'a> {
         ];
         for (partition, estimate) in estimates {
             if estimate < tries.comparison.cost {
-                self.try_partition(tries, partition, 1.0);
+                self.try_partition(tries, partition);
             }
         }
     }
 
-    /// Splits a square in a certain way if this is possible. It may cost `factor` times as much as
-    /// the best way so far. Returns the cost, or infinity if it is higher.
-    fn try_partition(&mut self, tries: &mut Tries, partition: Partition, factor: f32) -> f32 {
+    /// Splits a square in a certain way if this is possible, and keeps the result if it costs less
+    /// than the best way so far.
+    fn try_partition(&mut self, tries: &mut Tries, partition: Partition) {
         let Tries { square, comparison, parts } = tries;
         if !self.allows(*square, partition) {
-            return f32::INFINITY;
+            return;
         }
         let mut ignored = [0.0; 4];
         let parts = parts.get_mut(partition as usize).unwrap_or(&mut ignored);
@@ -470,8 +446,8 @@ impl<'a> Search<'a> {
             self.blocks.fill(rows, columns, BlockInfo::default());
         }
         self.attempt(comparison, partition, |s, limit| {
-            s.encode_partition(*square, partition, limit * factor, parts)
-        })
+            s.encode_partition(*square, partition, limit, parts)
+        });
     }
 
     /// Whether a square can be split in a certain way.
@@ -570,21 +546,28 @@ impl<'a> Search<'a> {
 
     /// What the errors in an area of a plane cost. The position and the size are in units of 4
     /// samples of the plane.
-    fn error_cost(
+    fn error_cost(&self, plane: usize, place: (usize, usize), size: (usize, usize)) -> f32 {
+        let samples = &self.planes[plane];
+        let lines = samples.tail(place.0 * 4, place.1 * 4).chunks(samples.stride());
+        self.error_cost_of(lines, plane, place, size)
+    }
+
+    /// The same for an area whose lines of samples are somewhere else.
+    fn error_cost_of<'b>(
         &self,
+        lines: impl Iterator<Item = &'b [u16]>,
         plane: usize,
         (row, column): (usize, usize),
         (width, height): (usize, usize),
     ) -> f32 {
-        let (source, samples) = (&self.frame.source[plane], &self.planes[plane]);
         let columns = column * 4..(column + width) * 4;
-        let line = |y: usize| {
-            let (source, samples) =
-                (source.row(y, columns.clone()), samples.row(y, columns.clone()));
-            let shifts = self.frame.shifts(plane);
+        let shifts = self.frame.shifts(plane);
+        let error = |(y, line): (usize, &[u16])| {
+            let source = self.frame.source[plane].row(y, columns.clone());
+            let samples = &line[..columns.len()];
             self.frame.quality.line_error(shifts, (y, columns.start), source, samples)
         };
-        let error: f32 = (row * 4..(row + height) * 4).map(line).sum();
+        let error: f32 = (row * 4..(row + height) * 4).zip(lines).map(error).sum();
         error * self.quality.usual_weights[plane]
     }
 

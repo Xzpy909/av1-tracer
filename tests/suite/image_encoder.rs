@@ -49,8 +49,8 @@ fn samples(image: &Image) -> &[u8] {
     }
 }
 
-/// Decodes a file to 8 bits, and gives the largest difference from the image that was encoded.
-fn largest_error(file: &[u8], image: &Image) -> u8 {
+/// Decodes a file to 8 bits, and gives the differences from the image that was encoded.
+fn errors(file: &[u8], image: &Image) -> Vec<u8> {
     let mut options = Options::default();
     options.eight_bit = true;
     let decoded = avif::decode_with(file, &options).unwrap();
@@ -64,7 +64,11 @@ fn largest_error(file: &[u8], image: &Image) -> u8 {
         [gray, alpha] => vec![gray, gray, gray, alpha],
         _ => pixel.to_vec(),
     });
-    samples(&decoded).iter().zip(expected).map(|(a, b)| a.abs_diff(b)).max().unwrap()
+    samples(&decoded).iter().zip(expected).map(|(a, b)| a.abs_diff(b)).collect()
+}
+
+fn largest_error(file: &[u8], image: &Image) -> u8 {
+    errors(file, image).into_iter().max().unwrap()
 }
 
 /// Whether the file says that there is no color.
@@ -106,15 +110,17 @@ fn all_formats() {
 #[test]
 fn quality() {
     let image = picture(120, 90, 3);
-    let mut last = (0, u8::MAX);
+    let (mut last, mut largest) = ((0, u32::MAX), 0);
     for quality in [0, 30, 60, 90, 100] {
         let file = avif::encode(&image, &options(quality)).unwrap();
-        let error = largest_error(&file, &image);
-        assert!(file.len() > last.0 && error < last.1, "quality {quality}: {error}");
-        last = (file.len(), error);
+        let errors = errors(&file, &image);
+        let squares = errors.iter().map(|&error| u32::from(error).pow(2)).sum();
+        assert!(file.len() > last.0 && squares < last.1, "quality {quality}: {squares}");
+        last = (file.len(), squares);
+        largest = errors.into_iter().max().unwrap();
     }
     // This comes mostly from rounding while the colors are converted.
-    assert!(last.1 <= 3, "{}", last.1);
+    assert!(largest <= 3, "{largest}");
 }
 
 /// Letters that come again are copied.
@@ -128,6 +134,23 @@ fn few_different_letters_are_small() {
         file.len()
     });
     assert!(sizes[0] * 3 < sizes[1] * 2, "{sizes:?}");
+}
+
+/// The color of letters has hard edges too.
+#[test]
+fn colored_letters() {
+    let mut image = text(256, 180, 12);
+    let Pixels::U8(samples) = &mut image.pixels else { panic!("there should be 8 bits") };
+    for (i, pixel) in samples.chunks_exact_mut(3).enumerate() {
+        if pixel[0] < 100 {
+            let line = i / 256 / 18;
+            pixel.copy_from_slice(&[[200, 30, 60], [20, 110, 40], [40, 80, 220]][line % 3]);
+        }
+    }
+    let mut options = options(80);
+    options.layout = Some(ChromaLayout::Yuv444);
+    let error = largest_error(&avif::encode(&image, &options).unwrap(), &image);
+    assert!(error <= 20, "{error}");
 }
 
 #[test]

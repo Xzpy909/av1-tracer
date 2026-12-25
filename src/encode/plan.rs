@@ -297,11 +297,6 @@ impl Plan {
         &self.blocks[mark.blocks..]
     }
 
-    /// The sum of the sizes of all levels behind a mark.
-    pub fn sum_from(&self, mark: Mark) -> u64 {
-        self.levels[mark.levels..].iter().map(|level| u64::from(level.unsigned_abs())).sum()
-    }
-
     /// Goes through the plan, from a mark on.
     pub fn read_from(&self, mark: Mark) -> PlanReader<'_> {
         PlanReader {

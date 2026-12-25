@@ -35,19 +35,17 @@ pub(super) struct Coded {
     pub kind: TxType,
     /// The cost of all bits.
     pub bits: f32,
-    /// By how much the levels make the cost of the error smaller.
-    pub gain: f32,
     /// What the rest of the error costs.
     pub error: f32,
-    /// How well people see the rest of the error because of its frequencies.
-    pub visibility: f32,
+    /// How well people see the error because of its frequencies, without the levels and with them.
+    pub visibility: [f32; 2],
 }
 
 impl Default for Coded {
     /// This is worse than anything else.
     fn default() -> Self {
         let (kind, error) = (TxType::DctDct, f32::INFINITY);
-        Coded { kind, bits: 0.0, gain: 0.0, error, visibility: 1.0 }
+        Coded { kind, bits: 0.0, error, visibility: [1.0; 2] }
     }
 }
 
@@ -161,7 +159,7 @@ impl Search<'_> {
         self.coder.rebuild(coded.kind, size, (quantizer, matrix), levels, output, stride);
         let area = (size.width4(), size.height4());
         self.known.mark(plane, place, area);
-        self.error_cost(plane, place, area) * coded.visibility + coded.bits
+        self.error_cost(plane, place, area) * coded.visibility[1] + coded.bits
     }
 
     /// Adds the levels that were chosen last to the plan. Returns how many there are.
@@ -220,9 +218,10 @@ impl Search<'_> {
             _ => &[TxType::DctDct],
         };
         self.rank_types(plane, size, types, context);
+        let weight = self.transform_weight(plane, place, size);
         let coder = &mut self.coder;
         let quantizer = &self.quality.quantizers()[plane];
-        let (weight, matrices) = (self.quality.weights[plane], self.quality.matrices(plane));
+        let matrices = self.quality.matrices(plane);
         let empty = self.costs.for_transform(size, plane, 0).all_zero[zero_context][1];
         let error = coder.differences[..size.width() * size.height()].chunks(64).map(energy);
         let error = error.sum::<f32>();
@@ -246,23 +245,22 @@ impl Search<'_> {
                 &costs,
                 sign_context,
             );
+            let visibility = visible / error.max(1.0);
             let zero_bits = costs.all_zero[zero_context][0] + type_bits;
             let choice = choice.filter(|choice| choice.bits + zero_bits - choice.gain < empty);
             let coded = match choice {
                 Some(Choice { bits, gain, .. }) => Coded {
                     kind,
                     bits: bits + zero_bits,
-                    gain,
                     error: visible * weight - gain,
                     // What is left is about the same for all frequencies.
-                    visibility: average,
+                    visibility: [visibility, average],
                 },
                 None => Coded {
                     kind: TxType::DctDct,
                     bits: empty,
-                    gain: 0.0,
                     error: visible * weight,
-                    visibility: visible / error.max(1.0),
+                    visibility: [visibility; 2],
                 },
             };
             if coded.bits + coded.error < best.bits + best.error {
@@ -274,6 +272,14 @@ impl Search<'_> {
             }
         }
         best
+    }
+
+    /// How much squared errors count in the area of a transform.
+    fn transform_weight(&self, plane: usize, place: (usize, usize), size: TxSize) -> f32 {
+        let (shift_x, shift_y) = self.frame.shifts(plane);
+        let place = (place.0 << shift_y, place.1 << shift_x);
+        let size = (size.width4() << shift_x, size.height4() << shift_y);
+        self.frame.quality.average_weight(place, size) * self.quality.usual_weights[plane]
     }
 
     /// Transforms the differences with all types that could be good, and sorts these by an estimate

@@ -18,9 +18,6 @@ pub(super) struct Candidate {
     pub estimate: f32,
 }
 
-/// So many modes are tried after looking at the estimates.
-const TRIED_MODES: usize = 4;
-
 /// The modes without a direction.
 const PLAIN_MODES: [u8; 5] = [mode::DC, mode::SMOOTH, mode::SMOOTH_V, mode::SMOOTH_H, mode::PAETH];
 
@@ -30,7 +27,7 @@ impl Search<'_> {
     pub(super) fn search_luma(&mut self, block: &mut PlannedBlock, limit: f32) -> f32 {
         let mut candidates = std::mem::take(&mut self.candidates);
         // Looks closer at the best ones.
-        candidates.truncate(TRIED_MODES);
+        candidates.truncate(self.effort.measured_modes);
         let size = block.size.max_tx_size();
         let place = (block.row, block.column);
         let around = self.predictor(block, 0, place, size);
@@ -39,28 +36,33 @@ impl Search<'_> {
             self.predict_apart(candidate.mode, &around);
             candidate.estimate = candidate.bits + self.measure_transform(&block, 0, place, size);
         }
-        let chosen = candidates.iter().min_by(|a, b| a.estimate.total_cmp(&b.estimate));
-        let chosen = *chosen.expect("there are several modes");
-        self.candidates = candidates;
+        candidates.sort_by(|a, b| a.estimate.total_cmp(&b.estimate));
 
-        let palettes = self.find_palettes(block, 0, chosen.estimate);
+        let palettes = self.find_palettes(block, 0, candidates[0].estimate);
         let mut comparison = self.compare(self.block_area(block, 0..1), LUMA, limit);
-        self.try_luma(&mut comparison, block, chosen.mode, chosen.bits, None);
+        let first = PlannedBlock { luma: candidates[0].mode, ..*block };
+        self.try_transform_sizes(&mut comparison, &first, candidates[0].bits, None);
+        for candidate in &candidates[1..self.effort.tried_modes] {
+            // The best size of the transforms is most often the same for all modes.
+            let Some(best) = comparison.best else { break };
+            let block = PlannedBlock { luma: candidate.mode, ..best };
+            self.try_luma(&mut comparison, block, candidate.bits, None);
+        }
         for PaletteChoice { palette, bits } in palettes {
             let block = block.with_palette(0, &palette);
-            self.try_luma(&mut comparison, &block, block.luma, bits, Some(&palette));
+            self.try_transform_sizes(&mut comparison, &block, bits, Some(&palette));
         }
+        self.candidates = candidates;
         *block = comparison.best.unwrap_or(*block);
         self.settle(&comparison)
     }
 
-    /// Encodes the luma samples of a block in a certain way, with several sizes of transforms.
-    /// `mode_bits` is what the mode costs, with everything about the palette if there is one.
-    fn try_luma(
+    /// Encodes the luma samples of a block with several sizes of transforms. `mode_bits` is what
+    /// the mode costs, with everything about the palette if there is one.
+    fn try_transform_sizes(
         &mut self,
         comparison: &mut Comparison<PlannedBlock>,
         block: &PlannedBlock,
-        luma: IntraMode,
         mode_bits: f32,
         palette: Option<&Palette>,
     ) {
@@ -72,13 +74,24 @@ impl Search<'_> {
                 }
                 tx_size = tx_size.split();
             }
-            let block = PlannedBlock { luma, tx_size, ..*block };
-            self.attempt(comparison, block, |s, limit| {
-                s.plan.palettes.extend(palette.cloned());
-                let bits = mode_bits + s.count_bits(|writer| writer.tx_size(&block));
-                bits + s.encode_plane(&block, 0, limit - bits)
-            });
+            let block = PlannedBlock { tx_size, ..*block };
+            self.try_luma(comparison, block, mode_bits, palette);
         }
+    }
+
+    /// Encodes the luma samples of a block in a certain way.
+    fn try_luma(
+        &mut self,
+        comparison: &mut Comparison<PlannedBlock>,
+        block: PlannedBlock,
+        mode_bits: f32,
+        palette: Option<&Palette>,
+    ) {
+        self.attempt(comparison, block, |s, limit| {
+            s.plan.palettes.extend(palette.cloned());
+            let bits = mode_bits + s.count_bits(|writer| writer.tx_size(&block));
+            bits + s.encode_plane(&block, 0, limit - bits)
+        });
     }
 
     /// Estimates the costs of the luma modes, and sorts them with the best one first. Returns the
