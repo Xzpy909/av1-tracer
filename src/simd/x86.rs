@@ -491,7 +491,7 @@ shorts! {
 macro_rules! instructions {
     ($($simd:ident($lanes:literal): $floats:ident, $ints:ident, $shorts:ident, $mask:ident {
         eight: $eight:ty = $make_eight:expr,
-        four_floats: $load_four_floats:ident,
+        four_floats: $load_four_floats:ident, $repeat_floats:ident,
         set: $set_float:ident, $set_int:ident,
         load: $load_floats:ident, $load_ints:ident,
         half: $load_half:ident, $from_signed:ident, $from_unsigned:ident, $to_floats:ident,
@@ -533,6 +533,16 @@ macro_rules! instructions {
             }
 
             #[inline(always)]
+            fn repeat_floats<const GROUP: usize>(self, values: &[f32]) -> $floats {
+                $repeat_floats::<GROUP>(values)
+            }
+
+            #[inline(always)]
+            fn floats_from_ints(self, values: $ints) -> $floats {
+                run!($floats($to_floats(values.0)))
+            }
+
+            #[inline(always)]
             fn ints(self, value: i32) -> $ints {
                 run!($ints($set_int(value)))
             }
@@ -571,7 +581,7 @@ macro_rules! instructions {
 instructions! {
     Xmm(4): Floats4, Ints4, Shorts8, Mask4 {
         eight: Twice<Xmm> = Twice(Xmm(()), Xmm(())),
-        four_floats: load_four_floats4,
+        four_floats: load_four_floats4, repeat_floats4,
         set: _mm_set1_ps, _mm_set1_epi32,
         load: _mm_loadu_ps, _mm_loadu_si128,
         half: _mm_loadl_epi64, _mm_cvtepi16_epi32, _mm_cvtepu16_epi32, _mm_cvtepi32_ps,
@@ -579,7 +589,7 @@ instructions! {
     }
     Ymm(8): Floats8, Ints8, Shorts16, Mask8 {
         eight: Ymm = Ymm(()),
-        four_floats: load_four_floats8,
+        four_floats: load_four_floats8, repeat_floats8,
         set: _mm256_set1_ps, _mm256_set1_epi32,
         load: _mm256_loadu_ps, _mm256_loadu_si256,
         half: _mm_loadu_si128, _mm256_cvtepi16_epi32, _mm256_cvtepu16_epi32, _mm256_cvtepi32_ps,
@@ -587,7 +597,7 @@ instructions! {
     }
     Zmm(16): Floats16, Ints16, Shorts32, Mask16 {
         eight: Ymm = Ymm(()),
-        four_floats: load_four_floats16,
+        four_floats: load_four_floats16, repeat_floats16,
         set: _mm512_set1_ps, _mm512_set1_epi32,
         load: _mm512_loadu_ps, _mm512_loadu_si512,
         half: _mm256_loadu_si256, _mm512_cvtepi16_epi32, _mm512_cvtepu16_epi32, _mm512_cvtepi32_ps,
@@ -805,6 +815,53 @@ fn load_four_floats8(values: &[f32; 4]) -> Floats8 {
 #[inline(always)]
 fn load_four_floats16(values: &[f32; 4]) -> Floats16 {
     run!(Floats16(_mm512_zextps128_ps512(_mm_loadu_ps(values.as_ptr()))))
+}
+
+#[inline(always)]
+fn repeat_floats4<const GROUP: usize>(values: &[f32]) -> Floats4 {
+    run!(Floats4(match GROUP {
+        2 => {
+            let values: &[f32; 2] = first(values);
+            _mm_setr_ps(values[0], values[0], values[1], values[1])
+        }
+        4 => _mm_set1_ps(values[0]),
+        _ => unreachable!("the size of a group is 2 or 4"),
+    }))
+}
+
+#[inline(always)]
+fn repeat_floats8<const GROUP: usize>(values: &[f32]) -> Floats8 {
+    run!(Floats8(match GROUP {
+        2 => {
+            let values: &[f32; 4] = first(values);
+            let values = _mm256_castps128_ps256(_mm_loadu_ps(values.as_ptr()));
+            _mm256_permutevar8x32_ps(values, _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3))
+        }
+        4 => {
+            let values: &[f32; 2] = first(values);
+            _mm256_set_m128(_mm_set1_ps(values[1]), _mm_set1_ps(values[0]))
+        }
+        _ => unreachable!("the size of a group is 2 or 4"),
+    }))
+}
+
+#[inline(always)]
+fn repeat_floats16<const GROUP: usize>(values: &[f32]) -> Floats16 {
+    run!(Floats16(match GROUP {
+        2 => {
+            let values: &[f32; 8] = first(values);
+            let places = _mm512_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7);
+            let values = _mm512_castps256_ps512(_mm256_loadu_ps(values.as_ptr()));
+            _mm512_permutexvar_ps(places, values)
+        }
+        4 => {
+            let values: &[f32; 4] = first(values);
+            let places = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+            let values = _mm512_castps128_ps512(_mm_loadu_ps(values.as_ptr()));
+            _mm512_permutexvar_ps(places, values)
+        }
+        _ => unreachable!("the size of a group is 2 or 4"),
+    }))
 }
 
 #[inline(always)]

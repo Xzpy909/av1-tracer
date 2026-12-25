@@ -9,6 +9,7 @@
 //! instructions that the processor does not have.
 
 mod portable;
+mod rows;
 #[cfg(target_arch = "x86_64")]
 mod twice;
 #[cfg(target_arch = "x86_64")]
@@ -17,6 +18,7 @@ mod x86;
 #[cfg(not(target_arch = "x86_64"))]
 pub(crate) use portable::add_up_differences;
 pub(crate) use portable::Portable;
+pub(crate) use rows::{Rows, RowsMut};
 use std::ops::{Add, Deref, DerefMut, Mul, Neg, Sub};
 #[cfg(target_arch = "x86_64")]
 pub(crate) use twice::Twice;
@@ -45,6 +47,9 @@ pub(crate) trait Simd: Copy {
     fn load_floats(self, values: &[f32]) -> Self::Floats;
     /// Loads 4 numbers. All others are zero.
     fn load_four_floats(self, values: &[f32]) -> Self::Floats;
+    /// Loads numbers and repeats each of them `GROUP` times, which is 2 or 4.
+    fn repeat_floats<const GROUP: usize>(self, values: &[f32]) -> Self::Floats;
+    fn floats_from_ints(self, values: Self::Ints) -> Self::Floats;
     /// Repeats a number.
     fn ints(self, value: i32) -> Self::Ints;
     fn load_ints(self, values: &[i32]) -> Self::Ints;

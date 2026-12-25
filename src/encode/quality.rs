@@ -1,5 +1,6 @@
 //! How well the parts of a frame should look, and what bits may cost for that.
 
+use super::differences::{weighted_error, Samples};
 use super::matrix::Matrices;
 use super::quantizer::Quantizer;
 use crate::grid::Grid;
@@ -51,42 +52,28 @@ impl FrameQuality {
         weights.sum::<f32>() / count as f32
     }
 
-    /// The squared error of a part of a line, where each difference counts as much as its weight
-    /// says. The part starts at the position of a weight, or it is shorter than what has the same
+    /// The squared error of an area of a plane, where each difference counts as much as its weight
+    /// says. The area starts at the position of a weight, or it is smaller than what has the same
     /// weight. `shifts` says how much smaller the plane is than luma. What is outside of the frame
     /// does not count.
-    pub fn line_error(
+    pub fn error(
         &self,
         (shift_x, shift_y): (usize, usize),
         (row, column): (usize, usize),
-        source: &[u16],
-        samples: &[u16],
+        (width, height): (usize, usize),
+        source: Samples,
+        samples: Samples,
     ) -> f32 {
-        let (rows, columns) = (self.weights.rows(), self.weights.columns());
-        let (row, column) = ((row << shift_y) / WEIGHT_SIZE, (column << shift_x) / WEIGHT_SIZE);
-        if row >= rows.end || column >= columns.end {
+        let part_size = (WEIGHT_SIZE >> shift_x, WEIGHT_SIZE >> shift_y);
+        let rows = self.weights.rows().end * part_size.1;
+        let columns = self.weights.columns().end * part_size.0;
+        if row >= rows || column >= columns {
             return 0.0;
         }
-        let weights = self.weights.row(row, column..columns.end);
-        match shift_x {
-            0 => weighted_error::<WEIGHT_SIZE>(source, samples, weights),
-            _ => weighted_error::<{ WEIGHT_SIZE / 2 }>(source, samples, weights),
-        }
+        let size = (width.min(columns - column), height.min(rows - row));
+        let weights = self.weights.tail(row / part_size.1, column / part_size.0);
+        weighted_error(source, samples, size, (weights, self.weights.stride()), part_size)
     }
-}
-
-/// The squared error of samples, where there is a weight for every `N` of them.
-fn weighted_error<const N: usize>(a: &[u16], b: &[u16], weights: &[f32]) -> f32 {
-    let parts = a.chunks(N).zip(b.chunks(N)).zip(weights);
-    let errors = parts.map(|((a, b), weight)| {
-        let error = match (a.first_chunk::<N>(), b.first_chunk::<N>()) {
-            // This is faster, because the compiler knows the length.
-            (Some(a), Some(b)) => squared_error(a, b),
-            _ => squared_error(a, b),
-        };
-        error as f32 * weight
-    });
-    errors.sum()
 }
 
 pub(super) fn geometric_average(values: &Grid<f32>) -> f32 {
@@ -322,21 +309,27 @@ mod tests {
     #[test]
     fn errors_are_weighted() {
         let quality = frame_quality(8);
-        let source: Vec<u16> = (0..48).map(|i| i * i % 100).collect();
-        let samples: Vec<u16> = (0..48).map(|i| i * 7 % 90).collect();
+        let samples = |factor| (0..64 * 48).map(|i| (i * factor % 101) as u16).collect::<Vec<_>>();
+        let (source, samples) = ((&samples(13)[..], 64), (&samples(5)[..], 60));
         for shifts in [(0, 0), (1, 0), (1, 1)] {
-            for (column, count) in [(0, 40), (0, 4), (4, 4), (8, 16), (0, 48), (0, 37), (40, 8)] {
-                let error = quality.line_error(shifts, (9, column), &source[..count], &samples);
-                let wanted = (0..count).map(|i| {
-                    let place = ((9 << shifts.1) / 8, ((column + i) << shifts.0) / 8);
-                    let weight = if place.1 < 5 { quality.weights[place] } else { 0.0 };
-                    f32::from(source[i].abs_diff(samples[i])).powi(2) * weight
-                });
-                let wanted: f32 = wanted.sum();
-                assert!((error - wanted).abs() <= wanted * 1e-5, "{error} instead of {wanted}");
+            for (column, width) in [(0, 40), (0, 4), (4, 4), (8, 16), (0, 48), (0, 37), (40, 8)] {
+                for (row, height) in [(8, 8), (12, 4), (0, 24), (0, 32), (16, 5), (24, 8)] {
+                    let place = (row, column);
+                    let error = quality.error(shifts, place, (width, height), source, samples);
+                    let mut wanted = 0.0;
+                    for (y, x) in (0..height).flat_map(|y| (0..width).map(move |x| (y, x))) {
+                        let place = ((row + y) << shifts.1, (column + x) << shifts.0);
+                        if place.0 < 24 && place.1 < 40 {
+                            let weight = quality.weights[(place.0 / 8, place.1 / 8)];
+                            let [a, b] =
+                                [source, samples].map(|(data, stride)| data[y * stride + x]);
+                            wanted += f32::from(a.abs_diff(b)).powi(2) * weight;
+                        }
+                    }
+                    assert!((error - wanted).abs() <= wanted * 1e-5, "{error} instead of {wanted}");
+                }
             }
         }
-        assert_eq!(quality.line_error((0, 0), (24, 0), &source, &samples), 0.0);
     }
 
     #[test]

@@ -42,6 +42,17 @@ impl<S: Simd> Simd for Twice<S> {
     }
 
     #[inline(always)]
+    fn repeat_floats<const GROUP: usize>(self, values: &[f32]) -> Self::Floats {
+        let (first, second) = values.split_at(S::LANES / GROUP);
+        Twice(self.0.repeat_floats::<GROUP>(first), self.1.repeat_floats::<GROUP>(second))
+    }
+
+    #[inline(always)]
+    fn floats_from_ints(self, values: Self::Ints) -> Self::Floats {
+        Twice(self.0.floats_from_ints(values.0), self.1.floats_from_ints(values.1))
+    }
+
+    #[inline(always)]
     fn ints(self, value: i32) -> Self::Ints {
         Twice(self.0.ints(value), self.1.ints(value))
     }

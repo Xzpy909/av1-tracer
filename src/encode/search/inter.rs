@@ -703,8 +703,8 @@ impl Search<'_> {
         let matrix = self.quality.matrices(plane).get(size, kind);
         let output = &mut self.prediction[..];
         self.coder.rebuild(kind, size, (quantizer, matrix), levels, output, width);
-        let lines = self.prediction.chunks_exact(width);
-        self.error_cost_of(lines, plane, place, (size.width4(), size.height4()))
+        let samples = (&self.prediction[..], width);
+        self.error_cost_of(samples, plane, place, (size.width4(), size.height4()))
     }
 
     /// Adds the levels of a block to its prediction.

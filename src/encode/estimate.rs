@@ -1,9 +1,7 @@
 //! Quick estimates of how much it takes to encode differences.
 
+use super::differences::Samples;
 use crate::simd::{dispatch, Ints, Shorts, Simd};
-
-/// Samples, and how far apart their rows are.
-type Samples<'a> = (&'a [u16], usize);
 
 /// Adds up the sizes of the coefficients after a Hadamard transform, which is similar to the real
 /// ones, but much faster. The differences between the samples and their prediction are transformed

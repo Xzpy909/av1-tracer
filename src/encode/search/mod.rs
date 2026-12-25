@@ -18,6 +18,7 @@ mod transform;
 mod worth;
 
 use super::costs::{BitCounter, LevelCosts, Rehearsal};
+use super::differences::Samples;
 use super::edges::{Edge, Edges};
 use super::frame::FrameContext;
 use super::plan::{Mark, Plan, PlannedBlock, Square};
@@ -553,26 +554,23 @@ impl<'a> Search<'a> {
     /// samples of the plane.
     fn error_cost(&self, plane: usize, place: (usize, usize), size: (usize, usize)) -> f32 {
         let samples = &self.planes[plane];
-        let lines = samples.tail(place.0 * 4, place.1 * 4).chunks(samples.stride());
-        self.error_cost_of(lines, plane, place, size)
+        let samples = (samples.tail(place.0 * 4, place.1 * 4), samples.stride());
+        self.error_cost_of(samples, plane, place, size)
     }
 
-    /// The same for an area whose lines of samples are somewhere else.
-    fn error_cost_of<'b>(
+    /// The same for an area whose samples are somewhere else.
+    fn error_cost_of(
         &self,
-        lines: impl Iterator<Item = &'b [u16]>,
+        samples: Samples,
         plane: usize,
         (row, column): (usize, usize),
         (width, height): (usize, usize),
     ) -> f32 {
-        let columns = column * 4..(column + width) * 4;
+        let (place, size) = ((row * 4, column * 4), (width * 4, height * 4));
+        let source = &self.frame.source[plane];
+        let source = (source.tail(place.0, place.1), source.stride());
         let shifts = self.frame.shifts(plane);
-        let error = |(y, line): (usize, &[u16])| {
-            let source = self.frame.source[plane].row(y, columns.clone());
-            let samples = &line[..columns.len()];
-            self.frame.quality.line_error(shifts, (y, columns.start), source, samples)
-        };
-        let error: f32 = (row * 4..(row + height) * 4).zip(lines).map(error).sum();
+        let error = self.frame.quality.error(shifts, place, size, source, samples);
         error * self.quality.usual_weights[plane]
     }
 

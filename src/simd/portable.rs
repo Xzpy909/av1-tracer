@@ -60,6 +60,16 @@ impl<const L: usize> Simd for Portable<L> {
     }
 
     #[inline(always)]
+    fn repeat_floats<const GROUP: usize>(self, values: &[f32]) -> Self::Floats {
+        vector!(|i| values[i / GROUP])
+    }
+
+    #[inline(always)]
+    fn floats_from_ints(self, values: Self::Ints) -> Self::Floats {
+        vector!(|i| values.0[i] as f32)
+    }
+
+    #[inline(always)]
     fn ints(self, value: i32) -> Self::Ints {
         Vector([value; L])
     }
