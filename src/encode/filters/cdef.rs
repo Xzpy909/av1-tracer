@@ -1,6 +1,7 @@
 //! Choosing the strengths of the directional filter (CDEF).
 
 use super::Filters;
+use crate::encode::quality::{squared_error, BIT_PRICE, WEIGHT_SIZE};
 use crate::filter::cdef::{add_blocks, mark_outside, Block, Filter};
 use crate::filter::CodedFrame;
 use crate::grid::Grid;
@@ -70,7 +71,7 @@ impl Filters<'_> {
                 errors.extend(more);
             }
         }
-        let (cdef, chosen) = choose_strengths(&errors, self.quality.bit_price);
+        let (cdef, chosen) = choose_strengths(&errors);
         header.cdef = Cdef { damping: header.cdef.damping, ..cdef };
         for (area, choice) in areas.into_iter().zip(chosen) {
             choices[area] = choice as i8;
@@ -102,16 +103,19 @@ impl Filters<'_> {
                 output
             };
             for block in blocks.iter() {
+                let (row, column) = block.place((0, 0));
+                let weight = self.quality.weights[(row / WEIGHT_SIZE, column / WEIGHT_SIZE)];
                 let place = block.place(shifts);
                 let source = load(&self.source[plane], place);
                 let unfiltered = load(samples, place);
                 for (filter, sum) in filters.iter().zip(&mut sums[plane.min(1)]) {
                     let mut output = unfiltered;
                     filter.apply(block, samples, &mut output, width);
-                    *sum += match plane {
+                    let error = match plane {
                         0 => texture_error(&source, &output, frame.sequence.info.bit_depth),
-                        _ => squared_error(&source, &output) as f32 * self.quality.weights[1],
+                        _ => squared_error(&source, &output) as f32,
                     };
+                    *sum += error * weight * self.weights[plane];
                 }
             }
         }
@@ -123,11 +127,6 @@ impl Filters<'_> {
 
 fn to_header((primary, secondary): (u8, u8)) -> CdefStrength {
     CdefStrength { primary, secondary }
-}
-
-fn squared_error(a: &[u16; 64], b: &[u16; 64]) -> u32 {
-    let square = |(&a, &b): (&u16, &u16)| i32::from(a as i16 - b as i16).pow(2) as u32;
-    a.iter().zip(b).map(square).sum()
 }
 
 /// The squared error of a block with 8x8 samples, which counts more if there is less texture than
@@ -145,7 +144,7 @@ pub(super) fn texture_error(source: &[u16; 64], output: &[u16; 64], bit_depth: u
 }
 
 /// Chooses up to 8 pairs of strengths for luma and color, and one of them for each area.
-fn choose_strengths(errors: &Errors, bit_price: f32) -> (Cdef, Vec<usize>) {
+fn choose_strengths(errors: &Errors) -> (Cdef, Vec<usize>) {
     let areas = errors[0][0].len();
     let error_of = |(luma, chroma): (usize, usize), area: usize| {
         errors[0][luma][area] + errors[1][chroma][area]
@@ -179,7 +178,7 @@ fn choose_strengths(errors: &Errors, bit_price: f32) -> (Cdef, Vec<usize>) {
             pairs.push(find_next(&pairs));
         }
         let all_bits = areas * bits + 12 * pairs.len();
-        let cost = smallest(&pairs).iter().sum::<f32>() + bit_price * all_bits as f32;
+        let cost = smallest(&pairs).iter().sum::<f32>() + BIT_PRICE * all_bits as f32;
         if cost < best.0 {
             best = (cost, pairs.clone());
         }

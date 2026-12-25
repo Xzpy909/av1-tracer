@@ -2,9 +2,9 @@
 
 use super::bits::BitWriter;
 use crate::header::{
-    skip_mode_references, Cdef, Choice, ChromaLayout, ChromaPosition, FrameHeader, FrameType,
-    LoopFilter, MotionKind, Quantization, Restoration, RestorationKind, SequenceHeader, StreamInfo,
-    TileInfo, TileLimits, TxMode,
+    skip_mode_references, Cdef, Choice, ChromaLayout, ChromaPosition, Feature, FrameHeader,
+    FrameType, LoopFilter, MotionKind, Quantization, Restoration, RestorationKind, Segmentation,
+    SequenceHeader, StreamInfo, TileInfo, TileLimits, TxMode, MAX_SEGMENTS,
 };
 
 /// Primaries, transfer function and matrix of sRGB without a conversion. With these numbers, the
@@ -120,9 +120,14 @@ fn write_color(w: &mut BitWriter, info: &StreamInfo) {
     }
 }
 
-/// Writes the header of a key frame that is shown right away, or of an inter frame. It does not use
-/// segments or changes of the quantizer between blocks, and inter frames depend on the ones before.
-pub(super) fn write_frame(w: &mut BitWriter, header: &FrameHeader, sequence: &SequenceHeader) {
+/// Writes the header of a key frame that is shown right away, or of an inter frame that depends on
+/// the ones before. `previous` are the segments of the primary reference frame, if there is one.
+pub(super) fn write_frame(
+    w: &mut BitWriter,
+    header: &FrameHeader,
+    sequence: &SequenceHeader,
+    previous: Option<&Segmentation>,
+) {
     let is_key = header.frame_type == FrameType::Key;
     debug_assert!(is_key && header.show_frame || header.frame_type == FrameType::Inter);
     if !sequence.reduced_still_picture {
@@ -173,15 +178,9 @@ pub(super) fn write_frame(w: &mut BitWriter, header: &FrameHeader, sequence: &Se
 
     write_tiles(w, header, sequence);
     write_quantization(w, &header.quantization, sequence);
-    w.flag(false); // segmentation_enabled
+    write_segmentation(w, &header.segmentation, previous);
     if header.quantization.base_index > 0 {
-        w.flag(header.deltas.quantizer);
-        if header.deltas.quantizer {
-            w.bits(u32::from(header.deltas.quantizer_shift), 2);
-            if !header.intrabc {
-                w.flag(false); // delta_lf_present
-            }
-        }
+        w.flag(false); // delta_q_present
     }
     if !header.coded_lossless {
         write_loop_filter(w, &header.loop_filter, sequence.planes());
@@ -279,6 +278,35 @@ fn write_quantization(w: &mut BitWriter, q: &Quantization, sequence: &SequenceHe
         if sequence.separate_uv_delta_q {
             w.bits(u32::from(v), 4);
         }
+    }
+}
+
+/// Segments can only differ in the quantizer, and no block takes its segment from another frame.
+fn write_segmentation(
+    w: &mut BitWriter,
+    segmentation: &Segmentation,
+    previous: Option<&Segmentation>,
+) {
+    w.flag(segmentation.enabled);
+    if !segmentation.enabled {
+        return;
+    }
+    if let Some(previous) = previous {
+        let is_known = segmentation.has_same_features(previous);
+        w.flag(true); // segmentation_update_map
+        w.flag(false); // segmentation_temporal_update
+        w.flag(!is_known); // segmentation_update_data
+        if is_known {
+            return;
+        }
+    }
+    for segment in 0..MAX_SEGMENTS as u8 {
+        let quantizer = segmentation.feature(segment, Feature::Quantizer);
+        w.flag(quantizer.is_some());
+        if let Some(change) = quantizer {
+            w.signed(change, 9);
+        }
+        w.bits(0, 7); // feature_enabled for all others
     }
 }
 
@@ -386,7 +414,7 @@ mod tests {
             let mut header = key_frame_header(&sequence, size, 1);
             let check = |header: &FrameHeader| {
                 let mut writer = BitWriter::default();
-                write_frame(&mut writer, header, &sequence);
+                write_frame(&mut writer, header, &sequence, None);
                 let data = writer.finish();
                 let mut reader = BitReader::new(&data);
                 let parsed = FrameHeader::parse(&mut reader, &sequence, &[None; 8], (0, 0), &mut 0);
@@ -412,8 +440,7 @@ mod tests {
             header.cdef.chroma[1] = CdefStrength { primary: 7, secondary: 1 };
             header.tx_mode = TxMode::Select;
             header.reduced_tx_set = true;
-            header.deltas.quantizer = true;
-            header.deltas.quantizer_shift = 2;
+            header.segmentation = Segmentation::with_quantizers(&[-255, -3, 0, 1, 255]);
             check(&header);
             use RestorationKind::{SelfGuided, Switchable, Wiener};
             let off = RestorationKind::None;
@@ -430,5 +457,26 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn segments_can_be_read_again() {
+        let usual = Segmentation::with_quantizers(&[-255, -3, 0, 1, 255]);
+        let other = Segmentation::with_quantizers(&[-254, -3]);
+        let none = Segmentation::default();
+        let previous = [None, Some(&none), Some(&other), Some(&usual)];
+        let sizes = previous.map(|previous| {
+            for segmentation in [&usual, &other, &none] {
+                let mut writer = BitWriter::default();
+                write_segmentation(&mut writer, segmentation, previous);
+                let data = writer.finish();
+                let mut reader = BitReader::new(&data);
+                assert_eq!(Segmentation::parse(&mut reader, previous), Ok(*segmentation));
+            }
+            let mut writer = BitWriter::default();
+            write_segmentation(&mut writer, &usual, previous);
+            writer.finish().len()
+        });
+        assert_eq!(sizes[3], 1);
+        assert!(sizes[..3].iter().all(|&size| size > 10));
     }
 }

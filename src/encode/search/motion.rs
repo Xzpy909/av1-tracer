@@ -4,6 +4,7 @@ use super::{Search, SUPERBLOCK};
 use crate::block::{mode, Mv};
 use crate::encode::motion::{refine, WholeSamples};
 use crate::encode::plan::{InterMode, ModeContexts, PlannedBlock};
+use crate::encode::quality::BIT_PRICE;
 use crate::header::NONE;
 use crate::tile::candidates::Candidates;
 use crate::tile::MotionMode;
@@ -27,10 +28,7 @@ impl Search<'_> {
             current: &inter.luma.planes[0],
             reference: &reference.luma.planes[0],
             predicted: candidates.vectors(0)[0],
-            prices: (
-                self.quality.estimate_prices[0] * (1 << (bit_depth - 8)) as f32,
-                self.quality.bit_price,
-            ),
+            prices: (self.quality.estimate_prices[0] * (1 << (bit_depth - 8)) as f32, BIT_PRICE),
             offset: (0, 0),
             cost: f32::INFINITY,
         };

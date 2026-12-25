@@ -11,6 +11,7 @@ mod frame;
 mod group;
 mod headers;
 mod importance;
+mod matrix;
 mod motion;
 mod plan;
 mod pyramid;
@@ -21,6 +22,7 @@ mod scenes;
 mod search;
 mod symbol;
 mod transform;
+mod visibility;
 mod writer;
 
 use crate::decoder::default_threads;
@@ -35,8 +37,8 @@ use crate::obu::ObuKind;
 use bits::write_obu;
 use frame::{encode_frame, Original};
 use group::{Slots, Step, StoredFrame, BASE_LEVEL, GROUP_SIZE};
-use importance::{choose_steps, find_importance, Importance};
-use quality::{quantization, step_size, ChosenQuantizers};
+use importance::{find_importance, Importance};
+use quality::{matrix_levels, quantization, segmentation, step_size, FrameQuality, WEIGHT_SIZE};
 use scenes::is_new_scene;
 use std::collections::VecDeque;
 
@@ -212,15 +214,23 @@ impl Encoder {
         self.importance = find_importance(&frames, step, left > count, self.settings.threads);
     }
 
-    /// Chooses the quantizers for a frame of the next group. The one before the group has the
-    /// position 0.
-    fn choose_quantizers(&self, position: usize) -> ChosenQuantizers {
+    /// Chooses how well the parts of a frame of the next group should look. `position` is that in
+    /// the group, and the frame before the group has the position 0.
+    fn choose_quality(&self, original: &Original, position: usize) -> FrameQuality {
         /// The size of the steps for parts that no other frames depend on, compared with those of
         /// the setting.
         const FACTOR: f32 = 1.25;
         let bit_depth = self.sequence().info.bit_depth;
         let step = step_size(self.settings.quantizer, bit_depth) * FACTOR;
-        ChosenQuantizers::new(&choose_steps(&self.importance[position], step), bit_depth)
+        let importance = importance::weights(&self.importance[position]);
+        let mut weights = visibility::weights(original);
+        for row in weights.rows() {
+            for (column, weight) in weights.row_mut(row, weights.columns()).iter_mut().enumerate() {
+                let (row, column) = (row * WEIGHT_SIZE, column * WEIGHT_SIZE);
+                *weight *= importance[(row / importance::SIZE, column / importance::SIZE)];
+            }
+        }
+        FrameQuality::new(step, weights, bit_depth)
     }
 
     /// Removes noise from a frame with the help of those around it, if there are some. `index`
@@ -252,18 +262,22 @@ impl Encoder {
         let mut data = Vec::new();
         write_obu(ObuKind::TemporalDelimiter, &[], &mut data);
         write_obu(ObuKind::SequenceHeader, &headers::write_sequence(sequence), &mut data);
-        let quantizers = self.choose_quantizers(0);
-        let cleaned = self.clean(0, quantizers.base);
+        let quality = self.choose_quality(&self.waiting[0], 0);
+        let cleaned = self.clean(0, quality.base);
         let original = cleaned.as_ref().unwrap_or(&self.waiting[0]);
         let header = FrameHeader {
             disable_frame_end_update_cdf: false,
             order_hint: order_hint(sequence, number),
-            deltas: quantizers.deltas(),
-            ..key_frame_header(sequence, original.picture.size, quantizers.base)
+            segmentation: segmentation(
+                self.settings.quantizer,
+                quality.base,
+                sequence.info.bit_depth,
+            ),
+            ..key_frame_header(sequence, original.picture.size, quality.base)
         };
-        let (superblocks, threads) = (quantizers.superblocks.as_ref(), self.settings.threads);
+        let threads = self.settings.threads;
         let reference =
-            encode_frame(original, sequence, header, None, superblocks, threads, &mut data);
+            encode_frame(original, sequence, header, None, &quality, threads, &mut data);
         let frame = Frame { picture: reference.picture.clone() };
         self.slots.store(StoredFrame::new(reference, number, 0), 0xff);
         Packet { data, frame }
@@ -305,9 +319,9 @@ impl Encoder {
         data: &mut Vec<u8>,
     ) -> Frame {
         let (sequence, number) = (self.sequence(), self.next_number + index);
-        let quantizers = self.choose_quantizers(index + 1);
+        let quality = self.choose_quality(&self.waiting[index], index + 1);
         // Not many others depend on frames of higher levels.
-        let cleaned = if level <= BASE_LEVEL { self.clean(index, quantizers.base) } else { None };
+        let cleaned = if level <= BASE_LEVEL { self.clean(index, quality.base) } else { None };
         let original = cleaned.as_ref().unwrap_or(&self.waiting[index]);
         let ref_slots = self.slots.choose(number);
         let references = self.slots.by_name(&ref_slots);
@@ -328,21 +342,25 @@ impl Encoder {
             primary_ref: group::primary_reference(&references, level),
             refresh,
             ref_slots,
-            high_precision_mv: quantizers.base < 128,
+            high_precision_mv: quality.base < 128,
             interpolation: None,
             motion_mode_switchable: true,
             ref_frame_mvs: true,
             order_hints,
             sign_bias: order_hints.map(is_later),
-            deltas: quantizers.deltas(),
+            segmentation: segmentation(
+                self.settings.quantizer,
+                quality.base,
+                sequence.info.bit_depth,
+            ),
             reference_select: true,
             warped_motion: true,
-            ..key_frame_header(sequence, original.picture.size, quantizers.base)
+            ..key_frame_header(sequence, original.picture.size, quality.base)
         };
-        let (superblocks, threads) = (quantizers.superblocks.as_ref(), self.settings.threads);
+        let threads = self.settings.threads;
         let references = Some(&references);
         let reference =
-            encode_frame(original, sequence, header, references, superblocks, threads, data);
+            encode_frame(original, sequence, header, references, &quality, threads, data);
         let frame = Frame { picture: reference.picture.clone() };
         if refresh != 0 {
             self.slots.store(StoredFrame::new(reference, number, level), refresh);
@@ -381,9 +399,14 @@ pub(crate) fn encode_image(
     };
     let mut data = Vec::new();
     write_obu(ObuKind::SequenceHeader, &headers::write_sequence(&sequence), &mut data);
-    let header = key_frame_header(&sequence, size, quantizer);
     let original = Original::new(frame);
-    encode_frame(&original, &sequence, header, None, None, threads, &mut data);
+    let bit_depth = frame.bit_depth();
+    let step = step_size(quantizer, bit_depth);
+    let quality = FrameQuality::new(step, visibility::weights(&original), bit_depth);
+    let mut header = key_frame_header(&sequence, size, quality.base);
+    header.segmentation = segmentation(quality.base, quality.base, bit_depth);
+    header.quantization.matrix_levels = Some(matrix_levels(&sequence.info));
+    encode_frame(&original, &sequence, header, None, &quality, threads, &mut data);
     Ok((sequence.info, data))
 }
 
@@ -662,26 +685,31 @@ pub(crate) mod tests {
         }
     }
 
-    /// Superblocks can have any quantizers, whose changes are written with different numbers of bits.
+    /// Blocks can have any segments, and all sizes of transforms have quantizer matrices.
     #[test]
-    fn decoder_gets_the_same_quantizers() {
-        let frame = test_frame(300, 180, 10, ChromaLayout::Yuv420);
-        let size = FrameSize::new(frame.width(), frame.height());
-        let sequence = sequence_header(&size, 10, frame.layout(), frame.color());
-        let mut quantizers = vec![101, 97, 1, 253, 249, 1, 9, 5, 21, 57, 61, 125, 121, 253, 13];
-        for _ in 0..quantizers.len() {
-            quantizers.rotate_left(1);
-            let superblocks = Grid::from_data(0..3, 0..5, quantizers.clone());
-            let chosen = ChosenQuantizers { base: 101, superblocks: Some(superblocks) };
-            let deltas = chosen.deltas();
-            let header = FrameHeader { deltas, ..key_frame_header(&sequence, size, chosen.base) };
+    fn decoder_gets_the_same_quality() {
+        let mut random = Random::new(1);
+        for level in 0..=15 {
+            let layout = ALL_LAYOUTS[usize::from(level) % 4];
+            let frame = test_frame(300, 180, 10, layout);
+            let size = FrameSize::new(frame.width(), frame.height());
+            let sequence = sequence_header(&size, 10, layout, frame.color());
+            let mut weights = Grid::new(0..23, 0..38, 0.0);
+            for weight in weights.data_mut() {
+                *weight = (random.below(200) as f32 / 20.0 - 5.0).exp();
+            }
+            let quality = FrameQuality { base: 101, weights };
+            let mut header = key_frame_header(&sequence, size, quality.base);
+            let changes = [-100, -77, -30, -2, 0, 40, 41, 255];
+            header.segmentation = Segmentation::with_quantizers(&changes[usize::from(level) % 3..]);
+            header.quantization.matrix_levels = Some([level, 15 - level, 15 - level]);
             let mut data = Vec::new();
             write_obu(ObuKind::SequenceHeader, &headers::write_sequence(&sequence), &mut data);
-            let (original, superblocks) = (Original::new(&frame), chosen.superblocks.as_ref());
-            let expected =
-                encode_frame(&original, &sequence, header, None, superblocks, 2, &mut data);
+            let original = Original::new(&frame);
+            let expected = encode_frame(&original, &sequence, header, None, &quality, 2, &mut data);
             let decoded = Decoder::new().decode(&data).unwrap();
-            assert_same(&Frame { picture: expected.picture }, &decoded[0], "changed quantizers");
+            let name = format!("{layout:?} with matrices of level {level}");
+            assert_same(&Frame { picture: expected.picture }, &decoded[0], &name);
         }
     }
 

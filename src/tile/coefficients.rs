@@ -632,7 +632,7 @@ pub(crate) fn sign_context(above: &[u8], left: &[u8]) -> usize {
 }
 
 /// Factors for the steps of each coefficient, in units of 1/32.
-struct QuantizerMatrix {
+pub(crate) struct QuantizerMatrix {
     level: usize,
     plane: usize,
     /// A position in the block is shifted by the first number, and the second is added. The
@@ -645,7 +645,7 @@ struct QuantizerMatrix {
 impl QuantizerMatrix {
     /// The matrix for a block whose sides are at most 32. It has every second, fourth or eighth
     /// value of the stored matrix with the same shape.
-    fn new(level: u8, plane: usize, width_log2: usize, height_log2: usize) -> Self {
+    pub fn new(level: u8, plane: usize, width_log2: usize, height_log2: usize) -> Self {
         let shape = width_log2.cmp(&height_log2);
         let (full_width, full_height) = match shape {
             std::cmp::Ordering::Less => (4, 5),
@@ -663,7 +663,7 @@ impl QuantizerMatrix {
     }
 
     #[inline]
-    fn get(&self, x: usize, y: usize) -> u32 {
+    pub fn get(&self, x: usize, y: usize) -> u32 {
         let x = (x << self.x.0) + self.x.1;
         let y = (y << self.y.0) + self.y.1;
         let factor = match self.shape {

@@ -4,8 +4,10 @@ use super::{Around, Search};
 use crate::block::{mode, TxSize};
 use crate::encode::coefficients::{summary, write_tx_type, Order, TypeContext};
 use crate::encode::costs::BitCounter;
+use crate::encode::matrix::Matrix;
 use crate::encode::plan::{PlannedBlock, PlannedTransform};
-use crate::encode::quantizer::{LevelChooser, Quantizer};
+use crate::encode::quality::BIT_PRICE;
+use crate::encode::quantizer::{Choice, LevelChooser, Quantizer};
 use crate::encode::transform::ForwardTransform;
 use crate::predict::cfl::{luma_end, LumaChanges};
 use crate::predict::intra::{EdgeFilter, IntraPredictor};
@@ -33,8 +35,20 @@ pub(super) struct Coded {
     pub kind: TxType,
     /// The cost of all bits.
     pub bits: f32,
-    /// By how much the levels make the squared error smaller.
+    /// By how much the levels make the cost of the error smaller.
     pub gain: f32,
+    /// What the rest of the error costs.
+    pub error: f32,
+    /// How well people see the rest of the error because of its frequencies.
+    pub visibility: f32,
+}
+
+impl Default for Coded {
+    /// This is worse than anything else.
+    fn default() -> Self {
+        let (kind, error) = (TxType::DctDct, f32::INFINITY);
+        Coded { kind, bits: 0.0, gain: 0.0, error, visibility: 1.0 }
+    }
 }
 
 impl Default for TransformCoder {
@@ -128,7 +142,6 @@ impl Search<'_> {
     ) -> f32 {
         self.predict(block, plane, place, size);
 
-        let (width, height) = (size.width(), size.height());
         let (y, x) = (place.0 * 4, place.1 * 4);
         let stride = self.planes[plane].stride();
         let source = &self.frame.source[plane];
@@ -140,15 +153,12 @@ impl Search<'_> {
 
         let levels = &self.plan.levels[self.plan.levels.len() - count..];
         let output = self.planes[plane].tail_mut(y, x);
-        let quantizer = &self.quality.quantizers[plane];
-        self.coder.rebuild(coded.kind, size, quantizer, levels, output, stride);
-        let mut error = 0;
-        for i in 0..height {
-            let source = source.row(y + i, x..x + width);
-            error += squared_error(source, &output[i * stride..][..width]);
-        }
-        self.known.mark(plane, place, (size.width4(), size.height4()));
-        (error as f32 + coded.bits) * self.quality.weights[plane.min(1)]
+        let quantizer = &self.quality.quantizers()[plane];
+        let matrix = self.quality.matrices(plane).get(size, coded.kind);
+        self.coder.rebuild(coded.kind, size, (quantizer, matrix), levels, output, stride);
+        let area = (size.width4(), size.height4());
+        self.known.mark(plane, place, area);
+        self.error_cost(plane, place, area) * coded.visibility + coded.bits
     }
 
     /// Adds the levels that were chosen last to the plan. Returns how many there are.
@@ -180,11 +190,9 @@ impl Search<'_> {
         let source = &self.frame.source[plane];
         let source = (source.tail(place.0 * 4, place.1 * 4), source.stride());
         self.coder.subtract(source, (&self.prediction[..], size.width()), size);
-        let differences = &self.coder.differences[..size.width() * size.height()];
-        let energy: i64 = differences.iter().map(|&v| i64::from(i32::from(v) * i32::from(v))).sum();
         let color_type = type_for_mode(block.chroma.mode);
         let coded = self.choose_levels(block, plane, place, size, color_type, 1);
-        energy as f32 - coded.gain + coded.bits
+        coded.error + coded.bits
     }
 
     /// Finds the best type and levels for the differences of a transform. The color planes have a
@@ -208,24 +216,84 @@ impl Search<'_> {
             _ if types.contains(&only[0]) => &only,
             _ => &[TxType::DctDct],
         };
+        self.rank_types(plane, size, types, context);
         let coder = &mut self.coder;
-        let quantizer = &self.quality.quantizers[plane];
-        coder.levels.clear();
+        let quantizer = &self.quality.quantizers()[plane];
+        let (weight, matrices) = (self.quality.weights[plane], self.quality.matrices(plane));
         let empty = self.costs.for_transform(size, plane, 0).all_zero[zero_context][1];
-        let mut best = Coded { kind: TxType::DctDct, bits: empty, gain: 0.0 };
+        let error = coder.differences[..size.width() * size.height()].chunks(64).map(energy);
+        let error = error.sum::<f32>();
+        let mut best = Coded::default();
+        for &(_, type_bits, i) in coder.ranking.iter().take(tried_types) {
+            let kind = types[i];
+            let coefficients = coder.forward.results(i);
+            let order = Order::new(size, kind);
+            let class = usize::from(order.class != Class::Both);
+            let costs = self.costs.for_transform(size, plane, class);
+            let average = matrices.average(size);
+            let (visible, share) = match matrices.get(size, kind) {
+                Some(matrix) => (matrix.visible_error(error, coefficients), 1.0),
+                None => (error * average, average),
+            };
+            let choice = coder.chooser.choose(
+                coefficients,
+                order,
+                quantizer,
+                weight * share,
+                &costs,
+                sign_context,
+            );
+            let zero_bits = costs.all_zero[zero_context][0] + type_bits;
+            let choice = choice.filter(|choice| choice.bits + zero_bits - choice.gain < empty);
+            let coded = match choice {
+                Some(Choice { bits, gain, .. }) => Coded {
+                    kind,
+                    bits: bits + zero_bits,
+                    gain,
+                    error: visible * weight - gain,
+                    // What is left is about the same for all frequencies.
+                    visibility: average,
+                },
+                None => Coded {
+                    kind: TxType::DctDct,
+                    bits: empty,
+                    gain: 0.0,
+                    error: visible * weight,
+                    visibility: visible / error.max(1.0),
+                },
+            };
+            if coded.bits + coded.error < best.bits + best.error {
+                best = coded;
+                coder.levels.clear();
+                if let Some(choice) = choice {
+                    coder.levels.extend_from_slice(coder.chooser.levels(choice));
+                }
+            }
+        }
+        best
+    }
+
+    /// Transforms the differences with all types that could be good, and sorts these by an estimate
+    /// of their costs.
+    fn rank_types(&mut self, plane: usize, size: TxSize, types: &[TxType], context: TypeContext) {
+        let coder = &mut self.coder;
+        let quantizer = &self.quality.quantizers()[plane];
+        let matrices = self.quality.matrices(plane);
         let differences = &coder.differences[..size.width() * size.height()];
         coder.forward.start(size);
-        // Looks closer only at the types that seem to be the best ones.
         let has_choice = plane == 0 && types.len() > 1;
         coder.ranking.clear();
         let mut rank = |i: usize| {
             let coefficients = coder.forward.run(types[i], differences, i);
+            if let Some(matrix) = matrices.get(size, types[i]) {
+                matrix.scale(coefficients);
+            }
             let (mut estimate, mut type_bits) = (0.0, 0.0);
             if has_choice {
                 let mut counter = BitCounter::default();
                 write_tx_type(&mut counter, &mut self.cdfs, size, types[i], context);
-                type_bits = counter.bits() * self.quality.bit_price;
-                estimate = quantizer.estimate(coefficients) * self.quality.bit_price + type_bits;
+                type_bits = counter.bits() * BIT_PRICE;
+                estimate = quantizer.estimate(coefficients) * BIT_PRICE + type_bits;
             }
             coder.ranking.push((estimate, type_bits, i));
             estimate
@@ -254,22 +322,6 @@ impl Search<'_> {
             }
         }
         coder.ranking.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-        for &(_, type_bits, i) in coder.ranking.iter().take(tried_types) {
-            let kind = types[i];
-            let coefficients = coder.forward.results(i);
-            let order = Order::new(size, kind);
-            let class = usize::from(order.class != Class::Both);
-            let costs = self.costs.for_transform(size, plane, class);
-            let choice = coder.chooser.choose(coefficients, order, quantizer, &costs, sign_context);
-            let Some(choice) = choice else { continue };
-            let bits = choice.bits + costs.all_zero[zero_context][0] + type_bits;
-            if bits - choice.gain < best.bits - best.gain {
-                best = Coded { kind, bits, gain: choice.gain };
-                coder.levels.clear();
-                coder.levels.extend_from_slice(coder.chooser.levels(choice));
-            }
-        }
-        best
     }
 }
 
@@ -296,7 +348,7 @@ impl TransformCoder {
         &mut self,
         kind: TxType,
         size: TxSize,
-        quantizer: &Quantizer,
+        (quantizer, matrix): (&Quantizer, Option<&Matrix>),
         levels: &[i32],
         output: &mut [u16],
         stride: usize,
@@ -310,8 +362,9 @@ impl TransformCoder {
             if level != 0 {
                 let place = order.place(i);
                 (columns, rows) = (columns.max(place.x + 1), rows.max(place.y + 1));
-                self.coefficients.values[order.index(place)] =
-                    quantizer.dequantize(level, i == 0, size);
+                let index = order.index(place);
+                let factor = matrix.map_or(32, |matrix| matrix.factor(index));
+                self.coefficients.values[index] = quantizer.dequantize(level, i == 0, size, factor);
             }
         }
         let bit_depth = quantizer.bit_depth;
@@ -320,15 +373,7 @@ impl TransformCoder {
     }
 }
 
-/// The sum of the squared differences between two rows of samples.
-pub(in crate::encode) fn squared_error(a: &[u16], b: &[u16]) -> u64 {
-    let sum = |a: &[u16], b: &[u16]| {
-        let square = |(&a, &b): (&u16, &u16)| {
-            let difference = i32::from(a as i16 - b as i16);
-            (difference * difference) as u32
-        };
-        // Up to 64 squares of 12-bit numbers fit.
-        u64::from(a.iter().zip(b).map(square).sum::<u32>())
-    };
-    a.chunks(64).zip(b.chunks(64)).map(|(a, b)| sum(a, b)).sum()
+/// The sum of the squares of up to 64 differences.
+fn energy(differences: &[i16]) -> f32 {
+    differences.iter().map(|&v| (i32::from(v) * i32::from(v)) as u32).sum::<u32>() as f32
 }

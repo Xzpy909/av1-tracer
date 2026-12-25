@@ -1,5 +1,6 @@
 //! How many bits symbols would take, to compare several ways to encode something.
 
+use super::quality::BIT_PRICE;
 use super::symbol::SymbolSink;
 use crate::block::TxSize;
 use crate::cdf::{Cdfs, CoeffCdfs};
@@ -86,8 +87,6 @@ impl SymbolSink for Rehearsal {
 /// What each part of the coefficients costs. The sizes are multiplied by the price of a bit, so
 /// that they can be added to squared errors.
 pub(super) struct LevelCosts {
-    /// What a single bit costs, for luma and color.
-    bits: [f32; 2],
     /// By the size of the transform, see `size_context`.
     sizes: Box<[SizeCosts; 5]>,
     /// For the part of a level above 3.
@@ -124,7 +123,6 @@ impl Default for PlaneCosts {
 impl Default for LevelCosts {
     fn default() -> Self {
         LevelCosts {
-            bits: [0.0; 2],
             sizes: Default::default(),
             ranges: Box::new([[[[0.0; 13]; 21]; 2]; 4]),
             counts: [[[[0.0; 12]; 2]; 2]; 7],
@@ -134,31 +132,28 @@ impl Default for LevelCosts {
 }
 
 impl LevelCosts {
-    /// Works out the costs. `bits` is what a bit costs, for luma and color.
-    pub fn update(&mut self, cdfs: &Cdfs, bits: [f32; 2]) {
-        self.bits = bits;
-        let parts = self.bits.map(|bit| bit * (1.0 / PARTS as f32));
-        let fill = |costs: &mut [f32], cdf: &[u16], plane: usize| {
+    /// Works out the costs.
+    pub fn update(&mut self, cdfs: &Cdfs) {
+        let fill = |costs: &mut [f32], cdf: &[u16]| {
             for (value, cost) in costs.iter_mut().enumerate().take(cdf.len() - 1) {
-                *cost = size(value, cdf) as f32 * parts[plane];
+                *cost = size(value, cdf) as f32 * (BIT_PRICE / PARTS as f32);
             }
         };
         let CoeffCdfs { all_zero, eob_extra, coeff_base, coeff_base_eob, coeff_br, .. } =
             &cdfs.coeffs;
         for (size, costs) in self.sizes.iter_mut().enumerate() {
-            for (i, costs) in costs.all_zero.iter_mut().enumerate() {
-                // The first 7 are for luma.
-                fill(costs, &all_zero[size][i], usize::from(i >= 7));
+            for (costs, cdf) in costs.all_zero.iter_mut().zip(&all_zero[size]) {
+                fill(costs, cdf);
             }
             for (plane, costs) in costs.planes.iter_mut().enumerate() {
                 for (costs, cdf) in costs.base.iter_mut().zip(&coeff_base[size][plane]) {
-                    fill(costs, cdf, plane);
+                    fill(costs, cdf);
                 }
                 for (costs, cdf) in costs.base_last.iter_mut().zip(&coeff_base_eob[size][plane]) {
-                    fill(costs, cdf, plane);
+                    fill(costs, cdf);
                 }
                 for (costs, cdf) in costs.count_extra.iter_mut().zip(&eob_extra[size][plane]) {
-                    fill(costs, cdf, plane);
+                    fill(costs, cdf);
                 }
             }
         }
@@ -167,7 +162,7 @@ impl LevelCosts {
                 for (costs, cdf) in costs[plane].iter_mut().zip(&cdfs[plane]) {
                     // Up to four steps of up to 3
                     let mut steps = [0.0; 4];
-                    fill(&mut steps, cdf, plane);
+                    fill(&mut steps, cdf);
                     for (above, cost) in costs.iter_mut().enumerate() {
                         let last = if above < 12 { steps[above % 3] } else { 0.0 };
                         *cost = (above / 3) as f32 * steps[3] + last;
@@ -186,11 +181,11 @@ impl LevelCosts {
                     &coeffs.eob_pt_1024[plane],
                 ];
                 for (costs, cdf) in self.counts.iter_mut().zip(rows) {
-                    fill(&mut costs[plane][class], cdf, plane);
+                    fill(&mut costs[plane][class], cdf);
                 }
             }
             for (costs, cdf) in self.signs[plane].iter_mut().zip(&cdfs.coeffs.dc_sign[plane]) {
-                fill(costs, cdf, plane);
+                fill(costs, cdf);
             }
         }
     }
@@ -204,7 +199,6 @@ impl LevelCosts {
         let costs = &self.sizes[context];
         let PlaneCosts { base, base_last, count_extra } = &costs.planes[plane];
         TransformCosts {
-            bit: self.bits[plane],
             all_zero: &costs.all_zero,
             base,
             base_last,
@@ -224,7 +218,6 @@ pub(super) fn size_context(size: TxSize) -> usize {
 /// What the coefficients of a transform cost.
 #[derive(Clone, Copy)]
 pub(super) struct TransformCosts<'a> {
-    pub bit: f32,
     /// For a transform with coefficients, and for one without them.
     pub all_zero: &'a [[f32; 2]; 13],
     /// The part of a level up to 3.
@@ -245,7 +238,7 @@ impl TransformCosts<'_> {
         }
         let bits = (count - 1).ilog2() as usize;
         let high = (count - 1) >> (bits - 1) & 1;
-        self.counts[bits + 1] + self.count_extra[bits - 1][high] + (bits - 1) as f32 * self.bit
+        self.counts[bits + 1] + self.count_extra[bits - 1][high] + (bits - 1) as f32 * BIT_PRICE
     }
 
     /// What the part of a level above 3 costs.
@@ -256,7 +249,7 @@ impl TransformCosts<'_> {
             return costs[(level - 3) as usize];
         }
         let length = (level - 14).ilog2();
-        costs[12] + (2 * length + 1) as f32 * self.bit
+        costs[12] + (2 * length + 1) as f32 * BIT_PRICE
     }
 }
 

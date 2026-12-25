@@ -40,6 +40,8 @@ pub(super) struct PlannedBlock {
     pub cfl_alpha: [i8; 2],
     /// Whether there are no coefficients at all.
     pub skip: bool,
+    /// The segment, which says how large the steps between levels are.
+    pub segment: u8,
     /// How the block is predicted from other frames, if it is.
     pub inter: Option<InterMode>,
     /// Which luma transforms of such a block are split: the largest one in bit 0, and the parts of
@@ -115,6 +117,7 @@ impl PlannedBlock {
             mode: self.luma.mode,
             uv_mode: self.chroma.mode,
             skip: self.skip,
+            segment_id: self.segment,
             is_decoded: true,
             ..BlockInfo::default()
         };

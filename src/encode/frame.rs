@@ -8,7 +8,7 @@ use super::headers;
 use super::motion::{guess_motion, Guesses};
 use super::plan::{Plan, Square};
 use super::pyramid::Pyramid;
-use super::quality::Quality;
+use super::quality::{usual_weights, FrameQuality};
 use super::search::{RowEnd, Search, SearchedRow, SUPERBLOCK_LOG2};
 use super::symbol::SymbolEncoder;
 use super::writer::BlockWriter;
@@ -17,7 +17,8 @@ use crate::cdf::Cdfs;
 use crate::frame::{Frame, Picture, Reference};
 use crate::grid::Grid;
 use crate::header::{
-    FrameHeader, FrameSize, SequenceHeader, StreamInfo, ALTREF_FRAME, BWDREF_FRAME, LAST_FRAME,
+    FrameHeader, FrameSize, Segmentation, SequenceHeader, StreamInfo, ALTREF_FRAME, BWDREF_FRAME,
+    LAST_FRAME,
 };
 use crate::motion::{project_motion, save_motion, SavedMotion};
 use crate::obu::ObuKind;
@@ -88,8 +89,8 @@ pub(super) struct FrameContext<'a> {
     pub source: &'a [Grid<u16>],
     /// The probabilities at the start of each tile.
     pub cdfs: &'a Cdfs,
-    /// The quantizer of each superblock, if they are not all the same.
-    pub quantizers: Option<&'a Grid<u8>>,
+    /// How well each part should look.
+    pub quality: &'a FrameQuality,
     /// What is known about other frames, if blocks can be predicted from them.
     pub inter: Option<&'a InterContext<'a>>,
 }
@@ -191,7 +192,7 @@ pub(super) fn encode_frame(
     sequence: &SequenceHeader,
     mut header: FrameHeader,
     references: Option<&References>,
-    quantizers: Option<&Grid<u8>>,
+    quality: &FrameQuality,
     threads: usize,
     data: &mut Vec<u8>,
 ) -> Reference {
@@ -210,7 +211,7 @@ pub(super) fn encode_frame(
         header: &header,
         source,
         cdfs: &cdfs,
-        quantizers,
+        quality,
         inter: inter.as_ref(),
     };
     let mut planes = source.to_vec();
@@ -224,8 +225,8 @@ pub(super) fn encode_frame(
             tiles.push((rows, columns, plans));
         }
     }
-    let quality = Quality::of_frame(sequence, &header);
-    let filters = Filters { sequence, source, grids, quality, threads };
+    let weights = usual_weights(sequence, &header);
+    let filters = Filters { sequence, source, grids, weights, quality, threads };
     let mut filtered_header = header.clone();
     let chosen = filters.run(&mut filtered_header, context.cdfs, &mut planes);
     let blocks = filters.grids.blocks;
@@ -241,7 +242,9 @@ pub(super) fn encode_frame(
     }
     cdfs.reset_counters();
 
-    write_obu(ObuKind::Frame, &join_tiles(sequence, &mut header, &tiles), data);
+    let segmentation = primary.map(|frame| &frame.reference.header.segmentation);
+    let content = join_tiles(sequence, &mut header, segmentation, &tiles);
+    write_obu(ObuKind::Frame, &content, data);
     let motion = save_motion(sequence, &header, &blocks);
     let StreamInfo { bit_depth, layout, color, .. } = sequence.info;
     let picture = Arc::new(Picture::from_planes(size, bit_depth, layout, color, planes));
@@ -306,7 +309,6 @@ fn write_tile(
     let mut levels = Default::default();
     let mut above = vec![Edge::default(); columns.len().div_ceil(size)];
     let mut previous = [Previous::default(); 3];
-    let mut quantizer = frame.header.quantization.base_index;
     for (row, plan) in rows.clone().step_by(size).zip(plans) {
         let mut edges = Edges::default();
         let mut plan = plan.read();
@@ -315,8 +317,6 @@ fn write_tile(
             let place = (row, column);
             let units = &filters.restoration;
             frame.write_restoration_units(place, units, &mut previous, &mut symbols, &mut cdfs);
-            let next =
-                frame.quantizers.map_or(quantizer, |indices| indices[(row / size, column / size)]);
             let mut writer = BlockWriter {
                 frame,
                 symbols: &mut symbols,
@@ -325,28 +325,29 @@ fn write_tile(
                 surroundings: frame.surroundings(rows, columns, blocks),
                 levels: &mut levels,
                 cdef: u32::try_from(filters.cdef[(row / size, column / size)]).ok(),
-                quantizers: Some([quantizer, next]),
             };
             writer.square(Square { row, column, log2: SUPERBLOCK_LOG2 }, &mut plan);
-            // A superblock without any coefficients does not change it.
-            if writer.quantizers.is_none() {
-                quantizer = next;
-            }
             *above = edges.above;
         }
     }
     (symbols.finish(), cdfs)
 }
 
-/// Puts the header and the tiles of a frame together.
-fn join_tiles(sequence: &SequenceHeader, header: &mut FrameHeader, tiles: &[Vec<u8>]) -> Vec<u8> {
+/// Puts the header and the tiles of a frame together. `segmentation` is that of the primary
+/// reference frame, if there is one.
+fn join_tiles(
+    sequence: &SequenceHeader,
+    header: &mut FrameHeader,
+    segmentation: Option<&Segmentation>,
+    tiles: &[Vec<u8>],
+) -> Vec<u8> {
     let (last, others) = tiles.split_last().expect("a frame has tiles");
     let largest = others.iter().map(Vec::len).max();
     if let Some(largest) = largest {
         header.tiles.size_bytes = (largest - 1).max(1).ilog2() as usize / 8 + 1;
     }
     let mut writer = BitWriter::default();
-    headers::write_frame(&mut writer, header, sequence);
+    headers::write_frame(&mut writer, header, sequence, segmentation);
     let mut data = writer.finish();
     if largest.is_some() {
         // tile_start_and_end_present_flag, which is not set

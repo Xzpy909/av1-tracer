@@ -21,6 +21,58 @@ pub(crate) fn split_context(block: BlockSize, size: TxSize, above: u8, left: u8)
         + usize::from(usize::from(left) < size.height())
 }
 
+/// Finds the segment that a block is likely to have, and the context for reading it. These depend
+/// on the segments of the blocks above, to the left and at the corner between them.
+pub(crate) fn predict_segment(
+    above: Option<u8>,
+    left: Option<u8>,
+    corner: Option<u8>,
+) -> (u8, usize) {
+    match (above, left, corner) {
+        (Some(above), Some(left), Some(corner)) => {
+            let predicted = if corner == above { above } else { left };
+            let context = match (corner == above, corner == left) {
+                (true, true) => 2,
+                (false, false) if above != left => 0,
+                _ => 1,
+            };
+            (predicted, context)
+        }
+        _ => (above.or(left).unwrap_or(0), 0),
+    }
+}
+
+/// Finds the number that stands for a segment. Small numbers are for segments that are close to
+/// the predicted one. `count` is the number of segments.
+pub(crate) fn code_segment(segment: u8, predicted: u8, count: u8) -> u8 {
+    let last = count - 1;
+    let distance = segment.abs_diff(predicted);
+    if distance <= predicted.min(last - predicted) {
+        2 * distance - u8::from(segment > predicted)
+    } else if 2 * predicted < count {
+        segment
+    } else {
+        last - segment
+    }
+}
+
+/// The opposite of `code_segment`. Returns nothing if there is no such segment.
+fn decode_segment(coded: u8, predicted: u8, count: u8) -> Option<u8> {
+    let last = count - 1;
+    let predicted = predicted.min(last);
+    let segment = if coded <= 2 * predicted.min(last - predicted) {
+        match coded % 2 {
+            1 => predicted + coded.div_ceil(2),
+            _ => predicted - coded / 2,
+        }
+    } else if 2 * predicted < count {
+        coded
+    } else {
+        last.checked_sub(coded)?
+    };
+    (segment < count).then_some(segment)
+}
+
 impl Tile<'_> {
     /// Reads everything about a block except for palettes, transform sizes and coefficients.
     pub(super) fn read_mode_info(&mut self, block: &mut Block) -> Result<()> {
@@ -141,50 +193,20 @@ impl Tile<'_> {
 
     /// Reads a segment, which is likely to be that of a block nearby.
     pub(super) fn read_segment(&mut self, block: &Block) -> Result<u8> {
-        let above = block.neighbors.above.map(|b| usize::from(b.segment_id));
-        let left = block.neighbors.left.map(|b| usize::from(b.segment_id));
+        let above = block.neighbors.above.map(|b| b.segment_id);
+        let left = block.neighbors.left.map(|b| b.segment_id);
         let corner = match (above, left) {
             (Some(_), Some(_)) => self.block_at(Some(block.row - 1), Some(block.column - 1)),
             _ => None,
         };
-        let corner = corner.map(|b| usize::from(b.segment_id));
-        let predicted = match (above, left) {
-            (None, left) => left.unwrap_or(0),
-            (Some(above), None) => above,
-            (Some(above), Some(_)) if corner == Some(above) => above,
-            (_, Some(left)) => left,
-        };
+        let (predicted, context) = predict_segment(above, left, corner.map(|b| b.segment_id));
         if block.info.skip {
-            return Ok(predicted as u8);
+            return Ok(predicted);
         }
-        let context = match corner {
-            None => 0,
-            _ if corner == above && corner == left => 2,
-            _ if corner == above || corner == left || above == left => 1,
-            _ => 0,
-        };
         let coded = self.symbols.symbol(&mut self.cdfs.modes.segment_id[context]);
-        let count = usize::from(self.frame.header.segmentation.last_active_segment) + 1;
-        // Numbers close to the predicted one come first.
-        let segment = if predicted == 0 {
-            Some(coded)
-        } else if predicted + 1 >= count {
-            (count - 1).checked_sub(coded)
-        } else if coded <= 2 * predicted.min(count - 1 - predicted) {
-            if coded % 2 == 1 {
-                Some(predicted + coded.div_ceil(2))
-            } else {
-                Some(predicted - coded / 2)
-            }
-        } else if 2 * predicted < count {
-            Some(coded)
-        } else {
-            (count - 1).checked_sub(coded)
-        };
-        match segment {
-            Some(segment) if segment < count => Ok(segment as u8),
-            _ => Err(DecodeError::Invalid("segment out of range")),
-        }
+        let count = self.frame.header.segmentation.last_active_segment + 1;
+        decode_segment(coded as u8, predicted, count)
+            .ok_or(DecodeError::Invalid("segment out of range"))
     }
 
     /// Reads which filter to use for the 64x64 samples around a block, once for each of them.
@@ -349,5 +371,39 @@ impl Tile<'_> {
                 self.read_tx_tree(block, row + y, column + x, part, depth + 1);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segments_are_decoded() {
+        for count in 1..=8 {
+            for predicted in 0..count {
+                let coded = |segment| code_segment(segment, predicted, count);
+                assert_eq!(coded(predicted), 0);
+                for segment in 0..count {
+                    assert_eq!(decode_segment(coded(segment), predicted, count), Some(segment));
+                }
+                let mut all: Vec<u8> = (0..count).map(coded).collect();
+                all.sort_unstable();
+                assert_eq!(all, Vec::from_iter(0..count));
+            }
+        }
+    }
+
+    #[test]
+    fn segments_are_predicted() {
+        let predict = |above, left, corner| predict_segment(above, left, corner);
+        assert_eq!(predict(None, None, None), (0, 0));
+        assert_eq!(predict(Some(3), None, None), (3, 0));
+        assert_eq!(predict(None, Some(5), None), (5, 0));
+        assert_eq!(predict(Some(3), Some(5), Some(3)), (3, 1));
+        assert_eq!(predict(Some(3), Some(5), Some(5)), (5, 1));
+        assert_eq!(predict(Some(3), Some(3), Some(5)), (3, 1));
+        assert_eq!(predict(Some(3), Some(5), Some(7)), (5, 0));
+        assert_eq!(predict(Some(3), Some(3), Some(3)), (3, 2));
     }
 }

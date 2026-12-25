@@ -51,7 +51,7 @@ impl ForwardTransform {
     /// column, without those for high frequencies that AV1 does not store. The columns are as high
     /// as the block, but at most 32. The numbers are 8 times as large as those of a transform that
     /// keeps the sum of the squares.
-    pub fn run(&mut self, kind: TxType, differences: &[i16], number: usize) -> &[f32] {
+    pub fn run(&mut self, kind: TxType, differences: &[i16], number: usize) -> &mut [f32] {
         let (width, height) = (self.size.width(), self.size.height());
         let coded_height = height.min(32);
         let length = width * coded_height;
@@ -446,8 +446,8 @@ mod tests {
                 let shift = [0, 0, 0, 0, 0, 1, 1, 2, 2][width_log2 + height_log2 - 4];
                 forward.start(size);
                 let results = forward.run(kind, &differences, 0);
-                for (value, &result) in coefficients.values.iter_mut().zip(results) {
-                    *value = (result / (1 << shift) as f32).round() as i32;
+                for (value, result) in coefficients.values.iter_mut().zip(results) {
+                    *value = (*result / (1 << shift) as f32).round() as i32;
                 }
                 let mut output = vec![512; width * height];
                 let transform = Transform {

@@ -4,8 +4,8 @@
 use super::Filters;
 use crate::cdf::Cdfs;
 use crate::encode::costs::BitCounter;
+use crate::encode::quality::BIT_PRICE;
 use crate::encode::restoration::{write_filter, WienerFilter};
-use crate::encode::search::squared_error;
 use crate::filter::restoration::{Buffers, Units, REACH, STRIDE};
 use crate::grid::Grid;
 use crate::header::{FrameHeader, Restoration, RestorationKind};
@@ -36,14 +36,14 @@ impl Filters<'_> {
         let all = in_parallel(self.threads, work, |(plane, (samples, deblocked))| {
             let mut buffers = Buffers::default();
             let mut units = Units::without_filters(self.sequence, header, plane);
-            let search = UnitSearch { plane, deblocked, samples, source: &self.source[plane] };
+            let search = UnitSearch { filters: self, plane, deblocked, samples };
             let filters = search.find_filters(&units, &mut buffers);
             for (unit, &filter) in units.filters.data_mut().iter_mut().zip(filters.data()) {
                 *unit = Some(RestorationFilter::Wiener(filter));
             }
             let mut restored = samples.clone();
             units.restore(deblocked, samples, &mut restored, &mut buffers);
-            let price = self.quality.bit_prices()[plane.min(1)];
+            let price = BIT_PRICE / self.weights[plane];
             let filters = search.choose(&units, &filters, &mut restored, cdfs, price);
             *samples = restored;
             filters
@@ -59,16 +59,17 @@ impl Filters<'_> {
 
 /// Looks for the filters of a plane.
 struct UnitSearch<'a> {
+    filters: &'a Filters<'a>,
     plane: usize,
     deblocked: &'a Grid<u16>,
     samples: &'a Grid<u16>,
-    source: &'a Grid<u16>,
 }
 
 impl UnitSearch<'_> {
     /// Finds the filter with the smallest squared error for each unit: first the best one for the
     /// horizontal direction alone, and then a vertical one for what comes out of it.
     fn find_filters(&self, units: &Units, buffers: &mut Buffers) -> Grid<WienerFilter> {
+        let source = &self.filters.source[self.plane];
         let (rows, columns) = (units.filters.rows(), units.filters.columns());
         let mut filters = Grid::new(rows.clone(), columns.clone(), WienerFilter::default());
         let mut lines = vec![0.0; buffers.input().len()];
@@ -86,7 +87,7 @@ impl UnitSearch<'_> {
                 }
                 let sums = &mut sums[part.unit];
                 for (y, row) in part.rows.enumerate() {
-                    let source = self.source.row(row, part.columns.clone());
+                    let source = source.row(row, part.columns.clone());
                     if direction == HORIZONTAL {
                         let line = &input[(y + REACH) * STRIDE..];
                         sums.add_line(std::array::from_fn(|i| &line[i..]), source);
@@ -118,9 +119,8 @@ impl UnitSearch<'_> {
         let all = 0..self.samples.rows().end;
         for part in units.parts(all.clone()) {
             for row in part.rows {
-                let source = self.source.row(row, part.columns.clone());
                 let error = |samples: &Grid<u16>| {
-                    squared_error(samples.row(row, part.columns.clone()), source) as f32
+                    self.filters.line_error(self.plane, row, part.columns.clone(), samples)
                 };
                 gains[part.unit] += error(self.samples) - error(output);
             }

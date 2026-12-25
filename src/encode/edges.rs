@@ -3,7 +3,7 @@
 use super::plan::PlannedBlock;
 use crate::block::{mode, BlockSize, TxSize};
 use crate::tile::coefficients::{sign_context, zero_context};
-use crate::tile::modes::{mode_context, split_context};
+use crate::tile::modes::{mode_context, predict_segment, split_context};
 
 /// What the blocks along an edge of a superblock leave behind. There is one entry for every 4
 /// samples of a plane. The values at the start stand for places outside of the tile.
@@ -22,6 +22,7 @@ pub(super) struct Edge {
     luma_modes: [u8; 16],
     chroma_modes: [u8; 16],
     skips: [bool; 16],
+    segments: [Option<u8>; 16],
 }
 
 impl Default for Edge {
@@ -34,6 +35,7 @@ impl Default for Edge {
             luma_modes: [mode::DC; 16],
             chroma_modes: [mode::DC; 16],
             skips: [false; 16],
+            segments: [None; 16],
         }
     }
 }
@@ -46,6 +48,9 @@ impl Default for Edge {
 pub(super) struct Edges {
     pub above: Edge,
     pub left: Edge,
+    /// The segments of the blocks that are both above and to the left of each place at the left
+    /// edge.
+    corner_segments: [Option<u8>; 16],
 }
 
 impl Edges {
@@ -59,6 +64,12 @@ impl Edges {
 
     pub fn skip_context(&self, (row, column): (usize, usize)) -> usize {
         usize::from(self.above.skips[column % 16]) + usize::from(self.left.skips[row % 16])
+    }
+
+    /// The segment that a block is likely to have, and the context for writing it.
+    pub fn predict_segment(&self, (row, column): (usize, usize)) -> (u8, usize) {
+        let [above, left] = [self.above.segments[column % 16], self.left.segments[row % 16]];
+        predict_segment(above, left, self.corner_segments[row % 16])
     }
 
     /// Selects probabilities for the luma mode, by the modes above and to the left.
@@ -154,6 +165,7 @@ impl Edges {
             edge.sizes[range.clone()].fill(side.ilog2() as u8);
             edge.luma_modes[range.clone()].fill(info.mode);
             edge.skips[range.clone()].fill(info.skip);
+            edge.segments[range.clone()].fill(Some(block.segment));
             let intra_tx_side = if info.is_inter { side } else { tx_side };
             edge.intra_tx_sizes[range.clone()].fill(intra_tx_side as u8);
             if !info.is_inter || info.skip {
@@ -161,6 +173,8 @@ impl Edges {
             }
         };
         let (row, column) = (block.row, block.column);
+        self.corner_segments[row % 16..][..size.height4()].fill(Some(block.segment));
+        self.corner_segments[row % 16] = self.above.segments[column % 16 + size.width4() - 1];
         set(&mut self.above, column, size.width4(), size.width(), tx_size.width());
         set(&mut self.left, row, size.height4(), size.height(), tx_size.height());
         if block.has_chroma {

@@ -7,14 +7,14 @@ mod restoration;
 pub(super) use restoration::UnitFilters;
 
 use super::plan::Plan;
-use super::quality::Quality;
-use super::search::squared_error;
+use super::quality::FrameQuality;
 use crate::block::{BlockInfo, TxSize};
 use crate::cdf::Cdfs;
 use crate::filter::cdef::filter_directions;
 use crate::filter::CodedFrame;
 use crate::grid::Grid;
 use crate::header::{FrameHeader, FrameSize, SequenceHeader};
+use std::ops::Range;
 
 /// What the filters need to know about the blocks of a frame.
 pub(super) struct BlockGrids {
@@ -63,7 +63,9 @@ pub(super) struct Filters<'a> {
     /// The samples to encode.
     pub source: &'a [Grid<u16>],
     pub grids: BlockGrids,
-    pub quality: Quality,
+    /// How much squared errors count in each plane, compared with bits.
+    pub weights: [f32; 3],
+    pub quality: &'a FrameQuality,
     pub threads: usize,
 }
 
@@ -90,11 +92,25 @@ impl Filters<'_> {
     }
 
     /// The sum of the squared differences between a plane and the source, in the visible part.
-    fn error(&self, size: &FrameSize, plane: usize, samples: &Grid<u16>) -> u64 {
+    /// Each one counts as much as its weight says.
+    fn error(&self, size: &FrameSize, plane: usize, samples: &Grid<u16>) -> f32 {
         let (shift_x, shift_y) = self.sequence.shifts(plane);
         let (width, height) = size.plane_size(shift_x, shift_y);
-        let row = |y| squared_error(samples.row(y, 0..width), self.source[plane].row(y, 0..width));
-        (0..height).map(row).sum()
+        (0..height).map(|y| self.line_error(plane, y, 0..width, samples)).sum()
+    }
+
+    /// The same for a part of a line.
+    fn line_error(
+        &self,
+        plane: usize,
+        row: usize,
+        columns: Range<usize>,
+        samples: &Grid<u16>,
+    ) -> f32 {
+        let source = self.source[plane].row(row, columns.clone());
+        let samples = samples.row(row, columns.clone());
+        let shifts = self.sequence.shifts(plane);
+        self.quality.line_error(shifts, (row, columns.start), source, samples)
     }
 }
 

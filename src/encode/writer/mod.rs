@@ -13,6 +13,7 @@ use crate::header::TxMode;
 use crate::predict::intra::IntraMode;
 use crate::tile::candidates::Surroundings;
 use crate::tile::coefficients::Levels;
+use crate::tile::modes::code_segment;
 use crate::tile::{split_probability, Partition};
 
 /// Writes what is known about blocks. With another receiver for the symbols, this can also count
@@ -29,8 +30,6 @@ pub(super) struct BlockWriter<'a, S> {
     /// Which directional filter to use for the superblock. The first block with coefficients
     /// takes it.
     pub cdef: Option<u32>,
-    /// The quantizers of the superblock before and of this one. The first block takes them.
-    pub quantizers: Option<[u8; 2]>,
 }
 
 impl<S: SymbolSink> BlockWriter<'_, S> {
@@ -73,14 +72,10 @@ impl<S: SymbolSink> BlockWriter<'_, S> {
     fn block(&mut self, plan: &mut PlanReader) {
         let block = plan.block();
         self.skip(block);
+        self.segment(block);
         if !block.skip {
             if let Some(index) = self.cdef.take() {
                 self.symbols.bits(index, u32::from(self.frame.header.cdef.bits));
-            }
-        }
-        if !(block.skip && block.size == BlockSize::B64x64) {
-            if let Some([before, now]) = self.quantizers.take() {
-                self.quantizer_change(i32::from(now) - i32::from(before));
             }
         }
         if self.frame.inter.is_some() {
@@ -106,29 +101,22 @@ impl<S: SymbolSink> BlockWriter<'_, S> {
         self.edges.finish_block(block, self.frame.shifts(1));
     }
 
-    /// Writes how the quantizer changes.
-    fn quantizer_change(&mut self, change: i32) {
-        let deltas = &self.frame.header.deltas;
-        if !deltas.quantizer {
-            return;
-        }
-        let steps = change >> deltas.quantizer_shift;
-        let size = steps.unsigned_abs();
-        self.symbols.symbol(size.min(3) as usize, &mut self.cdfs.modes.delta_q);
-        if size > 2 {
-            let bits = (size - 1).ilog2();
-            self.symbols.bits(bits - 1, 3);
-            self.symbols.bits(size - 1 - (1 << bits), bits);
-        }
-        if size > 0 {
-            self.symbols.bits(u32::from(steps < 0), 1);
-        }
-    }
-
     /// Writes whether a block has no coefficients.
     pub fn skip(&mut self, block: &PlannedBlock) {
         let context = self.edges.skip_context((block.row, block.column));
         self.symbols.flag(block.skip, &mut self.cdfs.modes.skip[context]);
+    }
+
+    /// Writes the segment of a block. One without coefficients has the predicted one.
+    pub fn segment(&mut self, block: &PlannedBlock) {
+        let segmentation = &self.frame.header.segmentation;
+        if !segmentation.enabled || block.skip {
+            return;
+        }
+        let (predicted, context) = self.edges.predict_segment((block.row, block.column));
+        let count = segmentation.last_active_segment + 1;
+        let coded = code_segment(block.segment, predicted, count);
+        self.symbols.symbol(usize::from(coded), &mut self.cdfs.modes.segment_id[context]);
     }
 
     pub fn luma_mode(&mut self, block: &PlannedBlock, mode: IntraMode) {

@@ -113,6 +113,22 @@ impl Segmentation {
         Ok(s)
     }
 
+    /// Segments that differ in the quantizer index, by the given numbers. Every block says to which
+    /// one it belongs.
+    pub fn with_quantizers(changes: &[i16]) -> Self {
+        let mut s = Segmentation { enabled: true, update_map: true, ..Default::default() };
+        for (segment, &change) in s.features.iter_mut().zip(changes) {
+            segment[Feature::Quantizer as usize] = Some(change);
+            s.last_active_segment = changes.len() as u8 - 1;
+        }
+        s
+    }
+
+    /// Whether the segments have the same features as those of another frame.
+    pub fn has_same_features(&self, other: &Self) -> bool {
+        self.features == other.features
+    }
+
     /// The value of a feature, if the segment has it.
     pub fn feature(&self, segment: u8, feature: Feature) -> Option<i32> {
         self.features[usize::from(segment)][feature as usize].map(i32::from)

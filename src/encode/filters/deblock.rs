@@ -55,7 +55,7 @@ impl Filters<'_> {
             let mut levels = vec![center.saturating_sub(step), (center + step).min(MAX_LEVEL)];
             levels.retain(|&level| level != center);
             let results = in_parallel(self.threads, levels, |level| (error(level), level));
-            best = results.into_iter().fold(best, Ord::min);
+            best = results.into_iter().fold(best, |a, b| if b < a { b } else { a });
             if best.1 == center {
                 step /= 2;
             }

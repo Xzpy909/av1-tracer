@@ -6,7 +6,7 @@
 
 use super::frame::Original;
 use super::motion::{guess_motion, refine, Guesses, WholeSamples};
-use super::search::squared_error;
+use super::quality::squared_error;
 use crate::block::Mv;
 use crate::pool::in_parallel;
 use crate::predict::inter::{predict, Buffers, Motion, Scale, Source, ToSamples, SHARP};
@@ -117,7 +117,7 @@ impl Cleaner<'_> {
         refine(start, &[4, 2, 1], |mv| {
             self.predict(0, (row, column), other, mv, buffers, &mut predicted);
             let rows = samples.chunks(source.stride()).zip(predicted.chunks_exact(SIZE));
-            rows.map(|(a, b)| squared_error(&a[..SIZE], b)).sum::<u64>() as f32
+            rows.map(|(a, b)| squared_error(&a[..SIZE], b)).sum::<u32>() as f32
         })
     }
 
@@ -241,7 +241,7 @@ mod tests {
             let [a, b] = [a, b].map(|frame| frame.planes()[0].row(row, columns.clone()));
             squared_error(a, b)
         });
-        rows.sum::<u64>() as f32 / columns.len().pow(2) as f32
+        rows.sum::<u32>() as f32 / columns.len().pow(2) as f32
     }
 
     /// Several frames show the same that moves, and each has its own noise.

@@ -8,7 +8,7 @@ use super::frame::Original;
 use super::group::{steps, Step};
 use super::motion::{guess_motion, Guesses, Offset, WholeSamples};
 use super::pyramid::difference;
-use super::search::SUPERBLOCK_LOG2;
+use super::quality::geometric_average;
 use crate::block::Mv;
 use crate::grid::Grid;
 use crate::pool::in_parallel;
@@ -17,7 +17,7 @@ use crate::pool::in_parallel;
 pub(super) type Importance = Grid<f32>;
 
 /// Blocks with so many luma samples on each side are compared.
-const SIZE: usize = 16;
+pub(super) const SIZE: usize = 16;
 
 /// A frame of a group, and the closest ones before and after it that are encoded earlier. These are
 /// all indices, where 0 stands for the frame before the group.
@@ -196,26 +196,12 @@ fn compare_average(
     difference((plane.tail(y, x), plane.stride), (&average, SIZE), (SIZE, SIZE)) as f32
 }
 
-/// Chooses the size of the steps for each superblock. `step` is the size for an importance of 1.
-pub(super) fn choose_steps(importance: &Importance, step: f32) -> Grid<f32> {
-    const BLOCKS: usize = (1 << SUPERBLOCK_LOG2) / SIZE;
-    let (rows, columns) = (importance.rows().end, importance.columns().end);
-    let mut output = Grid::new(0..rows.div_ceil(BLOCKS), 0..columns.div_ceil(BLOCKS), 0.0);
-    for row in output.rows() {
-        for column in output.columns() {
-            let columns = column * BLOCKS..((column + 1) * BLOCKS).min(columns);
-            let rows = row * BLOCKS..((row + 1) * BLOCKS).min(rows);
-            let count = rows.len() * columns.len();
-            let sum: f32 = rows.flat_map(|row| importance.row(row, columns.clone())).sum();
-            output[(row, column)] = (sum / count as f32).powf(-0.5);
-        }
-    }
+/// How much errors matter in each block, given how important the blocks are.
+pub(super) fn weights(importance: &Importance) -> Grid<f32> {
     // Differences inside of a frame bring less than those between frames.
-    let logarithms: f32 = output.data().iter().map(|factor| factor.ln()).sum();
-    let average = (logarithms / output.data().len() as f32).exp();
-    for factor in output.data_mut() {
-        *factor = step * average * (*factor / average).sqrt();
-    }
+    let average = geometric_average(importance);
+    let mut output = importance.clone();
+    output.data_mut().iter_mut().for_each(|value| *value = (*value * average).sqrt());
     output
 }
 
@@ -251,9 +237,8 @@ mod tests {
         // The last frame of the group matters more if there is another group.
         assert!(find(true)[8][(3, 1)] > importance[8][(3, 1)] + 3.0);
 
-        let steps = choose_steps(&importance[0], 10.0);
-        assert_eq!((steps.rows(), steps.columns()), (0..2, 0..2));
-        assert!(steps[(0, 0)] < 0.75 * steps[(0, 1)] && steps[(0, 1)] < 10.0);
+        let weights = weights(&importance[0]);
+        assert!(weights[(3, 1)] > 1.8 * weights[(3, 6)] && weights[(3, 6)] > 1.0);
     }
 
     #[test]

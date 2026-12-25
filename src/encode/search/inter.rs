@@ -1,7 +1,6 @@
 //! Choosing how to predict a block from other frames.
 
 use super::prediction::{Predictor, Room};
-use super::transform::squared_error;
 use super::{Search, WHOLE};
 use crate::block::{mode, BlockInfo, Mv, TxSize};
 use crate::encode::estimate::estimate;
@@ -365,8 +364,13 @@ impl Search<'_> {
         self.plan.blocks.push(block);
         let (start, edges) = (self.plan.mark(), self.edges);
         let planes = block.planes(self.planes.len());
-        let skip_bits = [false, true]
-            .map(|skip| self.count_bits(|writer| writer.skip(&PlannedBlock { skip, ..block })));
+        let skip_bits = [false, true].map(|skip| {
+            let block = PlannedBlock { skip, ..block };
+            self.count_bits(|writer| {
+                writer.skip(&block);
+                writer.segment(&block);
+            })
+        });
 
         for plane in 0..planes {
             let (row, column) = self.place_in(plane, &block);
@@ -394,6 +398,7 @@ impl Search<'_> {
             self.plan.truncate(start);
             self.edges = edges;
             (block.skip, block.tx_splits) = (true, 0);
+            block.segment = self.edges.predict_segment(place).0;
             self.edges.clear_coefficients(&block, self.frame.shifts(1));
             cost += skip_bits[1] + error_without;
         }
@@ -416,24 +421,17 @@ impl Search<'_> {
         (block.row >> shift_y, block.column >> shift_x)
     }
 
-    /// The squared error of a block as far as it is inside of the frame.
+    /// What the errors in a block cost, as far as it is inside of the frame.
     fn error(&self, block: &PlannedBlock) -> f32 {
-        let mut total = 0.0;
-        for plane in 0..block.planes(self.planes.len()) {
+        let planes = 0..block.planes(self.planes.len());
+        let costs = planes.map(|plane| {
             let (row, column) = self.place_in(plane, block);
             let end = self.frame.plane_end4(plane);
             let size = block.plane_size(plane);
-            let rows = row * 4..(row + size.height4()).min(end.0) * 4;
-            let columns = column * 4..(column + size.width4()).min(end.1) * 4;
-            let (source, samples) = (&self.frame.source[plane], &self.planes[plane]);
-            let error: u64 = rows
-                .map(|y| {
-                    squared_error(source.row(y, columns.clone()), samples.row(y, columns.clone()))
-                })
-                .sum();
-            total += error as f32 * self.quality.weights[plane.min(1)];
-        }
-        total
+            let size = (size.width4().min(end.1 - column), size.height4().min(end.0 - row));
+            self.error_cost(plane, (row, column), size)
+        });
+        costs.sum()
     }
 
     /// Finds the best way to split a luma transform of an inter block, and adds the result to the
@@ -540,8 +538,7 @@ impl Search<'_> {
         self.coder.subtract(samples, (predicted.tail(y, x), predicted.stride()), size);
         let coded = self.choose_levels(block, plane, place, size, color_type, TRIED_TYPES);
         let count = self.add_levels(plane, place, size, coded.kind);
-        let weight = self.quality.weights[plane.min(1)];
-        (Outcome { bits: coded.bits * weight, gain: coded.gain * weight }, count)
+        (Outcome { bits: coded.bits, gain: coded.gain }, count)
     }
 
     /// Adds the levels of a block to its prediction.
@@ -554,8 +551,9 @@ impl Search<'_> {
             for ((row, column), size) in block.transforms(plane, shifts, &self.frame.header.size) {
                 let (kind, levels) = plan.transform();
                 let output = samples.tail_mut(row * 4, column * 4);
-                let quantizer = &self.quality.quantizers[plane];
-                self.coder.rebuild(kind, size, quantizer, levels, output, stride);
+                let quantizer = &self.quality.quantizers()[plane];
+                let matrix = self.quality.matrices(plane).get(size, kind);
+                self.coder.rebuild(kind, size, (quantizer, matrix), levels, output, stride);
             }
         }
     }
@@ -566,7 +564,7 @@ impl Search<'_> {
 struct Outcome {
     /// The cost of all bits.
     bits: f32,
-    /// By how much the levels make the squared error smaller.
+    /// By how much the levels make the cost of the error smaller.
     gain: f32,
 }
 

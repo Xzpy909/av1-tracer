@@ -2,6 +2,7 @@
 
 use super::coefficients::Order;
 use super::costs::TransformCosts;
+use super::quality::BIT_PRICE;
 use crate::block::TxSize;
 use crate::header::Quantization;
 use crate::tables::quantizer::{AC, DC};
@@ -15,7 +16,7 @@ pub(super) struct Quantizer {
 }
 
 /// The squares of coefficients are so many times as large as the squares of samples.
-const SCALE: f32 = 64.0;
+pub(super) const SCALE: f32 = 64.0;
 
 impl Quantizer {
     pub fn new(quantization: &Quantization, plane: usize, bit_depth: u8) -> Self {
@@ -52,14 +53,15 @@ impl Quantizer {
         sums.iter().sum::<f32>() * (1.0 / (1 << 23) as f32)
     }
 
-    /// The coefficient that the decoder gets for a level.
-    pub fn dequantize(&self, level: i32, is_first: bool, size: TxSize) -> i32 {
+    /// The coefficient that the decoder gets for a level. `factor` comes from a matrix and is in
+    /// units of 1/32.
+    pub fn dequantize(&self, level: i32, is_first: bool, size: TxSize, factor: u32) -> i32 {
         let shift = match size.width_log2() + size.height_log2() {
             0..=8 => 0,
             9 | 10 => 1,
             _ => 2,
         };
-        let step = self.steps[usize::from(!is_first)];
+        let step = (self.steps[usize::from(!is_first)] * factor + 16) >> 5;
         let value = ((level.unsigned_abs().wrapping_mul(step) & 0xFF_FFFF) >> shift) as i32;
         let limit = 1 << (7 + self.bit_depth);
         (value * level.signum()).clamp(-limit, limit - 1)
@@ -93,7 +95,7 @@ pub(super) struct Choice {
     pub count: usize,
     /// What they cost.
     pub bits: f32,
-    /// By how much they make the squared error smaller.
+    /// By how much they make the cost of the error smaller.
     pub gain: f32,
 }
 
@@ -104,19 +106,21 @@ impl LevelChooser {
     }
 
     /// Finds levels that make the sum of the squared error and the cost of their bits small.
-    /// Returns nothing if all coefficients are close to zero.
+    /// `weight` says how much the error counts. Returns nothing if all coefficients are close to
+    /// zero.
     pub fn choose(
         &mut self,
         coefficients: &[f32],
         order: Order,
         quantizer: &Quantizer,
+        weight: f32,
         costs: &TransformCosts,
         sign_context: usize,
     ) -> Option<Choice> {
         if self.round(coefficients, quantizer) == 0 {
             return None;
         }
-        let mut run = |order| self.run(coefficients, order, quantizer, costs, sign_context);
+        let mut run = |order| self.run(coefficients, order, quantizer, weight, costs, sign_context);
         match order.class {
             Class::Both => run(order.with_class(Class::Both)),
             Class::Rows => run(order.with_class(Class::Rows)),
@@ -147,10 +151,12 @@ impl LevelChooser {
         coefficients: &[f32],
         order: Order,
         quantizer: &Quantizer,
+        weight: f32,
         costs: &TransformCosts,
         sign_context: usize,
     ) -> Option<Choice> {
         let steps = quantizer.steps.map(|step| step as f32);
+        let weight = weight / SCALE;
         let last = (0..coefficients.len()).rev();
         let last = last.into_iter().find(|&i| self.nearest[order.index_of(i) % 1024] > 0)?;
 
@@ -176,7 +182,7 @@ impl LevelChooser {
             let step = steps[usize::from(i > 0)];
             let sign = match i {
                 0 => costs.signs[sign_context][usize::from(coefficient < 0.0)],
-                _ => costs.bit,
+                _ => BIT_PRICE,
             };
             let (last_context, last_range_context) = order.last_contexts(i, place);
             let count_cost = costs.count(i + 1);
@@ -185,7 +191,7 @@ impl LevelChooser {
             let lowest = nearest - u32::from(nearest > 1 && nearest as f32 * step > size);
             for level in lowest..=nearest {
                 let value = level as f32 * step;
-                let level_gain = value * (2.0 * size - value) * (1.0 / SCALE);
+                let level_gain = value * (2.0 * size - value) * weight;
                 let (part, has_range) = (level.min(3) as usize, level >= 3);
                 let range = |context: usize| match has_range {
                     true => costs.range(context, level),
