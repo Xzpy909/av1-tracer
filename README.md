@@ -39,7 +39,7 @@ Not supported:
 The encoder makes AVIF images and videos with 8, 10 and 12 bits, in all chroma layouts. dav1d and
 libaom decode its videos to exactly the frames that it expects, and libavif reads its images with
 everything in them. If they should look equally good, photos are about 20 % and screenshots about
-30 % smaller than those from libaom at speed 6, and videos are about 7 % smaller than those from
+30 % smaller than those from libaom at speed 6, and videos are about 8 % smaller than those from
 libaom at speed 4. But it takes several times as long, see [Speed and size](#speed-and-size).
 
 ## Use
@@ -203,8 +203,8 @@ the most, because their blocks can have a palette, or be copied from another pla
 | Photos and drawings (4:4:4): libaom 3.8, speed 6 | -21.0 % | -22.9 % | -3.8 % |
 | Photos and drawings (4:2:0): libaom 3.8, speed 6 | -20.5 % | -18.9 % | -4.3 % |
 | Screenshots (4:4:4): libaom 3.8, speed 6 | -31.7 % | -29.3 % | -22.0 % |
-| Videos: libaom 3.8, speed 4 | -7.3 % | -5.6 % | +7.9 % |
-| Videos: SVT-AV1 1.7, preset 5 | -6.3 % | -7.8 % | +11.5 % |
+| Videos: libaom 3.8, speed 4 | -8.0 % | -6.4 % | +7.3 % |
+| Videos: SVT-AV1 1.7, preset 5 | -7.0 % | -8.7 % | +10.9 % |
 
 ## Tests
 
