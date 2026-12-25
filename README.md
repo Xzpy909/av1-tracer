@@ -38,9 +38,9 @@ Not supported:
 
 The encoder makes AVIF images and videos with 8, 10 and 12 bits, in all chroma layouts. dav1d and
 libaom decode its videos to exactly the frames that it expects, and libavif reads its images with
-everything in them. Images are about 10 % smaller than those from libaom at speed 6 with the same
-quality, see [Speed and size](#speed-and-size). Videos are still much larger than they have to be,
-because every frame is a key frame.
+everything in them. With the same quality, images are about 10 % smaller than those from libaom at
+speed 6, and videos are about as large as those from libaom at speed 4. But it takes several times as
+long, see [Speed and size](#speed-and-size).
 
 ## Use
 
@@ -132,7 +132,9 @@ for packet in encoder.finish()? {
 writer.finish()?;
 ```
 
-`packet.frame` is the frame that a decoder gets from the packet.
+`packet.frame` is the frame that a decoder gets from the packet. Most packets come some frames later,
+because the encoder looks at what follows. There is a key frame at the start of each new scene, and
+at least every `settings.key_distance` frames.
 
 ### Threads
 
@@ -190,6 +192,15 @@ which is closer to what people see. The numbers are averages over a range of qua
 | --- | ---: | ---: |
 | 4:4:4 | -10.6 % | -10.0 % |
 | 4:2:0 | -9.9 % | -10.3 % |
+
+Encoding a video takes about 3.6 seconds per megapixel on one thread, which is 4 times as long as
+libaom takes at speed 4. This is how the sizes compare, for 9 clips that were not used during
+development either. They have 65 frames with about 640x270 pixels.
+
+| Compared with | Same PSNR | Same SSIMULACRA2 |
+| --- | ---: | ---: |
+| libaom 3.8, speed 4 | +1.5 % | -1.7 % |
+| SVT-AV1 1.7, preset 5 | +4.4 % | -0.7 % |
 
 ## Tests
 
