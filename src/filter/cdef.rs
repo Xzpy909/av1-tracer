@@ -1,7 +1,7 @@
 //! The constrained directional enhancement filter (CDEF): removes noise around edges while
 //! following their direction.
 
-use crate::draw::Drawing;
+use super::CodedFrame;
 use crate::grid::Grid;
 use crate::header::{CdefStrength, FrameHeader, FrameSize};
 use std::ops::Range;
@@ -18,38 +18,27 @@ pub(super) fn is_used(header: &FrameHeader) -> bool {
     cdef.luma.iter().chain(&cdef.chroma).any(|strength| *strength != CdefStrength::default())
 }
 
-/// Filters a band. `outputs` has a copy of its samples. The input has space around the frame, which
-/// this fills.
-pub(super) fn filter_directions(
-    drawing: &Drawing,
-    band: usize,
+/// Filters some rows of luma samples, and the same part of the other planes. `outputs` has a copy
+/// of the samples. The input has space around the frame, which this fills.
+pub(crate) fn filter_directions(
+    frame: &CodedFrame,
+    rows: Range<usize>,
     inputs: &mut [Grid<u16>],
     outputs: &mut [Grid<u16>],
 ) {
-    let cdef = &drawing.header.cdef;
-    let bit_depth = drawing.sequence.info.bit_depth;
-    let size = &drawing.header.size;
-    let rows = drawing.picture.band_rows(band, 0);
-    for (plane, input) in inputs.iter_mut().enumerate() {
-        let (shift_x, shift_y) = drawing.shifts(plane);
-        mark_outside(input, rows.clone(), size, (shift_x, shift_y));
-    }
+    let cdef = &frame.header.cdef;
+    mark_outside(frame, rows.clone(), inputs);
     let mut blocks = Vec::with_capacity(16);
     for row in (rows.start / 4..rows.end / 4).step_by(2) {
-        for column in (0..size.mi_cols).step_by(16) {
-            let Ok(index) = usize::try_from(drawing.cdef[(row / 16, column / 16)]) else {
+        for column in (0..frame.header.size.mi_cols).step_by(16) {
+            let Ok(index) = usize::try_from(frame.cdef[(row / 16, column / 16)]) else {
                 continue;
             };
             blocks.clear();
-            for c in (column..size.mi_cols.min(column + 16)).step_by(2) {
-                let is_skipped = |r| drawing.blocks.row(r, c..c + 2).iter().all(|b| b.skip);
-                if !(is_skipped(row) && is_skipped(row + 1)) {
-                    blocks.push(Block::new(row, c));
-                }
-            }
+            add_blocks(frame, row, column, &mut blocks);
             if cdef.luma[index].primary > 0 || cdef.chroma[index].primary > 0 {
                 for block in &mut blocks {
-                    block.find_direction(&inputs[0], bit_depth);
+                    block.find_direction(&inputs[0], frame.sequence.info.bit_depth);
                 }
             }
             for (plane, (input, output)) in inputs.iter().zip(outputs.iter_mut()).enumerate() {
@@ -57,28 +46,36 @@ pub(super) fn filter_directions(
                 if strength == CdefStrength::default() {
                     continue;
                 }
-                let shifts = drawing.shifts(plane);
-                let filter = Filter {
-                    strength,
-                    damping: cdef.damping - u8::from(plane > 0),
-                    bit_depth,
-                    is_luma: plane == 0,
-                    shifts,
-                };
+                let filter = Filter::new(frame, plane, strength);
                 for block in &blocks {
-                    let x = (block.column * 4) >> shifts.0;
-                    let y = (block.row * 4) >> shifts.1;
+                    let (y, x) = block.place(frame.shifts(plane));
                     let stride = output.stride();
-                    filter.apply(block, input, input.index(y, x), output.tail_mut(y, x), stride);
+                    filter.apply(block, input, output.tail_mut(y, x), stride);
                 }
             }
         }
     }
 }
 
-/// Marks the samples around the frame, as far as they are close to a band. The rows are those of
-/// luma.
-fn mark_outside(
+/// Collects the blocks of 8x8 luma samples in a row that the filter does not leave out. The
+/// position is in units of 4 luma samples. The row ends with an area of 64x64 samples.
+pub(crate) fn add_blocks(frame: &CodedFrame, row: usize, column: usize, blocks: &mut Vec<Block>) {
+    for column in (column..frame.header.size.mi_cols.min(column + 16)).step_by(2) {
+        let is_skipped = |row| frame.blocks.row(row, column..column + 2).iter().all(|b| b.skip);
+        if !(is_skipped(row) && is_skipped(row + 1)) {
+            blocks.push(Block { row, column, direction: 0, variance: 0 });
+        }
+    }
+}
+
+/// Marks the samples around the frame, as far as they are close to some rows of luma samples.
+pub(crate) fn mark_outside(frame: &CodedFrame, rows: Range<usize>, planes: &mut [Grid<u16>]) {
+    for (plane, samples) in planes.iter_mut().enumerate() {
+        mark_outside_plane(samples, rows.clone(), &frame.header.size, frame.shifts(plane));
+    }
+}
+
+fn mark_outside_plane(
     samples: &mut Grid<u16>,
     rows: Range<usize>,
     size: &FrameSize,
@@ -102,7 +99,7 @@ fn mark_outside(
 }
 
 /// A block of 8x8 luma samples.
-struct Block {
+pub(crate) struct Block {
     /// The position in units of 4 luma samples.
     row: usize,
     column: usize,
@@ -113,12 +110,13 @@ struct Block {
 }
 
 impl Block {
-    fn new(row: usize, column: usize) -> Self {
-        Block { row, column, direction: 0, variance: 0 }
+    /// The position in a plane, in samples.
+    pub fn place(&self, (shift_x, shift_y): (usize, usize)) -> (usize, usize) {
+        ((self.row * 4) >> shift_y, (self.column * 4) >> shift_x)
     }
 
     /// Compares how similar the samples along lines in each direction are.
-    fn find_direction(&mut self, luma: &Grid<u16>, bit_depth: u8) {
+    pub fn find_direction(&mut self, luma: &Grid<u16>, bit_depth: u8) {
         // The sums of the samples on each line
         let mut lines = [[0i16; 15]; 8];
         let mut add = |direction: usize, first: usize, values: &[i16]| {
@@ -174,7 +172,7 @@ impl Block {
 }
 
 /// The filter for the blocks of a 64x64 area in one plane.
-struct Filter {
+pub(crate) struct Filter {
     strength: CdefStrength,
     damping: u8,
     bit_depth: u8,
@@ -183,15 +181,18 @@ struct Filter {
 }
 
 impl Filter {
-    /// Filters a block. `place` is where it is in the input.
-    fn apply(
-        &self,
-        block: &Block,
-        input: &Grid<u16>,
-        place: usize,
-        output: &mut [u16],
-        stride: usize,
-    ) {
+    pub fn new(frame: &CodedFrame, plane: usize, strength: CdefStrength) -> Self {
+        Filter {
+            strength,
+            damping: frame.header.cdef.damping - u8::from(plane > 0),
+            bit_depth: frame.sequence.info.bit_depth,
+            is_luma: plane == 0,
+            shifts: frame.shifts(plane),
+        }
+    }
+
+    /// Filters a block. The output is a copy of its samples.
+    pub fn apply(&self, block: &Block, input: &Grid<u16>, output: &mut [u16], stride: usize) {
         let shift = self.bit_depth - 8;
         let mut primary = i32::from(self.strength.primary) << shift;
         let secondary = i32::from(self.strength.secondary) << shift;
@@ -219,6 +220,8 @@ impl Filter {
             primary_taps: taps,
             direction,
         };
+        let (y, x) = block.place(self.shifts);
+        let place = input.index(y, x);
         let height = 8 >> self.shifts.1;
         if self.shifts.0 == 0 {
             kernel.filter::<8>(input, place, output, stride, height);

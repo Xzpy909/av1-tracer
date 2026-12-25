@@ -56,6 +56,45 @@ pub(crate) fn wait<'a, T>(condition: &Condvar, guard: MutexGuard<'a, T>) -> Mute
     condition.wait(guard).unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Something that one thread makes while others wait for parts of it.
+#[derive(Default)]
+pub(crate) struct Shared<T> {
+    state: Mutex<SharedState<T>>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct SharedState<T> {
+    value: T,
+    has_failed: bool,
+}
+
+impl<T> Shared<T> {
+    /// Changes the value, and lets the others know.
+    pub fn change(&self, change: impl FnOnce(&mut T)) {
+        change(&mut lock(&self.state).value);
+        self.changed.notify_all();
+    }
+
+    /// Waits until something can be found in the value.
+    pub fn wait_for<R>(&self, mut find: impl FnMut(&mut T) -> Option<R>) -> R {
+        let mut state = lock(&self.state);
+        loop {
+            if let Some(found) = find(&mut state.value) {
+                return found;
+            }
+            assert!(!state.has_failed, "another thread has panicked");
+            state = wait(&self.changed, state);
+        }
+    }
+
+    /// Lets the others know that the value will never be complete.
+    pub fn fail(&self) {
+        lock(&self.state).has_failed = true;
+        self.changed.notify_all();
+    }
+}
+
 impl Pool {
     pub fn new(threads: usize) -> Self {
         let state = State { tasks: VecDeque::new(), workers: 0, idle: 0, is_closed: false };

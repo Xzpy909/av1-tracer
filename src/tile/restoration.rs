@@ -25,8 +25,8 @@ pub(crate) enum RestorationFilter {
 
 /// The last filters of each kind. New ones are written as differences from them.
 #[derive(Clone, Copy)]
-pub(super) struct Previous {
-    wiener: [[i8; 3]; 2],
+pub(crate) struct Previous {
+    pub wiener: [[i8; 3]; 2],
     self_guided: [i8; 2],
 }
 
@@ -35,6 +35,12 @@ impl Default for Previous {
         Previous { wiener: [[3, -7, 15]; 2], self_guided: [-32, 31] }
     }
 }
+
+/// The smallest and the largest value for each factor of a Wiener filter, and how many bits the
+/// numbers close to the last one need.
+pub(crate) const WIENER_LIMITS: [(i8, i8, u32); 3] = [(-5, 10, 1), (-23, 8, 2), (-17, 46, 3)];
+/// The same for the weights of the self-guided filter.
+const WEIGHT_LIMITS: [(i8, i8, u32); 2] = [(-96, 31, 4), (-32, 95, 4)];
 
 /// The radius of both filters for each parameter set.
 const RADII: [[u8; 2]; 16] = {
@@ -62,23 +68,16 @@ impl Tile<'_> {
                 continue;
             }
             let (shift_x, shift_y) = self.shifts(plane);
-            let unit = 1usize << restoration.unit_size_log2;
             let (width, height) = header.size.plane_size(shift_x, shift_y);
-            let count = |length: usize| ((length + unit / 2) / unit).max(1);
-            let rows = {
-                let start = |row: usize| (row * (4 >> shift_y)).div_ceil(unit);
-                start(row)..start(row + size).min(count(height))
+            let area =
+                |start: usize, shift: usize| start * (4 >> shift)..(start + size) * (4 >> shift);
+            // The units are in the frame as it is after scaling it up.
+            let scale = match header.size.uses_superres() {
+                true => (header.size.superres_denominator, SUPERRES_NUMERATOR),
+                false => (1, 1),
             };
-            let columns = {
-                // The units are in the frame as it is after scaling it up.
-                let (numerator, denominator) = match header.size.uses_superres() {
-                    true => (header.size.superres_denominator, unit * SUPERRES_NUMERATOR),
-                    false => (1, unit),
-                };
-                let start =
-                    |column: usize| (column * (4 >> shift_x) * numerator).div_ceil(denominator);
-                start(column)..start(column + size).min(count(width))
-            };
+            let rows = restoration.units_from(area(row, shift_y), (1, 1), height);
+            let columns = restoration.units_from(area(column, shift_x), scale, width);
             for row in rows {
                 for column in columns.clone() {
                     if let Some(filter) = self.read_restoration_filter(plane, restoration.kind) {
@@ -106,12 +105,11 @@ impl Tile<'_> {
         match kind {
             0 => None,
             1 => {
-                const LIMITS: [(i8, i8, u32); 3] = [(-5, 10, 1), (-23, 8, 2), (-17, 46, 3)];
                 for filter in &mut previous.wiener {
                     // The filters for the color planes are shorter.
                     let first = usize::from(plane > 0);
-                    for (factor, (min, max, bits)) in filter.iter_mut().zip(LIMITS).skip(first) {
-                        *factor = read_near(symbols, min, max, bits, *factor);
+                    for (factor, limits) in filter.iter_mut().zip(WIENER_LIMITS).skip(first) {
+                        *factor = read_near(symbols, limits, *factor);
                     }
                 }
                 let mut filter = previous.wiener;
@@ -127,11 +125,11 @@ impl Tile<'_> {
                 let weights = &mut previous.self_guided;
                 weights[0] = match radii[0] {
                     0 => 0,
-                    _ => read_near(symbols, -96, 31, 4, weights[0]),
+                    _ => read_near(symbols, WEIGHT_LIMITS[0], weights[0]),
                 };
                 weights[1] = match radii[1] {
                     0 => (128 - i32::from(weights[0])).clamp(-32, 95) as i8,
-                    _ => read_near(symbols, -32, 95, 4, weights[1]),
+                    _ => read_near(symbols, WEIGHT_LIMITS[1], weights[1]),
                 };
                 Some(RestorationFilter::SelfGuided(set, *weights))
             }
@@ -140,7 +138,11 @@ impl Tile<'_> {
 }
 
 /// Reads a number from `min` to `max` that is likely to be close to `reference`.
-fn read_near(symbols: &mut SymbolDecoder, min: i8, max: i8, bits: u32, reference: i8) -> i8 {
+pub(crate) fn read_near(
+    symbols: &mut SymbolDecoder,
+    (min, max, bits): (i8, i8, u32),
+    reference: i8,
+) -> i8 {
     let (min, max, reference) = (i32::from(min), i32::from(max), i32::from(reference));
     let last = max - min;
     let reference = reference - min;

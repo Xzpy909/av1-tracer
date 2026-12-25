@@ -1,6 +1,6 @@
 //! Prediction from the samples above and to the left of a block.
 
-use crate::block::mode;
+use crate::block::{mode, TxSize};
 use crate::grid::Grid;
 
 /// Position 0 of an edge in its array. The positions before are the corner and copies of it.
@@ -10,6 +10,7 @@ const ORIGIN: usize = 16;
 type Edge = [u16; ORIGIN + 128 + 16];
 
 /// The samples around a block, and what is known about it.
+#[derive(Clone)]
 pub(crate) struct IntraPredictor {
     pub above: Edge,
     pub left: Edge,
@@ -21,13 +22,35 @@ pub(crate) struct IntraPredictor {
     pub bit_depth: u8,
 }
 
+/// How to predict an area from the samples around it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct IntraMode {
+    pub mode: u8,
+    /// Changes the angle of directional modes, in steps of 3 degrees.
+    pub angle_delta: i8,
+    /// Replaces the mode by one that predicts samples from others in the same area.
+    pub filter: Option<usize>,
+}
+
 /// How to smooth the edges for directional modes.
+#[derive(Clone, Copy)]
 pub(crate) struct EdgeFilter {
     /// Whether a block above or to the left uses a smooth mode.
     pub is_smooth: bool,
     /// The size of the part of the block that is inside the frame.
     pub visible_width: usize,
     pub visible_height: usize,
+}
+
+impl EdgeFilter {
+    /// For an area at a position in a plane, both in samples. `end` is where the plane ends.
+    pub fn new(is_smooth: bool, (y, x): (usize, usize), size: TxSize, end: (usize, usize)) -> Self {
+        EdgeFilter {
+            is_smooth,
+            visible_width: size.width().min(end.1 - x),
+            visible_height: size.height().min(end.0 - y),
+        }
+    }
 }
 
 /// Weights for the smooth modes. The ones for `n` samples start at index `n - 4`.
@@ -185,8 +208,33 @@ impl IntraPredictor {
         self.left[ORIGIN - 1] = value;
     }
 
-    /// Predicts with a mode that has no direction.
-    pub fn predict(&self, mode: u8, output: &mut [u16], stride: usize) {
+    /// Predicts with any mode. Only directional ones need to know how to smooth the edges, if the
+    /// video does that at all. For color that is predicted from luma, this gives the average.
+    pub fn run(
+        &mut self,
+        IntraMode { mode, angle_delta, filter }: IntraMode,
+        edge_filter: impl FnOnce() -> Option<EdgeFilter>,
+        output: &mut [u16],
+        stride: usize,
+    ) {
+        if mode::is_directional(mode) {
+            const ANGLES: [i32; 8] = [90, 180, 45, 135, 113, 157, 203, 67];
+            let angle = ANGLES[usize::from(mode - mode::V)] + 3 * i32::from(angle_delta);
+            self.predict_directional(angle as usize, edge_filter(), output, stride);
+        } else {
+            self.predict(IntraMode { mode, angle_delta, filter }, output, stride);
+        }
+    }
+
+    /// Predicts with a mode that has no direction. This does not change the edges.
+    pub fn predict(&self, mode: IntraMode, output: &mut [u16], stride: usize) {
+        match mode.filter {
+            Some(filter) => self.predict_filtered(filter, output, stride),
+            None => self.predict_plain(mode.mode, output, stride),
+        }
+    }
+
+    fn predict_plain(&self, mode: u8, output: &mut [u16], stride: usize) {
         let (width, height) = (self.width(), self.height());
         let above = &self.above[ORIGIN..][..width];
         let left = &self.left[ORIGIN..][..height];
@@ -275,7 +323,7 @@ impl IntraPredictor {
     }
 
     /// Predicts groups of 4x2 samples, each from the ones around it.
-    pub fn predict_filtered(&self, filter: usize, output: &mut [u16], stride: usize) {
+    fn predict_filtered(&self, filter: usize, output: &mut [u16], stride: usize) {
         let max = (1 << self.bit_depth) - 1;
         for y in (0..self.height()).step_by(2) {
             for x in (0..self.width()).step_by(4) {
@@ -304,7 +352,7 @@ impl IntraPredictor {
     }
 
     /// Predicts along a direction. The angle is 90 for straight down, and 180 for to the right.
-    pub fn predict_directional(
+    fn predict_directional(
         &mut self,
         angle: usize,
         filter: Option<EdgeFilter>,
@@ -340,36 +388,20 @@ impl IntraPredictor {
     fn predict_from_above(&self, angle: usize, scale: usize, output: &mut [u16], stride: usize) {
         let (width, height) = (self.width(), self.height());
         let step = usize::from(DIRECTION_STEPS[angle / 3]);
-        let edge = &self.above[ORIGIN..];
         let last = (width + height - 1) << scale;
         for (y, row) in output.chunks_mut(stride).take(height).enumerate() {
             let position = (y + 1) * step;
             let start = position >> (6 - scale);
-            let shift = (position << scale >> 1) as u32 & 31;
-            let row = &mut row[..width];
             // Behind the end of the edge, its last sample continues.
             let inside = (last.saturating_sub(start)).div_ceil(1 << scale).min(width);
-            for (x, sample) in row[..inside].iter_mut().enumerate() {
-                let at = start + (x << scale);
-                *sample = between(edge[at], edge[at + 1], shift);
-            }
-            row[inside..].fill(edge[last]);
+            follow(&self.above, position as i32, scale, &mut row[..inside]);
+            row[inside..width].fill(self.above[ORIGIN + last]);
         }
     }
 
     fn predict_from_left(&self, angle: usize, scale: usize, output: &mut [u16], stride: usize) {
-        let (width, height) = (self.width(), self.height());
-        let step = usize::from(DIRECTION_STEPS[(270 - angle) / 3]);
-        let edge = &self.left[ORIGIN..];
-        for x in 0..width {
-            let position = (x + 1) * step;
-            let start = position >> (6 - scale);
-            let shift = (position << scale >> 1) as u32 & 31;
-            for y in 0..height {
-                let at = start + (y << scale);
-                output[y * stride + x] = between(edge[at], edge[at + 1], shift);
-            }
-        }
+        let step = i32::from(DIRECTION_STEPS[(270 - angle) / 3]);
+        self.follow_left(step, scale, |_| 0, output, stride);
     }
 
     fn predict_from_both(
@@ -381,23 +413,46 @@ impl IntraPredictor {
         stride: usize,
     ) {
         let (width, height) = (self.width(), self.height());
-        let step_x = i32::from(DIRECTION_STEPS[(180 - angle) / 3]);
+        let step_x = usize::from(DIRECTION_STEPS[(180 - angle) / 3]);
         let step_y = i32::from(DIRECTION_STEPS[(angle - 90) / 3]);
-        // Positions start at the corner, which is before the origin.
-        let find = |edge: &Edge, position: i32, scale: usize| {
-            let at = (ORIGIN as i32 + (position >> (6 - scale))) as usize;
-            let shift = (position << scale >> 1) as u32 & 31;
-            between(edge[at], edge[at + 1], shift)
-        };
+        // The line that ends at the corner divides the block into two parts.
+        self.follow_left(-step_y, scale_left, |x| (x + 1) * 64 / step_x, output, stride);
         for (y, row) in output.chunks_mut(stride).take(height).enumerate() {
-            for (x, sample) in row[..width].iter_mut().enumerate() {
-                let (x, y) = (x as i32, y as i32);
-                let position = (x << 6) - (y + 1) * step_x;
-                *sample = if position >= -64 {
-                    find(&self.above, position, scale_above)
-                } else {
-                    find(&self.left, (y << 6) - (x + 1) * step_y, scale_left)
-                };
+            let first = (((y + 1) * step_x - 1) / 64).min(width);
+            let position = (first * 64) as i32 - ((y + 1) * step_x) as i32;
+            follow(&self.above, position, scale_above, &mut row[first..width]);
+        }
+    }
+
+    /// Fills in the columns from the left edge, each from a certain row on. The samples above that
+    /// row can also change.
+    #[inline(always)]
+    fn follow_left(
+        &self,
+        step: i32,
+        scale: usize,
+        first_row: impl Fn(usize) -> usize,
+        output: &mut [u16],
+        stride: usize,
+    ) {
+        const COLUMNS: usize = 4;
+        let (width, height) = (self.width(), self.height());
+        let mut columns = [[0; 64]; COLUMNS];
+        for x in (0..width).step_by(COLUMNS) {
+            let first = first_row(x);
+            if first >= height {
+                break;
+            }
+            for (column, x) in columns.iter_mut().zip(x..) {
+                let first = first_row(x).min(height);
+                let position = (first * 64) as i32 + (x + 1) as i32 * step;
+                follow(&self.left, position, scale, &mut column[first..height]);
+            }
+            for y in first..height {
+                let row = &mut output[y * stride + x..][..COLUMNS];
+                for (sample, column) in row.iter_mut().zip(&columns) {
+                    *sample = column[y % 64];
+                }
             }
         }
     }
@@ -439,10 +494,28 @@ impl IntraPredictor {
     }
 }
 
-/// A value between two samples, in steps of 1/32.
+/// Copies samples from an edge, beginning at a position between two of them. The position is in
+/// units of 1/64 sample. With a scale of 1, the edge has twice as many samples.
 #[inline(always)]
-fn between(first: u16, second: u16, position: u32) -> u16 {
-    ((u32::from(first) * (32 - position) + u32::from(second) * position + 16) >> 5) as u16
+fn follow(edge: &Edge, position: i32, scale: usize, output: &mut [u16]) {
+    if output.is_empty() {
+        return;
+    }
+    let start = (ORIGIN as i32 + (position >> (6 - scale))) as usize;
+    let weight = (position << scale >> 1) as u32 & 31;
+    let between = |first: u16, second: u16| {
+        ((u32::from(first) * (32 - weight) + u32::from(second) * weight + 16) >> 5) as u16
+    };
+    if scale == 0 {
+        let edge = &edge[start..][..output.len() + 1];
+        for ((sample, &first), &second) in output.iter_mut().zip(edge).zip(&edge[1..]) {
+            *sample = between(first, second);
+        }
+    } else {
+        for (sample, pair) in output.iter_mut().zip(edge[start..].chunks_exact(2)) {
+            *sample = between(pair[0], pair[1]);
+        }
+    }
 }
 
 /// How much to smooth an edge, from 0 to 3. This depends on the sum of the width and height of the

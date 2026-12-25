@@ -3,6 +3,7 @@
 use super::sequence::{ChromaLayout, SequenceHeader};
 use crate::bits::BitReader;
 use crate::error::Result;
+use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LoopFilter {
@@ -115,6 +116,26 @@ pub(crate) struct Restoration {
 }
 
 impl Restoration {
+    /// The number of units next to each other in a plane with a certain width, or below each
+    /// other for a height. The last unit gets the rest, up to half a unit more.
+    pub fn unit_count(&self, length: usize) -> usize {
+        let size = 1usize << self.unit_size_log2;
+        ((length + size / 2) / size).max(1)
+    }
+
+    /// The units that begin in a range of positions, which are multiplied by a fraction before.
+    /// `length` is the width or height of the plane.
+    pub fn units_from(
+        &self,
+        positions: Range<usize>,
+        (numerator, denominator): (usize, usize),
+        length: usize,
+    ) -> Range<usize> {
+        let size = denominator << self.unit_size_log2;
+        let unit = |position: usize| (position * numerator).div_ceil(size);
+        unit(positions.start)..unit(positions.end).min(self.unit_count(length))
+    }
+
     pub fn parse(r: &mut BitReader, seq: &SequenceHeader) -> Result<[Self; 3]> {
         let mut planes = [Restoration::default(); 3];
         for plane in &mut planes[..seq.planes()] {

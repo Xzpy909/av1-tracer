@@ -259,6 +259,11 @@ pub(crate) mod mode {
         (V..=D67).contains(&mode)
     }
 
+    /// Whether an intra mode mixes samples from both sides, or lets one side fade.
+    pub fn is_smooth(mode: u8) -> bool {
+        (SMOOTH..=SMOOTH_H).contains(&mode)
+    }
+
     /// Whether a motion vector of the block was written as difference from a candidate.
     pub fn has_new_mv(mode: u8) -> bool {
         matches!(
@@ -342,6 +347,29 @@ impl BlockInfo {
     pub fn is_compound(&self) -> bool {
         self.references[1] >= LAST_FRAME
     }
+
+    /// Whether the block uses one of the smooth modes in a plane.
+    pub fn is_smooth(&self, plane: usize) -> bool {
+        match plane {
+            0 => mode::is_smooth(self.mode),
+            _ => self.is_intra() && mode::is_smooth(self.uv_mode),
+        }
+    }
+}
+
+/// The places of the blocks above and to the left of a block that matter for a plane, or nothing
+/// outside of the frame. Color samples of small blocks belong to the last of them, at an odd
+/// position.
+pub(crate) fn neighbors(
+    (row, column): (usize, usize),
+    (shift_x, shift_y): (usize, usize),
+) -> [(Option<usize>, Option<usize>); 2] {
+    let first_row = row >> shift_y << shift_y;
+    let first_column = column >> shift_x << shift_x;
+    [
+        (first_row.checked_sub(1), Some(first_column + shift_x)),
+        (Some(first_row + shift_y), first_column.checked_sub(1)),
+    ]
 }
 
 #[cfg(test)]

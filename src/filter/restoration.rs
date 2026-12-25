@@ -8,24 +8,35 @@ use crate::tile::{RestorationFilter, RestorationUnit};
 use std::ops::Range;
 
 /// The filters use samples up to this far away.
-const REACH: usize = 3;
+pub(crate) const REACH: usize = 3;
 /// The frame is filtered in stripes of this many luma rows. The first one is 8 rows shorter.
 const STRIPE: usize = 64;
 const STRIPE_OFFSET: usize = 8;
 /// The last unit in a row can be half a unit wider than others.
 const MAX_WIDTH: usize = 384;
 /// The width of the samples of a unit together with those around it.
-const STRIDE: usize = MAX_WIDTH + 16;
+pub(crate) const STRIDE: usize = MAX_WIDTH + 16;
 
 /// The filters for the parts of a plane.
 pub(crate) struct Units {
-    filters: Grid<Option<RestorationFilter>>,
+    pub filters: Grid<Option<RestorationFilter>>,
     /// The width and height of a unit. The last one gets the rest of the plane.
     size: usize,
     width: usize,
     height: usize,
     shift_y: usize,
     bit_depth: u8,
+}
+
+/// The part of a unit that lies in one stripe.
+#[derive(Clone)]
+pub(crate) struct Part {
+    /// The place of the unit, counted in units.
+    pub unit: (usize, usize),
+    pub rows: Range<usize>,
+    pub columns: Range<usize>,
+    /// The rows of the whole stripe, which can go beyond the plane.
+    stripe: Range<usize>,
 }
 
 impl Units {
@@ -38,16 +49,27 @@ impl Units {
     ) -> Option<Self> {
         let mut units = units.iter().filter(|unit| unit.plane == plane).peekable();
         units.peek()?;
-        let (shift_x, shift_y) = if plane > 0 { sequence.info.layout.shifts() } else { (0, 0) };
-        let (width, height) = header.size.plane_size(shift_x, shift_y);
-        let size = 1usize << header.restoration[plane].unit_size_log2;
-        let count = |length: usize| ((length + size / 2) / size).max(1);
-        let mut filters = Grid::new(0..count(height), 0..count(width), None);
+        let mut all = Self::without_filters(sequence, header, plane);
         for unit in units {
-            filters[(unit.row, unit.column)] = Some(unit.filter);
+            all.filters[(unit.row, unit.column)] = Some(unit.filter);
         }
-        let bit_depth = sequence.info.bit_depth;
-        Some(Units { filters, size, width, height, shift_y, bit_depth })
+        Some(all)
+    }
+
+    /// The units of a plane before they have filters.
+    pub fn without_filters(sequence: &SequenceHeader, header: &FrameHeader, plane: usize) -> Self {
+        let (shift_x, shift_y) = sequence.shifts(plane);
+        let (width, height) = header.size.plane_size(shift_x, shift_y);
+        let restoration = &header.restoration[plane];
+        let (rows, columns) = (restoration.unit_count(height), restoration.unit_count(width));
+        Units {
+            filters: Grid::new(0..rows, 0..columns, None),
+            size: 1 << restoration.unit_size_log2,
+            width,
+            height,
+            shift_y,
+            bit_depth: sequence.info.bit_depth,
+        }
     }
 
     /// Filters a band of the plane. The samples around a stripe are taken from `deblocked`, a
@@ -59,52 +81,68 @@ impl Units {
         output: &mut Grid<u16>,
         buffers: &mut Buffers,
     ) {
+        for part in self.parts(output.rows()) {
+            let Some(filter) = self.filters[part.unit] else {
+                for row in part.rows {
+                    let input = input.row(row, part.columns.clone());
+                    output.row_mut(row, part.columns.clone()).copy_from_slice(input);
+                }
+                continue;
+            };
+            self.load(&part, deblocked, input, buffers);
+            let stride = output.stride();
+            let samples = output.tail_mut(part.rows.start, part.columns.start);
+            buffers.filter(self.area(&part), filter, samples, stride);
+        }
+    }
+
+    /// The parts of the units in some rows of the plane.
+    pub fn parts(&self, rows: Range<usize>) -> impl Iterator<Item = Part> + '_ {
         let offset = STRIPE_OFFSET >> self.shift_y;
-        let stripe_height = STRIPE >> self.shift_y;
-        let (mut y, last) = (output.rows().start, output.rows().end.min(self.height));
-        while y < last {
-            let stripe = (y + offset) / stripe_height * stripe_height;
-            let rows = stripe.saturating_sub(offset)..stripe + stripe_height - offset;
-            let next = rows.end.min(last);
-            let unit_row = (stripe / self.size).min(self.filters.rows().end - 1);
-            for unit in self.filters.columns() {
+        let height = STRIPE >> self.shift_y;
+        let last = rows.end.min(self.height);
+        let mut y = rows.start;
+        let stripes = std::iter::from_fn(move || {
+            let start = (y + offset) / height * height;
+            let stripe = start.saturating_sub(offset)..start + height - offset;
+            let rows = y..stripe.end.min(last);
+            y = rows.end;
+            let unit = (start / self.size).min(self.filters.rows().end - 1);
+            (!rows.is_empty()).then_some((unit, rows, stripe))
+        });
+        stripes.flat_map(move |(row, rows, stripe)| {
+            self.filters.columns().map(move |unit| {
                 let end = match unit + 1 == self.filters.columns().end {
                     true => self.width,
                     false => (unit + 1) * self.size,
                 };
                 let columns = unit * self.size..end;
-                let Some(filter) = self.filters[(unit_row, unit)] else {
-                    for row in y..next {
-                        let input = input.row(row, columns.clone());
-                        output.row_mut(row, columns.clone()).copy_from_slice(input);
-                    }
-                    continue;
-                };
-                for (i, line) in
-                    (0..next - y + 2 * REACH).zip(buffers.input.chunks_exact_mut(STRIDE))
-                {
-                    // The rows are those of the stripe, two on each side, and copies of the outer
-                    // ones.
-                    let row = (y + i).max(rows.start + 1).min(rows.end + 1 + REACH);
-                    let row = (row.max(REACH) - REACH).min(self.height - 1);
-                    let source = if rows.contains(&row) { input } else { deblocked };
-                    copy_row(source, row, columns.clone(), self.width, line);
-                }
-                let bit_depth = self.bit_depth;
-                let area = Area { rows: next - y, columns: columns.len(), bit_depth };
-                let stride = output.stride();
-                let samples = output.tail_mut(y, columns.start);
-                match filter {
-                    RestorationFilter::Wiener(factors) => {
-                        wiener(buffers, area, factors, samples, stride);
-                    }
-                    RestorationFilter::SelfGuided(set, weights) => {
-                        self_guided(buffers, area, set, weights, samples, stride);
-                    }
-                }
-            }
-            y = next;
+                Part { unit: (row, unit), rows: rows.clone(), columns, stripe: stripe.clone() }
+            })
+        })
+    }
+
+    /// Copies the samples of a part and those around it.
+    pub fn load(
+        &self,
+        part: &Part,
+        deblocked: &Grid<u16>,
+        input: &Grid<u16>,
+        buffers: &mut Buffers,
+    ) {
+        let Part { rows, columns, stripe, .. } = part;
+        let lines = buffers.input.chunks_exact_mut(STRIDE);
+        for (i, line) in (0..rows.len() + 2 * REACH).zip(lines) {
+            // The rows are those of the stripe, two on each side, and copies of the outer ones.
+            let row = (rows.start + i).max(stripe.start + 1).min(stripe.end + 1 + REACH);
+            let row = (row.max(REACH) - REACH).min(self.height - 1);
+            let source = if stripe.contains(&row) { input } else { deblocked };
+            copy_row(source, row, columns.clone(), self.width, line);
         }
+    }
+
+    fn area(&self, part: &Part) -> Area {
+        Area { rows: part.rows.len(), columns: part.columns.len(), bit_depth: self.bit_depth }
     }
 }
 
@@ -141,6 +179,24 @@ impl Default for Buffers {
             input: vec![0; size],
             filtered: vec![0; size],
             boxes: [BoxFilter::new(size), BoxFilter::new(size)],
+        }
+    }
+}
+
+impl Buffers {
+    /// The samples that have been loaded, in lines with a distance of `STRIDE`. There are `REACH`
+    /// more of them on each side.
+    pub fn input(&self) -> &[u16] {
+        &self.input
+    }
+
+    /// Runs a filter for the samples that have been loaded.
+    fn filter(&mut self, area: Area, filter: RestorationFilter, output: &mut [u16], stride: usize) {
+        match filter {
+            RestorationFilter::Wiener(factors) => wiener(self, area, factors, output, stride),
+            RestorationFilter::SelfGuided(set, weights) => {
+                self_guided(self, area, set, weights, output, stride);
+            }
         }
     }
 }

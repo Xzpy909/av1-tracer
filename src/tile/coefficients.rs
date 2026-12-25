@@ -99,6 +99,14 @@ pub(crate) fn type_for_mode(mode: u8) -> TxType {
     }
 }
 
+/// The luma mode that selects the probabilities of transform types.
+pub(crate) fn mode_for_type(mode: u8, filter_intra: Option<usize>) -> u8 {
+    match filter_intra {
+        Some(filter) => [mode::DC, mode::V, mode::H, mode::D157, mode::DC][filter],
+        None => mode,
+    }
+}
+
 /// Coefficients are listed by diagonals. This gives the order for blocks of a size, and with it
 /// everything about a position that selects probabilities:
 ///
@@ -525,10 +533,7 @@ impl Tile<'_> {
         if set.len() > 1 && block.has_quantizer {
             let modes = &mut self.cdfs.modes;
             let square = size.shorter();
-            let mode = match block.filter_intra {
-                Some(filter) => [mode::DC, mode::V, mode::H, mode::D157, mode::DC][filter],
-                None => block.info.mode,
-            };
+            let mode = mode_for_type(block.info.mode, block.filter_intra);
             let symbol = match (is_inter, set.len()) {
                 (true, 16) => self.symbols.symbol(&mut modes.inter_tx_type_1[square]),
                 (true, 12) => self.symbols.symbol(&mut modes.inter_tx_type_2),

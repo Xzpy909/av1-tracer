@@ -342,6 +342,15 @@ impl SequenceHeader {
         self.info.layout.planes()
     }
 
+    /// How much smaller a plane is than luma, as powers of two.
+    pub fn shifts(&self, plane: usize) -> (usize, usize) {
+        if plane > 0 {
+            self.info.layout.shifts()
+        } else {
+            (0, 0)
+        }
+    }
+
     /// The width and height of a superblock in luma samples.
     pub fn superblock_size(&self) -> usize {
         if self.superblock_128 {

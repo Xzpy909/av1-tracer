@@ -1,7 +1,7 @@
 //! Deblocking: smooths the edges between transforms.
 
+use super::CodedFrame;
 use crate::block::{mode, BlockInfo, TxSize};
-use crate::draw::Drawing;
 use crate::grid::Grid;
 use crate::header::{FrameHeader, INTRA_FRAME};
 use std::ops::Range;
@@ -37,18 +37,19 @@ impl Deblock {
 
     fn filters<'a>(
         &'a self,
-        drawing: &'a Drawing,
+        frame: &CodedFrame<'a>,
         pass: Pass,
     ) -> impl Iterator<Item = PlaneFilter<'a>> {
+        let frame = *frame;
         self.strengths.iter().enumerate().filter_map(move |(plane, strengths)| {
             Some(PlaneFilter {
-                header: &drawing.header,
+                header: frame.header,
                 strengths: &strengths.as_ref()?[pass as usize],
-                blocks: &drawing.blocks,
-                tx_sizes: &drawing.tx_sizes,
+                blocks: frame.blocks,
+                tx_sizes: frame.tx_sizes,
                 plane,
-                shifts: drawing.shifts(plane),
-                bit_depth: drawing.sequence.info.bit_depth,
+                shifts: frame.shifts(plane),
+                bit_depth: frame.sequence.info.bit_depth,
             })
         })
     }
@@ -57,11 +58,11 @@ impl Deblock {
     /// influence on another one of the same direction, so the order does not matter.
     pub fn smooth_vertical_edges(
         &self,
-        drawing: &Drawing,
+        frame: &CodedFrame,
         planes: &mut [Grid<u16>],
         rows: Range<usize>,
     ) {
-        for filter in self.filters(drawing, Pass::Vertical) {
+        for filter in self.filters(frame, Pass::Vertical) {
             filter.filter_vertical_edges(&mut planes[filter.plane], rows.clone());
         }
     }
@@ -70,12 +71,29 @@ impl Deblock {
     /// through the filter for vertical edges before.
     pub fn smooth_horizontal_edges(
         &self,
-        drawing: &Drawing,
+        frame: &CodedFrame,
         planes: &mut [Grid<u16>],
         rows: Range<usize>,
     ) {
-        for filter in self.filters(drawing, Pass::Horizontal) {
+        for filter in self.filters(frame, Pass::Horizontal) {
             filter.filter_horizontal_edges(&mut planes[filter.plane], rows.clone());
+        }
+    }
+
+    /// Smooths all edges of one plane in some rows, which must be all of the frame or a part that
+    /// starts where no edge is smoothed.
+    pub fn smooth_plane(
+        &self,
+        frame: &CodedFrame,
+        plane: usize,
+        samples: &mut Grid<u16>,
+        rows: Range<usize>,
+    ) {
+        for filter in self.filters(frame, Pass::Vertical).filter(|filter| filter.plane == plane) {
+            filter.filter_vertical_edges(samples, rows.clone());
+        }
+        for filter in self.filters(frame, Pass::Horizontal).filter(|filter| filter.plane == plane) {
+            filter.filter_horizontal_edges(samples, rows.clone());
         }
     }
 }
