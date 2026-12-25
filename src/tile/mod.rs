@@ -5,10 +5,11 @@
 //! All positions called `row` and `column` are in units of 4 luma samples and start at the corner
 //! of the frame, unless a comment says something else.
 
-mod candidates;
+pub(crate) mod candidates;
 pub(crate) mod coefficients;
 mod inter_modes;
 pub(crate) mod modes;
+pub(crate) mod neighbors;
 mod palette;
 mod plan;
 pub(crate) mod restoration;
@@ -24,8 +25,10 @@ use crate::predict::inter::Scale;
 use crate::symbol::SymbolDecoder;
 use crate::transform::TxType;
 pub(crate) use candidates::WarpSamples;
+use candidates::{Located, Surroundings};
 use coefficients::{Found, Levels};
 pub(crate) use inter_modes::{Compound, InterIntra, MotionMode};
+use neighbors::Neighbors;
 use palette::Palettes;
 pub(crate) use plan::{palette_areas, Plan, PlannedBlock, PlannedTransform};
 pub(crate) use restoration::{RestorationFilter, RestorationUnit};
@@ -159,9 +162,7 @@ struct Block {
     column: usize,
     /// What will be kept about the block.
     info: BlockInfo,
-    /// The blocks next to the upper left corner, if they are in the same tile.
-    above: Option<BlockInfo>,
-    left: Option<BlockInfo>,
+    neighbors: Neighbors,
     /// Whether the color planes are decoded with this block. Of several very small blocks, only
     /// the last one has them.
     has_chroma: bool,
@@ -187,6 +188,12 @@ struct Block {
     steps: [[u32; 2]; 3],
     /// Quantizer matrices for each plane, or 15 for none.
     matrix_levels: [u8; 3],
+}
+
+impl Block {
+    fn located(&self) -> Located<'_> {
+        Located { row: self.row, column: self.column, info: &self.info }
+    }
 }
 
 impl<'a> Tile<'a> {
@@ -259,11 +266,28 @@ impl<'a> Tile<'a> {
         }
     }
 
+    /// What is known for the vectors of the next block.
+    fn surroundings(&self) -> Surroundings<'_> {
+        Surroundings {
+            sequence: self.frame.sequence,
+            header: self.frame.header,
+            motion_field: self.frame.motion_field,
+            rows: &self.rows,
+            columns: &self.columns,
+            blocks: &self.output.blocks,
+        }
+    }
+
     /// The block at a position, if it is in this tile.
     fn block_at(&self, row: Option<usize>, column: Option<usize>) -> Option<BlockInfo> {
-        let (row, column) = (row?, column?);
-        let inside = self.rows.contains(&row) && self.columns.contains(&column);
-        inside.then(|| self.output.blocks[(row, column)])
+        self.surroundings().block_at(row, column)
+    }
+
+    fn neighbors(&self, row: usize, column: usize) -> Neighbors {
+        Neighbors {
+            above: self.block_at(row.checked_sub(1), Some(column)),
+            left: self.block_at(Some(row), column.checked_sub(1)),
+        }
     }
 
     /// Decodes a square of `1 << log2` samples, which may be split into smaller blocks.
@@ -310,8 +334,7 @@ impl<'a> Tile<'a> {
         if !has_rows && !has_columns {
             return Split;
         }
-        let above = self.block_at(row.checked_sub(1), Some(column));
-        let left = self.block_at(Some(row), column.checked_sub(1));
+        let Neighbors { above, left } = self.neighbors(row, column);
         let above = above.is_some_and(|b| b.size.width_log2() < log2);
         let left = left.is_some_and(|b| b.size.height_log2() < log2);
         let context = usize::from(left) * 2 + usize::from(above);
@@ -363,8 +386,7 @@ impl<'a> Tile<'a> {
             row,
             column,
             info: BlockInfo { size, is_decoded: true, ..BlockInfo::default() },
-            above: self.block_at(row.checked_sub(1), Some(column)),
-            left: self.block_at(Some(row), column.checked_sub(1)),
+            neighbors: self.neighbors(row, column),
             has_chroma,
             uv_size,
             lossless: false,

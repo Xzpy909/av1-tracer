@@ -24,7 +24,7 @@ impl Tile<'_> {
         let size_context = size.width_log2() + size.height_log2() - 6;
         if block.info.mode == mode::DC {
             let has = |b: Option<BlockInfo>| usize::from(b.is_some_and(|b| b.palette_sizes[0] > 0));
-            let context = has(block.above) + has(block.left);
+            let context = has(block.neighbors.above) + has(block.neighbors.left);
             let modes = &mut self.cdfs.modes;
             if self.symbols.flag(&mut modes.palette_y_mode[size_context][context]) {
                 let size = self.symbols.symbol(&mut modes.palette_y_size[size_context]) + 2;
@@ -97,12 +97,12 @@ impl Tile<'_> {
 
     /// Collects the colors of the blocks above and to the left, in ascending order.
     fn known_colors(&self, block: &Block, plane: usize) -> ([u16; 16], usize) {
-        let above = match block.above {
+        let above = match block.neighbors.above {
             // The row above is not used across superblocks, nor across half of a large one.
             Some(b) if block.row % 16 != 0 => usize::from(b.palette_sizes[plane]),
             _ => 0,
         };
-        let left = block.left.map_or(0, |b| usize::from(b.palette_sizes[plane]));
+        let left = block.neighbors.left.map_or(0, |b| usize::from(b.palette_sizes[plane]));
         let above_colors = &self.above.palettes[plane][self.above.index(0, block.column)];
         let left_colors = &self.left.palettes[plane][self.left.index(0, block.row)];
         let mut all = [0; 16];

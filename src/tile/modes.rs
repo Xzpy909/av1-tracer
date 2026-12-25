@@ -39,7 +39,7 @@ impl Tile<'_> {
             return self.read_block_copy(block);
         }
         let context = |b: Option<BlockInfo>| b.map_or(0, |b| mode_context(b.mode));
-        let (above, left) = (context(block.above), context(block.left));
+        let (above, left) = (context(block.neighbors.above), context(block.neighbors.left));
         let cdf = &mut self.cdfs.modes.intra_frame_y_mode[above][left];
         block.info.mode = self.symbols.symbol(cdf) as u8;
         self.read_intra_details(block);
@@ -117,8 +117,7 @@ impl Tile<'_> {
         let segmentation = &self.frame.header.segmentation;
         let is_skipped = segmentation.has(block.info.segment_id, Feature::Skip);
         block.info.skip = segmentation.before_skip && is_skipped || {
-            let count = |neighbor: Option<BlockInfo>| usize::from(neighbor.is_some_and(|b| b.skip));
-            let context = count(block.above) + count(block.left);
+            let context = block.neighbors.skip_context();
             self.symbols.flag(&mut self.cdfs.modes.skip[context])
         };
     }
@@ -132,8 +131,8 @@ impl Tile<'_> {
 
     /// Reads a segment, which is likely to be that of a block nearby.
     pub(super) fn read_segment(&mut self, block: &Block) -> Result<u8> {
-        let above = block.above.map(|b| usize::from(b.segment_id));
-        let left = block.left.map(|b| usize::from(b.segment_id));
+        let above = block.neighbors.above.map(|b| usize::from(b.segment_id));
+        let left = block.neighbors.left.map(|b| usize::from(b.segment_id));
         let corner = match (above, left) {
             (Some(_), Some(_)) => self.block_at(Some(block.row - 1), Some(block.column - 1)),
             _ => None,
@@ -265,12 +264,12 @@ impl Tile<'_> {
             TxSize::T4x4
         } else if select && !(block.info.skip && block.info.is_inter) {
             let modes = &mut self.cdfs.modes;
-            let above_width = match block.above {
+            let above_width = match block.neighbors.above {
                 Some(b) if b.is_inter => b.size.width(),
                 Some(_) => usize::from(self.above.tx_sizes[above]),
                 None => 0,
             };
-            let left_height = match block.left {
+            let left_height = match block.neighbors.left {
                 Some(b) if b.is_inter => b.size.height(),
                 Some(_) => usize::from(self.left.tx_sizes[left]),
                 None => 0,

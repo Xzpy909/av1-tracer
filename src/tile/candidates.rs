@@ -1,9 +1,13 @@
 //! Finding motion vectors that are likely for a block, from the blocks around it and from earlier
 //! frames.
 
-use super::{Block, Tile};
 use crate::block::{mode, BlockInfo, Mv};
-use crate::header::{GlobalMotion, MotionKind, INTRA_FRAME, NONE, WARP_PRECISION};
+use crate::grid::Grid;
+use crate::header::{
+    FrameHeader, GlobalMotion, MotionKind, SequenceHeader, INTRA_FRAME, NONE, WARP_PRECISION,
+};
+use crate::motion::SavedMotion;
+use std::ops::Range;
 
 /// One vector, or two for blocks with two reference frames. The second is zero if unused.
 type Vectors = [Mv; 2];
@@ -22,7 +26,7 @@ struct Candidate {
 
 /// Candidates for the motion vectors of a block, starting with the most likely ones.
 #[derive(Default)]
-pub(super) struct Candidates {
+pub(crate) struct Candidates {
     list: [Candidate; MAX_CANDIDATES],
     pub count: usize,
     /// The motion of the whole frame at this block.
@@ -63,9 +67,38 @@ impl Candidates {
     }
 }
 
-impl Tile<'_> {
+/// What is known when the vectors of a block are needed.
+#[derive(Clone, Copy)]
+pub(crate) struct Surroundings<'a> {
+    pub sequence: &'a SequenceHeader,
+    pub header: &'a FrameHeader,
+    /// Motion that is expected from earlier frames, for each 8x8 luma samples.
+    pub motion_field: Option<&'a Grid<SavedMotion>>,
+    /// Where the tile is.
+    pub rows: &'a Range<usize>,
+    pub columns: &'a Range<usize>,
+    /// The blocks that come before this one.
+    pub blocks: &'a Grid<BlockInfo>,
+}
+
+/// A block at a position. Its size and its reference frames are known.
+#[derive(Clone, Copy)]
+pub(crate) struct Located<'a> {
+    pub row: usize,
+    pub column: usize,
+    pub info: &'a BlockInfo,
+}
+
+impl Surroundings<'_> {
+    /// The block at a position, if it is in this tile.
+    pub fn block_at(&self, row: Option<usize>, column: Option<usize>) -> Option<BlockInfo> {
+        let (row, column) = (row?, column?);
+        let inside = self.rows.contains(&row) && self.columns.contains(&column);
+        inside.then(|| self.blocks[(row, column)])
+    }
+
     /// Collects candidates for a block whose reference frames are known.
-    pub(super) fn find_candidates(&self, block: &Block) -> Candidates {
+    pub fn find_candidates(&self, block: Located) -> Candidates {
         let size = block.info.size;
         let (width, height) = (size.width4(), size.height4());
         let (row, column) = (block.row, block.column);
@@ -92,7 +125,7 @@ impl Tile<'_> {
             candidate.weight += NEAREST_WEIGHT;
         }
 
-        if self.frame.header.ref_frame_mvs {
+        if self.header.ref_frame_mvs {
             self.scan_earlier_motion(block, candidates);
         }
         found_above |= self.scan_point(block, candidates, above, column.checked_sub(1));
@@ -120,7 +153,7 @@ impl Tile<'_> {
         };
 
         // Blocks may lie outside of the frame, but not far.
-        let frame_size = &self.frame.header.size;
+        let frame_size = &self.header.size;
         let range = |position: usize, length: usize, end: usize| {
             let border = 128 + length as i32 * 32;
             let to_start = -(position as i32 * 32);
@@ -139,11 +172,11 @@ impl Tile<'_> {
     }
 
     /// The motion of the whole frame at the center of a block.
-    fn global_vector(&self, block: &Block, reference: i8) -> Mv {
+    fn global_vector(&self, block: Located, reference: i8) -> Mv {
         if reference <= INTRA_FRAME {
             return Mv::ZERO;
         }
-        let header = self.frame.header;
+        let header = self.header;
         let GlobalMotion { kind, params } = header.global_motion[reference as usize];
         let mv = match kind {
             MotionKind::Identity => Mv::ZERO,
@@ -171,7 +204,7 @@ impl Tile<'_> {
 
     /// Removes the bits of a vector that are not used in this frame.
     fn lower_precision(&self, mv: Mv) -> Mv {
-        let header = self.frame.header;
+        let header = self.header;
         if header.high_precision_mv {
             return mv;
         }
@@ -188,9 +221,9 @@ impl Tile<'_> {
 
     /// Looks at the blocks in a row above, 1 to 5 rows away. Returns whether one of them uses the
     /// same reference frames.
-    fn scan_row(&self, block: &Block, candidates: &mut Candidates, distance: usize) -> bool {
+    fn scan_row(&self, block: Located, candidates: &mut Candidates, distance: usize) -> bool {
         let width = block.info.size.width4();
-        let end = width.min(16).min(self.frame.header.size.mi_cols - block.column);
+        let end = width.min(16).min(self.header.size.mi_cols - block.column);
         let (mut row, mut column) = (block.row, block.column);
         let mut min_length = 1;
         if distance > 1 {
@@ -215,9 +248,9 @@ impl Tile<'_> {
     }
 
     /// Looks at the blocks in a column to the left, 1 to 5 columns away.
-    fn scan_column(&self, block: &Block, candidates: &mut Candidates, distance: usize) -> bool {
+    fn scan_column(&self, block: Located, candidates: &mut Candidates, distance: usize) -> bool {
         let height = block.info.size.height4();
-        let end = height.min(16).min(self.frame.header.size.mi_rows - block.row);
+        let end = height.min(16).min(self.header.size.mi_rows - block.row);
         let (mut row, mut column) = (block.row, block.column);
         let mut min_length = 1;
         if distance > 1 {
@@ -243,7 +276,7 @@ impl Tile<'_> {
     /// Looks at a single place, which may not have been decoded yet.
     fn scan_point(
         &self,
-        block: &Block,
+        block: Located,
         candidates: &mut Candidates,
         row: Option<usize>,
         column: Option<usize>,
@@ -257,7 +290,7 @@ impl Tile<'_> {
     /// Adds the vectors of another block if it has the same reference frames.
     fn add_candidate(
         &self,
-        block: &Block,
+        block: Located,
         candidates: &mut Candidates,
         other: &BlockInfo,
         weight: u32,
@@ -269,7 +302,7 @@ impl Tile<'_> {
         let is_large = other.size.width().min(other.size.height()) >= 8;
         let is_global = is_large && matches!(other.mode, mode::GLOBAL_MV | mode::GLOBAL_GLOBAL_MV);
         let vector = |list: usize, other_list: usize| {
-            let motion = &self.frame.header.global_motion[references[list] as usize];
+            let motion = &self.header.global_motion[references[list] as usize];
             if is_global && motion.kind > MotionKind::Translation {
                 candidates.global[list]
             } else {
@@ -296,7 +329,7 @@ impl Tile<'_> {
     }
 
     /// Uses the motion of earlier frames, at places in the block and just behind it.
-    fn scan_earlier_motion(&self, block: &Block, candidates: &mut Candidates) {
+    fn scan_earlier_motion(&self, block: Located, candidates: &mut Candidates) {
         let size = block.info.size;
         let (width, height) = (size.width4(), size.height4());
         let step = |length: usize| if length >= 16 { 4 } else { 2 };
@@ -323,7 +356,7 @@ impl Tile<'_> {
 
     fn add_earlier_motion(
         &self,
-        block: &Block,
+        block: Located,
         candidates: &mut Candidates,
         row: usize,
         column: usize,
@@ -336,18 +369,18 @@ impl Tile<'_> {
         if is_first {
             candidates.zero_mv_context = 1;
         }
-        let Some(field) = self.frame.motion_field else { return };
+        let Some(field) = self.motion_field else { return };
         let motion = field[(row / 2, column / 2)];
         if motion.distance == 0 {
             return;
         }
-        let header = self.frame.header;
+        let header = self.header;
         let vector = |reference: i8| {
             if reference <= INTRA_FRAME {
                 return Mv::ZERO;
             }
             let hint = header.order_hints[reference as usize];
-            let distance = self.frame.sequence.relative_distance(header.order_hint, hint);
+            let distance = self.sequence.relative_distance(header.order_hint, hint);
             self.lower_precision(motion.over(distance))
         };
         let vectors = block.info.references.map(vector);
@@ -362,9 +395,9 @@ impl Tile<'_> {
 
     /// If there are not enough candidates, takes vectors to other reference frames, and then the
     /// motion of the whole frame.
-    fn add_other_candidates(&self, block: &Block, candidates: &mut Candidates) {
+    fn add_other_candidates(&self, block: Located, candidates: &mut Candidates) {
         let size = block.info.size;
-        let frame_size = &self.frame.header.size;
+        let frame_size = &self.header.size;
         let count = size.width4().min(frame_size.mi_cols - block.column);
         let count = count.min(size.height4()).min(frame_size.mi_rows - block.row).min(16);
         let is_compound = block.info.is_compound();
@@ -431,7 +464,7 @@ impl Tile<'_> {
     /// Reverses a vector if it goes to the future and another reference frame is in the past, or
     /// the other way around.
     fn turn(&self, mv: Mv, reference: i8, own: i8) -> Mv {
-        let bias = &self.frame.header.sign_bias;
+        let bias = &self.header.sign_bias;
         if own > INTRA_FRAME && bias[reference as usize] != bias[own as usize] {
             Mv { row: -mv.row, col: -mv.col }
         } else {
@@ -440,9 +473,9 @@ impl Tile<'_> {
     }
 
     /// Whether a block next to this one could lend its motion vector to the edge.
-    pub(super) fn has_inter_neighbors(&self, block: &Block) -> bool {
+    pub fn has_inter_neighbors(&self, block: Located) -> bool {
         let size = block.info.size;
-        let frame_size = &self.frame.header.size;
+        let frame_size = &self.header.size;
         let is_inter = |other: Option<BlockInfo>| other.is_some_and(|b| !b.is_intra());
         let columns = block.column..(block.column + size.width4()).min(frame_size.mi_cols);
         let rows = block.row..(block.row + size.height4()).min(frame_size.mi_rows);
@@ -453,17 +486,17 @@ impl Tile<'_> {
 
     /// Collects blocks around this one with the same reference frame, which show how the motion
     /// changes from place to place.
-    pub(super) fn find_warp_samples(&self, block: &Block) -> WarpSamples {
+    pub fn find_warp_samples(&self, block: Located) -> WarpSamples {
         let size = block.info.size;
         let (width, height) = (size.width4(), size.height4());
         let (row, column) = (block.row, block.column);
-        let frame_size = &self.frame.header.size;
+        let frame_size = &self.header.size;
         let mut samples = WarpSamples::default();
         let mut use_top_left = true;
         let mut use_top_right = true;
         let above = row.checked_sub(1);
         let left = column.checked_sub(1);
-        if let Some(other) = &block.above {
+        if let Some(other) = self.block_at(above, Some(column)) {
             let other_width = other.size.width4();
             if width <= other_width {
                 let offset = column % other_width;
@@ -479,7 +512,7 @@ impl Tile<'_> {
                 }
             }
         }
-        if let Some(other) = &block.left {
+        if let Some(other) = self.block_at(Some(row), left) {
             let other_height = other.size.height4();
             if height <= other_height {
                 use_top_left &= row % other_height == 0;
@@ -507,7 +540,7 @@ impl Tile<'_> {
 
     fn add_warp_sample(
         &self,
-        block: &Block,
+        block: Located,
         samples: &mut WarpSamples,
         row: Option<usize>,
         column: Option<usize>,

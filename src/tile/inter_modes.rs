@@ -2,14 +2,13 @@
 
 use super::candidates::Candidates;
 use super::{Block, Tile};
-use crate::block::{mode, BlockInfo, BlockSize, Mv};
+use crate::block::{mode, BlockSize, Mv};
 use crate::error::{DecodeError, Result};
 use crate::header::{
     Feature, MotionKind, ALTREF2_FRAME, ALTREF_FRAME, BWDREF_FRAME, GOLDEN_FRAME, INTRA_FRAME,
     LAST2_FRAME, LAST3_FRAME, LAST_FRAME, NONE,
 };
 use crate::predict::inter::BILINEAR;
-use std::cmp::Ordering;
 
 /// How the motion of a block is described.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -42,64 +41,6 @@ pub(crate) struct InterIntra {
     pub mode: u8,
     /// Which line separates the predictions. Without one, the intra prediction fades out.
     pub wedge: Option<usize>,
-}
-
-/// How often the blocks above and to the left use each reference frame.
-struct ReferenceCounts([u8; 8]);
-
-impl ReferenceCounts {
-    fn new(block: &Block) -> Self {
-        let mut counts = [0; 8];
-        for neighbor in [block.above, block.left].into_iter().flatten() {
-            for reference in neighbor.references {
-                if reference > INTRA_FRAME {
-                    counts[reference as usize] += 1;
-                }
-            }
-        }
-        ReferenceCounts(counts)
-    }
-
-    /// A context that says which of two groups of reference frames is more common.
-    fn compare(&self, first: &[i8], second: &[i8]) -> usize {
-        let sum = |group: &[i8]| group.iter().map(|&frame| self.0[frame as usize]).sum::<u8>();
-        match sum(first).cmp(&sum(second)) {
-            Ordering::Less => 0,
-            Ordering::Equal => 1,
-            Ordering::Greater => 2,
-        }
-    }
-
-    fn future(&self) -> usize {
-        self.compare(
-            &[LAST_FRAME, LAST2_FRAME, LAST3_FRAME, GOLDEN_FRAME],
-            &[BWDREF_FRAME, ALTREF2_FRAME, ALTREF_FRAME],
-        )
-    }
-
-    fn last3_or_golden(&self) -> usize {
-        self.compare(&[LAST_FRAME, LAST2_FRAME], &[LAST3_FRAME, GOLDEN_FRAME])
-    }
-
-    fn last2(&self) -> usize {
-        self.compare(&[LAST_FRAME], &[LAST2_FRAME])
-    }
-
-    fn golden(&self) -> usize {
-        self.compare(&[LAST3_FRAME], &[GOLDEN_FRAME])
-    }
-
-    fn altref(&self) -> usize {
-        self.compare(&[BWDREF_FRAME, ALTREF2_FRAME], &[ALTREF_FRAME])
-    }
-
-    fn altref2(&self) -> usize {
-        self.compare(&[BWDREF_FRAME], &[ALTREF2_FRAME])
-    }
-}
-
-fn is_future(reference: i8) -> bool {
-    reference >= BWDREF_FRAME
 }
 
 impl Tile<'_> {
@@ -178,8 +119,7 @@ impl Tile<'_> {
         if header.skip_mode.is_none() || is_special || size.width() < 8 || size.height() < 8 {
             return;
         }
-        let count = |other: Option<BlockInfo>| usize::from(other.is_some_and(|b| b.skip_mode));
-        let context = count(block.above) + count(block.left);
+        let context = block.neighbors.skip_mode_context();
         block.info.skip_mode = self.symbols.flag(&mut self.cdfs.modes.skip_mode[context]);
     }
 
@@ -193,13 +133,7 @@ impl Tile<'_> {
         } else if segmentation.has(segment, Feature::GlobalMotion) {
             true
         } else {
-            let is_intra = |other: Option<BlockInfo>| other.map(|b| b.is_intra());
-            let context = match (is_intra(block.above), is_intra(block.left)) {
-                (Some(true), Some(true)) => 3,
-                (Some(above), Some(left)) => usize::from(above || left),
-                (Some(one), None) | (None, Some(one)) => 2 * usize::from(one),
-                (None, None) => 0,
-            };
+            let context = block.neighbors.is_inter_context();
             self.symbols.flag(&mut self.cdfs.modes.is_inter[context])
         };
     }
@@ -209,7 +143,7 @@ impl Tile<'_> {
         let segmentation = &header.segmentation;
         let segment = block.info.segment_id;
         self.read_references(block);
-        let candidates = self.find_candidates(block);
+        let candidates = self.surroundings().find_candidates(block.located());
         let is_compound = block.info.is_compound();
 
         block.info.mode = if block.info.skip_mode {
@@ -264,13 +198,14 @@ impl Tile<'_> {
             block.info.references = [LAST_FRAME, NONE];
             return;
         }
-        let counts = ReferenceCounts::new(block);
+        let neighbors = &block.neighbors;
+        let counts = neighbors.reference_counts();
         let may_be_compound = header.reference_select && size.width4().min(size.height4()) >= 2;
         let modes = &mut self.cdfs.modes;
         let symbols = &mut self.symbols;
-        if may_be_compound && symbols.flag(&mut modes.comp_mode[compound_context(block)]) {
+        if may_be_compound && symbols.flag(&mut modes.comp_mode[neighbors.compound_context()]) {
             let is_two_directions =
-                symbols.flag(&mut modes.comp_ref_type[direction_context(block)]);
+                symbols.flag(&mut modes.comp_ref_type[neighbors.direction_context()]);
             block.info.references = if is_two_directions {
                 let cdfs = &mut modes.comp_ref;
                 let first = if symbols.flag(&mut cdfs[counts.last3_or_golden()][0]) {
@@ -295,10 +230,9 @@ impl Tile<'_> {
                 [first, second]
             } else {
                 let cdfs = &mut modes.uni_comp_ref;
-                let far = counts.compare(&[LAST2_FRAME], &[LAST3_FRAME, GOLDEN_FRAME]);
                 if symbols.flag(&mut cdfs[counts.future()][0]) {
                     [BWDREF_FRAME, ALTREF_FRAME]
-                } else if !symbols.flag(&mut cdfs[far][1]) {
+                } else if !symbols.flag(&mut cdfs[counts.not_last2()][1]) {
                     [LAST_FRAME, LAST2_FRAME]
                 } else if symbols.flag(&mut cdfs[counts.golden()][2]) {
                     [LAST_FRAME, GOLDEN_FRAME]
@@ -445,11 +379,11 @@ impl Tile<'_> {
             || size.width().min(size.height()) < 8
             || is_global
             || other != NONE
-            || !self.has_inter_neighbors(block)
+            || !self.surroundings().has_inter_neighbors(block.located())
         {
             return;
         }
-        block.warp_samples = self.find_warp_samples(block);
+        block.warp_samples = self.surroundings().find_warp_samples(block.located());
         let may_warp = !header.integer_mv
             && !block.warp_samples.as_slice().is_empty()
             && header.warped_motion
@@ -473,19 +407,8 @@ impl Tile<'_> {
         let size = block.info.size;
         let modes = &mut self.cdfs.modes;
         let symbols = &mut self.symbols;
-        // The choices of the neighbors. Those with one reference count if it is the last one.
-        let sum = |choice: fn(&BlockInfo) -> bool, altref: usize| -> usize {
-            let neighbors = [block.above, block.left].into_iter().flatten();
-            neighbors
-                .map(|b| match b.is_compound() {
-                    true => usize::from(choice(&b)),
-                    false if b.references[0] == ALTREF_FRAME => altref,
-                    false => 0,
-                })
-                .sum()
-        };
         if sequence.masked_compound {
-            let context = sum(|b| b.comp_group_idx, 3).min(5);
+            let context = block.neighbors.mask_context();
             block.info.comp_group_idx = symbols.flag(&mut modes.comp_group_idx[context]);
         }
         if !block.info.comp_group_idx {
@@ -495,7 +418,7 @@ impl Tile<'_> {
                     let hint = header.order_hints[reference as usize];
                     sequence.relative_distance(hint, header.order_hint).abs()
                 });
-                let context = sum(|b| b.compound_idx, 1) + if first == second { 3 } else { 0 };
+                let context = block.neighbors.weight_context(first == second);
                 block.info.compound_idx = symbols.flag(&mut modes.compound_idx[context]);
                 if !block.info.compound_idx {
                     block.compound = Compound::Distance;
@@ -536,18 +459,7 @@ impl Tile<'_> {
         }
         let has_two = self.frame.sequence.dual_filter;
         for direction in 0..if has_two { 2 } else { 1 } {
-            let filter = |other: Option<BlockInfo>| {
-                other
-                    .filter(|b| b.references.contains(&references[0]))
-                    .map_or(3, |b| usize::from(b.filters[direction]))
-            };
-            let context = match (filter(block.left), filter(block.above)) {
-                (left, above) if left == above => left,
-                (3, above) => above,
-                (left, 3) => left,
-                _ => 3,
-            };
-            let context = context + 8 * direction + 4 * usize::from(block.info.is_compound());
+            let context = block.neighbors.filter_context(references, direction);
             let cdf = &mut self.cdfs.modes.interp_filter[context];
             block.info.filters[direction] = self.symbols.symbol(cdf) as u8;
         }
@@ -560,7 +472,7 @@ impl Tile<'_> {
     pub(super) fn read_block_copy(&mut self, block: &mut Block) -> Result<()> {
         block.info.is_inter = true;
         block.info.filters = [BILINEAR; 2];
-        let candidates = self.find_candidates(block);
+        let candidates = self.surroundings().find_candidates(block.located());
         let superblock = if self.frame.sequence.superblock_128 { 128 } else { 64 };
         let mut predicted = candidates.vectors(0)[0];
         if predicted == Mv::ZERO {
@@ -613,64 +525,6 @@ impl Tile<'_> {
         }
         let gradient = 1 + DELAY + i32::from(superblock == 128);
         source_row <= row && source_column < column - DELAY + gradient * (row - source_row)
-    }
-}
-
-/// The context for reading whether a block has two reference frames.
-fn compound_context(block: &Block) -> usize {
-    let single = |b: &BlockInfo| usize::from(is_future(b.references[0]));
-    match (&block.above, &block.left) {
-        (None, None) => 1,
-        (Some(one), None) | (None, Some(one)) => {
-            if one.is_compound() {
-                3
-            } else {
-                single(one)
-            }
-        }
-        (Some(above), Some(left)) => match (above.is_compound(), left.is_compound()) {
-            (false, false) => single(above) ^ single(left),
-            (true, true) => 4,
-            (false, true) => 2 + usize::from(is_future(above.references[0]) || above.is_intra()),
-            (true, false) => 2 + usize::from(is_future(left.references[0]) || left.is_intra()),
-        },
-    }
-}
-
-/// The context for reading whether both reference frames lie in the same direction.
-fn direction_context(block: &Block) -> usize {
-    /// Whether both reference frames of a compound block lie in the same direction.
-    fn has_one_direction(b: &BlockInfo) -> bool {
-        b.is_compound() && is_future(b.references[0]) == is_future(b.references[1])
-    }
-    let one = |b: &BlockInfo| usize::from(has_one_direction(b));
-    match (&block.above, &block.left) {
-        (Some(above), Some(left)) if !above.is_intra() && !left.is_intra() => {
-            let [first, second] = [above.references[0], left.references[0]];
-            let is_same = usize::from(is_future(first) == is_future(second));
-            match (above.is_compound(), left.is_compound()) {
-                (false, false) => 1 + 2 * is_same,
-                (false, true) if has_one_direction(left) => 3 + is_same,
-                (true, false) if has_one_direction(above) => 3 + is_same,
-                (false, true) | (true, false) => 1,
-                (true, true) => match one(above) + one(left) {
-                    0 => 0,
-                    1 => 2,
-                    _ => 3 + usize::from((first == BWDREF_FRAME) == (second == BWDREF_FRAME)),
-                },
-            }
-        }
-        (Some(above), Some(left)) => {
-            if above.is_compound() {
-                1 + 2 * one(above)
-            } else if left.is_compound() {
-                1 + 2 * one(left)
-            } else {
-                2
-            }
-        }
-        (Some(other), None) | (None, Some(other)) if other.is_compound() => 4 * one(other),
-        _ => 2,
     }
 }
 
