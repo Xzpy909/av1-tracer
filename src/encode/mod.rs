@@ -5,6 +5,7 @@ mod clean;
 mod coefficients;
 mod copies;
 mod costs;
+mod differences;
 mod edges;
 mod estimate;
 mod filters;

@@ -4,6 +4,7 @@ use super::{Around, Search};
 use crate::block::{mode, TxSize};
 use crate::encode::coefficients::{summary, write_tx_type, Order, TypeContext};
 use crate::encode::costs::BitCounter;
+use crate::encode::differences::subtract;
 use crate::encode::levels::{Choice, LevelChooser};
 use crate::encode::matrix::Matrix;
 use crate::encode::plan::{PlannedBlock, PlannedTransform};
@@ -12,6 +13,7 @@ use crate::encode::quantizer::Quantizer;
 use crate::encode::transform::ForwardTransform;
 use crate::predict::cfl::{luma_end, LumaChanges};
 use crate::predict::intra::{EdgeFilter, IntraPredictor};
+use crate::simd::Aligned;
 use crate::tile::coefficients::{type_for_mode, Class};
 use crate::transform::{Coefficients, Kernel, Transform, TxType};
 
@@ -20,7 +22,9 @@ pub(super) const TRIED_TYPES: usize = 2;
 
 /// Room for the steps of a transform.
 pub(super) struct TransformCoder {
-    differences: Box<[i16; 64 * 64]>,
+    differences: Box<Aligned<[i16; 64 * 64]>>,
+    /// The sum of their squares.
+    energy: f32,
     forward: ForwardTransform,
     chooser: LevelChooser,
     /// For each type of transform: an estimate of its cost, the cost of the type itself, and its
@@ -55,7 +59,8 @@ impl Default for Coded {
 impl Default for TransformCoder {
     fn default() -> Self {
         TransformCoder {
-            differences: Box::new([0; 64 * 64]),
+            differences: Box::new(Aligned([0; 64 * 64])),
+            energy: 0.0,
             forward: ForwardTransform::default(),
             chooser: LevelChooser::default(),
             ranking: Vec::new(),
@@ -229,8 +234,7 @@ impl Search<'_> {
         let quantizer = &self.quality.quantizers()[plane];
         let matrices = self.quality.matrices(plane);
         let empty = self.costs.for_transform(size, plane, 0).all_zero(zero_context, true);
-        let error = coder.differences[..size.width() * size.height()].chunks(64).map(energy);
-        let error = error.sum::<f32>();
+        let error = coder.energy;
         let mut best = Coded::default();
         for &(_, type_bits, i) in coder.ranking.iter().take(tried_types) {
             let kind = types[i];
@@ -345,18 +349,12 @@ impl TransformCoder {
     /// Finds the differences between an area and its prediction.
     pub(super) fn subtract(
         &mut self,
-        (samples, stride): (&[u16], usize),
-        (predicted, predicted_stride): (&[u16], usize),
+        samples: (&[u16], usize),
+        predicted: (&[u16], usize),
         size: TxSize,
     ) {
-        let width = size.width();
-        let rows = samples.chunks(stride).zip(predicted.chunks(predicted_stride));
-        let differences = &mut self.differences[..width * size.height()];
-        for (output, (samples, predicted)) in differences.chunks_exact_mut(width).zip(rows) {
-            for (difference, (&a, &b)) in output.iter_mut().zip(samples.iter().zip(predicted)) {
-                *difference = a as i16 - b as i16;
-            }
-        }
+        let size = (size.width(), size.height());
+        self.energy = subtract(samples, predicted, size, &mut self.differences[..]);
     }
 
     /// Adds what the decoder gets from the levels to the prediction.
@@ -387,9 +385,4 @@ impl TransformCoder {
         let transform = Transform { size, kind, lossless: false, columns, rows, bit_depth };
         transform.add(&mut self.coefficients, output, stride);
     }
-}
-
-/// The sum of the squares of up to 64 differences.
-fn energy(differences: &[i16]) -> f32 {
-    differences.iter().map(|&v| (i32::from(v) * i32::from(v)) as u32).sum::<u32>() as f32
 }
