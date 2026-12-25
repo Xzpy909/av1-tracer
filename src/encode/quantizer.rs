@@ -5,6 +5,7 @@ use super::costs::TransformCosts;
 use super::quality::BIT_PRICE;
 use crate::block::TxSize;
 use crate::header::Quantization;
+use crate::simd::{dispatch, Floats, Ints, Simd};
 use crate::tables::quantizer::{AC, DC};
 use crate::tile::coefficients::{Class, Levels};
 
@@ -39,18 +40,8 @@ impl Quantizer {
     pub fn estimate(&self, coefficients: &[f32]) -> f32 {
         // This is the sum of `log2(1 + 13 * (coefficient / step)^2)`, which is close to the cost
         // both for coefficients that become zero and for others.
-        // The bits of the number 1.0
-        const ONE: u32 = 0x3F80_0000;
-        let factor = 13f32.sqrt() / self.steps[1] as f32;
-        let mut sums = [0.0; 8];
-        for values in coefficients.chunks_exact(sums.len()) {
-            for (sum, &value) in sums.iter_mut().zip(values) {
-                let value = value * factor;
-                // The bits of a number are close to its logarithm, in units of 1 / 2^23.
-                *sum += (1.0 + value * value).to_bits().wrapping_sub(ONE) as i32 as f32;
-            }
-        }
-        sums.iter().sum::<f32>() * (1.0 / (1 << 23) as f32)
+        let sum = add_up_logarithms(coefficients, 13f32.sqrt() / self.steps[1] as f32);
+        sum as f32 * (1.0 / (1 << DIGITS) as f32)
     }
 
     /// The coefficient that the decoder gets for a level. `factor` comes from a matrix and is in
@@ -66,6 +57,29 @@ impl Quantizer {
         let limit = 1 << (7 + self.bit_depth);
         (value * level.signum()).clamp(-limit, limit - 1)
     }
+}
+
+/// How many digits of logarithms count.
+const DIGITS: u32 = 13;
+
+dispatch! {
+    /// The sum of `log2(1 + (factor * value)^2)` for at least 16 values, in units of
+    /// `1 / 2^DIGITS`.
+    fn add_up_logarithms(values: &[f32], factor: f32) -> i32 = add_up_logarithms_with;
+}
+
+#[inline(always)]
+fn add_up_logarithms_with<S: Simd>(simd: S, values: &[f32], factor: f32) -> i32 {
+    let ones = simd.floats(1.0);
+    let mut sum = simd.ints(0);
+    for values in values.chunks_exact(S::LANES) {
+        let values = simd.load_floats(values) * factor;
+        // The bits of a number are close to its logarithm, in units of 1 / 2^23. Those of the
+        // number 1.0 are not zero.
+        let bits = (ones + values * values).to_bits().offset(-0x3F80_0000);
+        sum = sum + bits.shift_right(23 - DIGITS);
+    }
+    sum.sum()
 }
 
 /// Chooses levels, and has room for them.

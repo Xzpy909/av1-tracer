@@ -1,0 +1,249 @@
+//! Two vectors that stand for a larger one, for processors without instructions for 256 bits.
+
+use super::{first_mut, Floats, Ints, Short, Shorts, Simd};
+use std::ops::{Add, Mul, Neg, Sub};
+
+/// Two vectors with 128 bits, or the instructions for them.
+#[derive(Clone, Copy)]
+pub(crate) struct Twice<T>(pub T, pub T);
+
+impl<S: Simd> Simd for Twice<S> {
+    const LANES: usize = 2 * S::LANES;
+    type Floats = Twice<S::Floats>;
+    type Ints = Twice<S::Ints>;
+    type Shorts = Twice<S::Shorts>;
+    type Four = S;
+    type Eight = Self;
+
+    #[inline(always)]
+    fn four(self) -> S {
+        self.0
+    }
+
+    #[inline(always)]
+    fn eight(self) -> Self {
+        self
+    }
+
+    #[inline(always)]
+    fn floats(self, value: f32) -> Self::Floats {
+        Twice(self.0.floats(value), self.1.floats(value))
+    }
+
+    #[inline(always)]
+    fn load_floats(self, values: &[f32]) -> Self::Floats {
+        Twice(self.0.load_floats(values), self.1.load_floats(&values[S::LANES..]))
+    }
+
+    #[inline(always)]
+    fn ints(self, value: i32) -> Self::Ints {
+        Twice(self.0.ints(value), self.1.ints(value))
+    }
+
+    #[inline(always)]
+    fn load_ints(self, values: &[i32]) -> Self::Ints {
+        Twice(self.0.load_ints(values), self.1.load_ints(&values[S::LANES..]))
+    }
+
+    #[inline(always)]
+    fn floats_from_shorts(self, values: &[i16]) -> Self::Floats {
+        let last = &values[S::LANES..];
+        Twice(self.0.floats_from_shorts(values), self.1.floats_from_shorts(last))
+    }
+
+    #[inline(always)]
+    fn ints_from_samples(self, values: &[u16]) -> Self::Ints {
+        let last = &values[S::LANES..];
+        Twice(self.0.ints_from_samples(values), self.1.ints_from_samples(last))
+    }
+
+    #[inline(always)]
+    fn short_pairs(self, first: i16, second: i16) -> Self::Shorts {
+        Twice(self.0.short_pairs(first, second), self.1.short_pairs(first, second))
+    }
+
+    #[inline(always)]
+    fn load_shorts<T: Short, const N: usize>(self, values: &[T]) -> Self::Shorts {
+        assert!(N == 16);
+        Twice(self.0.load_shorts::<T, 8>(values), self.1.load_shorts::<T, 8>(&values[8..]))
+    }
+}
+
+impl<T: Add<Output = T>> Add for Twice<T> {
+    type Output = Self;
+    #[inline(always)]
+    fn add(self, other: Self) -> Self {
+        Twice(self.0 + other.0, self.1 + other.1)
+    }
+}
+
+impl<T: Sub<Output = T>> Sub for Twice<T> {
+    type Output = Self;
+    #[inline(always)]
+    fn sub(self, other: Self) -> Self {
+        Twice(self.0 - other.0, self.1 - other.1)
+    }
+}
+
+impl<T: Neg<Output = T>> Neg for Twice<T> {
+    type Output = Self;
+    #[inline(always)]
+    fn neg(self) -> Self {
+        Twice(-self.0, -self.1)
+    }
+}
+
+impl<T: Mul<Output = T>> Mul for Twice<T> {
+    type Output = Self;
+    #[inline(always)]
+    fn mul(self, other: Self) -> Self {
+        Twice(self.0 * other.0, self.1 * other.1)
+    }
+}
+
+impl<T: Mul<f32, Output = T>> Mul<f32> for Twice<T> {
+    type Output = Self;
+    #[inline(always)]
+    fn mul(self, factor: f32) -> Self {
+        Twice(self.0 * factor, self.1 * factor)
+    }
+}
+
+impl<T: Mul<i32, Output = T>> Mul<i32> for Twice<T> {
+    type Output = Self;
+    #[inline(always)]
+    fn mul(self, factor: i32) -> Self {
+        Twice(self.0 * factor, self.1 * factor)
+    }
+}
+
+impl<T: Floats> Floats for Twice<T> {
+    type Ints = Twice<T::Ints>;
+
+    #[inline(always)]
+    fn to_bits(self) -> Self::Ints {
+        Twice(self.0.to_bits(), self.1.to_bits())
+    }
+
+    #[inline(always)]
+    fn store(self, output: &mut [f32]) {
+        self.0.store(output);
+        self.1.store(&mut output[4..]);
+    }
+
+    #[inline(always)]
+    fn transpose(rows: &mut [Self]) {
+        transpose(rows, T::transpose);
+    }
+}
+
+impl<T: Ints> Ints for Twice<T> {
+    type Shorts = Twice<T::Shorts>;
+
+    #[inline(always)]
+    fn store(self, output: &mut [i32]) {
+        self.0.store(output);
+        self.1.store(&mut output[4..]);
+    }
+
+    #[inline(always)]
+    fn shift_right(self, bits: u32) -> Self {
+        Twice(self.0.shift_right(bits), self.1.shift_right(bits))
+    }
+
+    #[inline(always)]
+    fn clamp(self, lowest: i32, highest: i32) -> Self {
+        Twice(self.0.clamp(lowest, highest), self.1.clamp(lowest, highest))
+    }
+
+    #[inline(always)]
+    fn offset(self, value: i32) -> Self {
+        Twice(self.0.offset(value), self.1.offset(value))
+    }
+
+    #[inline(always)]
+    fn transpose(rows: &mut [Self]) {
+        transpose(rows, T::transpose);
+    }
+
+    #[inline(always)]
+    fn sum(self) -> i32 {
+        (self.0 + self.1).sum()
+    }
+
+    #[inline(always)]
+    fn store_samples(self, output: &mut [u16]) {
+        self.0.store_samples(output);
+        self.1.store_samples(&mut output[4..]);
+    }
+
+    #[inline(always)]
+    fn pack(self, other: Self) -> Self::Shorts {
+        Twice(self.0.pack(other.0), self.1.pack(other.1))
+    }
+
+    #[inline(always)]
+    fn shift_and_alternate(self, other: Self, bits: u32) -> Self::Shorts {
+        let last = self.1.shift_and_alternate(other.1, bits);
+        Twice(self.0.shift_and_alternate(other.0, bits), last)
+    }
+}
+
+impl<T: Shorts> Shorts for Twice<T> {
+    type Ints = Twice<T::Ints>;
+
+    #[inline(always)]
+    fn store<S: Short, const N: usize>(self, output: &mut [S]) {
+        assert!(N == 16);
+        self.0.store::<S, 8>(output);
+        self.1.store::<S, 8>(&mut output[8..]);
+    }
+
+    #[inline(always)]
+    fn clamp(self, lowest: i16, highest: i16) -> Self {
+        Twice(self.0.clamp(lowest, highest), self.1.clamp(lowest, highest))
+    }
+
+    #[inline(always)]
+    fn shift_right(self, bits: u32) -> Self {
+        Twice(self.0.shift_right(bits), self.1.shift_right(bits))
+    }
+
+    #[inline(always)]
+    fn abs(self) -> Self {
+        Twice(self.0.abs(), self.1.abs())
+    }
+
+    #[inline(always)]
+    fn max(self, other: Self) -> Self {
+        Twice(self.0.max(other.0), self.1.max(other.1))
+    }
+
+    #[inline(always)]
+    fn interleave(self, other: Self) -> [Self; 2] {
+        let ([a, b], [c, d]) = (self.0.interleave(other.0), self.1.interleave(other.1));
+        [Twice(a, c), Twice(b, d)]
+    }
+
+    #[inline(always)]
+    fn multiply_pairs(self, other: Self) -> Self::Ints {
+        Twice(self.0.multiply_pairs(other.0), self.1.multiply_pairs(other.1))
+    }
+}
+
+/// Turns 8 rows into columns with a function for 4 rows.
+#[inline(always)]
+fn transpose<T: Copy>(rows: &mut [Twice<T>], transpose4: impl Fn(&mut [T])) {
+    let rows: &mut [Twice<T>; 8] = first_mut(rows);
+    let [a, b, c, d, e, f, g, h] = *rows;
+    let (mut upper_left, mut upper_right) = ([a.0, b.0, c.0, d.0], [a.1, b.1, c.1, d.1]);
+    let (mut lower_left, mut lower_right) = ([e.0, f.0, g.0, h.0], [e.1, f.1, g.1, h.1]);
+    transpose4(&mut upper_left);
+    transpose4(&mut upper_right);
+    transpose4(&mut lower_left);
+    transpose4(&mut lower_right);
+    for i in 0..4 {
+        rows[i] = Twice(upper_left[i], lower_left[i]);
+        rows[i + 4] = Twice(upper_right[i], lower_right[i]);
+    }
+}
