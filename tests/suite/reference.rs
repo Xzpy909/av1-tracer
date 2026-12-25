@@ -2,9 +2,9 @@
 //! SVT-AV1: `cargo test -- --ignored`.
 
 use crate::encoder::{cut, encode, encode_video, ivf, noise, FORMATS};
-use crate::image_encoder::picture;
+use crate::image_encoder::{picture, text};
 use crate::videos::{decode, raw_samples, video};
-use av1_tracer::avif::{self, EncodeOptions};
+use av1_tracer::avif::{self, EncodeOptions, Image};
 use av1_tracer::{ChromaLayout, Decoder, EncoderSettings, Frame, Packet};
 use std::process::Command;
 
@@ -172,31 +172,40 @@ fn encoder_with_tiles() {
     }
 }
 
-/// FFmpeg finds the image in our files, and gets the same planes as our own decoder.
-#[test]
-#[ignore = "needs ffmpeg"]
-fn encoded_images() {
+/// Encodes an image in all formats. FFmpeg finds it in our files, and gets the same planes as our
+/// own decoder.
+fn compare_image(name: &str, image: &Image) {
     use ChromaLayout::*;
     let layouts =
         [(Monochrome, "gray"), (Yuv420, "yuv420p"), (Yuv422, "yuv422p"), (Yuv444, "yuv444p")];
-    for (width, height) in [(1, 1), (33, 50), (120, 81)] {
-        for (layout, format) in layouts {
-            for (bit_depth, ending) in [(8, ""), (10, "10le"), (12, "12le")] {
-                let mut options = EncodeOptions::default();
-                (options.layout, options.bit_depth) = (Some(layout), Some(bit_depth));
-                let file = avif::encode(&picture(width, height, 3), &options).unwrap();
-                let name = format!("{width}x{height}-{format}{ending}.avif");
-                let path = format!("{}/{name}", env!("CARGO_TARGET_TMPDIR"));
-                std::fs::write(&path, &file).unwrap();
-                let samples = ffmpeg(&["-i", &path, "-f", "rawvideo", "-"]);
+    for (layout, format) in layouts {
+        for (bit_depth, ending) in [(8, ""), (10, "10le"), (12, "12le")] {
+            let mut options = EncodeOptions::default();
+            (options.layout, options.bit_depth) = (Some(layout), Some(bit_depth));
+            let file = avif::encode(image, &options).unwrap();
+            let name = format!("{name}-{}x{}-{format}{ending}.avif", image.width, image.height);
+            let path = format!("{}/{name}", env!("CARGO_TARGET_TMPDIR"));
+            std::fs::write(&path, &file).unwrap();
+            let samples = ffmpeg(&["-i", &path, "-f", "rawvideo", "-"]);
 
-                // Nothing but the data of the image is in the last box.
-                let start = file.windows(4).position(|kind| kind == b"mdat").unwrap() + 4;
-                let frames = Decoder::new().decode(&file[start..]).unwrap();
-                assert!(samples == raw_samples(&frames[0]), "{name} is different");
-                let found = ffprobe(&["-show_entries", "stream=pix_fmt", "-of", "csv=p=0", &path]);
-                assert_eq!(found.trim(), format!("{format}{ending}"), "{name}");
-            }
+            // Nothing but the data of the image is in the last box.
+            let start = file.windows(4).position(|kind| kind == b"mdat").unwrap() + 4;
+            let frames = Decoder::new().decode(&file[start..]).unwrap();
+            assert!(samples == raw_samples(&frames[0]), "{name} is different");
+            let found = ffprobe(&["-show_entries", "stream=pix_fmt", "-of", "csv=p=0", &path]);
+            assert_eq!(found.trim(), format!("{format}{ending}"), "{name}");
         }
+    }
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn encoded_images() {
+    for (width, height) in [(1, 1), (33, 50), (120, 81)] {
+        compare_image("picture", &picture(width, height, 3));
+    }
+    // The encoder uses palettes and copies for these.
+    for (width, height, letters) in [(500, 400, 12), (800, 90, 5), (90, 500, 5), (200, 90, 1000)] {
+        compare_image("text", &text(width, height, letters));
     }
 }

@@ -26,12 +26,12 @@ const TRIED_TYPES: usize = 2;
 /// A way to predict a block, and an estimate of what it costs.
 #[derive(Clone, Copy)]
 pub(super) struct Way {
-    mode: InterMode,
+    pub mode: InterMode,
     /// The cost of all bits that say how the block is predicted.
-    bits: f32,
+    pub bits: f32,
     /// How much the luma samples are off.
-    difference: f32,
-    estimate: f32,
+    pub difference: f32,
+    pub estimate: f32,
 }
 
 /// Room for choosing how to predict blocks from other frames.
@@ -358,7 +358,12 @@ impl Search<'_> {
 
     /// Encodes a block that is predicted from other frames. `mode_bits` is the cost of the mode.
     /// Returns the cost, or infinity if it is more than the limit.
-    fn encode_inter(&mut self, mut block: PlannedBlock, mode_bits: f32, limit: f32) -> f32 {
+    pub(super) fn encode_inter(
+        &mut self,
+        mut block: PlannedBlock,
+        mode_bits: f32,
+        limit: f32,
+    ) -> f32 {
         let (start, edges) = (self.plan.mark(), self.edges);
         let planes = block.planes(self.planes.len());
         let skip_bits = [false, true].map(|skip| {

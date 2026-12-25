@@ -18,6 +18,23 @@ pub fn picture(width: u32, height: u32, channels: u32) -> Image {
     Image::srgb(width, height, channels, (0..width * height).flat_map(pixel).collect())
 }
 
+/// Lines of text on paper, with a certain number of different letters.
+pub fn text(width: u32, height: u32, letters: u32) -> Image {
+    let is_ink = |x: u32, y: u32| {
+        let place = y / 18 * 97 + x / 11;
+        let letter = place.wrapping_mul(0x9e37_79b9) / 8 % letters;
+        // Each letter has 5x7 dots with 2x2 samples each.
+        let dot = y % 18 / 2 * 5 + x % 11 / 2;
+        let is_letter = x % 11 < 10 && y % 18 < 14;
+        is_letter && (letter * 35 + dot + 1).wrapping_mul(0x9e37_79b9) >> 30 == 0
+    };
+    let pixel = |i: u32| match is_ink(i % width, i / width) {
+        true => [40, 30, 90],
+        false => [250, 240, 220],
+    };
+    Image::srgb(width, height, 3, (0..width * height).flat_map(pixel).collect())
+}
+
 fn options(quality: u8) -> EncodeOptions {
     let mut options = EncodeOptions::default();
     options.quality = quality;
@@ -98,6 +115,19 @@ fn quality() {
     }
     // This comes mostly from rounding while the colors are converted.
     assert!(last.1 <= 3, "{}", last.1);
+}
+
+/// Letters that come again are copied.
+#[test]
+fn few_different_letters_are_small() {
+    let sizes = [12, 1000].map(|letters| {
+        let image = text(500, 400, letters);
+        let file = avif::encode(&image, &options(90)).unwrap();
+        let error = largest_error(&file, &image);
+        assert!(error <= 20, "{letters} letters: {error}");
+        file.len()
+    });
+    assert!(sizes[0] * 3 < sizes[1] * 2, "{sizes:?}");
 }
 
 #[test]

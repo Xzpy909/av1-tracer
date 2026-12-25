@@ -3,6 +3,7 @@
 mod bits;
 mod clean;
 mod coefficients;
+mod copies;
 mod costs;
 mod edges;
 mod estimate;
@@ -18,6 +19,7 @@ mod plan;
 mod pyramid;
 mod quality;
 mod quantizer;
+mod repeats;
 mod restoration;
 mod scenes;
 mod search;
@@ -36,11 +38,12 @@ use crate::header::{
 };
 use crate::obu::ObuKind;
 use bits::write_obu;
-use frame::{encode_frame, Original};
+use frame::{encode_frame, Original, Sources};
 use group::{Slots, Step, StoredFrame, BASE_LEVEL, GROUP_SIZE};
 use importance::{find_importance, Importance};
 use palette::has_few_colors;
 use quality::{matrix_levels, quantization, segmentation, step_size, FrameQuality, WEIGHT_SIZE};
+use repeats::Repeats;
 use scenes::is_new_scene;
 use std::collections::VecDeque;
 
@@ -278,8 +281,9 @@ impl Encoder {
             ..key_frame_header(sequence, original.picture.size, quality.base)
         };
         let threads = self.settings.threads;
+        let sources = Sources::Nowhere;
         let reference =
-            encode_frame(original, sequence, header, None, &quality, threads, &mut data);
+            encode_frame(original, sequence, header, sources, &quality, threads, &mut data);
         let frame = Frame { picture: reference.picture.clone() };
         self.slots.store(StoredFrame::new(reference, number, 0), 0xff);
         Packet { data, frame }
@@ -361,9 +365,8 @@ impl Encoder {
             ..key_frame_header(sequence, original.picture.size, quality.base)
         };
         let threads = self.settings.threads;
-        let references = Some(&references);
-        let reference =
-            encode_frame(original, sequence, header, references, &quality, threads, data);
+        let sources = Sources::OtherFrames(&references);
+        let reference = encode_frame(original, sequence, header, sources, &quality, threads, data);
         let frame = Frame { picture: reference.picture.clone() };
         if refresh != 0 {
             self.slots.store(StoredFrame::new(reference, number, level), refresh);
@@ -405,12 +408,19 @@ pub(crate) fn encode_image(
     let original = Original::new(frame);
     let bit_depth = frame.bit_depth();
     let step = step_size(quantizer, bit_depth);
-    let quality = FrameQuality::new(step, visibility::weights(&original), bit_depth);
+    let mut weights = visibility::weights(&original);
+    let repeats = Repeats::find(&original, threads);
+    if let Some(repeats) = &repeats {
+        repeats.raise_weights(&original, &mut weights, threads);
+    }
+    let quality = FrameQuality::new(step, weights, bit_depth);
     let mut header = key_frame_header(&sequence, size, quality.base);
     header.segmentation = segmentation(quality.base, quality.base, bit_depth);
     header.quantization.matrix_levels = Some(matrix_levels(&sequence.info));
-    header.screen_content = has_few_colors(&original);
-    encode_frame(&original, &sequence, header, None, &quality, threads, &mut data);
+    header.intrabc = repeats.is_some();
+    header.screen_content = repeats.is_some() || has_few_colors(&original);
+    let sources = repeats.map_or(Sources::Nowhere, Sources::SameFrame);
+    encode_frame(&original, &sequence, header, sources, &quality, threads, &mut data);
     Ok((sequence.info, data))
 }
 
@@ -689,64 +699,106 @@ pub(crate) mod tests {
         }
     }
 
-    /// Something like letters and windows with few colors on a background that changes slowly.
-    fn text_frame(width: usize, height: usize, bit_depth: u8, layout: ChromaLayout) -> Frame {
-        let mut random = Random::new((width + height) as u64);
-        let max = (1 << bit_depth) - 1;
-        let mut value = || random.below(max + 1) as u16;
-        // For each kind of area, up to nine colors
-        let colors: Vec<[[u16; 3]; 9]> =
-            (0..6).map(|_| [(); 9].map(|_| [value(), value(), value()])).collect();
-        let planes: Vec<Vec<u16>> = (0..layout.planes())
-            .map(|plane| {
-                let (shift_x, shift_y) = if plane > 0 { layout.shifts() } else { (0, 0) };
-                let (width, height) = FrameSize::new(width, height).plane_size(shift_x, shift_y);
-                let sample = |i: usize| {
-                    let (x, y) = ((i % width) << shift_x, (i / width) << shift_y);
-                    let kind = (x / 48 + y / 40 * 3) % 7;
-                    if kind == 6 {
-                        return ((x + y) * max / 1000 + plane * max / 5).min(max) as u16;
-                    }
-                    let stroke = (x * 7 + y / 9 * 5) % 23 / (3 + kind) + (y * 3 + x / 5) % 17 / 9;
-                    colors[kind][stroke.min(3 + kind)][plane]
-                };
-                (0..width * height).map(sample).collect()
-            })
-            .collect();
+    /// Makes a frame. `sample` gives the values of a plane at a position in luma samples.
+    fn draw(
+        (width, height): (usize, usize),
+        bit_depth: u8,
+        layout: ChromaLayout,
+        mut sample: impl FnMut(usize, usize, usize) -> usize,
+    ) -> Frame {
+        let mut planes = Vec::new();
+        for plane in 0..layout.planes() {
+            let (shift_x, shift_y) = if plane > 0 { layout.shifts() } else { (0, 0) };
+            let size = FrameSize::new(width, height).plane_size(shift_x, shift_y);
+            let places = (0..size.1).flat_map(|y| (0..size.0).map(move |x| (x, y)));
+            let samples = places.map(|(x, y)| sample(plane, x << shift_x, y << shift_y) as u16);
+            planes.push(samples.collect::<Vec<_>>());
+        }
         let planes: Vec<&[u16]> = planes.iter().map(Vec::as_slice).collect();
         Frame::new(width, height, bit_depth, layout, ColorInfo::default(), &planes).unwrap()
     }
 
-    /// Encodes a frame as an image, whose blocks can have palettes if `screen_content` is set. Makes
-    /// sure that the decoder gets the same samples as the encoder, and returns the size.
-    fn check_text(frame: &Frame, quantizer: u8, screen_content: bool) -> usize {
-        let size = FrameSize::new(frame.width(), frame.height());
+    /// Something like letters and windows with few colors on a background that changes slowly.
+    fn text_frame(size: (usize, usize), bit_depth: u8, layout: ChromaLayout) -> Frame {
+        let mut random = Random::new((size.0 + size.1) as u64);
+        let max = (1 << bit_depth) - 1;
+        let mut value = || random.below(max + 1);
+        // For each kind of area, up to nine colors
+        let colors: Vec<[[usize; 3]; 9]> =
+            (0..6).map(|_| [(); 9].map(|_| [value(), value(), value()])).collect();
+        draw(size, bit_depth, layout, |plane, x, y| {
+            let kind = (x / 48 + y / 40 * 3) % 7;
+            if kind == 6 {
+                return ((x + y) * max / 1000 + plane * max / 5).min(max);
+            }
+            let stroke = (x * 7 + y / 9 * 5) % 23 / (3 + kind) + (y * 3 + x / 5) % 17 / 9;
+            colors[kind][stroke.min(3 + kind)][plane]
+        })
+    }
+
+    /// A page of text, where each letter comes many times. Some parts of the paper have noise.
+    fn page_frame(size: (usize, usize), bit_depth: u8, layout: ChromaLayout) -> Frame {
+        let mut random = Random::new((size.0 + size.1) as u64);
+        let max = (1 << bit_depth) - 1;
+        // Each letter has 12 lines, and there are 12 different ones.
+        let letters: Vec<usize> = (0..12 * 12).map(|_| random.below(256)).collect();
+        let text: Vec<usize> = (0..97).map(|_| random.below(12)).collect();
+        let paper = [max * 9 / 10, max * 4 / 10, max * 6 / 10];
+        let ink = [max / 10, max * 7 / 10, max * 5 / 10];
+        draw(size, bit_depth, layout, |plane, x, y| {
+            let letter = text[(y / 16 * 41 + x / 9) % text.len()];
+            let line = if y % 16 < 12 { letters[letter * 12 + y % 16] } else { 0 };
+            let color = if line >> (x % 9) & 1 == 1 { ink } else { paper };
+            let is_clean = (x / 100 + y / 100) % 3 > 0;
+            color[plane] + if is_clean { 0 } else { random.below(max / 60) }
+        })
+    }
+
+    /// The most that blocks of images can be made of, apart from the usual predictions.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Tools {
+        Usual,
+        Palettes,
+        Copies,
+    }
+
+    /// Encodes a frame as an image. Makes sure that the decoder gets the same samples as the
+    /// encoder, and returns the size.
+    fn check_image(frame: &Frame, quantizer: u8, tools: Tools) -> usize {
+        let (width, height, layout) = (frame.width(), frame.height(), frame.layout());
         let bit_depth = frame.bit_depth();
-        let sequence = sequence_header(&size, bit_depth, frame.layout(), frame.color());
+        let name = format!("{width}x{height} {layout:?}, {bit_depth} bits, {quantizer}, {tools:?}");
+        let size = FrameSize::new(width, height);
+        let sequence = sequence_header(&size, bit_depth, layout, frame.color());
         let sequence = SequenceHeader { screen_content: Choice::PerFrame, ..sequence };
         let original = Original::new(frame);
         let step = step_size(quantizer, bit_depth);
         let quality = FrameQuality::new(step, visibility::weights(&original), bit_depth);
-        let header =
-            FrameHeader { screen_content, ..key_frame_header(&sequence, size, quality.base) };
+        let header = FrameHeader {
+            screen_content: tools != Tools::Usual,
+            intrabc: tools == Tools::Copies,
+            ..key_frame_header(&sequence, size, quality.base)
+        };
+        let sources = match tools {
+            Tools::Copies => Sources::SameFrame(Repeats::find(&original, 2).expect(&name)),
+            _ => Sources::Nowhere,
+        };
         let mut data = Vec::new();
         write_obu(ObuKind::SequenceHeader, &headers::write_sequence(&sequence), &mut data);
-        let expected = encode_frame(&original, &sequence, header, None, &quality, 2, &mut data);
+        let expected = encode_frame(&original, &sequence, header, sources, &quality, 2, &mut data);
         let decoded = Decoder::new().decode(&data).unwrap();
-        let (width, height, layout) = (frame.width(), frame.height(), frame.layout());
-        let name = format!("{width}x{height} {layout:?} with {bit_depth} bits, {quantizer}");
         assert_same(&Frame { picture: expected.picture }, &decoded[0], &name);
         data.len()
     }
 
     #[test]
     fn decoder_gets_the_same_text() {
-        for (width, height) in [(16, 16), (9, 30), (68, 90), (250, 170)] {
+        for size in [(16, 16), (9, 30), (68, 90), (250, 170)] {
             for bit_depth in [8, 10, 12] {
                 for layout in ALL_LAYOUTS {
-                    let frame = text_frame(width, height, bit_depth, layout);
+                    let frame = text_frame(size, bit_depth, layout);
                     for quantizer in [1, 90, 200] {
-                        check_text(&frame, quantizer, true);
+                        check_image(&frame, quantizer, Tools::Palettes);
                     }
                 }
             }
@@ -756,9 +808,35 @@ pub(crate) mod tests {
     #[test]
     fn palettes_make_text_small() {
         for layout in ALL_LAYOUTS {
-            let frame = text_frame(250, 170, 8, layout);
-            let [with, without] = [true, false].map(|allowed| check_text(&frame, 60, allowed));
+            let frame = text_frame((250, 170), 8, layout);
+            let [with, without] =
+                [Tools::Palettes, Tools::Usual].map(|tools| check_image(&frame, 60, tools));
             assert!(with * 2 < without, "{layout:?}: {with} of {without}");
+        }
+    }
+
+    /// Copies come from the same row of superblocks only if the image is wide enough, and from far
+    /// above if it is narrow.
+    #[test]
+    fn decoder_gets_the_same_copies() {
+        let mut quantizers = [1, 90, 200, 40, 140].into_iter().cycle();
+        for size in [(705, 60), (60, 700), (130, 301), (250, 210)] {
+            for bit_depth in [8, 10, 12] {
+                for layout in ALL_LAYOUTS {
+                    let frame = page_frame(size, bit_depth, layout);
+                    check_image(&frame, quantizers.next().unwrap(), Tools::Copies);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn copies_make_pages_small() {
+        for layout in ALL_LAYOUTS {
+            let frame = page_frame((400, 300), 8, layout);
+            let [with, without] =
+                [Tools::Copies, Tools::Palettes].map(|tools| check_image(&frame, 60, tools));
+            assert!(with * 4 < without * 3, "{layout:?}: {with} of {without}");
         }
     }
 
@@ -783,7 +861,9 @@ pub(crate) mod tests {
             let mut data = Vec::new();
             write_obu(ObuKind::SequenceHeader, &headers::write_sequence(&sequence), &mut data);
             let original = Original::new(&frame);
-            let expected = encode_frame(&original, &sequence, header, None, &quality, 2, &mut data);
+            let sources = Sources::Nowhere;
+            let expected =
+                encode_frame(&original, &sequence, header, sources, &quality, 2, &mut data);
             let decoded = Decoder::new().decode(&data).unwrap();
             let name = format!("{layout:?} with matrices of level {level}");
             assert_same(&Frame { picture: expected.picture }, &decoded[0], &name);

@@ -57,6 +57,14 @@ pub(super) struct ChosenFilters {
     pub restoration: Vec<UnitFilters>,
 }
 
+impl ChosenFilters {
+    /// Leaves all samples as they are.
+    pub fn none(size: &FrameSize) -> Self {
+        let (rows, columns) = (size.mi_rows.div_ceil(16), size.mi_cols.div_ceil(16));
+        ChosenFilters { cdef: Grid::new(0..rows, 0..columns, -1), restoration: Vec::new() }
+    }
+}
+
 /// A frame whose blocks are encoded.
 pub(super) struct Filters<'a> {
     pub sequence: &'a SequenceHeader,

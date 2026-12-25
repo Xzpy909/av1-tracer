@@ -468,59 +468,14 @@ impl Tile<'_> {
     pub(super) fn read_block_copy(&mut self, block: &mut Block) -> Result<()> {
         block.info.is_inter = true;
         block.info.filters = [BILINEAR; 2];
-        let candidates = self.surroundings().find_candidates(block.located());
-        let superblock = if self.frame.sequence.superblock_128 { 128 } else { 64 };
-        let mut predicted = candidates.vectors(0)[0];
-        if predicted == Mv::ZERO {
-            predicted = candidates.vectors(1)[0];
-        }
-        if predicted == Mv::ZERO {
-            predicted = if block.row < self.rows.start + superblock / 4 {
-                Mv::new(0, -(superblock as i32 + 256) * 8)
-            } else {
-                Mv::new(-(superblock as i32) * 8, 0)
-            };
-        }
+        let predicted = self.surroundings().predict_copy(block.located());
         let difference = self.read_mv(1);
         let mv = add_vectors(predicted, difference)?;
         block.info.mv[0] = mv;
-        self.check_block_copy(block, superblock)
+        self.surroundings()
+            .allows_copy(block.located(), block.has_chroma, mv)
             .then_some(())
             .ok_or(DecodeError::Invalid("a block is copied from a place that is not decoded yet"))
-    }
-
-    /// Whether the source of a copied block has been decoded long enough ago.
-    fn check_block_copy(&self, block: &Block, superblock: usize) -> bool {
-        let mv = block.info.mv[0];
-        let size = block.info.size;
-        let (width, height) = (size.width() as i32, size.height() as i32);
-        if mv.row % 8 != 0 || mv.col % 8 != 0 {
-            return false;
-        }
-        let top = block.row as i32 * 4 + i32::from(mv.row / 8);
-        let left = block.column as i32 * 4 + i32::from(mv.col / 8);
-        let (bottom, right) = (top + height, left + width);
-        // Small blocks also stand for the color samples of their neighbors.
-        let extra_x = if block.has_chroma && width < 8 && self.shift_x > 0 { 4 } else { 0 };
-        let extra_y = if block.has_chroma && height < 8 && self.shift_y > 0 { 4 } else { 0 };
-        if top - extra_y < self.rows.start as i32 * 4
-            || left - extra_x < self.columns.start as i32 * 4
-            || bottom > self.rows.end as i32 * 4
-            || right > self.columns.end as i32 * 4
-        {
-            return false;
-        }
-        let row = (block.row * 4 / superblock) as i32;
-        let source_row = (bottom - 1) / superblock as i32;
-        let column = (block.column / 16) as i32;
-        let source_column = (right - 1) >> 6;
-        let per_row = (self.columns.len() as i32 - 1) / 16 + 1;
-        const DELAY: i32 = 4;
-        if source_row * per_row + source_column >= row * per_row + column - DELAY {
-            return false;
-        }
-        let gradient = 1 + DELAY + i32::from(superblock == 128);
-        source_row <= row && source_column < column - DELAY + gradient * (row - source_row)
     }
 }
 

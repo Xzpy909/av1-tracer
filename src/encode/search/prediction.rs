@@ -3,8 +3,9 @@
 use crate::block::{BlockInfo, BlockSize, Mv};
 use crate::encode::frame::FrameContext;
 use crate::encode::plan::PlannedBlock;
-use crate::header::NONE;
+use crate::header::{INTRA_FRAME, NONE};
 use crate::predict::blend;
+use crate::predict::copy::CopySource;
 use crate::predict::inter::{predict, Buffers, Motion, Scale, Source, ToPrediction, ToSamples};
 use crate::predict::warp::Warp;
 use crate::tile::candidates::Surroundings;
@@ -75,6 +76,9 @@ impl Predictor<'_> {
             height: size.height(),
         };
         let Some(inter) = &block.inter else { return };
+        if inter.references[0] == INTRA_FRAME {
+            return self.copy_area(inter.mv[0], area, output, stride);
+        }
         let own = (block.size.width() >> shift_x, block.size.height() >> shift_y);
         if own.0 < area.width || own.1 < area.height {
             if let Some(blocks) = self.shared_blocks(block, area) {
@@ -95,6 +99,18 @@ impl Predictor<'_> {
                 }
             }
         }
+    }
+
+    /// Copies an area from another place in the same frame.
+    fn copy_area(&mut self, mv: Mv, area: Area, output: &mut [u16], stride: usize) {
+        let (place, size) = ((area.row, area.column), (area.width, area.height));
+        let source = CopySource::new(place, size, mv, self.frame.shifts(area.plane));
+        let finished = &self.frame.copies.expect("blocks can be copied").finished;
+        let samples = &mut self.room.other;
+        for (row, line) in source.rows().zip(samples.chunks_exact_mut(source.columns().len())) {
+            finished.read(area.plane, row, source.columns(), line);
+        }
+        source.draw(samples, output, stride);
     }
 
     /// The luma blocks that share an area of a color plane, if all of them are predicted from

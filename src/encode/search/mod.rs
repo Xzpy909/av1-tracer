@@ -7,6 +7,7 @@
 //! of the frame, unless a comment says something else.
 
 mod chroma;
+mod copy;
 mod inter;
 mod luma;
 mod motion;
@@ -157,12 +158,12 @@ impl<'a> Search<'a> {
             let rows = start.saturating_sub(1)..start + (64 >> shift_y);
             Grid::new(rows, (columns.start * 4) >> shift_x..(end * 4) >> shift_x, 0)
         });
-        let blocks = match frame.inter {
-            Some(_) => {
+        let blocks = match frame.has_vectors() {
+            true => {
                 let rows = row.saturating_sub(ROWS_ABOVE)..row + SUPERBLOCK;
                 Grid::new(rows, columns.start..end, BlockInfo::default())
             }
-            None => Grid::default(),
+            false => Grid::default(),
         };
         Search {
             planes: planes.collect(),
@@ -202,6 +203,10 @@ impl<'a> Search<'a> {
                 log2: SUPERBLOCK_LOG2,
             };
             self.search_superblock(square);
+            if let Some(copies) = self.frame.copies {
+                let place = (square.row / SUPERBLOCK, square.column / SUPERBLOCK);
+                copies.finished.add(place, self.superblock_samples(square));
+            }
             self.leave_row_end(below, i, count);
         }
         SearchedRow { planes: self.planes, plan: self.plan }
@@ -227,7 +232,7 @@ impl<'a> Search<'a> {
                 let row = samples.rows().start;
                 samples.row_mut(row, columns).copy_from_slice(part);
             }
-            if self.frame.inter.is_some() {
+            if self.frame.has_vectors() {
                 for i in first.min(needed)..needed {
                     let start = self.columns.start + i * SUPERBLOCK;
                     let blocks = &end.blocks[i * ROWS_ABOVE * SUPERBLOCK..];
@@ -242,6 +247,19 @@ impl<'a> Search<'a> {
         });
     }
 
+    /// The samples of a superblock in all planes.
+    fn superblock_samples(&self, square: Square) -> Vec<Grid<u16>> {
+        let planes = self.planes.iter().enumerate().map(|(plane, samples)| {
+            let (shift_x, shift_y) = self.frame.shifts(plane);
+            let (row, column) = ((square.row * 4) >> shift_y, (square.column * 4) >> shift_x);
+            let (rows, columns) = (row..row + (64 >> shift_y), column..column + (64 >> shift_x));
+            let lines = rows.clone().flat_map(|row| samples.row(row, columns.clone()));
+            let data = lines.copied().collect();
+            Grid::from_data(rows, columns, data)
+        });
+        planes.collect()
+    }
+
     fn leave_row_end(&mut self, below: &Shared<RowEnd>, i: usize, count: usize) {
         below.change(|end| {
             end.lines.resize(self.planes.len(), Vec::new());
@@ -251,7 +269,7 @@ impl<'a> Search<'a> {
                 line.extend_from_slice(samples.row(samples.rows().end - 1, start..start + width));
             }
             end.edges.push(self.edges.above);
-            if self.frame.inter.is_some() {
+            if self.frame.has_vectors() {
                 let start = self.columns.start + i * SUPERBLOCK;
                 let row_end = self.row + SUPERBLOCK;
                 for row in row_end - ROWS_ABOVE..row_end {
@@ -310,7 +328,7 @@ impl<'a> Search<'a> {
         }
         self.whole_cost = tries.parts[Partition::None as usize][0];
         let cost = self.settle(&tries.comparison);
-        if self.frame.inter.is_some() && cost < f32::INFINITY && !tries.comparison.is_current {
+        if self.frame.has_vectors() && cost < f32::INFINITY && !tries.comparison.is_current {
             self.fill_blocks(tries.comparison.start);
         }
         cost
@@ -435,7 +453,7 @@ impl<'a> Search<'a> {
         }
         let mut ignored = [0.0; 4];
         let parts = parts.get_mut(partition as usize).unwrap_or(&mut ignored);
-        if self.frame.inter.is_some() {
+        if self.frame.has_vectors() {
             // The blocks must not see others from another try.
             let length = square.length4();
             let (rows, columns) =
@@ -526,12 +544,15 @@ impl<'a> Search<'a> {
             inter: None,
             tx_splits: 0,
         };
-        if self.frame.inter.is_none() {
+        if !self.frame.has_vectors() {
             self.rank_luma_modes(&block, f32::INFINITY);
             return self.encode_intra(block, limit);
         }
         let start = self.plan.mark();
-        let cost = self.search_all_modes(block, limit);
+        let cost = match self.frame.inter {
+            Some(_) => self.search_all_modes(block, limit),
+            None => self.search_with_copies(block, limit),
+        };
         if cost < f32::INFINITY {
             self.fill_blocks(start);
         }
@@ -564,10 +585,7 @@ impl<'a> Search<'a> {
         let (start, index) = (self.plan.mark(), self.plan.blocks.len());
         let first_transform = self.plan.transforms.len();
         self.plan.blocks.push(block);
-        let mut cost = 0.0;
-        if self.frame.inter.is_some() {
-            cost = self.count_bits(|writer| writer.is_inter(&block));
-        }
+        let mut cost = self.count_bits(|writer| writer.is_inter(&block));
         cost += self.search_luma(&mut block, limit - cost);
         if block.has_chroma && cost < limit {
             cost += self.search_chroma(&mut block, limit - cost);

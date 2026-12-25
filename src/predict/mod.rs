@@ -2,6 +2,7 @@
 
 pub(crate) mod blend;
 pub(crate) mod cfl;
+pub(crate) mod copy;
 pub(crate) mod inter;
 pub(crate) mod intra;
 pub(crate) mod known;

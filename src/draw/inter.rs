@@ -6,6 +6,7 @@ use crate::block::{mode, BlockInfo, BlockSize, TxSize};
 use crate::frame::Picture;
 use crate::header::INTRA_FRAME;
 use crate::predict::blend::{self, Mask};
+use crate::predict::copy::CopySource;
 use crate::predict::inter::{
     predict, Buffers, Motion, Rounding, Source, ToPrediction, ToSamples, MAX_SIZE,
 };
@@ -277,38 +278,23 @@ impl Painter<'_> {
 
     /// Copies a block from an earlier part of the frame.
     fn copy_block(&mut self, block: &PlannedBlock, area: Area) {
-        let (shift_x, shift_y) = self.drawing.shifts(area.plane);
-        let mv = block.info.mv[0];
-        // In units of 1/16 sample. Only color planes can have fractions, which are always 1/2.
-        let (row, column) =
-            ((2 * i32::from(mv.row)) >> shift_y, (2 * i32::from(mv.col)) >> shift_x);
-        let (half_y, half_x) = (usize::from(row & 8 != 0), usize::from(column & 8 != 0));
-        let first_row = (area.row as i32 + (row >> 4)) as usize;
-        let first_column = (area.column as i32 + (column >> 4)) as usize;
-        let columns = first_column..first_column + area.width + half_x;
-        let width = columns.len();
-        let first_line = self.drawing.first_line(self.index, shift_y);
+        let shifts = self.drawing.shifts(area.plane);
+        let (place, size) = ((area.row, area.column), (area.width, area.height));
+        let source = CopySource::new(place, size, block.info.mv[0], shifts);
+        let first_line = self.drawing.first_line(self.index, shifts.1);
         let picture = &self.drawing.picture;
         let grid = &mut self.planes[area.plane];
         let copy = &mut self.predictions.other;
         copy.resize(MAX_SIZE * MAX_SIZE + 2 * MAX_SIZE + 1, 0);
-        for (y, copy) in copy.chunks_exact_mut(width).take(area.height + half_y).enumerate() {
-            let row = first_row + y;
-            let source = match row >= first_line {
+        for (row, copy) in source.rows().zip(copy.chunks_exact_mut(source.columns().len())) {
+            let samples = match row >= first_line {
                 true => &*grid,
-                false => &picture.band(picture.band_of(row, shift_y))[area.plane],
+                false => &picture.band(picture.band_of(row, shifts.1))[area.plane],
             };
-            copy.copy_from_slice(source.row(row, columns.clone()));
+            copy.copy_from_slice(samples.row(row, source.columns()));
         }
-        for y in 0..area.height {
-            let output = grid.row_mut(area.row + y, area.column..area.column + area.width);
-            let above = &copy[y * width..][..width];
-            let below = &copy[(y + half_y) * width..][..width];
-            for (x, output) in output.iter_mut().enumerate() {
-                let corners = [above[x], above[x + half_x], below[x], below[x + half_x]];
-                *output = ((corners.map(u32::from).iter().sum::<u32>() + 2) >> 2) as u16;
-            }
-        }
+        let stride = grid.stride();
+        source.draw(copy, grid.tail_mut(area.row, area.column), stride);
     }
 }
 

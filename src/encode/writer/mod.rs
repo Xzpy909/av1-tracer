@@ -79,7 +79,7 @@ impl<S: SymbolSink> BlockWriter<'_, S> {
                 self.symbols.bits(index, u32::from(self.frame.header.cdef.bits));
             }
         }
-        if self.frame.inter.is_some() && !block.skip_mode {
+        if !block.skip_mode {
             self.is_inter(block);
         }
         match &block.inter {

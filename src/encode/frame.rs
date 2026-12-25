@@ -1,6 +1,7 @@
 //! Encoding a single frame.
 
 use super::bits::{write_obu, BitWriter};
+use super::copies::{Copies, Finished};
 use super::edges::{Edge, Edges};
 use super::filters::{BlockGrids, ChosenFilters, Filters};
 use super::group::References;
@@ -9,6 +10,7 @@ use super::motion::{guess_motion, Guesses};
 use super::plan::{Plan, Square};
 use super::pyramid::Pyramid;
 use super::quality::{usual_weights, FrameQuality};
+use super::repeats::Repeats;
 use super::search::{RowEnd, Search, SearchedRow, SUPERBLOCK_LOG2};
 use super::symbol::SymbolEncoder;
 use super::writer::BlockWriter;
@@ -93,6 +95,8 @@ pub(super) struct FrameContext<'a> {
     pub quality: &'a FrameQuality,
     /// What is known about other frames, if blocks can be predicted from them.
     pub inter: Option<&'a InterContext<'a>>,
+    /// What is known about repeated patterns, if blocks can be copied from other places.
+    pub copies: Option<&'a Copies>,
 }
 
 /// The frames that blocks can be predicted from.
@@ -121,6 +125,11 @@ impl FrameContext<'_> {
     pub fn plane_end4(&self, plane: usize) -> (usize, usize) {
         let (shift_x, shift_y) = self.shifts(plane);
         (self.header.size.mi_rows >> shift_y, self.header.size.mi_cols >> shift_x)
+    }
+
+    /// Whether blocks can have motion vectors.
+    pub fn has_vectors(&self) -> bool {
+        self.inter.is_some() || self.copies.is_some()
     }
 
     /// Whether luma blocks of a size can predict samples from others in the same block.
@@ -197,19 +206,30 @@ impl<'a> InterContext<'a> {
     }
 }
 
-/// Encodes a frame, and adds it to the data. If there are reference frames, blocks can be
-/// predicted from them. Returns what the decoder gets.
+/// Where blocks can come from, apart from the samples next to them.
+pub(super) enum Sources<'a> {
+    Nowhere,
+    OtherFrames(&'a References),
+    SameFrame(Repeats),
+}
+
+/// Encodes a frame, and adds it to the data. Returns what the decoder gets.
 pub(super) fn encode_frame(
     original: &Original,
     sequence: &SequenceHeader,
     mut header: FrameHeader,
-    references: Option<&References>,
+    sources: Sources,
     quality: &FrameQuality,
     threads: usize,
     data: &mut Vec<u8>,
 ) -> Reference {
     let size = header.size;
     let source = original.planes();
+    let (references, repeats) = match sources {
+        Sources::Nowhere => (None, None),
+        Sources::OtherFrames(references) => (Some(references), None),
+        Sources::SameFrame(repeats) => (None, Some(repeats)),
+    };
     let primary = header.primary_ref.and_then(|i| references?[i + 1].as_ref());
     let mut cdfs = match primary {
         Some(primary) => primary.reference.cdfs.clone(),
@@ -218,6 +238,10 @@ pub(super) fn encode_frame(
     let inter = references.map(|references| {
         InterContext::new(sequence, &header, references, &original.luma, threads)
     });
+    let copies = repeats.map(|repeats| {
+        let superblocks = (size.mi_rows.div_ceil(16), size.mi_cols.div_ceil(16));
+        Copies { repeats, finished: Finished::new(superblocks, sequence.shifts(1)) }
+    });
     let context = FrameContext {
         sequence,
         header: &header,
@@ -225,6 +249,7 @@ pub(super) fn encode_frame(
         cdfs: &cdfs,
         quality,
         inter: inter.as_ref(),
+        copies: copies.as_ref(),
     };
     let mut planes = source.to_vec();
     let mut tiles = Vec::new();
@@ -240,7 +265,10 @@ pub(super) fn encode_frame(
     let weights = usual_weights(sequence, &header);
     let filters = Filters { sequence, source, grids, weights, quality, threads };
     let mut filtered_header = header.clone();
-    let chosen = filters.run(&mut filtered_header, context.cdfs, &mut planes);
+    let chosen = match header.intrabc {
+        true => ChosenFilters::none(&size),
+        false => filters.run(&mut filtered_header, context.cdfs, &mut planes),
+    };
     let blocks = filters.grids.blocks;
     let context = FrameContext { header: &filtered_header, ..context };
     let written: Vec<(Vec<u8>, Box<Cdfs>)> = tiles

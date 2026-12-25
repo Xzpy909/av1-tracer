@@ -182,7 +182,7 @@ pub(super) fn write_frame(
     if header.quantization.base_index > 0 {
         w.flag(false); // delta_q_present
     }
-    if !header.coded_lossless {
+    if !header.coded_lossless && !header.intrabc {
         write_loop_filter(w, &header.loop_filter, sequence.planes());
         if sequence.cdef {
             write_cdef(w, &header.cdef, sequence.planes());
@@ -190,6 +190,8 @@ pub(super) fn write_frame(
         if sequence.restoration {
             write_restoration(w, &header.restoration, sequence);
         }
+    }
+    if !header.coded_lossless {
         w.flag(header.tx_mode == TxMode::Select);
     }
     if !is_key {
@@ -404,6 +406,17 @@ mod tests {
         }
     }
 
+    /// Writes the header of a frame, and makes sure that the decoder reads the same.
+    fn check(header: &FrameHeader, sequence: &SequenceHeader) {
+        let mut writer = BitWriter::default();
+        write_frame(&mut writer, header, sequence, None);
+        let data = writer.finish();
+        let mut reader = BitReader::new(&data);
+        let parsed = FrameHeader::parse(&mut reader, sequence, &[None; 8], (0, 0), &mut 0);
+        assert_eq!(parsed, Ok(ParsedHeader::New(Box::new(header.clone()))));
+        assert!(reader.remaining_bytes().is_empty());
+    }
+
     #[test]
     fn frame_headers_can_be_read_again() {
         let layout = ChromaLayout::Yuv420;
@@ -412,20 +425,11 @@ mod tests {
             let mut sequence = sequence_header(&size, 10, layout, COLOR);
             sequence.separate_uv_delta_q = width % 2 == 0;
             let mut header = key_frame_header(&sequence, size, 1);
-            let check = |header: &FrameHeader| {
-                let mut writer = BitWriter::default();
-                write_frame(&mut writer, header, &sequence, None);
-                let data = writer.finish();
-                let mut reader = BitReader::new(&data);
-                let parsed = FrameHeader::parse(&mut reader, &sequence, &[None; 8], (0, 0), &mut 0);
-                assert_eq!(parsed, Ok(ParsedHeader::New(Box::new(header.clone()))));
-                assert!(reader.remaining_bytes().is_empty());
-            };
             if header.tiles.count() > 1 {
                 header.tiles.size_bytes = 3;
                 header.tiles.context_update_tile = 1;
             }
-            check(&header);
+            check(&header, &sequence);
             header.quantization = Quantization {
                 base_index: 200,
                 dc_delta: [-5, 63, 63],
@@ -441,7 +445,7 @@ mod tests {
             header.tx_mode = TxMode::Select;
             header.reduced_tx_set = true;
             header.segmentation = Segmentation::with_quantizers(&[-255, -3, 0, 1, 255]);
-            check(&header);
+            check(&header, &sequence);
             use RestorationKind::{SelfGuided, Switchable, Wiener};
             let off = RestorationKind::None;
             for sizes in [(6, 6), (7, 7), (8, 8), (7, 6), (8, 7)] {
@@ -453,11 +457,28 @@ mod tests {
                 for &(luma, u, v) in kinds {
                     header.restoration = [(luma, sizes.0), (u, sizes.1), (v, sizes.1)]
                         .map(|(kind, unit_size_log2)| Restoration { kind, unit_size_log2 });
-                    check(&header);
+                    check(&header, &sequence);
                 }
             }
         }
     }
+
+    #[test]
+    fn frame_headers_for_text_can_be_read_again() {
+        let size = FrameSize::new(700, 500);
+        let mut sequence = sequence_header(&size, 8, ChromaLayout::Yuv444, COLOR);
+        sequence.screen_content = Choice::PerFrame;
+        for tx_mode in [TxMode::Largest, TxMode::Select] {
+            let usual = FrameHeader { tx_mode, ..key_frame_header(&sequence, size, 100) };
+            check(&usual, &sequence);
+            let with_palettes = FrameHeader { screen_content: true, ..usual };
+            check(&with_palettes, &sequence);
+            // The header says nothing about filters if there are copies.
+            let loop_filter = LoopFilter::default();
+            check(&FrameHeader { intrabc: true, loop_filter, ..with_palettes }, &sequence);
+        }
+    }
+
     #[test]
     fn segments_can_be_read_again() {
         let usual = Segmentation::with_quantizers(&[-255, -3, 0, 1, 255]);

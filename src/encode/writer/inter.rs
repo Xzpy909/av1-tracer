@@ -6,8 +6,8 @@ use crate::cdf::MvComponentCdfs;
 use crate::encode::plan::{InterMode, PlannedBlock};
 use crate::encode::symbol::SymbolSink;
 use crate::header::{
-    FrameHeader, ALTREF2_FRAME, ALTREF_FRAME, BWDREF_FRAME, GOLDEN_FRAME, LAST2_FRAME, LAST3_FRAME,
-    LAST_FRAME,
+    FrameHeader, ALTREF2_FRAME, ALTREF_FRAME, BWDREF_FRAME, GOLDEN_FRAME, INTRA_FRAME, LAST2_FRAME,
+    LAST3_FRAME, LAST_FRAME,
 };
 use crate::tile::neighbors::Neighbors;
 
@@ -16,14 +16,22 @@ impl<S: SymbolSink> BlockWriter<'_, S> {
         self.surroundings.neighbors(block.row, block.column)
     }
 
-    /// Writes whether a block is predicted from other frames.
+    /// Writes whether a block is predicted from another frame or place, if this is possible.
     pub fn is_inter(&mut self, block: &PlannedBlock) {
-        let context = self.neighbors(block).is_inter_context();
-        self.symbols.flag(block.inter.is_some(), &mut self.cdfs.modes.is_inter[context]);
+        let is_inter = block.inter.is_some();
+        if self.frame.inter.is_some() {
+            let context = self.neighbors(block).is_inter_context();
+            self.symbols.flag(is_inter, &mut self.cdfs.modes.is_inter[context]);
+        } else if self.frame.header.intrabc {
+            self.symbols.flag(is_inter, &mut self.cdfs.modes.intrabc);
+        }
     }
 
-    /// Writes how a block is predicted from other frames.
+    /// Writes how a block is predicted from another frame or place.
     pub fn inter_mode(&mut self, block: &PlannedBlock, inter: &InterMode) {
+        if inter.references[0] == INTRA_FRAME {
+            return self.vector_difference(inter.mv[0], inter.predicted[0], 1);
+        }
         let neighbors = self.neighbors(block);
         self.references(block.size, inter.references, &neighbors);
         self.motion(inter);
@@ -146,11 +154,17 @@ impl<S: SymbolSink> BlockWriter<'_, S> {
         }
     }
 
-    /// Writes the difference between a vector and its candidate.
+    /// Writes a new vector to another frame.
     pub fn new_vector(&mut self, mv: Mv, predicted: Mv) {
+        self.vector_difference(mv, predicted, 0);
+    }
+
+    /// Writes the difference between a vector and its candidate. `kind` is 1 for vectors in the
+    /// same frame, and otherwise 0.
+    fn vector_difference(&mut self, mv: Mv, predicted: Mv, kind: usize) {
         let row = i32::from(mv.row) - i32::from(predicted.row);
         let col = i32::from(mv.col) - i32::from(predicted.col);
-        let cdfs = &mut self.cdfs.modes.mv[0];
+        let cdfs = &mut self.cdfs.modes.mv[kind];
         let joint = usize::from(row != 0) * 2 + usize::from(col != 0);
         self.symbols.symbol(joint, &mut cdfs.joint);
         let header = self.frame.header;

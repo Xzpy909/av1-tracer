@@ -7,6 +7,7 @@
 
 pub(crate) mod candidates;
 pub(crate) mod coefficients;
+mod copies;
 mod inter_modes;
 pub(crate) mod modes;
 pub(crate) mod neighbors;
