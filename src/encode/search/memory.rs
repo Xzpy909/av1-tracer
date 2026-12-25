@@ -1,0 +1,125 @@
+//! Remembering how good predictions from other frames are.
+//!
+//! Blocks of many sizes are tried for each part of a superblock, and often with the same motion.
+//! Then the predicted samples are the same too, and the result can be put together from before.
+
+use super::SUPERBLOCK;
+use crate::block::{BlockSize, Mv};
+use std::collections::HashMap;
+
+/// The base 2 logarithm of the largest width and height of blocks that this is for.
+const SIZE_LOG2: usize = 5;
+/// The size in units of 4 samples.
+const SIZE: usize = 1 << (SIZE_LOG2 - 2);
+/// The number of squares with 8x8 samples next to each other in such a block.
+const COLUMNS: usize = SIZE / 2;
+
+/// Reference frames, vectors and filters.
+pub(super) type Motion = ([i8; 2], [Mv; 2], [u8; 2]);
+
+/// How much the luma samples of a superblock are off, for all kinds of motion that have been tried.
+#[derive(Default)]
+pub(super) struct Memory(HashMap<u128, Results>);
+
+/// The results for one kind of motion and a quarter of a superblock.
+#[derive(Default)]
+struct Results {
+    /// One bit for each square of 8x8 samples that is known.
+    known: u16,
+    squares: [f32; COLUMNS * COLUMNS],
+}
+
+impl Memory {
+    /// Prepares for the next superblock.
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// Adds up the results for a block, if all of them are known.
+    pub fn find(&self, place: (usize, usize), size: BlockSize, motion: Motion) -> Option<f32> {
+        let results = self.0.get(&key(place, motion))?;
+        let is_known = squares(place, size).all(|i| results.known >> i & 1 == 1);
+        is_known.then(|| squares(place, size).map(|i| results.squares[i]).sum())
+    }
+
+    /// Keeps the results for a block, which come row by row.
+    pub fn add(
+        &mut self,
+        place: (usize, usize),
+        size: BlockSize,
+        motion: Motion,
+        differences: &[f32],
+    ) {
+        let results = self.0.entry(key(place, motion)).or_default();
+        for (i, &difference) in squares(place, size).zip(differences) {
+            results.known |= 1 << i;
+            results.squares[i] = difference;
+        }
+    }
+}
+
+/// Splits a block into parts that are small enough. Returns their places and their size.
+pub(super) fn parts(
+    (row, column): (usize, usize),
+    size: BlockSize,
+) -> (impl Iterator<Item = (usize, usize)>, BlockSize) {
+    let rows = (row..row + size.height4()).step_by(SIZE);
+    let columns = (column..column + size.width4()).step_by(SIZE);
+    let places = rows.flat_map(move |row| columns.clone().map(move |column| (row, column)));
+    let [width, height] = [size.width_log2(), size.height_log2()].map(|side| side.min(SIZE_LOG2));
+    (places, BlockSize::from_log2(width, height).expect("the parts of blocks have valid sizes"))
+}
+
+/// Puts the motion and the number of the quarter into a single number. This is much faster than
+/// using all of them to find a place in the map.
+fn key((row, column): (usize, usize), (references, mv, filters): Motion) -> u128 {
+    let quarter = row % SUPERBLOCK / SIZE * 2 + column % SUPERBLOCK / SIZE;
+    let [first, second] = references.map(|name| name as u8);
+    let bytes = [first, second, filters[0], filters[1], quarter as u8];
+    let key = bytes.into_iter().fold(0, |key, byte| key << 8 | u128::from(byte));
+    let numbers = mv.into_iter().flat_map(|mv| [mv.row, mv.col]);
+    numbers.fold(key, |key, number| key << 16 | u128::from(number as u16))
+}
+
+/// The squares of 8x8 samples in a block, row by row.
+fn squares((row, column): (usize, usize), size: BlockSize) -> impl Iterator<Item = usize> {
+    let (row, column) = (row % SIZE / 2, column % SIZE / 2);
+    let (width, height) = (size.width() / 8, size.height() / 8);
+    (row..row + height).flat_map(move |y| (column..column + width).map(move |x| y * COLUMNS + x))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use BlockSize::*;
+
+    #[test]
+    fn adds_up_parts() {
+        let motion = ([1, 4], [Mv::new(-8, 20), Mv::new(3, 0)], [0, 1]);
+        let mut memory = Memory::default();
+        memory.add((20, 24), B16x8, motion, &[1.0, 2.0]);
+        assert_eq!(memory.find((20, 24), B16x16, motion), None);
+        memory.add((22, 24), B16x8, motion, &[4.0, 8.0]);
+        assert_eq!(memory.find((20, 24), B16x16, motion), Some(15.0));
+        assert_eq!(memory.find((20, 26), B8x16, motion), Some(10.0));
+
+        let other = ([1, 4], motion.1, [1, 0]);
+        assert_eq!(memory.find((20, 24), B16x16, other), None);
+        assert_eq!(memory.find((28, 24), B16x16, motion), None);
+        assert_eq!(memory.find((20, 16), B16x16, motion), None);
+        memory.clear();
+        assert_eq!(memory.find((20, 24), B16x16, motion), None);
+    }
+
+    #[test]
+    fn splits_large_blocks() {
+        for (size, places, part) in [
+            (B64x64, vec![(16, 32), (16, 40), (24, 32), (24, 40)], B32x32),
+            (B16x64, vec![(16, 32), (24, 32)], B16x32),
+            (B32x8, vec![(16, 32)], B32x8),
+        ] {
+            let (all, size) = parts((16, 32), size);
+            assert_eq!((all.collect(), size), (places, part));
+        }
+    }
+}

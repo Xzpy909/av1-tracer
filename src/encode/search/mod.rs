@@ -10,6 +10,7 @@ mod chroma;
 mod copy;
 mod inter;
 mod luma;
+mod memory;
 mod motion;
 mod palette;
 mod prediction;
@@ -292,7 +293,7 @@ impl<'a> Search<'a> {
         let (edges, start) = (self.edges, self.plan.mark());
         let tile_end = (self.tile_rows.end, self.columns.end);
         self.known.start((square.row, square.column), SUPERBLOCK, tile_end);
-        self.inter.found.fill([None; 64]);
+        self.inter.clear();
         self.costs.update(&self.cdfs);
         self.search_square(square, f32::INFINITY);
 
@@ -351,6 +352,7 @@ impl<'a> Search<'a> {
     /// there may be still better ways.
     fn split_inter(&mut self, tries: &mut Tries) -> bool {
         use Partition::{Horizontal, None, Split, Vertical};
+        self.expect_all_references(tries.square);
         self.try_partition(tries, None, 1.0);
         let is_current = tries.comparison.is_current;
         if is_current && self.plan.sum_from(tries.comparison.start) <= 3 {
@@ -368,9 +370,15 @@ impl<'a> Search<'a> {
             return false;
         }
         let quarters = self.try_partition(tries, Split, 1.0);
-        // Halves are rarely the best way if quarters are much better than the block.
+        self.expect_references_of_quarters(tries.square);
+        // Halves are rarely the best way if quarters are much better than the block, or if a large
+        // square is at the edge of the frame.
         let factor = [0.8, 0.85, 0.9][tries.square.log2 - 4];
-        if whole.is_finite() && quarters < factor * whole {
+        let is_useless = match whole.is_finite() {
+            true => quarters < factor * whole,
+            false => tries.square.log2 == SUPERBLOCK_LOG2,
+        };
+        if is_useless {
             return false;
         }
         self.try_partition(tries, Horizontal, 1.0);

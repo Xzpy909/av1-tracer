@@ -81,14 +81,14 @@ impl Search<'_> {
             warp: None,
             contexts: ModeContexts::default(),
         };
-        let steps = if self.frame.header.high_precision_mv { &[4, 2, 1][..] } else { &[4, 2] };
-        refine(start, steps, |mv| self.price_vector(block, InterMode { mv: [mv, Mv::ZERO], ..way }))
+        refine(start, self.frame.vector_step(), |mv| {
+            self.price_vector(block, InterMode { mv: [mv, Mv::ZERO], ..way })
+        })
     }
 
     /// Estimates the cost of a new vector.
     fn price_vector(&mut self, block: &PlannedBlock, way: InterMode) -> f32 {
         let bits = self.count_bits(|writer| writer.new_vector(way.mv[0], way.predicted[0]));
-        self.predict_inter_apart(&PlannedBlock { inter: Some(way), ..*block });
-        bits + self.estimate_apart(block) * self.quality.estimate_prices[0]
+        bits + self.difference(block, &way) * self.quality.estimate_prices[0]
     }
 }

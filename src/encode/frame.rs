@@ -133,6 +133,15 @@ impl FrameContext<'_> {
         self.inter.is_some() || self.copies.is_some()
     }
 
+    /// The smallest difference between motion vectors.
+    pub fn vector_step(&self) -> i16 {
+        if self.header.high_precision_mv {
+            1
+        } else {
+            2
+        }
+    }
+
     /// Whether luma blocks of a size can predict samples from others in the same block.
     pub fn allows_filter_intra(&self, size: BlockSize) -> bool {
         self.sequence.filter_intra && size.width().max(size.height()) <= 32

@@ -108,24 +108,69 @@ impl WholeSamples<'_> {
     }
 }
 
-/// Looks for a better vector nearby. `price` gives the cost of a vector.
-pub(super) fn refine(start: Mv, steps: &[i16], mut price: impl FnMut(Mv) -> f32) -> Mv {
-    let mut best = (price(start), start);
-    for &step in steps {
-        let center = best.1;
-        let mut attempt = |row: i16, col: i16| {
-            let mv = Mv { row: center.row + row, col: center.col + col };
-            let cost = price(mv);
-            if cost < best.0 {
-                best = (cost, mv);
-            }
-            cost
-        };
-        let is_above = attempt(-step, 0) < attempt(step, 0);
-        let is_left = attempt(0, -step) < attempt(0, step);
-        attempt(if is_above { -step } else { step }, if is_left { -step } else { step });
+/// The distance of the first places that `refine` looks at.
+const FIRST_STEP: i16 = 4;
+
+/// Looks for a better vector nearby. The result differs from the start by a multiple of
+/// `last_step`. `price` gives the cost of a vector.
+pub(super) fn refine(start: Mv, last_step: i16, price: impl FnMut(Mv) -> f32) -> Mv {
+    let mut search = Refinement { best: (f32::INFINITY, start), price };
+    let middle = search.attempt(start);
+    let costs = search.attempt_around(start, FIRST_STEP);
+    let [row, col] = costs.map(|costs| {
+        let steps = guess_best(costs, middle) / f32::from(last_step);
+        steps.round() as i16 * last_step
+    });
+    if (row, col) != (0, 0) {
+        search.attempt(Mv { row: start.row + row, col: start.col + col });
     }
-    best.1
+
+    let center = search.best.1;
+    let costs = search.attempt_around(center, last_step);
+    let [row, col] =
+        costs.map(|[before, after]| if before < after { -last_step } else { last_step });
+    search.attempt(Mv { row: center.row + row, col: center.col + col });
+    search.best.1
+}
+
+/// Guesses the best place on a line from the costs in the middle, and in both directions at the
+/// distance of the first step. The cost should grow evenly with the distance from the best place.
+fn guess_best([before, after]: [f32; 2], middle: f32) -> f32 {
+    let step = f32::from(FIRST_STEP);
+    let growth = before.max(after) - middle;
+    if growth > 0.0 {
+        (step * (before - after) / (2.0 * growth)).clamp(-1.5 * step, 1.5 * step)
+    } else if before < after {
+        -step
+    } else {
+        step
+    }
+}
+
+/// The best vector so far, with its cost.
+struct Refinement<F> {
+    best: (f32, Mv),
+    price: F,
+}
+
+impl<F: FnMut(Mv) -> f32> Refinement<F> {
+    /// Tries a vector, and keeps it if it is better.
+    fn attempt(&mut self, mv: Mv) -> f32 {
+        let cost = (self.price)(mv);
+        if cost < self.best.0 {
+            self.best = (cost, mv);
+        }
+        cost
+    }
+
+    /// Tries the places above and below, and those to the left and to the right.
+    fn attempt_around(&mut self, center: Mv, step: i16) -> [[f32; 2]; 2] {
+        [(step, 0), (0, step)].map(|(row, col)| {
+            [-1, 1].map(|sign| {
+                self.attempt(Mv { row: center.row + sign * row, col: center.col + sign * col })
+            })
+        })
+    }
 }
 
 /// A block, and the best place in the other frame so far.
@@ -216,6 +261,28 @@ mod tests {
         for guess in [(80, 0), (-80, 0), (0, 80), (0, -80)] {
             let found = compare_copies(plane, plane, Some(&Grid::new(0..4, 0..4, guess)));
             assert!(found.data().iter().all(|&offset| offset == (0, 0)));
+        }
+    }
+
+    /// A few attempts are enough if the cost grows evenly.
+    #[test]
+    fn refines_vectors() {
+        let start = Mv { row: 40, col: -24 };
+        for (last_step, distance) in [(1, 5), (2, 6_i16)] {
+            for i in 0..121 {
+                let [row, col] = [i / 11 - 5, i % 11 - 5].map(|steps: i16| steps * last_step);
+                if row.abs().max(col.abs()) > distance {
+                    continue;
+                }
+                let best = Mv { row: start.row + row, col: start.col + col };
+                let mut attempts = 0;
+                let found = refine(start, last_step, |mv| {
+                    attempts += 1;
+                    f32::from((mv.row - best.row).abs() + (mv.col - best.col).abs()) + 7.5
+                });
+                assert_eq!(found, best);
+                assert!(attempts <= 11, "{attempts} attempts");
+            }
         }
     }
 
