@@ -1,6 +1,6 @@
 //! Two vectors that stand for a larger one, for processors without instructions for 256 bits.
 
-use super::{first_mut, Floats, Ints, Short, Shorts, Simd};
+use super::{first_mut, Floats, Ints, Mask, Short, Shorts, Simd};
 use std::ops::{Add, Mul, Neg, Sub};
 
 /// Two vectors with 128 bits, or the instructions for them.
@@ -12,6 +12,7 @@ impl<S: Simd> Simd for Twice<S> {
     type Floats = Twice<S::Floats>;
     type Ints = Twice<S::Ints>;
     type Shorts = Twice<S::Shorts>;
+    type Mask = Twice<S::Mask>;
     type Four = S;
     type Eight = Self;
 
@@ -33,6 +34,11 @@ impl<S: Simd> Simd for Twice<S> {
     #[inline(always)]
     fn load_floats(self, values: &[f32]) -> Self::Floats {
         Twice(self.0.load_floats(values), self.1.load_floats(&values[S::LANES..]))
+    }
+
+    #[inline(always)]
+    fn load_four_floats(self, values: &[f32]) -> Self::Floats {
+        Twice(self.0.load_floats(values), self.1.floats(0.0))
     }
 
     #[inline(always)]
@@ -126,6 +132,39 @@ impl<T: Floats> Floats for Twice<T> {
     }
 
     #[inline(always)]
+    fn round(self) -> Self::Ints {
+        Twice(self.0.round(), self.1.round())
+    }
+
+    #[inline(always)]
+    fn abs(self) -> Self {
+        Twice(self.0.abs(), self.1.abs())
+    }
+
+    #[inline(always)]
+    fn min(self, other: Self) -> Self {
+        Twice(self.0.min(other.0), self.1.min(other.1))
+    }
+
+    #[inline(always)]
+    fn take_turns<const GROUP: usize>(self, other: Self) -> Self {
+        if GROUP == 4 {
+            return Twice(self.0, other.1);
+        }
+        Twice(self.0.take_turns::<GROUP>(other.0), self.1.take_turns::<GROUP>(other.1))
+    }
+
+    #[inline(always)]
+    fn is_above(self, other: Self) -> Twice<<T::Ints as Ints>::Mask> {
+        Twice(self.0.is_above(other.0), self.1.is_above(other.1))
+    }
+
+    #[inline(always)]
+    fn only(self, mask: Twice<<T::Ints as Ints>::Mask>) -> Self {
+        Twice(self.0.only(mask.0), self.1.only(mask.1))
+    }
+
+    #[inline(always)]
     fn store(self, output: &mut [f32]) {
         self.0.store(output);
         self.1.store(&mut output[4..]);
@@ -139,6 +178,7 @@ impl<T: Floats> Floats for Twice<T> {
 
 impl<T: Ints> Ints for Twice<T> {
     type Shorts = Twice<T::Shorts>;
+    type Mask = Twice<T::Mask>;
 
     #[inline(always)]
     fn store(self, output: &mut [i32]) {
@@ -147,8 +187,48 @@ impl<T: Ints> Ints for Twice<T> {
     }
 
     #[inline(always)]
+    fn shift_left(self, bits: u32) -> Self {
+        Twice(self.0.shift_left(bits), self.1.shift_left(bits))
+    }
+
+    #[inline(always)]
     fn shift_right(self, bits: u32) -> Self {
         Twice(self.0.shift_right(bits), self.1.shift_right(bits))
+    }
+
+    #[inline(always)]
+    fn min(self, other: Self) -> Self {
+        Twice(self.0.min(other.0), self.1.min(other.1))
+    }
+
+    #[inline(always)]
+    fn max(self, other: Self) -> Self {
+        Twice(self.0.max(other.0), self.1.max(other.1))
+    }
+
+    #[inline(always)]
+    fn is(self, other: Self) -> Self::Mask {
+        Twice(self.0.is(other.0), self.1.is(other.1))
+    }
+
+    #[inline(always)]
+    fn is_above(self, other: Self) -> Self::Mask {
+        Twice(self.0.is_above(other.0), self.1.is_above(other.1))
+    }
+
+    #[inline(always)]
+    fn replace(self, mask: Self::Mask, other: Self) -> Self {
+        Twice(self.0.replace(mask.0, other.0), self.1.replace(mask.1, other.1))
+    }
+
+    #[inline(always)]
+    fn look_up(self, table: &[i32; 8]) -> Self {
+        Twice(self.0.look_up(table), self.1.look_up(table))
+    }
+
+    #[inline(always)]
+    fn move_on<const N: usize>(self, next: Self) -> Self {
+        Twice(self.0.move_on::<N>(self.1), self.1.move_on::<N>(next.0))
     }
 
     #[inline(always)]
@@ -186,6 +266,18 @@ impl<T: Ints> Ints for Twice<T> {
     fn shift_and_alternate(self, other: Self, bits: u32) -> Self::Shorts {
         let last = self.1.shift_and_alternate(other.1, bits);
         Twice(self.0.shift_and_alternate(other.0, bits), last)
+    }
+}
+
+impl<T: Mask> Mask for Twice<T> {
+    #[inline(always)]
+    fn and(self, other: Self) -> Self {
+        Twice(self.0.and(other.0), self.1.and(other.1))
+    }
+
+    #[inline(always)]
+    fn bits(self) -> u32 {
+        self.0.bits() | self.1.bits() << 4
     }
 }
 

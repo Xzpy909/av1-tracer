@@ -1,6 +1,6 @@
 //! Vectors for all processors. The compiler finds the right instructions for the loops.
 
-use super::{first, first_mut, Floats, Ints, Short, Shorts, Simd};
+use super::{first, first_mut, Floats, Ints, Mask, Short, Shorts, Simd};
 use std::ops::{Add, Mul, Neg, Sub};
 
 /// Vectors with `L` numbers of 32 bits.
@@ -27,6 +27,7 @@ impl<const L: usize> Simd for Portable<L> {
     type Floats = Vector<f32, L>;
     type Ints = Vector<i32, L>;
     type Shorts = Vector<[i16; 2], L>;
+    type Mask = Vector<bool, L>;
     type Four = Portable<4>;
     type Eight = Portable<8>;
 
@@ -48,6 +49,14 @@ impl<const L: usize> Simd for Portable<L> {
     #[inline(always)]
     fn load_floats(self, values: &[f32]) -> Self::Floats {
         Vector(*first(values))
+    }
+
+    #[inline(always)]
+    fn load_four_floats(self, values: &[f32]) -> Self::Floats {
+        let values: &[f32; 4] = first(values);
+        let mut result = [0.0; L];
+        result[..4].copy_from_slice(values);
+        Vector(result)
     }
 
     #[inline(always)]
@@ -137,6 +146,36 @@ impl<const L: usize> Floats for Vector<f32, L> {
     }
 
     #[inline(always)]
+    fn round(self) -> Vector<i32, L> {
+        vector!(|i| self.0[i].round_ties_even() as i32)
+    }
+
+    #[inline(always)]
+    fn abs(self) -> Self {
+        vector!(|i| self.0[i].abs())
+    }
+
+    #[inline(always)]
+    fn min(self, other: Self) -> Self {
+        vector!(|i| if self.0[i] < other.0[i] { self.0[i] } else { other.0[i] })
+    }
+
+    #[inline(always)]
+    fn take_turns<const GROUP: usize>(self, other: Self) -> Self {
+        vector!(|i| if i / GROUP % 2 == 0 { self.0[i] } else { other.0[i] })
+    }
+
+    #[inline(always)]
+    fn is_above(self, other: Self) -> Vector<bool, L> {
+        vector!(|i| self.0[i] > other.0[i])
+    }
+
+    #[inline(always)]
+    fn only(self, mask: Vector<bool, L>) -> Self {
+        vector!(|i| if mask.0[i] { self.0[i] } else { 0.0 })
+    }
+
+    #[inline(always)]
     fn store(self, output: &mut [f32]) {
         *first_mut(output) = self.0;
     }
@@ -181,6 +220,7 @@ impl<const L: usize> Mul<i32> for Vector<i32, L> {
 
 impl<const L: usize> Ints for Vector<i32, L> {
     type Shorts = Vector<[i16; 2], L>;
+    type Mask = Vector<bool, L>;
 
     #[inline(always)]
     fn store(self, output: &mut [i32]) {
@@ -188,8 +228,23 @@ impl<const L: usize> Ints for Vector<i32, L> {
     }
 
     #[inline(always)]
+    fn shift_left(self, bits: u32) -> Self {
+        vector!(|i| self.0[i] << bits)
+    }
+
+    #[inline(always)]
     fn shift_right(self, bits: u32) -> Self {
         vector!(|i| self.0[i] >> bits)
+    }
+
+    #[inline(always)]
+    fn min(self, other: Self) -> Self {
+        vector!(|i| Ord::min(self.0[i], other.0[i]))
+    }
+
+    #[inline(always)]
+    fn max(self, other: Self) -> Self {
+        vector!(|i| Ord::max(self.0[i], other.0[i]))
     }
 
     #[inline(always)]
@@ -225,6 +280,31 @@ impl<const L: usize> Ints for Vector<i32, L> {
     }
 
     #[inline(always)]
+    fn is(self, other: Self) -> Vector<bool, L> {
+        vector!(|i| self.0[i] == other.0[i])
+    }
+
+    #[inline(always)]
+    fn is_above(self, other: Self) -> Vector<bool, L> {
+        vector!(|i| self.0[i] > other.0[i])
+    }
+
+    #[inline(always)]
+    fn replace(self, mask: Vector<bool, L>, other: Self) -> Self {
+        vector!(|i| if mask.0[i] { other.0[i] } else { self.0[i] })
+    }
+
+    #[inline(always)]
+    fn look_up(self, table: &[i32; 8]) -> Self {
+        vector!(|i| table[self.0[i] as usize % 8])
+    }
+
+    #[inline(always)]
+    fn move_on<const N: usize>(self, next: Self) -> Self {
+        vector!(|i| if i + N < L { self.0[i + N] } else { next.0[i + N - L] })
+    }
+
+    #[inline(always)]
     fn pack(self, other: Self) -> Self::Shorts {
         let mut result = [[0; 2]; L];
         for i in 0..2 * L {
@@ -238,6 +318,22 @@ impl<const L: usize> Ints for Vector<i32, L> {
     #[inline(always)]
     fn shift_and_alternate(self, other: Self, bits: u32) -> Self::Shorts {
         vector!(|i| [(self.0[i] >> bits) as i16, (other.0[i] >> bits) as i16])
+    }
+}
+
+impl<const L: usize> Mask for Vector<bool, L> {
+    #[inline(always)]
+    fn and(self, other: Self) -> Self {
+        vector!(|i| self.0[i] & other.0[i])
+    }
+
+    #[inline(always)]
+    fn bits(self) -> u32 {
+        let mut bits = 0;
+        for i in 0..L {
+            bits |= u32::from(self.0[i]) << i;
+        }
+        bits
     }
 }
 

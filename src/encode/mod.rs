@@ -12,6 +12,7 @@ mod frame;
 mod group;
 mod headers;
 mod importance;
+mod levels;
 mod matrix;
 mod motion;
 mod palette;

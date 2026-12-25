@@ -28,8 +28,9 @@ pub(crate) trait Simd: Copy {
     /// The number of 32-bit numbers in a vector.
     const LANES: usize;
     type Floats: Floats<Ints = Self::Ints>;
-    type Ints: Ints<Shorts = Self::Shorts>;
+    type Ints: Ints<Shorts = Self::Shorts, Mask = Self::Mask>;
     type Shorts: Shorts<Ints = Self::Ints>;
+    type Mask: Mask;
     /// The same for vectors with 4 and 8 numbers of 32 bits.
     type Four: Simd;
     type Eight: Simd;
@@ -40,6 +41,8 @@ pub(crate) trait Simd: Copy {
     /// Repeats a number.
     fn floats(self, value: f32) -> Self::Floats;
     fn load_floats(self, values: &[f32]) -> Self::Floats;
+    /// Loads 4 numbers. All others are zero.
+    fn load_four_floats(self, values: &[f32]) -> Self::Floats;
     /// Repeats a number.
     fn ints(self, value: i32) -> Self::Ints;
     fn load_ints(self, values: &[i32]) -> Self::Ints;
@@ -67,6 +70,17 @@ pub(crate) trait Floats:
 
     /// The numbers whose bits in memory are the same.
     fn to_bits(self) -> Self::Ints;
+    /// The nearest whole numbers.
+    fn round(self) -> Self::Ints;
+    fn abs(self) -> Self;
+    fn min(self, other: Self) -> Self;
+    /// Takes groups of numbers from both vectors in turns, without moving them. The first group
+    /// is from this vector. The size of a group is a power of two.
+    fn take_turns<const GROUP: usize>(self, other: Self) -> Self;
+    /// Compares each number: which ones are larger than the others?
+    fn is_above(self, other: Self) -> <Self::Ints as Ints>::Mask;
+    /// Turns the numbers where the mask is not set into zeros.
+    fn only(self, mask: <Self::Ints as Ints>::Mask) -> Self;
     fn store(self, output: &mut [f32]);
     /// Turns `Simd::LANES` rows into columns.
     fn transpose(rows: &mut [Self]);
@@ -77,10 +91,15 @@ pub(crate) trait Ints:
     Copy + Add<Output = Self> + Sub<Output = Self> + Neg<Output = Self> + Mul<i32, Output = Self>
 {
     type Shorts: Shorts;
+    type Mask: Mask;
 
     fn store(self, output: &mut [i32]);
+    /// Multiplies by a power of two.
+    fn shift_left(self, bits: u32) -> Self;
     /// Divides by a power of two, and rounds down.
     fn shift_right(self, bits: u32) -> Self;
+    fn min(self, other: Self) -> Self;
+    fn max(self, other: Self) -> Self;
     fn clamp(self, lowest: i32, highest: i32) -> Self;
     /// Adds a number to all others.
     fn offset(self, value: i32) -> Self;
@@ -91,12 +110,29 @@ pub(crate) trait Ints:
     /// Stores numbers from 0 to 65535.
     fn store_samples(self, output: &mut [u16]);
 
+    /// Compares each number: which ones are equal, or larger than the others?
+    fn is(self, other: Self) -> Self::Mask;
+    fn is_above(self, other: Self) -> Self::Mask;
+    /// Takes the numbers from the other vector where the mask is set.
+    fn replace(self, mask: Self::Mask, other: Self) -> Self;
+    /// Finds the entry for each number, which must be from 0 to 7.
+    fn look_up(self, table: &[i32; 8]) -> Self;
+    /// Leaves out the first `N` numbers, and adds as many from the next vector at the end.
+    fn move_on<const N: usize>(self, next: Self) -> Self;
+
     /// Turns two vectors into one, whose parts with 128 bits have 4 numbers from each. Those that
     /// need more than 16 bits become the closest number that does not.
     fn pack(self, other: Self) -> Self::Shorts;
     /// Divides by a power of two of up to 16 bits, and takes numbers from both vectors in turns.
     /// They have to fit into 16 bits.
     fn shift_and_alternate(self, other: Self, bits: u32) -> Self::Shorts;
+}
+
+/// Whether something is true for each of `Simd::LANES` numbers.
+pub(crate) trait Mask: Copy {
+    fn and(self, other: Self) -> Self;
+    /// A number with one bit for each, where the lowest one is for the first.
+    fn bits(self) -> u32;
 }
 
 /// Twice as many whole numbers with 16 bits as `Simd::LANES`. If a sum is too large, its upper bits

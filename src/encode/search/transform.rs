@@ -4,10 +4,11 @@ use super::{Around, Search};
 use crate::block::{mode, TxSize};
 use crate::encode::coefficients::{summary, write_tx_type, Order, TypeContext};
 use crate::encode::costs::BitCounter;
+use crate::encode::levels::{Choice, LevelChooser};
 use crate::encode::matrix::Matrix;
 use crate::encode::plan::{PlannedBlock, PlannedTransform};
 use crate::encode::quality::BIT_PRICE;
-use crate::encode::quantizer::{Choice, LevelChooser, Quantizer};
+use crate::encode::quantizer::Quantizer;
 use crate::encode::transform::ForwardTransform;
 use crate::predict::cfl::{luma_end, LumaChanges};
 use crate::predict::intra::{EdgeFilter, IntraPredictor};
@@ -25,14 +26,16 @@ pub(super) struct TransformCoder {
     /// For each type of transform: an estimate of its cost, the cost of the type itself, and its
     /// index.
     ranking: Vec<(f32, f32, usize)>,
-    /// The best levels so far.
-    levels: Vec<i32>,
     coefficients: Coefficients,
 }
 
-/// A transform with its levels, which are in `TransformCoder::levels`.
+/// A transform with its levels, which the chooser remembers.
 pub(super) struct Coded {
     pub kind: TxType,
+    /// The number of levels.
+    pub count: usize,
+    /// Which of the results of the forward transform they are for.
+    result: usize,
     /// The cost of all bits.
     pub bits: f32,
     /// What the rest of the error costs.
@@ -45,7 +48,7 @@ impl Default for Coded {
     /// This is worse than anything else.
     fn default() -> Self {
         let (kind, error) = (TxType::DctDct, f32::INFINITY);
-        Coded { kind, bits: 0.0, error, visibility: [1.0; 2] }
+        Coded { kind, count: 0, result: 0, bits: 0.0, error, visibility: [1.0; 2] }
     }
 }
 
@@ -56,7 +59,6 @@ impl Default for TransformCoder {
             forward: ForwardTransform::default(),
             chooser: LevelChooser::default(),
             ranking: Vec::new(),
-            levels: Vec::new(),
             coefficients: Coefficients::default(),
         }
     }
@@ -150,9 +152,9 @@ impl Search<'_> {
         self.coder.subtract((source.tail(y, x), source.stride()), (predicted, stride), size);
         let color_type = type_for_mode(block.chroma.mode);
         let coded = self.choose_levels(block, plane, place, size, color_type, TRIED_TYPES);
-        let count = self.add_levels(plane, place, size, coded.kind);
+        self.add_levels(plane, place, size, &coded);
 
-        let levels = &self.plan.levels[self.plan.levels.len() - count..];
+        let levels = &self.plan.levels[self.plan.levels.len() - coded.count..];
         let output = self.planes[plane].tail_mut(y, x);
         let quantizer = &self.quality.quantizers()[plane];
         let matrix = self.quality.matrices(plane).get(size, coded.kind);
@@ -162,21 +164,25 @@ impl Search<'_> {
         self.error_cost(plane, place, area) * coded.visibility[1] + coded.bits
     }
 
-    /// Adds the levels that were chosen last to the plan. Returns how many there are.
+    /// Adds the levels of a transform to the plan. They are the last ones that were chosen.
     pub(super) fn add_levels(
         &mut self,
         plane: usize,
         place: (usize, usize),
         size: TxSize,
-        kind: TxType,
-    ) -> usize {
-        let levels = &self.coder.levels;
-        let count = levels.len();
+        coded: &Coded,
+    ) {
+        let &Coded { kind, count, result, .. } = coded;
+        let start = self.plan.levels.len();
+        if count > 0 {
+            let coefficients = self.coder.forward.results(result);
+            let output = &mut self.plan.levels;
+            self.coder.chooser.read(count, Order::new(size, kind), coefficients, output);
+        }
         self.plan.transforms.push(PlannedTransform { kind, count: count as u16 });
-        self.plan.levels.extend_from_slice(levels);
         let end = self.frame.plane_end4(plane);
-        self.edges.set_coefficients(plane, place, size, end, summary(levels));
-        count
+        let summary = summary(&self.plan.levels[start..]);
+        self.edges.set_coefficients(plane, place, size, end, summary);
     }
 
     /// Finds out what a transform costs for an area that is predicted in a certain way. The
@@ -222,7 +228,7 @@ impl Search<'_> {
         let coder = &mut self.coder;
         let quantizer = &self.quality.quantizers()[plane];
         let matrices = self.quality.matrices(plane);
-        let empty = self.costs.for_transform(size, plane, 0).all_zero[zero_context][1];
+        let empty = self.costs.for_transform(size, plane, 0).all_zero(zero_context, true);
         let error = coder.differences[..size.width() * size.height()].chunks(64).map(energy);
         let error = error.sum::<f32>();
         let mut best = Coded::default();
@@ -246,11 +252,13 @@ impl Search<'_> {
                 sign_context,
             );
             let visibility = visible / error.max(1.0);
-            let zero_bits = costs.all_zero[zero_context][0] + type_bits;
+            let zero_bits = costs.all_zero(zero_context, false) + type_bits;
             let choice = choice.filter(|choice| choice.bits + zero_bits - choice.gain < empty);
             let coded = match choice {
-                Some(Choice { bits, gain, .. }) => Coded {
+                Some(Choice { bits, gain, count }) => Coded {
                     kind,
+                    count,
+                    result: i,
                     bits: bits + zero_bits,
                     error: visible * weight - gain,
                     // What is left is about the same for all frequencies.
@@ -258,6 +266,8 @@ impl Search<'_> {
                 },
                 None => Coded {
                     kind: TxType::DctDct,
+                    count: 0,
+                    result: i,
                     bits: empty,
                     error: visible * weight,
                     visibility: [visibility; 2],
@@ -265,10 +275,7 @@ impl Search<'_> {
             };
             if coded.bits + coded.error < best.bits + best.error {
                 best = coded;
-                coder.levels.clear();
-                if let Some(choice) = choice {
-                    coder.levels.extend_from_slice(coder.chooser.levels(choice));
-                }
+                coder.chooser.keep();
             }
         }
         best

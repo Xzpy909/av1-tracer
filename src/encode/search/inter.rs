@@ -669,7 +669,8 @@ impl Search<'_> {
         let samples = (source.tail(y, x), source.stride());
         self.coder.subtract(samples, (predicted.tail(y, x), predicted.stride()), size);
         let coded = self.choose_levels(block, plane, place, size, color_type, TRIED_TYPES);
-        let count = self.add_levels(plane, place, size, coded.kind);
+        self.add_levels(plane, place, size, &coded);
+        let count = coded.count;
         let area = (size.width4(), size.height4());
         let first_error = self.error_cost(plane, place, area) * coded.visibility[0];
         let error = match count {
