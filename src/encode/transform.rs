@@ -13,14 +13,13 @@ use std::slice::ChunksExact;
 
 /// Transforms blocks, and has room for the results.
 pub(super) struct ForwardTransform {
-    /// The results for each type, one after the other.
-    coefficients: Box<[f32; ROOM]>,
-    /// The same after only the columns have been transformed, for each kernel.
-    between: Box<[f32; ROOM]>,
+    /// The results for each type, one after the other. The most are needed for 12 types with 16x16
+    /// samples.
+    coefficients: Box<[f32; 12 * 16 * 16]>,
+    /// The same after only the columns have been transformed, for each kernel. The most are needed
+    /// for 2 kernels with 32x32 samples, and for half of the coefficients of 64x64.
+    between: Box<[f32; 2 * 32 * 32]>,
 }
-
-/// Enough for all types of a transform with 16x16 samples, and for half of one with 64x64.
-const ROOM: usize = 64 * 32;
 
 /// What the results have to be multiplied by, depending on the number of samples in the block. The
 /// index is the base 2 logarithm of that, minus 4.
@@ -29,7 +28,10 @@ const SCALES: [f32; 9] =
 
 impl Default for ForwardTransform {
     fn default() -> Self {
-        ForwardTransform { coefficients: Box::new([0.0; ROOM]), between: Box::new([0.0; ROOM]) }
+        ForwardTransform {
+            coefficients: Box::new([0.0; 12 * 16 * 16]),
+            between: Box::new([0.0; 2 * 32 * 32]),
+        }
     }
 }
 

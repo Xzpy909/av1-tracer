@@ -2,18 +2,18 @@
 
 use super::{Around, Search};
 use crate::block::{mode, TxSize};
-use crate::encode::coefficients::{write_tx_type, Order};
+use crate::encode::coefficients::{summary, write_tx_type, Order, TypeContext};
 use crate::encode::costs::BitCounter;
 use crate::encode::plan::{PlannedBlock, PlannedTransform};
 use crate::encode::quantizer::{LevelChooser, Quantizer};
 use crate::encode::transform::ForwardTransform;
 use crate::predict::cfl::{luma_end, LumaChanges};
 use crate::predict::intra::{EdgeFilter, IntraPredictor};
-use crate::tile::coefficients::{mode_for_type, type_for_mode, type_set, Class};
+use crate::tile::coefficients::{type_for_mode, Class};
 use crate::transform::{Coefficients, Transform, TxType};
 
 /// So many types of transforms are tried for the final choice after looking at the estimates.
-const TRIED_TYPES: usize = 2;
+pub(super) const TRIED_TYPES: usize = 2;
 
 /// Room for the steps of a transform.
 pub(super) struct TransformCoder {
@@ -29,12 +29,12 @@ pub(super) struct TransformCoder {
 }
 
 /// A transform with its levels, which are in `TransformCoder::levels`.
-struct Coded {
-    kind: TxType,
+pub(super) struct Coded {
+    pub kind: TxType,
     /// The cost of all bits.
-    bits: f32,
+    pub bits: f32,
     /// By how much the levels make the squared error smaller.
-    gain: f32,
+    pub gain: f32,
 }
 
 impl Default for TransformCoder {
@@ -55,8 +55,8 @@ impl Search<'_> {
     pub(super) fn encode_plane(&mut self, block: &PlannedBlock, plane: usize, limit: f32) -> f32 {
         let shifts = self.frame.shifts(plane);
         let mut cost = 0.0;
-        for place in block.transforms(plane, shifts, &self.frame.header.size) {
-            cost += self.encode_transform(block, plane, place);
+        for (place, size) in block.transforms(plane, shifts, &self.frame.header.size) {
+            cost += self.encode_transform(block, plane, place, size);
             if cost >= limit {
                 return f32::INFINITY;
             }
@@ -124,8 +124,8 @@ impl Search<'_> {
         block: &PlannedBlock,
         plane: usize,
         place: (usize, usize),
+        size: TxSize,
     ) -> f32 {
-        let size = block.plane_tx_size(plane);
         self.predict(block, plane, place, size);
 
         let (width, height) = (size.width(), size.height());
@@ -134,26 +134,38 @@ impl Search<'_> {
         let source = &self.frame.source[plane];
         let predicted = self.planes[plane].tail(y, x);
         self.coder.subtract((source.tail(y, x), source.stride()), (predicted, stride), size);
-        let coded = self.choose_levels(block, plane, place, size, TRIED_TYPES);
+        let color_type = type_for_mode(block.chroma.mode);
+        let coded = self.choose_levels(block, plane, place, size, color_type, TRIED_TYPES);
+        let count = self.add_levels(plane, place, size, coded.kind);
 
+        let levels = &self.plan.levels[self.plan.levels.len() - count..];
         let output = self.planes[plane].tail_mut(y, x);
-        self.coder.rebuild(coded.kind, size, &self.frame.quantizers[plane], output, stride);
+        let quantizer = &self.frame.quantizers[plane];
+        self.coder.rebuild(coded.kind, size, quantizer, levels, output, stride);
         let mut error = 0;
         for i in 0..height {
             let source = source.row(y + i, x..x + width);
             error += squared_error(source, &output[i * stride..][..width]);
         }
-
-        let levels = &self.coder.levels;
-        self.plan
-            .transforms
-            .push(PlannedTransform { kind: coded.kind, count: levels.len() as u16 });
-        self.plan.levels.extend_from_slice(levels);
-        let end = self.frame.plane_end4(plane);
-        let summary = crate::encode::coefficients::summary(levels);
-        self.edges.set_coefficients(plane, place, size, end, summary);
         self.known.mark(plane, place, (size.width4(), size.height4()));
         (error as f32 + coded.bits) * self.frame.weights[plane.min(1)]
+    }
+
+    /// Adds the levels that were chosen last to the plan. Returns how many there are.
+    pub(super) fn add_levels(
+        &mut self,
+        plane: usize,
+        place: (usize, usize),
+        size: TxSize,
+        kind: TxType,
+    ) -> usize {
+        let levels = &self.coder.levels;
+        let count = levels.len();
+        self.plan.transforms.push(PlannedTransform { kind, count: count as u16 });
+        self.plan.levels.extend_from_slice(levels);
+        let end = self.frame.plane_end4(plane);
+        self.edges.set_coefficients(plane, place, size, end, summary(levels));
+        count
     }
 
     /// Finds out what a transform costs for an area that is predicted in a certain way. The
@@ -170,23 +182,27 @@ impl Search<'_> {
         self.coder.subtract(source, (&self.prediction[..], size.width()), size);
         let differences = &self.coder.differences[..size.width() * size.height()];
         let energy: i64 = differences.iter().map(|&v| i64::from(i32::from(v) * i32::from(v))).sum();
-        let coded = self.choose_levels(block, plane, place, size, 1);
+        let color_type = type_for_mode(block.chroma.mode);
+        let coded = self.choose_levels(block, plane, place, size, color_type, 1);
         energy as f32 - coded.gain + coded.bits
     }
 
-    /// Finds the best type and levels for the differences of a transform.
-    fn choose_levels(
+    /// Finds the best type and levels for the differences of a transform. The color planes have a
+    /// certain type if the size allows it.
+    pub(super) fn choose_levels(
         &mut self,
         block: &PlannedBlock,
         plane: usize,
         place: (usize, usize),
         size: TxSize,
+        color_type: TxType,
         tried_types: usize,
     ) -> Coded {
         let (zero_context, sign_context) =
             self.edges.coefficient_contexts(block, plane, place, size);
-        let types = type_set(size, false, false);
-        let only = [type_for_mode(block.chroma.mode)];
+        let context = TypeContext::new(block);
+        let types = context.types(size);
+        let only = [color_type];
         let types = match plane {
             0 => types,
             _ if types.contains(&only[0]) => &only,
@@ -194,7 +210,6 @@ impl Search<'_> {
         };
         let coder = &mut self.coder;
         let quantizer = &self.frame.quantizers[plane];
-        let mode = mode_for_type(block.luma.mode, block.luma.filter);
         coder.levels.clear();
         // Looks closer only at the types that seem to be the best ones.
         let differences = &coder.differences[..size.width() * size.height()];
@@ -205,7 +220,7 @@ impl Search<'_> {
             let (mut estimate, mut type_bits) = (0.0, 0.0);
             if has_choice {
                 let mut counter = BitCounter::default();
-                write_tx_type(&mut counter, &mut self.cdfs, size, kind, mode);
+                write_tx_type(&mut counter, &mut self.cdfs, size, kind, context);
                 type_bits = counter.bits() * self.frame.bit_price;
                 estimate = quantizer.estimate(coefficients) * self.frame.bit_price + type_bits;
             }
@@ -235,7 +250,7 @@ impl Search<'_> {
 
 impl TransformCoder {
     /// Finds the differences between an area and its prediction.
-    fn subtract(
+    pub(super) fn subtract(
         &mut self,
         (samples, stride): (&[u16], usize),
         (predicted, predicted_stride): (&[u16], usize),
@@ -252,20 +267,21 @@ impl TransformCoder {
     }
 
     /// Adds what the decoder gets from the levels to the prediction.
-    fn rebuild(
+    pub(super) fn rebuild(
         &mut self,
         kind: TxType,
         size: TxSize,
         quantizer: &Quantizer,
+        levels: &[i32],
         output: &mut [u16],
         stride: usize,
     ) {
-        if self.levels.is_empty() {
+        if levels.is_empty() {
             return;
         }
         let order = Order::new(size, kind);
         let (mut columns, mut rows) = (0, 0);
-        for (i, &level) in self.levels.iter().enumerate() {
+        for (i, &level) in levels.iter().enumerate() {
             if level != 0 {
                 let place = order.place(i);
                 (columns, rows) = (columns.max(place.x + 1), rows.max(place.y + 1));

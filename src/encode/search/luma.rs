@@ -74,7 +74,11 @@ impl Search<'_> {
     }
 
     /// Estimates the costs of the luma modes, and sorts them with the best one first.
-    fn rank_luma_modes(&mut self, block: &PlannedBlock, candidates: &mut Vec<Candidate>) {
+    pub(super) fn rank_luma_modes(
+        &mut self,
+        block: &PlannedBlock,
+        candidates: &mut Vec<Candidate>,
+    ) {
         candidates.clear();
         let size = block.size.max_tx_size();
         let around = self.predictor(block, 0, (block.row, block.column), size);

@@ -2,8 +2,9 @@
 
 use super::bits::BitWriter;
 use crate::header::{
-    Cdef, Choice, ChromaLayout, ChromaPosition, FrameHeader, FrameType, LoopFilter, Quantization,
-    Restoration, RestorationKind, SequenceHeader, StreamInfo, TileInfo, TileLimits, TxMode,
+    skip_mode_references, Cdef, Choice, ChromaLayout, ChromaPosition, FrameHeader, FrameType,
+    LoopFilter, MotionKind, Quantization, Restoration, RestorationKind, SequenceHeader, StreamInfo,
+    TileInfo, TileLimits, TxMode,
 };
 
 /// Primaries, transfer function and matrix of sRGB without a conversion. With these numbers, the
@@ -119,14 +120,21 @@ fn write_color(w: &mut BitWriter, info: &StreamInfo) {
     }
 }
 
-/// Writes the header of a key frame that is shown. It does not use segments or changes of the
-/// quantizer between blocks.
+/// Writes the header of a key frame that is shown right away, or of an inter frame. It does not use
+/// segments or changes of the quantizer between blocks, and inter frames depend on the ones before.
 pub(super) fn write_frame(w: &mut BitWriter, header: &FrameHeader, sequence: &SequenceHeader) {
-    debug_assert!(header.frame_type == FrameType::Key && header.show_frame);
+    let is_key = header.frame_type == FrameType::Key;
+    debug_assert!(is_key && header.show_frame || header.frame_type == FrameType::Inter);
     if !sequence.reduced_still_picture {
         w.flag(false); // show_existing_frame
-        w.bits(0, 2); // frame_type
+        w.bits(u32::from(!is_key), 2); // frame_type
         w.flag(header.show_frame);
+        if !header.show_frame {
+            w.flag(header.showable_frame);
+        }
+        if !is_key {
+            w.flag(header.error_resilient);
+        }
     }
     w.flag(header.disable_cdf_update);
     if sequence.screen_content == Choice::PerFrame {
@@ -139,12 +147,25 @@ pub(super) fn write_frame(w: &mut BitWriter, header: &FrameHeader, sequence: &Se
         w.flag(false); // frame_size_override_flag
     }
     w.bits(header.order_hint, sequence.order_hint_bits);
+    if !is_key {
+        debug_assert!(!header.error_resilient);
+        w.bits(header.primary_ref.unwrap_or(7) as u32, 3);
+        w.bits(u32::from(header.refresh), 8);
+        w.flag(false); // frame_refs_short_signaling
+        for slot in header.ref_slots {
+            w.bits(u32::from(slot), 3);
+        }
+    }
     if sequence.superres {
         w.flag(false); // use_superres
     }
     w.flag(false); // render_and_frame_size_different
-    if header.screen_content {
-        w.flag(header.intrabc);
+    if is_key {
+        if header.screen_content {
+            w.flag(header.intrabc);
+        }
+    } else {
+        write_motion_settings(w, header, sequence);
     }
     if !sequence.reduced_still_picture && !header.disable_cdf_update {
         w.flag(header.disable_frame_end_update_cdf);
@@ -166,7 +187,46 @@ pub(super) fn write_frame(w: &mut BitWriter, header: &FrameHeader, sequence: &Se
         }
         w.flag(header.tx_mode == TxMode::Select);
     }
+    if !is_key {
+        w.flag(header.reference_select);
+        let pair = skip_mode_references(sequence, header.order_hint, &header.order_hints);
+        if header.reference_select && pair.is_some() {
+            w.flag(header.skip_mode.is_some());
+        }
+        if sequence.warped_motion {
+            w.flag(header.warped_motion);
+        }
+    }
     w.flag(header.reduced_tx_set);
+    if !is_key {
+        for motion in &header.global_motion[1..] {
+            debug_assert!(motion.kind == MotionKind::Identity);
+            w.flag(false); // is_global
+        }
+    }
+}
+
+/// Writes how blocks can be predicted from other frames.
+fn write_motion_settings(w: &mut BitWriter, header: &FrameHeader, sequence: &SequenceHeader) {
+    if !header.integer_mv {
+        w.flag(header.high_precision_mv);
+    }
+    w.flag(header.interpolation.is_none());
+    if let Some(filter) = header.interpolation {
+        w.bits(u32::from(filter), 2);
+    }
+    w.flag(header.motion_mode_switchable);
+    if sequence.ref_frame_mvs {
+        w.flag(header.ref_frame_mvs);
+    }
+}
+
+/// Writes that a frame from one of the slots is shown.
+pub(super) fn write_shown_again(slot: usize) -> Vec<u8> {
+    let mut w = BitWriter::default();
+    w.flag(true); // show_existing_frame
+    w.bits(slot as u32, 3);
+    w.finish_with_one()
 }
 
 fn write_tiles(w: &mut BitWriter, header: &FrameHeader, sequence: &SequenceHeader) {

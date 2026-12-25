@@ -1,10 +1,11 @@
 //! What the encoder has decided about the blocks of a tile, until it is written.
 
-use crate::block::{BlockInfo, BlockSize, TxSize};
+use crate::block::{BlockInfo, BlockSize, Mv, TxSize};
 use crate::header::FrameSize;
 use crate::predict::intra::IntraMode;
 use crate::tile::Partition;
 use crate::transform::TxType;
+use std::ops::Range;
 
 /// The blocks of a part of a tile, in the order in which they are written.
 #[derive(Default)]
@@ -30,7 +31,7 @@ pub(super) struct PlannedBlock {
     pub has_chroma: bool,
     /// The size of the block in the color planes.
     pub uv_size: BlockSize,
-    /// The size of the luma transforms.
+    /// The size of the luma transforms, if the block is predicted from samples around it.
     pub tx_size: TxSize,
     pub luma: IntraMode,
     pub chroma: IntraMode,
@@ -38,6 +39,39 @@ pub(super) struct PlannedBlock {
     pub cfl_alpha: [i8; 2],
     /// Whether there are no coefficients at all.
     pub skip: bool,
+    /// How the block is predicted from other frames, if it is.
+    pub inter: Option<InterMode>,
+    /// Which luma transforms of such a block are split: the largest one in bit 0, and the parts of
+    /// it in the next bits.
+    pub tx_splits: u8,
+}
+
+/// How a block is predicted from other frames.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct InterMode {
+    pub mode: u8,
+    pub references: [i8; 2],
+    pub mv: [Mv; 2],
+    /// The candidates that new vectors are compared with.
+    pub predicted: [Mv; 2],
+    /// Which candidate it is, if there are several.
+    pub index: u8,
+    /// Interpolation filters in the vertical and horizontal direction.
+    pub filters: [u8; 2],
+    pub contexts: ModeContexts,
+}
+
+/// Selects the probabilities for the mode of an inter block. This comes from the search for
+/// candidates, which would take too long to do it again when the block is written.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct ModeContexts {
+    pub new_mv: u8,
+    pub zero_mv: u8,
+    pub ref_mv: u8,
+    /// For whether to go on after each of the first candidates.
+    pub drl: [u8; 3],
+    /// The number of candidates.
+    pub count: u8,
 }
 
 /// A transform of a block.
@@ -60,14 +94,32 @@ pub(super) struct Mark {
 impl PlannedBlock {
     /// What the filters and other blocks need to know.
     pub fn info(&self) -> BlockInfo {
-        BlockInfo {
+        let info = BlockInfo {
             size: self.size,
             mode: self.luma.mode,
             uv_mode: self.chroma.mode,
             skip: self.skip,
             is_decoded: true,
             ..BlockInfo::default()
+        };
+        match self.inter {
+            None => info,
+            Some(inter) => BlockInfo {
+                mode: inter.mode,
+                references: inter.references,
+                mv: inter.mv,
+                filters: inter.filters,
+                is_inter: true,
+                compound_idx: true,
+                ..info
+            },
         }
+    }
+
+    /// The rows and columns of the block.
+    pub fn places(&self) -> (Range<usize>, Range<usize>) {
+        let rows = self.row..self.row + self.size.height4();
+        (rows, self.column..self.column + self.size.width4())
     }
 
     /// The size of the block in a plane.
@@ -76,15 +128,6 @@ impl PlannedBlock {
             self.uv_size
         } else {
             self.size
-        }
-    }
-
-    /// The size of the transforms in a plane.
-    pub fn plane_tx_size(&self, plane: usize) -> TxSize {
-        if plane > 0 {
-            self.uv_size.uv_tx_size()
-        } else {
-            self.tx_size
         }
     }
 
@@ -97,22 +140,76 @@ impl PlannedBlock {
         }
     }
 
-    /// The rows and columns of the transforms in a plane, in units of 4 samples of that plane.
-    /// Transforms that start outside of the frame are left out.
+    /// The transforms in a plane, with their positions in units of 4 samples of that plane. Those
+    /// that start outside of the frame are left out.
     pub fn transforms(
         &self,
         plane: usize,
         (shift_x, shift_y): (usize, usize),
         frame_size: &FrameSize,
-    ) -> impl Iterator<Item = (usize, usize)> {
-        let (size, tx_size) = (self.plane_size(plane), self.plane_tx_size(plane));
-        let (row, column) = (self.row >> shift_y, self.column >> shift_x);
-        let end_row = (row + size.height4()).min(frame_size.mi_rows >> shift_y);
-        let end_column = (column + size.width4()).min(frame_size.mi_cols >> shift_x);
-        let columns = (column..end_column).step_by(tx_size.width4());
-        let rows = (row..end_row).step_by(tx_size.height4());
-        rows.flat_map(move |row| columns.clone().map(move |column| (row, column)))
+    ) -> impl Iterator<Item = ((usize, usize), TxSize)> {
+        let mut areas = Areas::default();
+        let is_luma = plane == 0;
+        match self.inter {
+            Some(_) if is_luma => areas.add_tree((0, 0), self.size.max_tx_size(), self.tx_splits),
+            _ => {
+                let size = self.plane_size(plane);
+                areas.add_all(size, if is_luma { self.tx_size } else { size.uv_tx_size() });
+            }
+        }
+        let (first_row, first_column) = (self.row >> shift_y, self.column >> shift_x);
+        let end = (frame_size.mi_rows >> shift_y, frame_size.mi_cols >> shift_x);
+        areas.list.into_iter().take(areas.count).filter_map(move |(row, column, size)| {
+            let place = (first_row + usize::from(row), first_column + usize::from(column));
+            (place.0 < end.0 && place.1 < end.1).then_some((place, size))
+        })
     }
+}
+
+/// The transforms of a plane of a block, in their order. Each has a row and a column in units of 4
+/// samples.
+#[derive(Default)]
+struct Areas {
+    list: [(u8, u8, TxSize); 16],
+    count: usize,
+}
+
+impl Areas {
+    fn add(&mut self, (row, column): (usize, usize), size: TxSize) {
+        self.list[self.count] = (row as u8, column as u8, size);
+        self.count += 1;
+    }
+
+    /// Fills a block with transforms of the same size.
+    fn add_all(&mut self, block: BlockSize, size: TxSize) {
+        for row in (0..block.height4()).step_by(size.height4()) {
+            for column in (0..block.width4()).step_by(size.width4()) {
+                self.add((row, column), size);
+            }
+        }
+    }
+
+    /// Adds a transform, or its parts if it is split. This is the case if the lowest bit of
+    /// `splits` is set, and the next bits are for the parts.
+    fn add_tree(&mut self, place: (usize, usize), size: TxSize, splits: u8) {
+        if splits & 1 == 0 {
+            return self.add(place, size);
+        }
+        for (i, (place, part)) in parts(place, size).enumerate() {
+            self.add_tree(place, part, splits >> (i + 1) & 1);
+        }
+    }
+}
+
+/// The parts of a transform that is split, with their positions in units of 4 samples.
+pub(super) fn parts(
+    (row, column): (usize, usize),
+    size: TxSize,
+) -> impl Iterator<Item = ((usize, usize), TxSize)> {
+    let part = size.split();
+    let rows = (row..row + size.height4()).step_by(part.height4());
+    let columns = (column..column + size.width4()).step_by(part.width4());
+    rows.flat_map(move |row| columns.clone().map(move |column| ((row, column), part)))
 }
 
 impl Plan {
@@ -142,9 +239,9 @@ impl Plan {
         self.levels.drain(start.levels..end.levels);
     }
 
-    /// The number of blocks behind a mark.
-    pub fn blocks_from(&self, mark: Mark) -> usize {
-        self.blocks.len() - mark.blocks
+    /// The blocks behind a mark.
+    pub fn blocks_from(&self, mark: Mark) -> &[PlannedBlock] {
+        &self.blocks[mark.blocks..]
     }
 
     /// The sum of the sizes of all levels behind a mark.

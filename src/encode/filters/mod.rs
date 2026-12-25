@@ -17,7 +17,7 @@ use crate::header::{FrameHeader, FrameSize, SequenceHeader};
 
 /// What the filters need to know about the blocks of a frame.
 pub(super) struct BlockGrids {
-    blocks: Grid<BlockInfo>,
+    pub blocks: Grid<BlockInfo>,
     tx_sizes: Grid<TxSize>,
 }
 
@@ -33,12 +33,17 @@ impl BlockGrids {
     }
 
     /// Adds the blocks of a plan.
-    pub fn add(&mut self, plan: &Plan) {
+    pub fn add(&mut self, plan: &Plan, size: &FrameSize) {
         for block in &plan.blocks {
-            let rows = block.row..block.row + block.size.height4();
-            let columns = block.column..block.column + block.size.width4();
+            let (rows, columns) = block.places();
             self.blocks.fill(rows.clone(), columns.clone(), block.info());
             self.tx_sizes.fill(rows, columns, block.tx_size);
+            if block.tx_splits != 0 {
+                for ((row, column), size) in block.transforms(0, (0, 0), size) {
+                    let rows = row..row + size.height4();
+                    self.tx_sizes.fill(rows, column..column + size.width4(), size);
+                }
+            }
         }
     }
 }

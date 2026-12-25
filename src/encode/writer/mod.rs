@@ -1,15 +1,18 @@
 //! Writing blocks, in the order of the specification.
 
-use super::coefficients::CoefficientWriter;
+mod inter;
+
+use super::coefficients::{CoefficientWriter, TypeContext};
 use super::edges::Edges;
-use super::plan::{PlanReader, PlannedBlock, Square};
+use super::frame::FrameContext;
+use super::plan::{parts, PlanReader, PlannedBlock, Square};
 use super::symbol::SymbolSink;
-use super::FrameContext;
-use crate::block::{mode, BlockSize};
+use crate::block::{mode, BlockSize, TxSize};
 use crate::cdf::Cdfs;
 use crate::header::TxMode;
 use crate::predict::intra::IntraMode;
-use crate::tile::coefficients::{mode_for_type, Levels};
+use crate::tile::candidates::Surroundings;
+use crate::tile::coefficients::Levels;
 use crate::tile::{split_probability, Partition};
 
 /// Writes what is known about blocks. With another receiver for the symbols, this can also count
@@ -19,6 +22,8 @@ pub(super) struct BlockWriter<'a, S> {
     pub symbols: &'a mut S,
     pub cdfs: &'a mut Cdfs,
     pub edges: &'a mut Edges,
+    /// The blocks written so far. Only inter frames need them.
+    pub surroundings: Surroundings<'a>,
     /// Room for levels, see `CoefficientWriter`.
     pub levels: &'a mut Levels,
     /// Which directional filter to use for the superblock. The first block with coefficients
@@ -71,12 +76,25 @@ impl<S: SymbolSink> BlockWriter<'_, S> {
                 self.symbols.bits(index, u32::from(self.frame.header.cdef.bits));
             }
         }
-        self.luma_mode(block, block.luma);
-        if block.has_chroma {
-            self.chroma_mode(block);
+        if self.frame.inter.is_some() {
+            self.is_inter(block);
         }
-        self.filter_intra(block, block.luma);
-        self.tx_size(block);
+        match &block.inter {
+            Some(inter) => {
+                self.inter_mode(block, inter);
+                if !block.skip {
+                    self.tx_tree(block);
+                }
+            }
+            None => {
+                self.luma_mode(block, block.luma);
+                if block.has_chroma {
+                    self.chroma_mode(block);
+                }
+                self.filter_intra(block, block.luma);
+                self.tx_size(block);
+            }
+        }
         self.transforms(block, plan);
         self.edges.finish_block(block, self.frame.shifts(1));
     }
@@ -88,8 +106,13 @@ impl<S: SymbolSink> BlockWriter<'_, S> {
     }
 
     pub fn luma_mode(&mut self, block: &PlannedBlock, mode: IntraMode) {
-        let [above, left] = self.edges.mode_contexts((block.row, block.column));
-        let cdf = &mut self.cdfs.modes.intra_frame_y_mode[above][left];
+        let modes = &mut self.cdfs.modes;
+        let cdf = if self.frame.inter.is_some() {
+            &mut modes.y_mode[block.size.group()]
+        } else {
+            let [above, left] = self.edges.mode_contexts((block.row, block.column));
+            &mut modes.intra_frame_y_mode[above][left]
+        };
         self.symbols.symbol(usize::from(mode.mode), cdf);
         self.angle_delta(block.size, mode);
     }
@@ -146,6 +169,47 @@ impl<S: SymbolSink> BlockWriter<'_, S> {
         }
     }
 
+    /// Writes how the luma transforms of an inter block are split.
+    fn tx_tree(&mut self, block: &PlannedBlock) {
+        let place = (block.row, block.column);
+        let size = block.size.max_tx_size();
+        self.tx_split(block, place, size, 0, block.tx_splits & 1 == 1);
+        if block.tx_splits & 1 == 1 {
+            for (i, (place, part)) in parts(place, size).enumerate() {
+                self.tx_split(block, place, part, 1, block.tx_splits >> (i + 1) & 1 == 1);
+            }
+        }
+    }
+
+    /// Writes whether a luma transform of an inter block is split.
+    pub fn tx_split(
+        &mut self,
+        block: &PlannedBlock,
+        place: (usize, usize),
+        size: TxSize,
+        depth: usize,
+        is_split: bool,
+    ) {
+        let frame_size = &self.frame.header.size;
+        if self.frame.header.tx_mode != TxMode::Select
+            || place.0 >= frame_size.mi_rows
+            || place.1 >= frame_size.mi_cols
+        {
+            return;
+        }
+        if size != TxSize::T4x4 {
+            let context = self.edges.tx_split_context(place, block.size, size);
+            self.symbols.flag(is_split, &mut self.cdfs.modes.txfm_split[context]);
+        }
+        if !is_split {
+            self.edges.set_tx_size(place, size);
+        } else if depth == 1 {
+            for (place, part) in parts(place, size) {
+                self.edges.set_tx_size(place, part);
+            }
+        }
+    }
+
     /// Writes how often the largest luma transform is split.
     pub fn tx_size(&mut self, block: &PlannedBlock) {
         if self.frame.header.tx_mode != TxMode::Select || block.size == BlockSize::B4x4 {
@@ -164,12 +228,14 @@ impl<S: SymbolSink> BlockWriter<'_, S> {
 
     /// Writes the coefficients of a block, if it has some.
     fn transforms(&mut self, block: &PlannedBlock, plan: &mut PlanReader) {
+        if block.skip && block.inter.is_some() {
+            self.edges.clear_coefficients(block, self.frame.shifts(1));
+            return;
+        }
         let frame_size = &self.frame.header.size;
-        let mode = mode_for_type(block.luma.mode, block.luma.filter);
         for plane in 0..block.planes(self.frame.sequence.planes()) {
             let shifts = self.frame.shifts(plane);
-            let size = block.plane_tx_size(plane);
-            for place in block.transforms(plane, shifts, frame_size) {
+            for (place, size) in block.transforms(plane, shifts, frame_size) {
                 let (kind, levels) = plan.transform();
                 let mut value = 0;
                 if !block.skip {
@@ -178,9 +244,9 @@ impl<S: SymbolSink> BlockWriter<'_, S> {
                         cdfs: self.cdfs,
                         levels: self.levels,
                     };
-                    let mode = (plane == 0).then_some(mode);
+                    let types = (plane == 0).then(|| TypeContext::new(block));
                     let contexts = self.edges.coefficient_contexts(block, plane, place, size);
-                    value = writer.write(size, kind, levels, mode, contexts);
+                    value = writer.write(size, kind, levels, types, contexts);
                 }
                 let end = self.frame.plane_end4(plane);
                 self.edges.set_coefficients(plane, place, size, end, value);

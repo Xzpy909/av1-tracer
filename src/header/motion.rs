@@ -78,11 +78,14 @@ pub(super) fn infer_references(
 }
 
 /// The two references that blocks in skip mode use, if there are suitable ones.
-pub(super) fn skip_mode_references(
+pub(crate) fn skip_mode_references(
     seq: &SequenceHeader,
     order_hint: u32,
     order_hints: &[u32; 8],
 ) -> Option<[i8; 2]> {
+    if seq.order_hint_bits == 0 {
+        return None;
+    }
     let mut forward: Option<(i8, u32)> = None;
     let mut backward: Option<(i8, u32)> = None;
     for frame in LAST_FRAME..=ALTREF_FRAME {

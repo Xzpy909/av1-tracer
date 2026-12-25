@@ -1,8 +1,9 @@
 //! Writing the parameters of the loop restoration filter.
 
 use super::filters::UnitFilters;
+use super::frame::FrameContext;
+use super::search::SUPERBLOCK_LOG2;
 use super::symbol::SymbolSink;
-use super::{FrameContext, SUPERBLOCK_LOG2};
 use crate::cdf::Cdfs;
 use crate::header::RestorationKind;
 use crate::tile::restoration::{Previous, WIENER_LIMITS};

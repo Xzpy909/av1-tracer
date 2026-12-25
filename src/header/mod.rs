@@ -11,8 +11,9 @@ mod tiles;
 pub(crate) use filters::{Cdef, CdefStrength, LoopFilter, Restoration, RestorationKind};
 pub(crate) use grain::{ChromaMix, FilmGrain, ScalingCurve};
 pub(crate) use motion::{
-    inverse_recenter, GlobalMotion, MotionKind, ALTREF2_FRAME, ALTREF_FRAME, BWDREF_FRAME,
-    GOLDEN_FRAME, INTRA_FRAME, LAST2_FRAME, LAST3_FRAME, LAST_FRAME, NONE, WARP_PRECISION,
+    inverse_recenter, skip_mode_references, GlobalMotion, MotionKind, ALTREF2_FRAME, ALTREF_FRAME,
+    BWDREF_FRAME, GOLDEN_FRAME, INTRA_FRAME, LAST2_FRAME, LAST3_FRAME, LAST_FRAME, NONE,
+    WARP_PRECISION,
 };
 pub(crate) use quant::{BlockDeltas, Feature, Quantization, Segmentation, MAX_SEGMENTS};
 pub(crate) use sequence::{Choice, OperatingPoint, SequenceHeader};
@@ -289,8 +290,8 @@ impl FrameHeader {
         };
         let reference_select = !is_intra && r.flag()?;
         let mut skip_mode = None;
-        if reference_select && seq.order_hint_bits > 0 {
-            skip_mode = motion::skip_mode_references(seq, order_hint, &order_hints);
+        if reference_select {
+            skip_mode = skip_mode_references(seq, order_hint, &order_hints);
             if skip_mode.is_some() && !r.flag()? {
                 skip_mode = None;
             }

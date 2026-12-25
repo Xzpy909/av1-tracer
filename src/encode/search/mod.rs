@@ -7,15 +7,17 @@
 //! of the frame, unless a comment says something else.
 
 mod chroma;
+mod inter;
 mod luma;
+mod motion;
 mod transform;
 
 use super::costs::{BitCounter, LevelCosts, Rehearsal};
 use super::edges::{Edge, Edges};
+use super::frame::FrameContext;
 use super::plan::{Mark, Plan, PlannedBlock, Square};
 use super::writer::BlockWriter;
-use super::FrameContext;
-use crate::block::BlockSize;
+use crate::block::{BlockInfo, BlockSize};
 use crate::cdf::Cdfs;
 use crate::grid::Grid;
 use crate::pool::Shared;
@@ -23,6 +25,7 @@ use crate::predict::intra::{EdgeFilter, IntraMode, IntraPredictor};
 use crate::predict::known::KnownParts;
 use crate::tile::coefficients::Levels;
 use crate::tile::Partition;
+use inter::InterSearch;
 use luma::Candidate;
 use std::ops::Range;
 pub(super) use transform::squared_error;
@@ -33,6 +36,9 @@ pub(super) const SUPERBLOCK_LOG2: usize = 6;
 /// The size in units of 4 luma samples.
 const SUPERBLOCK: usize = 1 << (SUPERBLOCK_LOG2 - 2);
 
+/// So many rows of blocks above a superblock can have motion vectors for the ones inside.
+const ROWS_ABOVE: usize = 8;
+
 /// What a row of superblocks leaves behind for the next one in the same tile.
 #[derive(Default)]
 pub(super) struct RowEnd {
@@ -40,6 +46,8 @@ pub(super) struct RowEnd {
     lines: Vec<Vec<u16>>,
     /// For each superblock that is done.
     edges: Vec<Edge>,
+    /// The last rows of blocks of each superblock.
+    blocks: Vec<BlockInfo>,
     /// The probabilities after the first superblocks.
     cdfs: Option<Box<Cdfs>>,
 }
@@ -60,14 +68,17 @@ pub(super) struct Search<'a> {
     cdfs: Box<Cdfs>,
     costs: LevelCosts,
     plan: Plan,
+    /// The blocks that are decided, if there are reference frames. The rows above are there too.
+    blocks: Grid<BlockInfo>,
 
     coder: TransformCoder,
     levels: Box<Levels>,
     /// Room for modes to choose from.
     candidates: Vec<Candidate>,
     prediction: Box<[u16; 64 * 64]>,
+    inter: InterSearch,
     /// The state after the best way to encode an area, for each kind of area.
-    saved: [Saved; 6],
+    saved: [Saved; 7],
     /// What the last square costs as a single block, or infinity if this is not known.
     whole_cost: f32,
 }
@@ -88,6 +99,7 @@ struct Saved {
 /// The entries of `Search::saved` for blocks. The others are for squares.
 const LUMA: usize = 4;
 const CHROMA: usize = 5;
+const WHOLE: usize = 6;
 
 /// The samples around an area, and how to smooth them for directional modes.
 type Around = (IntraPredictor, Option<EdgeFilter>);
@@ -134,13 +146,20 @@ impl<'a> Search<'a> {
         tile_rows: Range<usize>,
         columns: Range<usize>,
     ) -> Self {
+        let end = columns.end.next_multiple_of(SUPERBLOCK);
         let planes = (0..frame.sequence.planes()).map(|plane| {
             let (shift_x, shift_y) = frame.shifts(plane);
             let start = (row * 4) >> shift_y;
             let rows = start.saturating_sub(1)..start + (64 >> shift_y);
-            let end = columns.end.next_multiple_of(SUPERBLOCK);
             Grid::new(rows, (columns.start * 4) >> shift_x..(end * 4) >> shift_x, 0)
         });
+        let blocks = match frame.inter {
+            Some(_) => {
+                let rows = row.saturating_sub(ROWS_ABOVE)..row + SUPERBLOCK;
+                Grid::new(rows, columns.start..end, BlockInfo::default())
+            }
+            None => Grid::default(),
+        };
         Search {
             planes: planes.collect(),
             known: KnownParts::new(frame.shifts(1), &frame.header.size),
@@ -148,10 +167,12 @@ impl<'a> Search<'a> {
             cdfs: Box::new(frame.cdfs.clone()),
             costs: LevelCosts::new(frame.cdfs, frame.weights.map(|w| frame.bit_price / w)),
             plan: Plan::default(),
+            blocks,
             coder: TransformCoder::default(),
             levels: Default::default(),
             candidates: Vec::new(),
             prediction: Box::new([0; 64 * 64]),
+            inter: InterSearch::default(),
             saved: Default::default(),
             whole_cost: 0.0,
             frame,
@@ -202,6 +223,17 @@ impl<'a> Search<'a> {
                 let row = samples.rows().start;
                 samples.row_mut(row, columns).copy_from_slice(part);
             }
+            if self.frame.inter.is_some() {
+                for i in first.min(needed)..needed {
+                    let start = self.columns.start + i * SUPERBLOCK;
+                    let blocks = &end.blocks[i * ROWS_ABOVE * SUPERBLOCK..];
+                    let rows = blocks.chunks_exact(SUPERBLOCK).take(ROWS_ABOVE);
+                    for (row, blocks) in (self.row - ROWS_ABOVE..).zip(rows) {
+                        let columns = start..start + SUPERBLOCK;
+                        self.blocks.row_mut(row, columns).copy_from_slice(blocks);
+                    }
+                }
+            }
             Some(())
         });
     }
@@ -215,6 +247,14 @@ impl<'a> Search<'a> {
                 line.extend_from_slice(samples.row(samples.rows().end - 1, start..start + width));
             }
             end.edges.push(self.edges.above);
+            if self.frame.inter.is_some() {
+                let start = self.columns.start + i * SUPERBLOCK;
+                let row_end = self.row + SUPERBLOCK;
+                for row in row_end - ROWS_ABOVE..row_end {
+                    let blocks = self.blocks.row(row, start..start + SUPERBLOCK);
+                    end.blocks.extend_from_slice(blocks);
+                }
+            }
             if i == 1 || i + 1 == count && i == 0 {
                 end.cdfs = Some(self.cdfs.clone());
             }
@@ -225,6 +265,7 @@ impl<'a> Search<'a> {
         let (edges, start) = (self.edges, self.plan.mark());
         let tile_end = (self.tile_rows.end, self.columns.end);
         self.known.start((square.row, square.column), SUPERBLOCK, tile_end);
+        self.inter.found.fill([None; 64]);
         self.search_square(square, f32::INFINITY);
 
         // Lets the probabilities adapt to what has been decided.
@@ -234,6 +275,7 @@ impl<'a> Search<'a> {
             symbols: &mut Rehearsal,
             cdfs: &mut self.cdfs,
             edges: &mut self.edges,
+            surroundings: self.frame.surroundings(&self.tile_rows, &self.columns, &self.blocks),
             levels: &mut self.levels,
             cdef: None,
         };
@@ -252,7 +294,9 @@ impl<'a> Search<'a> {
         let slot = SUPERBLOCK_LOG2 - square.log2;
         let comparison = self.compare(self.square_area(square), slot, limit);
         let mut tries = Tries { square, comparison, parts: [[f32::INFINITY; 4]; 4] };
-        let goes_on = if square.log2 > 4 {
+        let goes_on = if self.frame.inter.is_some() {
+            self.split_inter(&mut tries)
+        } else if square.log2 > 4 {
             self.split_large(&mut tries)
         } else {
             self.split_small(&mut tries)
@@ -261,7 +305,38 @@ impl<'a> Search<'a> {
             self.try_uneven_parts(&mut tries);
         }
         self.whole_cost = tries.parts[Partition::None as usize][0];
-        self.settle(&tries.comparison)
+        let cost = self.settle(&tries.comparison);
+        if self.frame.inter.is_some() && cost < f32::INFINITY && !tries.comparison.is_current {
+            self.fill_blocks(tries.comparison.start);
+        }
+        cost
+    }
+
+    /// Lets others see the blocks of the plan from a mark on.
+    fn fill_blocks(&mut self, start: Mark) {
+        for block in self.plan.blocks_from(start) {
+            let (rows, columns) = block.places();
+            self.blocks.fill(rows, columns, block.info());
+        }
+    }
+
+    /// Tries a square of an inter frame as a single block, and then splits it. Returns whether
+    /// there may be still better ways.
+    fn split_inter(&mut self, tries: &mut Tries) -> bool {
+        use Partition::{Horizontal, None, Split, Vertical};
+        self.try_partition(tries, None, 1.0);
+        let is_current = tries.comparison.is_current;
+        if is_current && self.plan.sum_from(tries.comparison.start) <= 3 {
+            // Hardly anything is left to improve.
+            return false;
+        }
+        if tries.square.log2 == 3 {
+            return false;
+        }
+        self.try_partition(tries, Split, 1.0);
+        self.try_partition(tries, Horizontal, 1.0);
+        self.try_partition(tries, Vertical, 1.0);
+        true
     }
 
     /// Tries to split a square with 64 or 32 samples on each side into quarters, and then other
@@ -272,7 +347,7 @@ impl<'a> Search<'a> {
         self.try_partition(tries, Split, 1.0);
         let is_whole = tries.square.has_halves(&self.frame.header.size) == (true, true);
         let is_small = tries.square.log2 == 5;
-        let blocks = self.plan.blocks_from(tries.comparison.start);
+        let blocks = self.plan.blocks_from(tries.comparison.start).len();
         if is_whole && blocks > if is_small { 6 } else { 4 } {
             return false;
         }
@@ -344,6 +419,13 @@ impl<'a> Search<'a> {
         }
         let mut ignored = [0.0; 4];
         let parts = parts.get_mut(partition as usize).unwrap_or(&mut ignored);
+        if self.frame.inter.is_some() {
+            // The blocks must not see others from another try.
+            let length = square.length4();
+            let (rows, columns) =
+                (square.row..square.row + length, square.column..square.column + length);
+            self.blocks.fill(rows, columns, BlockInfo::default());
+        }
         self.attempt(comparison, partition, |s, limit| {
             s.encode_partition(*square, partition, limit * factor, parts)
         })
@@ -353,11 +435,13 @@ impl<'a> Search<'a> {
     fn allows(&self, square: Square, partition: Partition) -> bool {
         let (has_rows, has_columns) = square.has_halves(&self.frame.header.size);
         let (shift_x, shift_y) = self.frame.shifts(1);
+        let min_side = if self.frame.inter.is_some() { 3 } else { 2 };
         let fits = || {
             partition.parts().iter().all(|part| {
-                let size =
-                    BlockSize::from_log2(square.log2 - part.width, square.log2 - part.height);
-                size.is_some_and(|size| size.subsampled(shift_x, shift_y).is_some())
+                let (width, height) = (square.log2 - part.width, square.log2 - part.height);
+                let size = BlockSize::from_log2(width, height);
+                width.min(height) >= min_side
+                    && size.is_some_and(|size| size.subsampled(shift_x, shift_y).is_some())
             })
         };
         match partition {
@@ -409,7 +493,7 @@ impl<'a> Search<'a> {
         let shares_x = size.width4() == 1 && shift_x > 0;
         let shares_y = size.height4() == 1 && shift_y > 0;
         let is_last = !(shares_x && column % 2 == 0) && !(shares_y && row % 2 == 0);
-        let mut block = PlannedBlock {
+        let block = PlannedBlock {
             row,
             column,
             size,
@@ -420,11 +504,31 @@ impl<'a> Search<'a> {
             chroma: IntraMode::default(),
             cfl_alpha: [0; 2],
             skip: false,
+            inter: None,
+            tx_splits: 0,
         };
+        if self.frame.inter.is_none() {
+            return self.encode_intra(block, limit);
+        }
+        let start = self.plan.mark();
+        let cost = self.search_all_modes(block, limit);
+        if cost < f32::INFINITY {
+            self.fill_blocks(start);
+        }
+        cost
+    }
+
+    /// Encodes a block with the best way to predict it from the samples around it. Returns its
+    /// cost, or infinity if that is more than the limit.
+    fn encode_intra(&mut self, mut block: PlannedBlock, limit: f32) -> f32 {
         let index = self.plan.blocks.len();
         let first_transform = self.plan.transforms.len();
         self.plan.blocks.push(block);
-        let mut cost = self.search_luma(&mut block, limit);
+        let mut cost = 0.0;
+        if self.frame.inter.is_some() {
+            cost = self.count_bits(|writer| writer.is_inter(&block));
+        }
+        cost += self.search_luma(&mut block, limit - cost);
         if block.has_chroma && cost < limit {
             cost += self.search_chroma(&mut block, limit - cost);
         }
@@ -434,7 +538,7 @@ impl<'a> Search<'a> {
         block.skip = self.plan.transforms[first_transform..].iter().all(|t| t.count == 0);
         cost += self.count_bits(|writer| writer.skip(&block));
         self.plan.blocks[index] = block;
-        self.edges.finish_block(&block, (shift_x, shift_y));
+        self.edges.finish_block(&block, self.frame.shifts(1));
         cost
     }
 
@@ -446,6 +550,7 @@ impl<'a> Search<'a> {
             symbols: &mut counter,
             cdfs: &mut self.cdfs,
             edges: &mut self.edges,
+            surroundings: self.frame.surroundings(&self.tile_rows, &self.columns, &self.blocks),
             levels: &mut self.levels,
             cdef: None,
         });

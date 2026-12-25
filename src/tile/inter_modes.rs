@@ -157,7 +157,7 @@ impl Tile<'_> {
         };
         let index = self.read_candidate_index(block.info.mode, &candidates);
         for list in 0..1 + usize::from(is_compound) {
-            let single_mode = single_mode(block.info.mode, list);
+            let single_mode = mode::single(block.info.mode, list);
             let position = match single_mode {
                 mode::NEAREST_MV => 0,
                 mode::NEW_MV if candidates.count <= 1 => 0,
@@ -269,9 +269,9 @@ impl Tile<'_> {
         let modes = &mut self.cdfs.modes;
         let symbols = &mut self.symbols;
         if is_compound {
-            const CONTEXTS: [[u8; 5]; 3] = [[0, 1, 1, 1, 1], [1, 2, 3, 4, 4], [4, 4, 5, 6, 7]];
-            let context = CONTEXTS[candidates.ref_mv_context / 2][candidates.new_mv_context.min(4)];
-            let cdf = &mut modes.compound_mode[usize::from(context)];
+            let context =
+                mode::compound_context(candidates.new_mv_context, candidates.ref_mv_context);
+            let cdf = &mut modes.compound_mode[context];
             return mode::NEAREST_NEAREST_MV + symbols.symbol(cdf) as u8;
         }
         if !symbols.flag(&mut modes.new_mv[candidates.new_mv_context]) {
@@ -287,11 +287,7 @@ impl Tile<'_> {
 
     /// Reads which candidate to use.
     fn read_candidate_index(&mut self, block_mode: u8, candidates: &Candidates) -> usize {
-        let first = match block_mode {
-            mode::NEW_MV | mode::NEW_NEW_MV => 0,
-            mode::NEAR_MV | mode::NEAR_NEAR_MV | mode::NEAR_NEW_MV | mode::NEW_NEAR_MV => 1,
-            _ => return 0,
-        };
+        let Some(first) = mode::first_candidate(block_mode) else { return 0 };
         for index in first..first + 2 {
             if candidates.count <= index + 1 {
                 // There is nothing to choose from.
@@ -526,23 +522,6 @@ impl Tile<'_> {
         let gradient = 1 + DELAY + i32::from(superblock == 128);
         source_row <= row && source_column < column - DELAY + gradient * (row - source_row)
     }
-}
-
-/// How one of the vectors of a block is written.
-fn single_mode(block_mode: u8, list: usize) -> u8 {
-    use mode::*;
-    let modes = match block_mode {
-        NEAREST_NEAREST_MV => [NEAREST_MV, NEAREST_MV],
-        NEAR_NEAR_MV => [NEAR_MV, NEAR_MV],
-        NEAREST_NEW_MV => [NEAREST_MV, NEW_MV],
-        NEW_NEAREST_MV => [NEW_MV, NEAREST_MV],
-        NEAR_NEW_MV => [NEAR_MV, NEW_MV],
-        NEW_NEAR_MV => [NEW_MV, NEAR_MV],
-        GLOBAL_GLOBAL_MV => [GLOBAL_MV, GLOBAL_MV],
-        NEW_NEW_MV => [NEW_MV, NEW_MV],
-        single => [single, single],
-    };
-    modes[list]
 }
 
 /// Adds a difference to a vector. The result has to stay below 2048 samples.

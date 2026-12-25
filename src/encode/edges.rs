@@ -1,9 +1,9 @@
 //! What blocks leave behind for those below and to the right of them.
 
 use super::plan::PlannedBlock;
-use crate::block::{mode, TxSize};
+use crate::block::{mode, BlockSize, TxSize};
 use crate::tile::coefficients::{sign_context, zero_context};
-use crate::tile::modes::mode_context;
+use crate::tile::modes::{mode_context, split_context};
 
 /// What the blocks along an edge of a superblock leave behind. There is one entry for every 4
 /// samples of a plane. The values at the start stand for places outside of the tile.
@@ -11,8 +11,11 @@ use crate::tile::modes::mode_context;
 pub(super) struct Edge {
     /// For each plane, what `CoefficientWriter::write` returns.
     coefficients: [[u8; 16]; 3],
-    /// The width of the transforms above, or the height of those to the left.
+    /// The width of the transforms above, or the height of those to the left. For inter blocks
+    /// without coefficients it is the size of the block.
     tx_sizes: [u8; 16],
+    /// The same, but it is the size of the block for all inter blocks.
+    intra_tx_sizes: [u8; 16],
     /// The base 2 logarithm of the width of the blocks above, or of the height of those to the
     /// left.
     sizes: [u8; 16],
@@ -25,7 +28,8 @@ impl Default for Edge {
     fn default() -> Self {
         Edge {
             coefficients: [[0; 16]; 3],
-            tx_sizes: [0; 16],
+            tx_sizes: [64; 16],
+            intra_tx_sizes: [0; 16],
             sizes: [u8::MAX; 16],
             luma_modes: [mode::DC; 16],
             chroma_modes: [mode::DC; 16],
@@ -64,9 +68,25 @@ impl Edges {
 
     /// Selects probabilities by how the largest transform of a block compares with those around.
     pub fn tx_size_context(&self, (row, column): (usize, usize), largest: TxSize) -> usize {
-        let above = usize::from(self.above.tx_sizes[column % 16]) >= largest.width();
-        let left = usize::from(self.left.tx_sizes[row % 16]) >= largest.height();
+        let above = usize::from(self.above.intra_tx_sizes[column % 16]) >= largest.width();
+        let left = usize::from(self.left.intra_tx_sizes[row % 16]) >= largest.height();
         usize::from(above) + usize::from(left)
+    }
+
+    /// Selects probabilities for whether a transform of an inter block is split.
+    pub fn tx_split_context(
+        &self,
+        (row, column): (usize, usize),
+        block: BlockSize,
+        size: TxSize,
+    ) -> usize {
+        split_context(block, size, self.above.tx_sizes[column % 16], self.left.tx_sizes[row % 16])
+    }
+
+    /// Keeps the size of a luma transform of an inter block.
+    pub fn set_tx_size(&mut self, (row, column): (usize, usize), size: TxSize) {
+        self.above.tx_sizes[column % 16..][..size.width4()].fill(size.width() as u8);
+        self.left.tx_sizes[row % 16..][..size.height4()].fill(size.height() as u8);
     }
 
     /// Whether a block above or to the left uses a smooth mode in a plane. The position is in
@@ -114,19 +134,35 @@ impl Edges {
         set(&mut self.left, row, size.height4(), end.0);
     }
 
+    /// Forgets the coefficients around a block that has none.
+    pub fn clear_coefficients(&mut self, block: &PlannedBlock, shifts: (usize, usize)) {
+        for plane in 0..block.planes(self.above.coefficients.len()) {
+            let (shift_x, shift_y) = if plane > 0 { shifts } else { (0, 0) };
+            let (row, column) = (block.row >> shift_y, block.column >> shift_x);
+            let size = block.plane_size(plane);
+            self.above.coefficients[plane][column % 16..][..size.width4()].fill(0);
+            self.left.coefficients[plane][row % 16..][..size.height4()].fill(0);
+        }
+    }
+
     /// Keeps everything else about a block.
     pub fn finish_block(&mut self, block: &PlannedBlock, (shift_x, shift_y): (usize, usize)) {
         let (size, uv_size, tx_size) = (block.size, block.uv_size, block.tx_size);
-        let set = |edge: &mut Edge, start: usize, length: usize, log2: usize, tx_size: usize| {
+        let info = block.info();
+        let set = |edge: &mut Edge, start: usize, length: usize, side: usize, tx_side: usize| {
             let range = start % 16..start % 16 + length;
-            edge.tx_sizes[range.clone()].fill(tx_size as u8);
-            edge.sizes[range.clone()].fill(log2 as u8);
-            edge.luma_modes[range.clone()].fill(block.luma.mode);
-            edge.skips[range].fill(block.skip);
+            edge.sizes[range.clone()].fill(side.ilog2() as u8);
+            edge.luma_modes[range.clone()].fill(info.mode);
+            edge.skips[range.clone()].fill(info.skip);
+            let intra_tx_side = if info.is_inter { side } else { tx_side };
+            edge.intra_tx_sizes[range.clone()].fill(intra_tx_side as u8);
+            if !info.is_inter || info.skip {
+                edge.tx_sizes[range].fill(intra_tx_side as u8);
+            }
         };
         let (row, column) = (block.row, block.column);
-        set(&mut self.above, column, size.width4(), size.width_log2(), tx_size.width());
-        set(&mut self.left, row, size.height4(), size.height_log2(), tx_size.height());
+        set(&mut self.above, column, size.width4(), size.width(), tx_size.width());
+        set(&mut self.left, row, size.height4(), size.height(), tx_size.height());
         if block.has_chroma {
             let (row, column) = (row >> shift_y, column >> shift_x);
             let above = &mut self.above.chroma_modes[column % 16..][..uv_size.width4()];

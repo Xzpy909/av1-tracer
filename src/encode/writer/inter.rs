@@ -1,0 +1,193 @@
+//! Writing how blocks are predicted from other frames.
+
+use super::BlockWriter;
+use crate::block::{mode, BlockSize, Mv};
+use crate::cdf::MvComponentCdfs;
+use crate::encode::plan::{InterMode, PlannedBlock};
+use crate::encode::symbol::SymbolSink;
+use crate::header::{
+    FrameHeader, ALTREF2_FRAME, ALTREF_FRAME, BWDREF_FRAME, GOLDEN_FRAME, LAST2_FRAME, LAST3_FRAME,
+    LAST_FRAME,
+};
+use crate::tile::neighbors::Neighbors;
+
+impl<S: SymbolSink> BlockWriter<'_, S> {
+    fn neighbors(&self, block: &PlannedBlock) -> Neighbors {
+        self.surroundings.neighbors(block.row, block.column)
+    }
+
+    /// Writes whether a block is predicted from other frames.
+    pub fn is_inter(&mut self, block: &PlannedBlock) {
+        let context = self.neighbors(block).is_inter_context();
+        self.symbols.flag(block.inter.is_some(), &mut self.cdfs.modes.is_inter[context]);
+    }
+
+    /// Writes how a block is predicted from other frames.
+    pub fn inter_mode(&mut self, block: &PlannedBlock, inter: &InterMode) {
+        let neighbors = self.neighbors(block);
+        self.references(block.size, inter.references, &neighbors);
+        self.motion(inter);
+        self.filters(inter, &neighbors);
+    }
+
+    /// Writes one or two reference frames.
+    pub fn references(&mut self, size: BlockSize, references: [i8; 2], neighbors: &Neighbors) {
+        let counts = neighbors.reference_counts();
+        let modes = &mut self.cdfs.modes;
+        let [first, second] = references;
+        let is_compound = second >= LAST_FRAME;
+        if self.frame.header.reference_select && size.width4().min(size.height4()) >= 2 {
+            self.symbols.flag(is_compound, &mut modes.comp_mode[neighbors.compound_context()]);
+        }
+        if !is_compound {
+            let cdfs = &mut modes.single_ref;
+            let mut flag = |value: bool, context: usize, index: usize| {
+                self.symbols.flag(value, &mut cdfs[context][index]);
+            };
+            flag(first >= BWDREF_FRAME, counts.future(), 0);
+            if first >= BWDREF_FRAME {
+                flag(first == ALTREF_FRAME, counts.altref(), 1);
+                if first != ALTREF_FRAME {
+                    flag(first == ALTREF2_FRAME, counts.altref2(), 5);
+                }
+            } else {
+                flag(first >= LAST3_FRAME, counts.last3_or_golden(), 2);
+                if first >= LAST3_FRAME {
+                    flag(first == GOLDEN_FRAME, counts.golden(), 4);
+                } else {
+                    flag(first == LAST2_FRAME, counts.last2(), 3);
+                }
+            }
+            return;
+        }
+        let is_two_directions = first < BWDREF_FRAME && second >= BWDREF_FRAME;
+        let cdf = &mut modes.comp_ref_type[neighbors.direction_context()];
+        self.symbols.flag(is_two_directions, cdf);
+        if is_two_directions {
+            let cdfs = &mut modes.comp_ref;
+            let is_far = first >= LAST3_FRAME;
+            self.symbols.flag(is_far, &mut cdfs[counts.last3_or_golden()][0]);
+            if is_far {
+                self.symbols.flag(first == GOLDEN_FRAME, &mut cdfs[counts.golden()][2]);
+            } else {
+                self.symbols.flag(first == LAST2_FRAME, &mut cdfs[counts.last2()][1]);
+            }
+            let cdfs = &mut modes.comp_bwd_ref;
+            self.symbols.flag(second == ALTREF_FRAME, &mut cdfs[counts.altref()][0]);
+            if second != ALTREF_FRAME {
+                self.symbols.flag(second == ALTREF2_FRAME, &mut cdfs[counts.altref2()][1]);
+            }
+        } else {
+            let cdfs = &mut modes.uni_comp_ref;
+            self.symbols.flag(first == BWDREF_FRAME, &mut cdfs[counts.future()][0]);
+            if first != BWDREF_FRAME {
+                self.symbols.flag(second != LAST2_FRAME, &mut cdfs[counts.not_last2()][1]);
+                if second != LAST2_FRAME {
+                    self.symbols.flag(second == GOLDEN_FRAME, &mut cdfs[counts.golden()][2]);
+                }
+            }
+        }
+    }
+
+    /// Writes the mode and the motion vectors.
+    pub fn motion(&mut self, inter: &InterMode) {
+        let contexts = &inter.contexts;
+        let (new_mv, zero_mv, ref_mv) = (
+            usize::from(contexts.new_mv),
+            usize::from(contexts.zero_mv),
+            usize::from(contexts.ref_mv),
+        );
+        let modes = &mut self.cdfs.modes;
+        if inter.references[1] >= LAST_FRAME {
+            let context = mode::compound_context(new_mv, ref_mv);
+            let number = usize::from(inter.mode - mode::NEAREST_NEAREST_MV);
+            self.symbols.symbol(number, &mut modes.compound_mode[context]);
+        } else {
+            self.symbols.flag(inter.mode != mode::NEW_MV, &mut modes.new_mv[new_mv]);
+            if inter.mode != mode::NEW_MV {
+                self.symbols.flag(inter.mode != mode::GLOBAL_MV, &mut modes.zero_mv[zero_mv]);
+                if inter.mode != mode::GLOBAL_MV {
+                    self.symbols.flag(inter.mode == mode::NEAR_MV, &mut modes.ref_mv[ref_mv]);
+                }
+            }
+        }
+
+        // Which candidate it is
+        if let Some(first) = mode::first_candidate(inter.mode) {
+            for i in first..first + 2 {
+                if usize::from(contexts.count) <= i + 1 {
+                    break;
+                }
+                let goes_on = usize::from(inter.index) > i;
+                let context = usize::from(contexts.drl[i]);
+                self.symbols.flag(goes_on, &mut modes.drl_mode[context]);
+                if !goes_on {
+                    break;
+                }
+            }
+        }
+        let count = if inter.references[1] >= LAST_FRAME { 2 } else { 1 };
+        for list in 0..count {
+            if mode::single(inter.mode, list) == mode::NEW_MV {
+                self.new_vector(inter.mv[list], inter.predicted[list]);
+            }
+        }
+    }
+
+    /// Writes the difference between a vector and its candidate.
+    pub fn new_vector(&mut self, mv: Mv, predicted: Mv) {
+        let row = i32::from(mv.row) - i32::from(predicted.row);
+        let col = i32::from(mv.col) - i32::from(predicted.col);
+        let cdfs = &mut self.cdfs.modes.mv[0];
+        let joint = usize::from(row != 0) * 2 + usize::from(col != 0);
+        self.symbols.symbol(joint, &mut cdfs.joint);
+        let header = self.frame.header;
+        for (difference, cdfs) in [row, col].into_iter().zip(&mut cdfs.components) {
+            if difference != 0 {
+                write_component(self.symbols, cdfs, header, difference);
+            }
+        }
+    }
+
+    /// Writes the interpolation filters.
+    fn filters(&mut self, inter: &InterMode, neighbors: &Neighbors) {
+        if self.frame.header.interpolation.is_some() {
+            return;
+        }
+        for direction in 0..if self.frame.sequence.dual_filter { 2 } else { 1 } {
+            let context = neighbors.filter_context(inter.references, direction);
+            let cdf = &mut self.cdfs.modes.interp_filter[context];
+            self.symbols.symbol(usize::from(inter.filters[direction]), cdf);
+        }
+    }
+}
+
+/// Writes the vertical or the horizontal part of a difference between two vectors. It must not be
+/// zero.
+fn write_component(
+    symbols: &mut impl SymbolSink,
+    cdfs: &mut MvComponentCdfs,
+    header: &FrameHeader,
+    difference: i32,
+) {
+    symbols.flag(difference < 0, &mut cdfs.sign);
+    let size = difference.unsigned_abs() as usize - 1;
+    let (integer, fraction, high_precision) = (size >> 3, size >> 1 & 3, size & 1);
+    let class = integer.max(1).ilog2() as usize;
+    symbols.symbol(class, &mut cdfs.class);
+    let (fraction_cdf, high_precision_cdf) = if class == 0 {
+        symbols.symbol(integer, &mut cdfs.class0_bit);
+        (&mut cdfs.class0_fr[integer], &mut cdfs.class0_hp)
+    } else {
+        for (i, cdf) in cdfs.bits.iter_mut().enumerate().take(class) {
+            symbols.flag(integer >> i & 1 == 1, cdf);
+        }
+        (&mut cdfs.fr, &mut cdfs.hp)
+    };
+    if !header.integer_mv {
+        symbols.symbol(fraction, fraction_cdf);
+    }
+    if header.high_precision_mv {
+        symbols.symbol(high_precision, high_precision_cdf);
+    }
+}

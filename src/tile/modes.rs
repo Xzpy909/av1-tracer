@@ -11,6 +11,16 @@ pub(crate) fn mode_context(mode: u8) -> usize {
     CONTEXTS[usize::from(mode)]
 }
 
+/// Selects the probabilities for whether a transform of an inter block is split. The last two
+/// numbers are the width of the transforms above, and the height of those to the left.
+pub(crate) fn split_context(block: BlockSize, size: TxSize, above: u8, left: u8) -> usize {
+    let max = block.max_tx_depth();
+    usize::from(size.longer() != max) * 3
+        + (4 - max) * 6
+        + usize::from(usize::from(above) < size.width())
+        + usize::from(usize::from(left) < size.height())
+}
+
 impl Tile<'_> {
     /// Reads everything about a block except for palettes, transform sizes and coefficients.
     pub(super) fn read_mode_info(&mut self, block: &mut Block) -> Result<()> {
@@ -325,11 +335,7 @@ impl Tile<'_> {
         let split = size != TxSize::T4x4 && depth < 2 && {
             let above = self.above.tx_sizes[self.above.index(0, column)];
             let left = self.left.tx_sizes[self.left.index(0, row)];
-            let max = block.info.size.max_tx_depth();
-            let context = usize::from(size.longer() != max) * 3
-                + (4 - max) * 6
-                + usize::from(usize::from(above) < size.width())
-                + usize::from(usize::from(left) < size.height());
+            let context = split_context(block.info.size, size, above, left);
             self.symbols.flag(&mut self.cdfs.modes.txfm_split[context])
         };
         if !split {

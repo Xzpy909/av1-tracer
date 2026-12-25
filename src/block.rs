@@ -264,6 +264,37 @@ pub(crate) mod mode {
         (SMOOTH..=SMOOTH_H).contains(&mode)
     }
 
+    /// How one of the vectors of a block is written.
+    pub fn single(mode: u8, list: usize) -> u8 {
+        let modes = match mode {
+            NEAREST_NEAREST_MV => [NEAREST_MV, NEAREST_MV],
+            NEAR_NEAR_MV => [NEAR_MV, NEAR_MV],
+            NEAREST_NEW_MV => [NEAREST_MV, NEW_MV],
+            NEW_NEAREST_MV => [NEW_MV, NEAREST_MV],
+            NEAR_NEW_MV => [NEAR_MV, NEW_MV],
+            NEW_NEAR_MV => [NEW_MV, NEAR_MV],
+            GLOBAL_GLOBAL_MV => [GLOBAL_MV, GLOBAL_MV],
+            NEW_NEW_MV => [NEW_MV, NEW_MV],
+            single => [single, single],
+        };
+        modes[list]
+    }
+
+    /// The first of the candidates that a mode can choose from. There are up to three of them.
+    pub fn first_candidate(mode: u8) -> Option<usize> {
+        match mode {
+            NEW_MV | NEW_NEW_MV => Some(0),
+            NEAR_MV | NEAR_NEAR_MV | NEAR_NEW_MV | NEW_NEAR_MV => Some(1),
+            _ => None,
+        }
+    }
+
+    /// Selects the probabilities for the mode of a block with two reference frames.
+    pub fn compound_context(new_mv_context: usize, ref_mv_context: usize) -> usize {
+        const CONTEXTS: [[u8; 5]; 3] = [[0, 1, 1, 1, 1], [1, 2, 3, 4, 4], [4, 4, 5, 6, 7]];
+        usize::from(CONTEXTS[ref_mv_context / 2][new_mv_context.min(4)])
+    }
+
     /// Whether a motion vector of the block was written as difference from a candidate.
     pub fn has_new_mv(mode: u8) -> bool {
         matches!(

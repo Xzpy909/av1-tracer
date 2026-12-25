@@ -3,8 +3,7 @@
 use crate::damage::Random;
 use crate::videos::{decode, raw_samples, video};
 use av1_tracer::{
-    ChromaLayout, ColorInfo, Decoder, EncodeError, Encoder, EncoderSettings, Frame, IvfWriter,
-    Packet,
+    ChromaLayout, ColorInfo, EncodeError, Encoder, EncoderSettings, Frame, IvfWriter, Packet,
 };
 
 /// Videos in all formats: with 8 bits, 10 bits, 12 bits and 4:2:2, 4:4:4, and without color.
@@ -25,6 +24,18 @@ fn encoder(quantizer: u8) -> Encoder {
 /// Encodes the same frame once with each quantizer.
 pub fn encode(frame: &Frame, quantizers: &[u8]) -> Vec<Packet> {
     quantizers.iter().flat_map(|&quantizer| encoder(quantizer).encode(frame).unwrap()).collect()
+}
+
+/// Encodes all frames of a video.
+pub fn encode_video(frames: &[Frame], settings: EncoderSettings) -> Vec<Packet> {
+    let mut encoder = Encoder::new(settings).unwrap();
+    let mut packets = Vec::new();
+    for frame in frames {
+        packets.extend(encoder.encode(frame).unwrap());
+    }
+    packets.extend(encoder.finish().unwrap());
+    assert_eq!(packets.len(), frames.len());
+    packets
 }
 
 /// The upper left corner of a frame. If that is too small, its edges are repeated.
@@ -79,31 +90,44 @@ fn error(a: &Frame, b: &Frame) -> f64 {
 fn videos_stay_similar() {
     for name in FORMATS {
         for (quantizer, limit) in [(1, 0.7), (50, 6.0), (150, 40.0)] {
-            let mut encoder = encoder(quantizer);
-            let mut decoder = Decoder::new();
-            for frame in decode(video(name)).unwrap().iter().take(2) {
-                let packets = encoder.encode(frame).unwrap();
-                assert_eq!(packets.len(), 1);
-                let decoded = decoder.decode(&packets[0].data).unwrap();
-                assert_eq!(decoded.len(), 1);
-                assert!(raw_samples(&decoded[0]) == raw_samples(&packets[0].frame), "{name}");
-                assert_eq!(decoded[0].color(), frame.color());
+            let frames = decode(video(name)).unwrap();
+            let mut settings = EncoderSettings::default();
+            settings.quantizer = quantizer;
+            let packets = encode_video(&frames, settings);
+            let decoded = decode(&ivf(&frames[0], &packets)).unwrap();
+            assert_eq!(decoded.len(), frames.len());
+            for ((frame, packet), decoded) in frames.iter().zip(&packets).zip(&decoded) {
+                assert!(raw_samples(decoded) == raw_samples(&packet.frame), "{name}");
+                assert_eq!(decoded.color(), frame.color());
                 let scale = f64::from(1u32 << (frame.bit_depth() - 8)).powi(2);
-                let error = error(frame, &decoded[0]) / scale;
+                let error = error(frame, decoded) / scale;
                 assert!(error < limit, "{name} with quantizer {quantizer}: {error}");
             }
-            assert!(encoder.finish().unwrap().is_empty());
         }
     }
 }
 
+/// Frames that are predicted from others need less data than those that are not.
+#[test]
+fn prediction_between_frames() {
+    let frames = decode(video("inter.ivf")).unwrap();
+    let size = |key_distance: usize| {
+        let mut settings = EncoderSettings::default();
+        settings.key_distance = key_distance;
+        encode_video(&frames, settings).iter().map(|packet| packet.data.len()).sum::<usize>()
+    };
+    let (with, without) = (size(240), size(1));
+    assert!(3 * with < 2 * without, "{with} bytes instead of {without}");
+}
+
 #[test]
 fn any_number_of_threads() {
-    let source = &decode(video("intra.ivf")).unwrap()[0];
+    let frames = &decode(video("inter.ivf")).unwrap()[..5];
     let encode = |threads| {
         let mut settings = EncoderSettings::default();
         settings.threads = threads;
-        Encoder::new(settings).unwrap().encode(source).unwrap().remove(0).data
+        let packets = encode_video(frames, settings);
+        packets.into_iter().map(|packet| packet.data).collect::<Vec<_>>()
     };
     let data = encode(1);
     for threads in [0, 2, 3, 20] {

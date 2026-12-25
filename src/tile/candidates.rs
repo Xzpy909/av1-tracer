@@ -1,6 +1,7 @@
 //! Finding motion vectors that are likely for a block, from the blocks around it and from earlier
 //! frames.
 
+use super::neighbors::Neighbors;
 use crate::block::{mode, BlockInfo, Mv};
 use crate::grid::Grid;
 use crate::header::{
@@ -95,6 +96,14 @@ impl Surroundings<'_> {
         let (row, column) = (row?, column?);
         let inside = self.rows.contains(&row) && self.columns.contains(&column);
         inside.then(|| self.blocks[(row, column)])
+    }
+
+    /// The blocks next to the upper left corner of the one at a position.
+    pub fn neighbors(&self, row: usize, column: usize) -> Neighbors {
+        Neighbors {
+            above: self.block_at(row.checked_sub(1), Some(column)),
+            left: self.block_at(Some(row), column.checked_sub(1)),
+        }
     }
 
     /// Collects candidates for a block whose reference frames are known.

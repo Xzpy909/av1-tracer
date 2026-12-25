@@ -283,13 +283,6 @@ impl<'a> Tile<'a> {
         self.surroundings().block_at(row, column)
     }
 
-    fn neighbors(&self, row: usize, column: usize) -> Neighbors {
-        Neighbors {
-            above: self.block_at(row.checked_sub(1), Some(column)),
-            left: self.block_at(Some(row), column.checked_sub(1)),
-        }
-    }
-
     /// Decodes a square of `1 << log2` samples, which may be split into smaller blocks.
     fn decode_partition(&mut self, row: usize, column: usize, log2: usize) -> Result<()> {
         let size = &self.frame.header.size;
@@ -334,7 +327,7 @@ impl<'a> Tile<'a> {
         if !has_rows && !has_columns {
             return Split;
         }
-        let Neighbors { above, left } = self.neighbors(row, column);
+        let Neighbors { above, left } = self.surroundings().neighbors(row, column);
         let above = above.is_some_and(|b| b.size.width_log2() < log2);
         let left = left.is_some_and(|b| b.size.height_log2() < log2);
         let context = usize::from(left) * 2 + usize::from(above);
@@ -386,7 +379,7 @@ impl<'a> Tile<'a> {
             row,
             column,
             info: BlockInfo { size, is_decoded: true, ..BlockInfo::default() },
-            neighbors: self.neighbors(row, column),
+            neighbors: self.surroundings().neighbors(row, column),
             has_chroma,
             uv_size,
             lossless: false,

@@ -1,11 +1,11 @@
 //! Compares every pixel with dav1d. These tests need an `ffmpeg` that has libdav1d, libaom and
 //! SVT-AV1: `cargo test -- --ignored`.
 
-use crate::encoder::{cut, encode, ivf, noise, FORMATS};
+use crate::encoder::{cut, encode, encode_video, ivf, noise, FORMATS};
 use crate::image_encoder::picture;
 use crate::videos::{decode, raw_samples, video};
 use av1_tracer::avif::{self, EncodeOptions};
-use av1_tracer::{ChromaLayout, Decoder, Frame};
+use av1_tracer::{ChromaLayout, Decoder, EncoderSettings, Frame, Packet};
 use std::process::Command;
 
 fn ffmpeg(arguments: &[&str]) -> Vec<u8> {
@@ -83,11 +83,14 @@ fn svt_av1() {
 /// Encodes a frame once with each quantizer, and makes sure that dav1d and libaom get the same as
 /// our own encoder.
 fn compare_encoder(name: &str, frame: &Frame, quantizers: &[u8]) {
-    let packets = encode(frame, quantizers);
+    compare_packets(name, frame, &encode(frame, quantizers));
+}
+
+fn compare_packets(name: &str, frame: &Frame, packets: &[Packet]) {
     let expected: Vec<u8> = packets.iter().flat_map(|p| raw_samples(&p.frame)).collect();
     let name = format!("encoder-{}x{}-{name}", frame.width(), frame.height());
     let path = format!("{}/{name}", env!("CARGO_TARGET_TMPDIR"));
-    std::fs::write(&path, ivf(frame, &packets)).unwrap();
+    std::fs::write(&path, ivf(frame, packets)).unwrap();
     for decoder in ["libdav1d", "libaom-av1"] {
         let samples = ffmpeg(&["-c:v", decoder, "-i", &path, "-f", "rawvideo", "-"]);
         assert!(samples == expected, "{name}: {decoder} gives something else");
@@ -121,6 +124,40 @@ fn encoder_with_many_sizes() {
                 let all: Vec<u8> = (1..=255).collect();
                 compare_encoder(&format!("noise-{format}"), &noise(&cut(source, 70, 50)), &all);
             });
+        }
+    });
+}
+
+#[test]
+#[ignore = "needs ffmpeg"]
+fn encoded_videos() {
+    let encode = |name: &str, frames: &[Frame], quantizer: u8| {
+        let mut settings = EncoderSettings::default();
+        (settings.quantizer, settings.key_distance) = (quantizer, 23);
+        let packets = encode_video(frames, settings);
+        compare_packets(&format!("{quantizer}-{name}"), &frames[0], &packets);
+    };
+    std::thread::scope(|scope| {
+        for (kind, source) in [("zoom", ZOOM), ("shapes", SHAPES), ("noise", NOISE)] {
+            for (format, layout, bit_depth) in
+                [("yuv420p", ChromaLayout::Yuv420, 8), ("yuv444p10le", ChromaLayout::Yuv444, 10)]
+            {
+                scope.spawn(move || {
+                    let path = format!("{}/{kind}-{format}.ivf", env!("CARGO_TARGET_TMPDIR"));
+                    let input = ["-y", "-f", "lavfi", "-i", source, "-frames:v", "27"];
+                    let options =
+                        ["-pix_fmt", format, "-c:v", "libaom-av1", "-crf", "10", "-cpu-used", "8"];
+                    ffmpeg(&[&input[..], &options, &[path.as_str()]].concat());
+                    let frames = decode(&std::fs::read(&path).unwrap()).unwrap();
+                    assert_eq!((frames[0].layout(), frames[0].bit_depth()), (layout, bit_depth));
+                    for quantizer in [1, 60, 130, 255] {
+                        encode(&format!("{kind}-{format}"), &frames, quantizer);
+                    }
+                });
+            }
+        }
+        for name in FORMATS {
+            scope.spawn(move || encode(name, &decode(video(name)).unwrap(), 100));
         }
     });
 }

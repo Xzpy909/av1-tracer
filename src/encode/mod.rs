@@ -6,8 +6,12 @@ mod costs;
 mod edges;
 mod estimate;
 mod filters;
+mod frame;
+mod group;
 mod headers;
+mod motion;
 mod plan;
+mod pyramid;
 mod quantizer;
 mod restoration;
 mod search;
@@ -15,31 +19,19 @@ mod symbol;
 mod transform;
 mod writer;
 
-use crate::block::BlockSize;
-use crate::cdf::Cdfs;
 use crate::decoder::default_threads;
 use crate::error::EncodeError;
-use crate::frame::{Frame, Picture};
-use crate::grid::Grid;
+use crate::frame::Frame;
 use crate::header::{
     BlockDeltas, Cdef, Choice, ChromaLayout, ColorInfo, FilmGrain, FrameHeader, FrameSize,
     FrameType, LoopFilter, OperatingPoint, Quantization, Segmentation, SequenceHeader, StreamInfo,
     TileInfo, TxMode, MAX_SEGMENTS,
 };
 use crate::obu::ObuKind;
-use crate::pool::{in_parallel, Shared};
 use crate::tables::quantizer::AC;
-use crate::tile::restoration::Previous;
-use bits::{write_obu, BitWriter};
-use edges::{Edge, Edges};
-use filters::{BlockGrids, ChosenFilters, Filters};
-use plan::{Plan, Square};
-use quantizer::Quantizer;
-use search::{RowEnd, Search, SearchedRow, SUPERBLOCK_LOG2};
-use std::ops::Range;
-use std::sync::Arc;
-use symbol::SymbolEncoder;
-use writer::BlockWriter;
+use bits::write_obu;
+use frame::encode_frame;
+use group::{Slots, Step, StoredFrame, GROUP_SIZE};
 
 /// Settings for an [`Encoder`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,6 +40,9 @@ pub struct EncoderSettings {
     /// How much detail may be lost, from 1 to 255. The smaller the number, the better the frames
     /// look, and the more data they need. The default is 100.
     pub quantizer: u8,
+    /// The largest number of frames from one key frame to the next. Players can only start at key
+    /// frames, but they need much more data than others. The default is 240.
+    pub key_distance: usize,
     /// Largest number of threads to use, by default one per CPU core. The result does not depend
     /// on it.
     pub threads: usize,
@@ -55,15 +50,9 @@ pub struct EncoderSettings {
 
 impl Default for EncoderSettings {
     fn default() -> Self {
-        EncoderSettings { quantizer: 100, threads: default_threads() }
+        EncoderSettings { quantizer: 100, key_distance: 240, threads: default_threads() }
     }
 }
-
-/// By how much the squared error has to go down for each bit, if the steps between two levels have
-/// the size 1.
-const BIT_PRICE: f32 = 0.086;
-/// The same for each unit of `estimate`.
-const ESTIMATE_PRICE: f32 = 0.4;
 
 /// A piece of an encoded video, for one frame.
 #[derive(Clone, Debug)]
@@ -77,7 +66,8 @@ pub struct Packet {
 
 /// Encodes AV1 video.
 ///
-/// So far every frame is a key frame, so the files are much larger than they have to be.
+/// Frames are encoded in groups, so most packets come some frames later. The last ones are there
+/// after [`finish`](Encoder::finish).
 ///
 /// ```
 /// use av1_tracer::{ChromaLayout, ColorInfo, Encoder, EncoderSettings, Frame};
@@ -89,14 +79,23 @@ pub struct Packet {
 ///
 /// let mut encoder = Encoder::new(EncoderSettings::default())?;
 /// let mut packets = encoder.encode(&frame)?;
+/// packets.extend(encoder.encode(&frame)?);
 /// packets.extend(encoder.finish()?);
-/// assert_eq!(packets.len(), 1);
+/// assert_eq!(packets.len(), 2);
 /// # Ok::<(), av1_tracer::EncodeError>(())
 /// ```
 pub struct Encoder {
     settings: EncoderSettings,
     /// What all frames have in common. This is known from the first one on.
     sequence: Option<SequenceHeader>,
+    /// Frames that wait for others of the same group.
+    waiting: Vec<Frame>,
+    /// The number of the next frame that is encoded or waits.
+    next_number: usize,
+    /// The number of the next key frame.
+    next_key: usize,
+    /// The frames that others can refer to.
+    slots: Slots,
 }
 
 impl Encoder {
@@ -105,7 +104,14 @@ impl Encoder {
         if settings.quantizer == 0 {
             return Err(EncodeError::Unsupported("encoding without any loss"));
         }
-        Ok(Encoder { settings, sequence: None })
+        Ok(Encoder {
+            settings,
+            sequence: None,
+            waiting: Vec::new(),
+            next_number: 0,
+            next_key: 0,
+            slots: Slots::default(),
+        })
     }
 
     /// Encodes the next frame. All frames need the same size and format.
@@ -118,18 +124,153 @@ impl Encoder {
         if self.sequence.as_ref().is_some_and(|first| *first != sequence) {
             return Err(EncodeError::Invalid("a frame has another size or format than the first"));
         }
-        let header = key_frame_header(&sequence, size, self.settings.quantizer);
-        let mut data = Vec::new();
-        write_obu(ObuKind::TemporalDelimiter, &[], &mut data);
-        let frame = encode_key_frame(frame, &sequence, header, self.settings.threads, &mut data);
         self.sequence = Some(sequence);
-        Ok(vec![Packet { data, frame }])
+        let mut packets = Vec::new();
+        if self.next_number == self.next_key {
+            self.encode_group(&mut packets);
+            packets.push(self.encode_key_frame(frame));
+            self.next_key += self.settings.key_distance.max(1);
+        } else {
+            self.waiting.push(frame.clone());
+        }
+        self.next_number += 1;
+        if self.waiting.len() == GROUP_SIZE {
+            self.encode_group(&mut packets);
+        }
+        Ok(packets)
     }
 
     /// Gives the packets that are left after the last frame.
     pub fn finish(&mut self) -> Result<Vec<Packet>, EncodeError> {
-        Ok(Vec::new())
+        let mut packets = Vec::new();
+        self.encode_group(&mut packets);
+        Ok(packets)
     }
+
+    /// Encodes a frame without any others.
+    fn encode_key_frame(&mut self, frame: &Frame) -> Packet {
+        let sequence = self.sequence.as_ref().expect("this is known from the first frame on");
+        let size = FrameSize::new(frame.width(), frame.height());
+        let number = self.next_number;
+        let mut data = Vec::new();
+        write_obu(ObuKind::TemporalDelimiter, &[], &mut data);
+        write_obu(ObuKind::SequenceHeader, &headers::write_sequence(sequence), &mut data);
+        let quantizer = quantizer_for_level(sequence, self.settings.quantizer, 0);
+        let header = FrameHeader {
+            disable_frame_end_update_cdf: false,
+            order_hint: order_hint(sequence, number),
+            ..key_frame_header(sequence, size, quantizer)
+        };
+        let threads = self.settings.threads;
+        let reference = encode_frame(frame, sequence, header, None, threads, &mut data);
+        let frame = Frame { picture: reference.picture.clone() };
+        self.slots.store(StoredFrame::new(reference, number, 0), 0xff);
+        Packet { data, frame }
+    }
+
+    /// Encodes the frames that wait.
+    fn encode_group(&mut self, packets: &mut Vec<Packet>) {
+        let frames = std::mem::take(&mut self.waiting);
+        let first = self.next_number - frames.len();
+        let mut data = Vec::new();
+        for step in group::steps(frames.len()) {
+            if data.is_empty() {
+                write_obu(ObuKind::TemporalDelimiter, &[], &mut data);
+            }
+            match step {
+                Step::Encode { index, level, is_shown, is_reference } => {
+                    let place = (first + index, level);
+                    let is_stored = is_reference;
+                    let frame = self.encode_inter_frame(
+                        &frames[index],
+                        place,
+                        is_shown,
+                        is_stored,
+                        &mut data,
+                    );
+                    if is_shown {
+                        packets.push(Packet { data: std::mem::take(&mut data), frame });
+                    }
+                }
+                Step::Show { index } => {
+                    let (slot, frame) = self.slots.find(first + index);
+                    write_obu(ObuKind::FrameHeader, &headers::write_shown_again(slot), &mut data);
+                    packets.push(Packet { data: std::mem::take(&mut data), frame });
+                }
+            }
+        }
+    }
+
+    /// Encodes a frame that is predicted from others. Its place is the number in the video and the
+    /// level in the group.
+    fn encode_inter_frame(
+        &mut self,
+        frame: &Frame,
+        (number, level): (usize, usize),
+        is_shown: bool,
+        is_stored: bool,
+        data: &mut Vec<u8>,
+    ) -> Frame {
+        let sequence = self.sequence.as_ref().expect("this is known from the first frame on");
+        let size = FrameSize::new(frame.width(), frame.height());
+        let quantizer = quantizer_for_level(sequence, self.settings.quantizer, level);
+        let ref_slots = self.slots.choose(number);
+        let references = self.slots.by_name(&ref_slots);
+        let order_hint = order_hint(sequence, number);
+        let order_hints = references
+            .each_ref()
+            .map(|frame| frame.as_ref().map_or(0, |frame| frame.reference.header.order_hint));
+        let is_later = |hint: u32| sequence.relative_distance(hint, order_hint) > 0;
+        let slot = self.slots.next_slot(number);
+        let header = FrameHeader {
+            frame_type: FrameType::Inter,
+            show_frame: is_shown,
+            showable_frame: true,
+            error_resilient: false,
+            disable_frame_end_update_cdf: false,
+            integer_mv: false,
+            order_hint,
+            primary_ref: group::primary_reference(&references, level),
+            refresh: if is_stored { 1 << slot } else { 0 },
+            ref_slots,
+            high_precision_mv: quantizer < 128,
+            ref_frame_mvs: true,
+            order_hints,
+            sign_bias: order_hints.map(is_later),
+            reference_select: true,
+            ..key_frame_header(sequence, size, quantizer)
+        };
+        let threads = self.settings.threads;
+        let refresh = header.refresh;
+        let reference = encode_frame(frame, sequence, header, Some(&references), threads, data);
+        let frame = Frame { picture: reference.picture.clone() };
+        if refresh != 0 {
+            self.slots.store(StoredFrame::new(reference, number, level), refresh);
+        }
+        frame
+    }
+}
+
+/// The quantizer for the frames on a level of the group. Those that many others depend on get more
+/// bits.
+fn quantizer_for_level(sequence: &SequenceHeader, quantizer: u8, level: usize) -> u8 {
+    /// The size of the steps compared with those of the setting.
+    const FACTORS: [f32; 6] = [0.5, 0.65, 0.8, 0.95, 1.1, 1.25];
+    let steps = &AC[usize::from(sequence.info.bit_depth - 8) / 2];
+    let wanted = f32::from(steps[usize::from(quantizer)]) * FACTORS[level.min(5)];
+    nearest_quantizer(steps, wanted).max(1)
+}
+
+/// Finds the quantizer whose step size is closest to a number.
+fn nearest_quantizer(steps: &[u16; 256], wanted: f32) -> u8 {
+    let distance = |index: &u8| (f32::from(steps[usize::from(*index)]) - wanted).abs();
+    let nearest = (0..=255).min_by(|a, b| distance(a).total_cmp(&distance(b)));
+    nearest.expect("there are 256 of them")
+}
+
+/// The last bits of the number of a frame. They tell in which order frames are shown.
+fn order_hint(sequence: &SequenceHeader, number: usize) -> u32 {
+    number as u32 & ((1 << sequence.order_hint_bits) - 1)
 }
 
 /// Encodes a frame as a single image, like those in AVIF files. Gives the facts about the image
@@ -147,11 +288,14 @@ pub(crate) fn encode_image(
         reduced_still_picture: true,
         // The short header for images leaves this to the frame.
         screen_content: Choice::PerFrame,
+        order_hint_bits: 0,
+        ref_frame_mvs: false,
         ..sequence
     };
     let mut data = Vec::new();
+    write_obu(ObuKind::SequenceHeader, &headers::write_sequence(&sequence), &mut data);
     let header = key_frame_header(&sequence, size, quantizer);
-    encode_key_frame(frame, &sequence, header, threads, &mut data);
+    encode_frame(frame, &sequence, header, None, threads, &mut data);
     Ok((sequence.info, data))
 }
 
@@ -210,9 +354,9 @@ fn sequence_header(
         masked_compound: false,
         warped_motion: false,
         dual_filter: false,
-        order_hint_bits: 0,
+        order_hint_bits: 7,
         distance_weights: false,
-        ref_frame_mvs: false,
+        ref_frame_mvs: true,
         screen_content: Choice::Off,
         integer_mv: Choice::PerFrame,
         superres: false,
@@ -256,9 +400,7 @@ fn quantization(sequence: &SequenceHeader, base_index: u8) -> Quantization {
     };
     let steps = &AC[usize::from(bit_depth - 8) / 2];
     let wanted = f32::from(steps[usize::from(base_index)]) * ratio.sqrt();
-    let distance = |index: &u8| (f32::from(steps[usize::from(*index)]) - wanted).abs();
-    let nearest = (0..=255).min_by(|a, b| distance(a).total_cmp(&distance(b)));
-    let delta = i16::from(nearest.unwrap_or(base_index)) - i16::from(base_index);
+    let delta = i16::from(nearest_quantizer(steps, wanted)) - i16::from(base_index);
     let delta = delta.clamp(-64, 63) as i8;
     let deltas = [0, delta, delta];
     Quantization { base_index, dc_delta: deltas, ac_delta: deltas, matrix_levels: None }
@@ -304,220 +446,6 @@ fn key_frame_header(sequence: &SequenceHeader, size: FrameSize, quantizer: u8) -
         global_motion: Default::default(),
         film_grain: FilmGrain::default(),
     }
-}
-
-/// What all parts of a frame have in common.
-#[derive(Clone, Copy)]
-struct FrameContext<'a> {
-    sequence: &'a SequenceHeader,
-    header: &'a FrameHeader,
-    /// The samples to encode. The planes are filled up to whole superblocks.
-    source: &'a [Grid<u16>],
-    /// The probabilities at the start of each tile.
-    cdfs: &'a Cdfs,
-    /// One for each plane.
-    quantizers: &'a [Quantizer],
-    /// By how much the squared error of luma samples has to go down for each bit.
-    bit_price: f32,
-    /// The same for each unit of `estimate`, which is about how much a prediction is off. For
-    /// luma and color.
-    estimate_prices: [f32; 2],
-    /// How much a squared error counts, for luma and color.
-    weights: [f32; 2],
-}
-
-impl FrameContext<'_> {
-    /// How much smaller a plane is than luma, as powers of two.
-    fn shifts(&self, plane: usize) -> (usize, usize) {
-        self.sequence.shifts(plane)
-    }
-
-    /// The last row and column of a plane plus one, in units of 4 samples of the plane.
-    fn plane_end4(&self, plane: usize) -> (usize, usize) {
-        let (shift_x, shift_y) = self.shifts(plane);
-        (self.header.size.mi_rows >> shift_y, self.header.size.mi_cols >> shift_x)
-    }
-
-    /// Whether luma blocks of a size can predict samples from others in the same block.
-    fn allows_filter_intra(&self, size: BlockSize) -> bool {
-        self.sequence.filter_intra && size.width().max(size.height()) <= 32
-    }
-}
-
-/// Adds a frame and everything that a decoder needs to know before it. Returns what the decoder gets.
-fn encode_key_frame(
-    frame: &Frame,
-    sequence: &SequenceHeader,
-    mut header: FrameHeader,
-    threads: usize,
-    data: &mut Vec<u8>,
-) -> Frame {
-    let size = header.size;
-    let source = fill_up(frame, &size);
-    let bit_depth = sequence.info.bit_depth;
-    let quantizers: Vec<Quantizer> = (0..sequence.planes())
-        .map(|plane| Quantizer::new(&header.quantization, plane, bit_depth))
-        .collect();
-    let steps = [0, sequence.planes() - 1].map(|plane| quantizers[plane].step());
-    let bit_price = BIT_PRICE * steps[0].powi(2);
-    let context = FrameContext {
-        sequence,
-        header: &header,
-        source: &source,
-        cdfs: &Cdfs::new(header.quantization.base_index),
-        quantizers: &quantizers,
-        bit_price,
-        estimate_prices: steps.map(|step| ESTIMATE_PRICE * steps[0].powi(2) / step),
-        // A bit has to bring as much for the color planes, whose steps can be smaller.
-        weights: [1.0, (steps[0] / steps[1]).powi(2)],
-    };
-    let mut planes = source.clone();
-    let mut tiles = Vec::new();
-    let mut grids = BlockGrids::new(&size);
-    for rows in header.tiles.row_starts.windows(2) {
-        for columns in header.tiles.column_starts.windows(2) {
-            let (rows, columns) = (rows[0]..rows[1], columns[0]..columns[1]);
-            let plans = search_tile(&context, &rows, &columns, threads, &mut planes);
-            plans.iter().for_each(|plan| grids.add(plan));
-            tiles.push((rows, columns, plans));
-        }
-    }
-    let weights = context.weights;
-    let filters = Filters { sequence, source: &source, grids, bit_price, weights, threads };
-    let mut filtered_header = header.clone();
-    let chosen = filters.run(&mut filtered_header, context.cdfs, &mut planes);
-    let context = FrameContext { header: &filtered_header, ..context };
-    let tiles: Vec<Vec<u8>> = tiles
-        .iter()
-        .map(|(rows, columns, plans)| write_tile(&context, rows, columns, plans, &chosen))
-        .collect();
-    header = filtered_header;
-
-    let StreamInfo { bit_depth, layout, color, .. } = sequence.info;
-    let picture = Picture::from_planes(size, bit_depth, layout, color, planes);
-    write_obu(ObuKind::SequenceHeader, &headers::write_sequence(sequence), data);
-    write_obu(ObuKind::Frame, &join_tiles(sequence, &mut header, &tiles), data);
-    Frame { picture: Arc::new(picture) }
-}
-
-/// Lets the next row know if a thread panics, so that it does not wait forever.
-struct FailureGuard<'a>(&'a Shared<RowEnd>);
-
-impl Drop for FailureGuard<'_> {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            self.0.fail();
-        }
-    }
-}
-
-/// Decides how to encode the blocks of a tile, and copies the result to the planes of the frame.
-/// Returns a plan for each row of superblocks.
-fn search_tile(
-    frame: &FrameContext,
-    rows: &Range<usize>,
-    columns: &Range<usize>,
-    threads: usize,
-    planes: &mut [Grid<u16>],
-) -> Vec<Plan> {
-    let starts: Vec<usize> = rows.clone().step_by(1 << (SUPERBLOCK_LOG2 - 2)).collect();
-    let ends: Vec<Shared<RowEnd>> = starts.iter().map(|_| Shared::default()).collect();
-    // Each row stays two superblocks behind the one above.
-    let results = in_parallel(threads, starts.iter().enumerate().collect(), |(i, &row)| {
-        let _guard = FailureGuard(&ends[i]);
-        let above = i.checked_sub(1).map(|i| &ends[i]);
-        Search::new(frame, row, rows.clone(), columns.clone()).run(above, &ends[i])
-    });
-    let copy = |(&row, result): (&usize, SearchedRow)| {
-        for (plane, (output, samples)) in planes.iter_mut().zip(&result.planes).enumerate() {
-            let start = (row * 4) >> frame.shifts(plane).1;
-            for y in start..samples.rows().end {
-                output
-                    .row_mut(y, samples.columns())
-                    .copy_from_slice(samples.row(y, samples.columns()));
-            }
-        }
-        result.plan
-    };
-    starts.iter().zip(results).map(copy).collect()
-}
-
-/// Writes the blocks of a tile, and gives its bytes.
-fn write_tile(
-    frame: &FrameContext,
-    rows: &Range<usize>,
-    columns: &Range<usize>,
-    plans: &[Plan],
-    filters: &ChosenFilters,
-) -> Vec<u8> {
-    let size = 1 << (SUPERBLOCK_LOG2 - 2);
-    let mut symbols = SymbolEncoder::new();
-    let mut cdfs = Box::new(frame.cdfs.clone());
-    let mut levels = Default::default();
-    let mut above = vec![Edge::default(); columns.len().div_ceil(size)];
-    let mut previous = [Previous::default(); 3];
-    for (row, plan) in rows.clone().step_by(size).zip(plans) {
-        let mut edges = Edges::default();
-        let mut plan = plan.read();
-        for (column, above) in columns.clone().step_by(size).zip(&mut above) {
-            edges.above = *above;
-            let place = (row, column);
-            let units = &filters.restoration;
-            frame.write_restoration_units(place, units, &mut previous, &mut symbols, &mut cdfs);
-            let mut writer = BlockWriter {
-                frame,
-                symbols: &mut symbols,
-                cdfs: &mut cdfs,
-                edges: &mut edges,
-                levels: &mut levels,
-                cdef: u32::try_from(filters.cdef[(row / size, column / size)]).ok(),
-            };
-            writer.square(Square { row, column, log2: SUPERBLOCK_LOG2 }, &mut plan);
-            *above = edges.above;
-        }
-    }
-    symbols.finish()
-}
-
-/// Copies the samples of a frame. The planes are filled up to whole superblocks with the samples
-/// at the edges.
-fn fill_up(frame: &Frame, size: &FrameSize) -> Vec<Grid<u16>> {
-    let planes = frame.planes().enumerate().map(|(i, plane)| {
-        let (shift_x, shift_y) = if i > 0 { frame.layout().shifts() } else { (0, 0) };
-        let height = (size.mi_rows * 4).next_multiple_of(64) >> shift_y;
-        let width = (size.mi_cols * 4).next_multiple_of(64) >> shift_x;
-        let mut output = Grid::new(0..height, 0..width, 0);
-        for y in 0..height {
-            let samples = plane.row(y.min(plane.height() - 1));
-            let (inside, outside) = output.row_mut(y, 0..width).split_at_mut(samples.len());
-            inside.copy_from_slice(samples);
-            outside.fill(samples[samples.len() - 1]);
-        }
-        output
-    });
-    planes.collect()
-}
-
-/// Puts the header and the tiles of a frame together.
-fn join_tiles(sequence: &SequenceHeader, header: &mut FrameHeader, tiles: &[Vec<u8>]) -> Vec<u8> {
-    let (last, others) = tiles.split_last().expect("a frame has tiles");
-    let largest = others.iter().map(Vec::len).max();
-    if let Some(largest) = largest {
-        header.tiles.size_bytes = (largest - 1).max(1).ilog2() as usize / 8 + 1;
-    }
-    let mut writer = BitWriter::default();
-    headers::write_frame(&mut writer, header, sequence);
-    let mut data = writer.finish();
-    if largest.is_some() {
-        // tile_start_and_end_present_flag, which is not set
-        data.push(0);
-    }
-    for tile in others {
-        data.extend_from_slice(&(tile.len() - 1).to_le_bytes()[..header.tiles.size_bytes]);
-        data.extend_from_slice(tile);
-    }
-    data.extend_from_slice(last);
-    data
 }
 
 #[cfg(test)]
@@ -584,23 +512,36 @@ pub(crate) mod tests {
         }
     }
 
-    /// Encodes a frame, and makes sure that the decoder gets the same one as the encoder.
-    fn check(frame: &Frame, quantizer: u8) -> Packet {
-        let mut encoder = Encoder::new(EncoderSettings { quantizer, threads: 2 }).unwrap();
-        let mut packets = encoder.encode(frame).unwrap();
-        packets.extend(encoder.finish().unwrap());
-        let [packet] = <[Packet; 1]>::try_from(packets).unwrap();
-        let decoded = Decoder::new().decode(&packet.data).unwrap();
+    /// Encodes frames, and makes sure that the decoder gets the same ones as the encoder.
+    fn check(frames: &[Frame], settings: EncoderSettings) -> Vec<Packet> {
+        let first = &frames[0];
         let name = format!(
-            "{}x{} {:?} with {} bits, quantizer {quantizer}",
-            frame.width(),
-            frame.height(),
-            frame.layout(),
-            frame.bit_depth()
+            "{} of {}x{} {:?} with {} bits, quantizer {}",
+            frames.len(),
+            first.width(),
+            first.height(),
+            first.layout(),
+            first.bit_depth(),
+            settings.quantizer
         );
-        assert_eq!(decoded.len(), 1, "{name}");
-        assert_same(&packet.frame, &decoded[0], &name);
-        packet
+        let mut encoder = Encoder::new(settings).unwrap();
+        let mut packets = Vec::new();
+        for frame in frames {
+            packets.extend(encoder.encode(frame).unwrap());
+        }
+        packets.extend(encoder.finish().unwrap());
+        assert_eq!(packets.len(), frames.len(), "{name}");
+        let mut decoder = Decoder::new();
+        for (i, packet) in packets.iter().enumerate() {
+            let decoded = decoder.decode(&packet.data).unwrap();
+            assert_eq!(decoded.len(), 1, "{name}, packet {i}");
+            assert_same(&packet.frame, &decoded[0], &format!("{name}, packet {i}"));
+        }
+        packets
+    }
+
+    fn settings(quantizer: u8) -> EncoderSettings {
+        EncoderSettings { quantizer, threads: 2, ..EncoderSettings::default() }
     }
 
     #[test]
@@ -624,8 +565,56 @@ pub(crate) mod tests {
                 for layout in ALL_LAYOUTS {
                     let frame = test_frame(width, height, bit_depth, layout);
                     for quantizer in [1, 60, 130, 255] {
-                        check(&frame, quantizer);
+                        check(std::slice::from_ref(&frame), settings(quantizer));
                     }
+                }
+            }
+        }
+    }
+
+    /// A picture that moves by some samples in each frame, with something else in front of it.
+    fn test_video(
+        (width, height): (usize, usize),
+        bit_depth: u8,
+        layout: ChromaLayout,
+        count: usize,
+    ) -> Vec<Frame> {
+        let background = test_frame(width + 5 * count, height + 3 * count, bit_depth, layout);
+        let frame = |i: usize| {
+            let planes: Vec<Vec<u16>> = background
+                .planes()
+                .enumerate()
+                .map(|(plane, samples)| {
+                    let (shift_x, shift_y) = if plane > 0 { layout.shifts() } else { (0, 0) };
+                    let size = FrameSize::new(width, height).plane_size(shift_x, shift_y);
+                    let (x, y) = ((5 * i) >> shift_x, (3 * i) >> shift_y);
+                    let mut output = Vec::new();
+                    for (row, line) in samples.rows().skip(y).take(size.1).enumerate() {
+                        output.extend_from_slice(&line[x..x + size.0]);
+                        if (row << shift_y) % 64 >= 40 {
+                            let start = output.len() - size.0;
+                            let place = ((i * i) >> shift_x).min(size.0);
+                            let end = (place + (16 >> shift_x)).min(size.0);
+                            output[start + place..start + end].fill(100 + 7 * i as u16);
+                        }
+                    }
+                    output
+                })
+                .collect();
+            let planes: Vec<&[u16]> = planes.iter().map(Vec::as_slice).collect();
+            Frame::new(width, height, bit_depth, layout, ColorInfo::default(), &planes).unwrap()
+        };
+        (0..count).map(frame).collect()
+    }
+
+    #[test]
+    fn decoder_gets_the_same_video() {
+        for (size, count) in [((1, 1), 3), ((9, 70), 5), ((64, 64), 2), ((130, 100), 20)] {
+            for (bit_depth, layout) in [8, 10, 12, 8].into_iter().zip(ALL_LAYOUTS) {
+                let frames = test_video(size, bit_depth, layout, count);
+                for quantizer in [1, 60, 130, 255] {
+                    let settings = EncoderSettings { key_distance: 18, ..settings(quantizer) };
+                    check(&frames, settings);
                 }
             }
         }

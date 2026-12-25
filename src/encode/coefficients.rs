@@ -1,10 +1,11 @@
 //! Writing transform coefficients.
 
 use super::costs::size_context;
+use super::plan::PlannedBlock;
 use super::symbol::SymbolSink;
 use crate::block::TxSize;
 use crate::cdf::Cdfs;
-use crate::tile::coefficients::{scan_for, type_set, Class, Levels, BORDER};
+use crate::tile::coefficients::{mode_for_type, scan_for, type_set, Class, Levels, BORDER};
 use crate::transform::TxType;
 
 /// The order of the coefficients of a transform.
@@ -125,6 +126,28 @@ impl Order {
     }
 }
 
+/// What selects the probabilities for the type of a luma transform.
+#[derive(Clone, Copy)]
+pub(super) enum TypeContext {
+    /// The mode of a block that is predicted from the samples around it.
+    Intra(u8),
+    Inter,
+}
+
+impl TypeContext {
+    pub fn new(block: &PlannedBlock) -> Self {
+        match block.inter {
+            Some(_) => TypeContext::Inter,
+            None => TypeContext::Intra(mode_for_type(block.luma.mode, block.luma.filter)),
+        }
+    }
+
+    /// The types that luma transforms of a size can have.
+    pub fn types(self, size: TxSize) -> &'static [TxType] {
+        type_set(size, matches!(self, TypeContext::Inter), false)
+    }
+}
+
 /// What the levels of a transform are written with.
 pub(super) struct CoefficientWriter<'a, S> {
     pub symbols: &'a mut S,
@@ -135,25 +158,25 @@ pub(super) struct CoefficientWriter<'a, S> {
 
 impl<S: SymbolSink> CoefficientWriter<'_, S> {
     /// Writes the levels of a transform, which are given up to the last one that is not zero.
-    /// `luma_mode` selects the probabilities for the type of luma transforms. Returns what the
-    /// transform leaves behind for the next ones.
+    /// `types` is for the type of luma transforms. Returns what the transform leaves behind for the
+    /// next ones.
     pub fn write(
         &mut self,
         size: TxSize,
         kind: TxType,
         levels: &[i32],
-        luma_mode: Option<u8>,
+        types: Option<TypeContext>,
         (zero_context, sign_context): (usize, usize),
     ) -> u8 {
         let size_context = size_context(size);
-        let is_chroma = usize::from(luma_mode.is_none());
+        let is_chroma = usize::from(types.is_none());
         let all_zero = &mut self.cdfs.coeffs.all_zero[size_context][zero_context];
         self.symbols.flag(levels.is_empty(), all_zero);
         if levels.is_empty() {
             return 0;
         }
-        if let Some(mode) = luma_mode {
-            write_tx_type(self.symbols, self.cdfs, size, kind, mode);
+        if let Some(context) = types {
+            write_tx_type(self.symbols, self.cdfs, size, kind, context);
         }
         let order = Order::new(size, kind);
         self.write_count(levels.len(), size_context, is_chroma, &order);
@@ -254,14 +277,18 @@ pub(super) fn write_tx_type(
     cdfs: &mut Cdfs,
     size: TxSize,
     kind: TxType,
-    mode: u8,
+    context: TypeContext,
 ) {
-    let set = type_set(size, false, false);
-    let (square, mode) = (size.shorter(), usize::from(mode));
-    let cdf: &mut [u16] = match set.len() {
-        1 => return,
-        7 => &mut cdfs.modes.intra_tx_type_1[square][mode],
-        _ => &mut cdfs.modes.intra_tx_type_2[square][mode],
+    let set = context.types(size);
+    let square = size.shorter();
+    let modes = &mut cdfs.modes;
+    let cdf: &mut [u16] = match (context, set.len()) {
+        (_, 1) => return,
+        (TypeContext::Intra(mode), 7) => &mut modes.intra_tx_type_1[square][usize::from(mode)],
+        (TypeContext::Intra(mode), _) => &mut modes.intra_tx_type_2[square][usize::from(mode)],
+        (TypeContext::Inter, 16) => &mut modes.inter_tx_type_1[square],
+        (TypeContext::Inter, 12) => &mut modes.inter_tx_type_2,
+        (TypeContext::Inter, _) => &mut modes.inter_tx_type_3[square],
     };
     let number = set.iter().position(|&other| other == kind).unwrap_or(0);
     symbols.symbol(number, cdf);
