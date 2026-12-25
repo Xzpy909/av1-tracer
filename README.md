@@ -7,8 +7,8 @@
 
 # av1-tracer
 
-An AV1 video and AVIF image decoder and encoder in pure Rust, with no dependencies and no unsafe
-code.
+An AV1 video and AVIF image decoder and encoder in pure Rust, with no dependencies and very little
+unsafe code.
 
 ## Status
 
@@ -148,7 +148,8 @@ By default, there is one thread per CPU core. `Decoder::set_threads`, `avif::Opt
 on it. Use 1 if your program already works on several files at once.
 
 The encoder works on several frames of a video at the same time, and on several rows of blocks in
-each of them. So it can make use of many cores.
+each of them. So it can make use of many cores. With many threads, up to 64 frames are in work at
+once, which needs more memory.
 
 ### Examples
 

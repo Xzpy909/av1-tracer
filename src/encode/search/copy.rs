@@ -26,7 +26,7 @@ impl Search<'_> {
             let block = PlannedBlock { inter: Some(way.mode), ..block };
             self.attempt(&mut comparison, (), |s, limit| s.encode_inter(block, way.bits, limit));
         }
-        if copy.map_or(true, |copy| intra < FACTOR * copy.estimate) {
+        if copy.is_none_or(|copy| intra < FACTOR * copy.estimate) {
             self.attempt(&mut comparison, (), |s, limit| s.encode_intra(block, limit));
         }
         self.settle(&comparison)

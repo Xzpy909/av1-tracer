@@ -1,0 +1,321 @@
+//! Parts of a video that are encoded as a whole: a key frame, or a group of frames.
+//!
+//! A section knows everything that its frames need, except for the frames that they refer to. So
+//! threads can work on several sections at the same time, and wait only for what they really need.
+
+use super::bits::write_obu;
+use super::clean;
+use super::frame::{encode_frame, Original, Sources};
+use super::group::{self, PlannedFrame, References, Slots, Step, BASE_LEVEL, GROUP_SIZE};
+use super::headers;
+use super::importance::{self, find_importance, Importance};
+use super::quality::{segmentation, step_size, FrameQuality, WEIGHT_SIZE};
+use super::visibility;
+use super::{key_frame_header, order_hint, EncoderSettings, Packet};
+use crate::frame::Frame;
+use crate::header::{skip_mode_references, FrameHeader, FrameType, SequenceHeader};
+use crate::obu::ObuKind;
+use crate::threads::{Job, Threads};
+use std::sync::{Arc, OnceLock};
+
+/// Some frames of a video that are encoded together, and what is known about them.
+pub(super) struct Section {
+    pub settings: EncoderSettings,
+    pub sequence: SequenceHeader,
+    /// The place of the first frame in the video.
+    pub first_number: usize,
+    /// The last frames before the first one.
+    pub earlier: Vec<Arc<Original>>,
+    /// The frames from the first one on, and some more after the last one.
+    pub frames: Vec<Arc<Original>>,
+    /// The number of frames until the next key frame. There can be more than are known yet.
+    pub scene_length: usize,
+    /// How much the parts of the frames matter for others.
+    pub importance: OnceLock<Vec<Importance>>,
+    /// The number of sections before this one.
+    pub index: usize,
+}
+
+/// A frame of a group that should be encoded.
+struct InterFrame {
+    /// The place in the group.
+    index: usize,
+    level: usize,
+    is_shown: bool,
+    /// Where the seven reference frames are, and the same frames by their names.
+    ref_slots: [u8; 7],
+    references: References<PlannedFrame>,
+    /// The slots that this frame goes to, with one bit for each.
+    refresh: u8,
+    /// The same frame for those that refer to it.
+    planned: Arc<PlannedFrame>,
+}
+
+/// The data of a frame, and what a decoder gets from it.
+type Encoded = (Vec<u8>, Frame);
+
+/// What a step for a section adds to the video.
+enum Part {
+    /// A new frame, and whether it is shown right away.
+    Encoded(Job<Encoded>, bool),
+    /// A frame from before, and its slot.
+    ShownAgain(Arc<PlannedFrame>, usize),
+}
+
+/// The work on a section.
+pub(super) struct Work {
+    /// The number of frames.
+    pub count: usize,
+    importance: Job<()>,
+    parts: Vec<Part>,
+}
+
+impl Section {
+    /// Starts to encode the first frame as a key frame.
+    pub fn start_key_frame(self, slots: &mut Slots, threads: &Threads) -> Work {
+        let section = Arc::new(self);
+        let importance = section.start_importance(1, threads);
+        let planned = PlannedFrame::new(section.first_number, 0);
+        slots.store(&planned, 0xff);
+        let job = section.start_frame(0, Vec::new(), threads, move |section, threads| {
+            section.encode_key_frame(&planned, threads)
+        });
+        Work { count: 1, importance, parts: vec![Part::Encoded(job, true)] }
+    }
+
+    /// Starts to encode the first frames as a group.
+    pub fn start_group(self, count: usize, slots: &mut Slots, threads: &Threads) -> Work {
+        let section = Arc::new(self);
+        let importance = section.start_importance(0, threads);
+        let mut parts = Vec::new();
+        for step in group::steps(count) {
+            parts.push(match step {
+                Step::Encode { index, level, is_shown, is_reference } => {
+                    let number = section.first_number + index;
+                    let ref_slots = slots.choose(number, level, section.first_number);
+                    let references = slots.by_name(&ref_slots);
+                    let refresh = if is_reference { 1 << slots.next_slot(number) } else { 0 };
+                    let planned = PlannedFrame::new(number, level);
+                    slots.store(&planned, refresh);
+                    let needed = references.iter().flatten().cloned().collect();
+                    let frame = InterFrame {
+                        index,
+                        level,
+                        is_shown,
+                        ref_slots,
+                        references,
+                        refresh,
+                        planned,
+                    };
+                    let job = section.start_frame(level, needed, threads, |section, threads| {
+                        section.encode_inter_frame(frame, threads)
+                    });
+                    Part::Encoded(job, is_shown)
+                }
+                Step::Show { index } => {
+                    let (frame, slot) = slots.find(section.first_number + index);
+                    Part::ShownAgain(frame, slot)
+                }
+            });
+        }
+        Work { count, importance, parts }
+    }
+
+    /// Starts to encode a frame as soon as those that it needs are there.
+    fn start_frame(
+        self: &Arc<Self>,
+        level: usize,
+        needed: Vec<Arc<PlannedFrame>>,
+        threads: &Threads,
+        encode: impl FnOnce(&Self, &Threads) -> Encoded + Send + 'static,
+    ) -> Job<Encoded> {
+        let (section, same) = (self.clone(), self.clone());
+        let is_ready = move || {
+            section.importance.get().is_some() && needed.iter().all(|f| f.stored().is_some())
+        };
+        threads.start(self.rank(level), is_ready, move |threads| encode(&same, threads))
+    }
+
+    /// The rank of the work on a frame. Those that many others wait for go first, even if they
+    /// belong to the next section.
+    fn rank(&self, level: usize) -> usize {
+        2 * self.index + level
+    }
+
+    /// Starts to find out how much the frames of a group matter for others, and also the one before
+    /// it. `first` is the index of the first frame of the group.
+    fn start_importance(self: &Arc<Self>, first: usize, threads: &Threads) -> Job<()> {
+        let section = self.clone();
+        threads.start(
+            self.rank(0),
+            || true,
+            move |threads| {
+                let importance = section.find_importance(first, threads);
+                let is_new = section.importance.set(importance).is_ok();
+                debug_assert!(is_new);
+            },
+        )
+    }
+
+    fn find_importance(&self, first: usize, threads: &Threads) -> Vec<Importance> {
+        let left = self.scene_length - first;
+        let count = left.min(GROUP_SIZE).min(self.frames.len() - first);
+        let before = if first > 0 { self.frames.first() } else { self.earlier.last() };
+        let frames = before.into_iter().chain(self.frames.iter().skip(first).take(count));
+        let frames: Vec<&Original> = frames.map(|frame| &**frame).collect();
+        let step = step_size(self.settings.quantizer, self.sequence.info.bit_depth);
+        find_importance(&frames, step, left > count, threads)
+    }
+
+    /// Chooses how well the parts of a frame should look. `position` is that in the group, and the
+    /// frame before the group has the position 0.
+    fn choose_quality(&self, index: usize, position: usize) -> FrameQuality {
+        /// The size of the steps for parts that no other frames depend on, compared with those of
+        /// the setting.
+        const FACTOR: f32 = 1.25;
+        let importance = self.importance.get().expect("frames wait for this");
+        let importance = importance::weights(&importance[position]);
+        let bit_depth = self.sequence.info.bit_depth;
+        let step = step_size(self.settings.quantizer, bit_depth) * FACTOR;
+        let mut weights = visibility::weights(&self.frames[index]);
+        for row in weights.rows() {
+            for (column, weight) in weights.row_mut(row, weights.columns()).iter_mut().enumerate() {
+                let (row, column) = (row * WEIGHT_SIZE, column * WEIGHT_SIZE);
+                *weight *= importance[(row / importance::SIZE, column / importance::SIZE)];
+            }
+        }
+        FrameQuality::new(step, weights, bit_depth)
+    }
+
+    /// Removes noise from a frame with the help of those around it, if there are some.
+    fn clean(&self, index: usize, quantizer: u8, threads: &Threads) -> Option<Original> {
+        let original = &self.frames[index];
+        // Only frames from the same scene show the same.
+        let mut others: Vec<&Original> = Vec::new();
+        let mut is_first = original.starts_scene;
+        for other in self.earlier.iter().chain(self.frames.iter().take(index)).rev() {
+            if is_first || others.len() == clean::REACH {
+                break;
+            }
+            is_first = other.starts_scene;
+            others.push(other);
+        }
+        let after = self.frames.iter().skip(index + 1).take(clean::REACH);
+        others.extend(after.take_while(|other| !other.starts_scene).map(|other| &**other));
+        if others.is_empty() {
+            return None;
+        }
+        let step = step_size(quantizer, original.picture.bit_depth);
+        Some(clean::clean(original, &others, step, threads))
+    }
+
+    /// Encodes the first frame without any others.
+    fn encode_key_frame(&self, planned: &PlannedFrame, threads: &Threads) -> Encoded {
+        let sequence = &self.sequence;
+        let quality = self.choose_quality(0, 0);
+        let mut data = Vec::new();
+        write_obu(ObuKind::SequenceHeader, &headers::write_sequence(sequence), &mut data);
+        let cleaned = self.clean(0, quality.base, threads);
+        let original = cleaned.as_ref().unwrap_or(&self.frames[0]);
+        let header = FrameHeader {
+            disable_frame_end_update_cdf: false,
+            order_hint: order_hint(sequence, self.first_number),
+            segmentation: segmentation(
+                self.settings.quantizer,
+                quality.base,
+                sequence.info.bit_depth,
+            ),
+            ..key_frame_header(sequence, original.picture.size, quality.base)
+        };
+        let sources = Sources::Nowhere;
+        let reference =
+            encode_frame(original, sequence, header, sources, &quality, threads, &mut data);
+        let frame = Frame { picture: reference.picture.clone() };
+        planned.store(reference);
+        (data, frame)
+    }
+
+    /// Encodes a frame that is predicted from others.
+    fn encode_inter_frame(&self, frame: InterFrame, threads: &Threads) -> Encoded {
+        let references = frame.references.map(|planned| {
+            planned.map(|planned| planned.stored().expect("frames wait for others").clone())
+        });
+        let quality = self.choose_quality(frame.index, frame.index + 1);
+        let sequence = &self.sequence;
+        // Not many others depend on frames of higher levels.
+        let is_cleaned = frame.level <= BASE_LEVEL;
+        let cleaned = is_cleaned.then(|| self.clean(frame.index, quality.base, threads)).flatten();
+        let original = cleaned.as_ref().unwrap_or(&self.frames[frame.index]);
+        let order_hint = order_hint(sequence, self.first_number + frame.index);
+        let order_hints = references
+            .each_ref()
+            .map(|frame| frame.as_ref().map_or(0, |frame| frame.reference.header.order_hint));
+        let is_later = |hint: u32| sequence.relative_distance(hint, order_hint) > 0;
+        let header = FrameHeader {
+            frame_type: FrameType::Inter,
+            show_frame: frame.is_shown,
+            showable_frame: true,
+            error_resilient: false,
+            disable_frame_end_update_cdf: false,
+            integer_mv: false,
+            order_hint,
+            primary_ref: group::primary_reference(&references, frame.level),
+            refresh: frame.refresh,
+            ref_slots: frame.ref_slots,
+            high_precision_mv: quality.base < 128,
+            interpolation: None,
+            motion_mode_switchable: true,
+            ref_frame_mvs: true,
+            order_hints,
+            sign_bias: order_hints.map(is_later),
+            segmentation: segmentation(
+                self.settings.quantizer,
+                quality.base,
+                sequence.info.bit_depth,
+            ),
+            reference_select: true,
+            skip_mode: skip_mode_references(sequence, order_hint, &order_hints),
+            warped_motion: true,
+            ..key_frame_header(sequence, original.picture.size, quality.base)
+        };
+        let sources = Sources::OtherFrames(&references);
+        let mut data = Vec::new();
+        let reference =
+            encode_frame(original, sequence, header, sources, &quality, threads, &mut data);
+        let output = Frame { picture: reference.picture.clone() };
+        if frame.refresh > 0 {
+            frame.planned.store(reference);
+        }
+        (data, output)
+    }
+}
+
+impl Work {
+    /// Waits until everything is encoded, and adds the packets.
+    pub fn finish(self, packets: &mut Vec<Packet>) {
+        self.importance.finish();
+        let mut data = Vec::new();
+        for part in self.parts {
+            if data.is_empty() {
+                write_obu(ObuKind::TemporalDelimiter, &[], &mut data);
+            }
+            let frame = match part {
+                Part::Encoded(job, is_shown) => {
+                    let (new, frame) = job.finish();
+                    data.extend_from_slice(&new);
+                    if !is_shown {
+                        continue;
+                    }
+                    frame
+                }
+                Part::ShownAgain(frame, slot) => {
+                    let header = headers::write_shown_again(slot);
+                    write_obu(ObuKind::FrameHeader, &header, &mut data);
+                    let stored = frame.stored().expect("the frame was encoded before");
+                    Frame { picture: stored.reference.picture.clone() }
+                }
+            };
+            packets.push(Packet { data: std::mem::take(&mut data), frame });
+        }
+    }
+}

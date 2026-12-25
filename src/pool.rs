@@ -76,11 +76,6 @@ impl<T> Shared<T> {
         self.changed.notify_all();
     }
 
-    /// Looks for something in the value.
-    pub fn look<R>(&self, find: impl FnOnce(&mut T) -> Option<R>) -> Option<R> {
-        find(&mut lock(&self.state).value)
-    }
-
     /// Waits until something can be found in the value.
     pub fn wait_for<R>(&self, mut find: impl FnMut(&mut T) -> Option<R>) -> R {
         let mut state = lock(&self.state);
@@ -97,17 +92,6 @@ impl<T> Shared<T> {
     pub fn fail(&self) {
         lock(&self.state).has_failed = true;
         self.changed.notify_all();
-    }
-}
-
-/// Lets the others know if this thread panics, so that they do not wait forever.
-pub(crate) struct FailureGuard<'a, T>(pub &'a Shared<T>);
-
-impl<T> Drop for FailureGuard<'_, T> {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            self.0.fail();
-        }
     }
 }
 

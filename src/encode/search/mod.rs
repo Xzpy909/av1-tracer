@@ -26,15 +26,15 @@ use super::writer::BlockWriter;
 use crate::block::{BlockInfo, BlockSize};
 use crate::cdf::Cdfs;
 use crate::grid::Grid;
-use crate::pool::Shared;
+use crate::pool::lock;
 use crate::predict::intra::{EdgeFilter, IntraMode, IntraPredictor};
 use crate::predict::known::KnownParts;
-use crate::threads::Threads;
 use crate::tile::coefficients::Levels;
 use crate::tile::Partition;
 use inter::InterSearch;
 use luma::Candidate;
 use std::ops::Range;
+use std::sync::Mutex;
 use transform::TransformCoder;
 use worth::Worth;
 
@@ -78,6 +78,8 @@ pub(super) struct Search<'a> {
     row: usize,
     tile_rows: Range<usize>,
     columns: Range<usize>,
+    /// The number of superblocks that are done.
+    finished: usize,
     effort: Effort,
 
     /// The samples that the decoder will get, before the filters. They start one line above the
@@ -217,46 +219,51 @@ impl<'a> Search<'a> {
             row,
             tile_rows,
             columns,
+            finished: 0,
         }
     }
 
-    /// Goes through the row. `above` is what the row above leaves behind, if there is one in the
-    /// tile, and `below` is where to put the same for the next row.
-    pub fn run(
-        mut self,
-        above: Option<&Shared<RowEnd>>,
-        below: &Shared<RowEnd>,
-        threads: &Threads,
-    ) -> SearchedRow {
-        let count = self.columns.len().div_ceil(SUPERBLOCK);
-        for i in 0..count {
-            match above {
-                Some(above) => threads.wait_for(above, |end| self.take_row_above(end, i, count)),
-                None => self.edges.above = Edge::default(),
-            }
-            let square = Square {
-                row: self.row,
-                column: self.columns.start + i * SUPERBLOCK,
-                log2: SUPERBLOCK_LOG2,
-            };
-            self.search_superblock(square);
-            if let Some(copies) = self.frame.copies {
-                let place = (square.row / SUPERBLOCK, square.column / SUPERBLOCK);
-                copies.finished.add(place, self.superblock_samples(square));
-            }
-            self.leave_row_end(below, i, count);
+    /// Goes on with the next superblock. `above` is what the row above leaves behind, if there is one
+    /// in the tile, and `below` is where to put the same for the next row.
+    pub fn search_next(&mut self, above: Option<&Mutex<RowEnd>>, below: &Mutex<RowEnd>) {
+        match above {
+            Some(above) => self.take_row_above(&mut lock(above)),
+            None => self.edges.above = Edge::default(),
         }
+        let square = Square {
+            row: self.row,
+            column: self.columns.start + self.finished * SUPERBLOCK,
+            log2: SUPERBLOCK_LOG2,
+        };
+        self.search_superblock(square);
+        if let Some(copies) = self.frame.copies {
+            let place = (square.row / SUPERBLOCK, square.column / SUPERBLOCK);
+            copies.finished.add(place, self.superblock_samples(square));
+        }
+        self.leave_row_end(&mut lock(below));
+        self.finished += 1;
+    }
+
+    /// Whether nothing is left to do.
+    pub fn is_finished(&self) -> bool {
+        self.finished == self.count()
+    }
+
+    pub fn finish(self) -> SearchedRow {
         SearchedRow { planes: self.planes, plan: self.plan }
     }
 
+    /// The number of superblocks in the row.
+    fn count(&self) -> usize {
+        self.columns.len().div_ceil(SUPERBLOCK)
+    }
+
     /// Takes what is known about the superblock above the next one, and the one to the right of
-    /// it. Gives nothing if they are not finished yet.
-    fn take_row_above(&mut self, end: &mut RowEnd, i: usize, count: usize) -> Option<()> {
-        let needed = (i + 2).min(count);
+    /// it.
+    fn take_row_above(&mut self, end: &mut RowEnd) {
+        let i = self.finished;
+        let needed = (i + 2).min(self.count());
         let first = if i > 0 { i + 1 } else { 0 };
-        if end.edges.len() < needed {
-            return None;
-        }
         self.edges.above = end.edges[i];
         if i == 0 {
             self.cdfs = end.cdfs.take().expect("the first superblocks are done");
@@ -280,7 +287,6 @@ impl<'a> Search<'a> {
                 }
             }
         }
-        Some(())
     }
 
     /// The samples of a superblock in all planes.
@@ -296,27 +302,26 @@ impl<'a> Search<'a> {
         planes.collect()
     }
 
-    fn leave_row_end(&mut self, below: &Shared<RowEnd>, i: usize, count: usize) {
-        below.change(|end| {
-            end.lines.resize(self.planes.len(), Vec::new());
-            for (plane, (samples, line)) in self.planes.iter().zip(&mut end.lines).enumerate() {
-                let width = 64 >> self.frame.shifts(plane).0;
-                let start = samples.columns().start + i * width;
-                line.extend_from_slice(samples.row(samples.rows().end - 1, start..start + width));
+    fn leave_row_end(&self, end: &mut RowEnd) {
+        let i = self.finished;
+        end.lines.resize(self.planes.len(), Vec::new());
+        for (plane, (samples, line)) in self.planes.iter().zip(&mut end.lines).enumerate() {
+            let width = 64 >> self.frame.shifts(plane).0;
+            let start = samples.columns().start + i * width;
+            line.extend_from_slice(samples.row(samples.rows().end - 1, start..start + width));
+        }
+        end.edges.push(self.edges.above);
+        if self.frame.has_vectors() {
+            let start = self.columns.start + i * SUPERBLOCK;
+            let row_end = self.row + SUPERBLOCK;
+            for row in row_end - ROWS_ABOVE..row_end {
+                let blocks = self.blocks.row(row, start..start + SUPERBLOCK);
+                end.blocks.extend_from_slice(blocks);
             }
-            end.edges.push(self.edges.above);
-            if self.frame.has_vectors() {
-                let start = self.columns.start + i * SUPERBLOCK;
-                let row_end = self.row + SUPERBLOCK;
-                for row in row_end - ROWS_ABOVE..row_end {
-                    let blocks = self.blocks.row(row, start..start + SUPERBLOCK);
-                    end.blocks.extend_from_slice(blocks);
-                }
-            }
-            if i == 1 || i + 1 == count && i == 0 {
-                end.cdfs = Some(self.cdfs.clone());
-            }
-        });
+        }
+        if i == 1 || i + 1 == self.count() && i == 0 {
+            end.cdfs = Some(self.cdfs.clone());
+        }
     }
 
     fn search_superblock(&mut self, square: Square) {

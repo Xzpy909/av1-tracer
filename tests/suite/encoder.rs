@@ -127,9 +127,11 @@ fn prediction_between_frames() {
 
 #[test]
 fn any_number_of_threads() {
-    let frames = &decode(video("inter.ivf")).unwrap()[..5];
+    let frames = &decode(video("inter.ivf")).unwrap();
     let encode = |threads| {
         let mut settings = EncoderSettings::default();
+        // Threads work on several key frames and groups at the same time.
+        settings.key_distance = 5;
         settings.threads = threads;
         let packets = encode_video(frames, settings);
         packets.into_iter().map(|packet| packet.data).collect::<Vec<_>>()
@@ -137,6 +139,19 @@ fn any_number_of_threads() {
     let data = encode(1);
     for threads in [0, 2, 3, 20] {
         assert!(encode(threads) == data, "{threads} threads");
+    }
+}
+
+/// Threads may still be busy when nobody needs the results any more.
+#[test]
+fn encoder_can_stop_early() {
+    let frame = &decode(video("inter.ivf")).unwrap()[0];
+    let mut settings = EncoderSettings::default();
+    settings.key_distance = 2;
+    settings.threads = 3;
+    let mut encoder = Encoder::new(settings).unwrap();
+    for _ in 0..30 {
+        encoder.encode(frame).unwrap();
     }
 }
 
