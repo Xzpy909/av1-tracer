@@ -40,6 +40,8 @@ pub(super) struct PlannedBlock {
     pub cfl_alpha: [i8; 2],
     /// Whether there are no coefficients at all.
     pub skip: bool,
+    /// Whether the block is the average of the two closest frames, without any further details.
+    pub skip_mode: bool,
     /// The segment, which says how large the steps between levels are.
     pub segment: u8,
     /// How the block is predicted from other frames, if it is.
@@ -117,6 +119,7 @@ impl PlannedBlock {
             mode: self.luma.mode,
             uv_mode: self.chroma.mode,
             skip: self.skip,
+            skip_mode: self.skip_mode,
             segment_id: self.segment,
             is_decoded: true,
             ..BlockInfo::default()

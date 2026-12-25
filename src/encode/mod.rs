@@ -29,9 +29,9 @@ use crate::decoder::default_threads;
 use crate::error::EncodeError;
 use crate::frame::Frame;
 use crate::header::{
-    BlockDeltas, Cdef, Choice, ChromaLayout, ColorInfo, FilmGrain, FrameHeader, FrameSize,
-    FrameType, LoopFilter, OperatingPoint, Segmentation, SequenceHeader, StreamInfo, TileInfo,
-    TxMode, MAX_SEGMENTS,
+    skip_mode_references, BlockDeltas, Cdef, Choice, ChromaLayout, ColorInfo, FilmGrain,
+    FrameHeader, FrameSize, FrameType, LoopFilter, OperatingPoint, Segmentation, SequenceHeader,
+    StreamInfo, TileInfo, TxMode, MAX_SEGMENTS,
 };
 use crate::obu::ObuKind;
 use bits::write_obu;
@@ -354,6 +354,7 @@ impl Encoder {
                 sequence.info.bit_depth,
             ),
             reference_select: true,
+            skip_mode: skip_mode_references(sequence, order_hint, &order_hints),
             warped_motion: true,
             ..key_frame_header(sequence, original.picture.size, quality.base)
         };
@@ -746,6 +747,16 @@ pub(crate) mod tests {
             Frame::new(width, height, bit_depth, layout, ColorInfo::default(), &planes).unwrap()
         };
         (0..count).map(frame).collect()
+    }
+
+    /// Blocks that stay the same are the average of the closest frames, without any details.
+    #[test]
+    fn still_videos_are_small() {
+        let frame = test_frame(512, 320, 8, ChromaLayout::Yuv420);
+        let frames: Vec<Frame> = (0..17).map(|_| frame.clone()).collect();
+        let packets = check(&frames, settings(100));
+        let sizes: Vec<usize> = packets.iter().map(|packet| packet.data.len()).collect();
+        assert!(sizes[1..].iter().sum::<usize>() < 510, "{sizes:?}");
     }
 
     #[test]

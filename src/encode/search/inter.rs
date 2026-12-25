@@ -61,6 +61,25 @@ impl ModeContexts {
     }
 }
 
+impl InterMode {
+    /// Takes the motion of the best candidate, and nothing else that needs many bits.
+    fn nearest(references: [i8; 2], candidates: &Candidates) -> Self {
+        let is_pair = references[1] != NONE;
+        InterMode {
+            mode: if is_pair { mode::NEAREST_NEAREST_MV } else { mode::NEAREST_MV },
+            references,
+            mv: candidates.vectors(0),
+            predicted: [Mv::ZERO; 2],
+            index: 0,
+            filters: [0; 2],
+            motion_mode: MotionMode::Simple,
+            motion_modes: 1,
+            warp: None,
+            contexts: ModeContexts::new(candidates),
+        }
+    }
+}
+
 impl Search<'_> {
     /// Finds the best way to encode a block in a frame that has reference frames. Returns the
     /// cost, or infinity if it is more than the limit.
@@ -70,6 +89,9 @@ impl Search<'_> {
         let is_intra_likely = self.rank_luma_modes(&block, INTRA_FACTOR * estimate).is_finite();
         let area = self.block_area(&block, 0..self.planes.len());
         let mut comparison = self.compare(area, WHOLE, limit);
+        if self.frame.allows_skip_mode(block.size) {
+            self.attempt(&mut comparison, (), |s, limit| s.encode_without_details(block, limit));
+        }
         for way in ways.iter().take(TRIED_WAYS) {
             let block = PlannedBlock { inter: Some(way.mode), ..block };
             self.attempt(&mut comparison, (), |s, limit| s.encode_inter(block, way.bits, limit));
@@ -90,19 +112,8 @@ impl Search<'_> {
         for &name in &inter.names {
             let references = [name, NONE];
             let candidates = self.find_candidates(block, references);
-            let contexts = ModeContexts::new(&candidates);
-            let known = InterMode {
-                mode: mode::NEAREST_MV,
-                references,
-                mv: candidates.vectors(0),
-                predicted: [Mv::ZERO; 2],
-                index: 0,
-                filters: [0; 2],
-                motion_mode: MotionMode::Simple,
-                motion_modes: self.count_motion_modes(block, name),
-                warp: None,
-                contexts,
-            };
+            let motion_modes = self.count_motion_modes(block, name);
+            let known = InterMode { motion_modes, ..InterMode::nearest(references, &candidates) };
             self.add_way(block, known, ways);
             for index in (1..4).filter(|&i| i == 1 || candidates.count > i) {
                 let mv = candidates.vectors(index);
@@ -118,19 +129,7 @@ impl Search<'_> {
         let is_small = block.size.width().min(block.size.height()) < 8;
         for &references in inter.pairs.iter().filter(|_| !is_small) {
             let candidates = self.find_candidates(block, references);
-            let contexts = ModeContexts::new(&candidates);
-            let known = InterMode {
-                mode: mode::NEAREST_NEAREST_MV,
-                references,
-                mv: candidates.vectors(0),
-                predicted: [Mv::ZERO; 2],
-                index: 0,
-                filters: [0; 2],
-                motion_mode: MotionMode::Simple,
-                motion_modes: 1,
-                warp: None,
-                contexts,
-            };
+            let known = InterMode::nearest(references, &candidates);
             self.add_way(block, known, ways);
             for index in (1..4).filter(|&i| i == 1 || candidates.count > i) {
                 let mv = candidates.vectors(index);
@@ -360,8 +359,6 @@ impl Search<'_> {
     /// Encodes a block that is predicted from other frames. `mode_bits` is the cost of the mode.
     /// Returns the cost, or infinity if it is more than the limit.
     fn encode_inter(&mut self, mut block: PlannedBlock, mode_bits: f32, limit: f32) -> f32 {
-        let index = self.plan.blocks.len();
-        self.plan.blocks.push(block);
         let (start, edges) = (self.plan.mark(), self.edges);
         let planes = block.planes(self.planes.len());
         let skip_bits = [false, true].map(|skip| {
@@ -372,18 +369,7 @@ impl Search<'_> {
             })
         });
 
-        for plane in 0..planes {
-            let (row, column) = self.place_in(plane, &block);
-            let samples = &mut self.planes[plane];
-            let stride = samples.stride();
-            let output = samples.tail_mut(row * 4, column * 4);
-            let mut predictor = Predictor {
-                frame: self.frame,
-                surroundings: self.frame.surroundings(&self.tile_rows, &self.columns, &self.blocks),
-                room: &mut self.inter.room,
-            };
-            predictor.predict_plane(&block, plane, output, stride);
-        }
+        self.predict_inter(&block);
         let error_without = self.error(&block);
         let (place, size) = ((block.row, block.column), block.size.max_tx_size());
         let mut outcome = self.encode_tree(&mut block, place, size, 0);
@@ -398,21 +384,60 @@ impl Search<'_> {
             self.plan.truncate(start);
             self.edges = edges;
             (block.skip, block.tx_splits) = (true, 0);
-            block.segment = self.edges.predict_segment(place).0;
-            self.edges.clear_coefficients(&block, self.frame.shifts(1));
             cost += skip_bits[1] + error_without;
         }
         if cost >= limit {
             return f32::INFINITY;
         }
-        for plane in 0..planes {
+        self.finish_inter(block);
+        cost
+    }
+
+    /// Encodes a block as the average of the two closest frames, without any further details.
+    /// Returns the cost, or infinity if it is more than the limit.
+    fn encode_without_details(&mut self, block: PlannedBlock, limit: f32) -> f32 {
+        let references = self.frame.header.skip_mode.expect("the frame allows this");
+        let candidates = self.find_candidates(&block, references);
+        let inter = Some(InterMode::nearest(references, &candidates));
+        let block = PlannedBlock { skip: true, skip_mode: true, inter, ..block };
+        self.predict_inter(&block);
+        let cost = self.count_bits(|writer| writer.skip(&block)) + self.error(&block);
+        if cost >= limit {
+            return f32::INFINITY;
+        }
+        self.finish_inter(block);
+        cost
+    }
+
+    /// Adds a block to the plan after everything about it has been decided.
+    fn finish_inter(&mut self, mut block: PlannedBlock) {
+        if block.skip {
+            block.segment = self.edges.predict_segment((block.row, block.column)).0;
+            self.edges.clear_coefficients(&block, self.frame.shifts(1));
+        }
+        for plane in 0..block.planes(self.planes.len()) {
             let size = block.plane_size(plane);
             let place = self.place_in(plane, &block);
             self.known.mark(plane, place, (size.width4(), size.height4()));
         }
-        self.plan.blocks[index] = block;
+        self.plan.blocks.push(block);
         self.edges.finish_block(&block, self.frame.shifts(1));
-        cost
+    }
+
+    /// Predicts all planes of a block from other frames.
+    fn predict_inter(&mut self, block: &PlannedBlock) {
+        for plane in 0..block.planes(self.planes.len()) {
+            let (row, column) = self.place_in(plane, block);
+            let samples = &mut self.planes[plane];
+            let stride = samples.stride();
+            let output = samples.tail_mut(row * 4, column * 4);
+            let mut predictor = Predictor {
+                frame: self.frame,
+                surroundings: self.frame.surroundings(&self.tile_rows, &self.columns, &self.blocks),
+                room: &mut self.inter.room,
+            };
+            predictor.predict_plane(block, plane, output, stride);
+        }
     }
 
     /// The position of a block in units of 4 samples of a plane.

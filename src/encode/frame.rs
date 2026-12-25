@@ -128,6 +128,12 @@ impl FrameContext<'_> {
         self.sequence.filter_intra && size.width().max(size.height()) <= 32
     }
 
+    /// Whether blocks of a size can be the average of the two closest frames, without any further
+    /// details.
+    pub fn allows_skip_mode(&self, size: BlockSize) -> bool {
+        self.header.skip_mode.is_some() && size.width().min(size.height()) >= 8
+    }
+
     /// What the blocks of a tile know about others.
     pub fn surroundings<'b>(
         &'b self,

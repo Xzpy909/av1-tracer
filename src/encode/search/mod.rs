@@ -519,6 +519,7 @@ impl<'a> Search<'a> {
             chroma: IntraMode::default(),
             cfl_alpha: [0; 2],
             skip: false,
+            skip_mode: false,
             segment: self.quality.segment,
             inter: None,
             tx_splits: 0,

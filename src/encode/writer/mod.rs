@@ -78,12 +78,14 @@ impl<S: SymbolSink> BlockWriter<'_, S> {
                 self.symbols.bits(index, u32::from(self.frame.header.cdef.bits));
             }
         }
-        if self.frame.inter.is_some() {
+        if self.frame.inter.is_some() && !block.skip_mode {
             self.is_inter(block);
         }
         match &block.inter {
             Some(inter) => {
-                self.inter_mode(block, inter);
+                if !block.skip_mode {
+                    self.inter_mode(block, inter);
+                }
                 if !block.skip {
                     self.tx_tree(block);
                 }
@@ -101,10 +103,16 @@ impl<S: SymbolSink> BlockWriter<'_, S> {
         self.edges.finish_block(block, self.frame.shifts(1));
     }
 
-    /// Writes whether a block has no coefficients.
+    /// Writes whether a block has no coefficients, or even no details at all.
     pub fn skip(&mut self, block: &PlannedBlock) {
-        let context = self.edges.skip_context((block.row, block.column));
-        self.symbols.flag(block.skip, &mut self.cdfs.modes.skip[context]);
+        if self.frame.allows_skip_mode(block.size) {
+            let context = self.neighbors(block).skip_mode_context();
+            self.symbols.flag(block.skip_mode, &mut self.cdfs.modes.skip_mode[context]);
+        }
+        if !block.skip_mode {
+            let context = self.edges.skip_context((block.row, block.column));
+            self.symbols.flag(block.skip, &mut self.cdfs.modes.skip[context]);
+        }
     }
 
     /// Writes the segment of a block. One without coefficients has the predicted one.
