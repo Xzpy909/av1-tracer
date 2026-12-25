@@ -38,9 +38,9 @@ Not supported:
 
 The encoder makes AVIF images and videos with 8, 10 and 12 bits, in all chroma layouts. dav1d and
 libaom decode its videos to exactly the frames that it expects, and libavif reads its images with
-everything in them. If they should look equally good, images are about 20 % smaller than those from
-libaom at speed 6, and videos are about 8 % smaller than those from libaom at speed 4. But it takes
-several times as long, see [Speed and size](#speed-and-size).
+everything in them. If they should look equally good, photos are about 20 % and screenshots about
+30 % smaller than those from libaom at speed 6, and videos are about 8 % smaller than those from
+libaom at speed 4. But it takes several times as long, see [Speed and size](#speed-and-size).
 
 ## Use
 
@@ -182,23 +182,26 @@ AVX2, one thread is 12 to 42 % faster:
 RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release
 ```
 
-Encoding an image takes about 3 seconds per megapixel on one thread, which is 6 to 7 times as long as
-libaom takes at speed 6 for single images (`--allintra`). Encoding a video takes about 3.8 seconds per
-megapixel, which is 4 times as long as libaom takes at speed 4. But the files are smaller if they
-should look equally good. The table shows how much, for 14 photos and drawings and for 9 clips that
-were not used while the encoder was developed. The clips have 65 frames with about 640x270 pixels.
+Encoding an image takes about 3 seconds per megapixel on one thread. For photos, this is 6 to 7 times
+as long as libaom takes at speed 6 for single images (`--allintra`). Encoding a video takes about 3.8
+seconds per megapixel, which is 4 times as long as libaom takes at speed 4. But the files are smaller
+if they should look equally good. The table shows how much, for 14 photos and drawings, 4 screenshots
+and 9 clips that were not used while the encoder was developed. The clips have 65 frames with about
+640x270 pixels.
 
 SSIMULACRA2 and Butteraugli (3-norm) measure how different pictures look to people, and PSNR measures
 the mean squared error. People see errors in smooth areas better than in texture, so the encoder
 spends more bits there, although this makes the squared error larger. The numbers are averages over a
-range of qualities (BD-rate).
+range of qualities (BD-rate). Screenshots, comics and other images with text or repeated patterns gain
+the most, because their blocks can have a palette, or be copied from another place in the image.
 
 | Compared with | Same SSIMULACRA2 | Same Butteraugli | Same PSNR |
 | --- | ---: | ---: | ---: |
-| Images (4:4:4): libaom 3.8, speed 6 | -21.0 % | -22.9 % | -3.8 % |
-| Images (4:2:0): libaom 3.8, speed 6 | -20.5 % | -18.9 % | -4.3 % |
-| Videos: libaom 3.8, speed 4 | -8.5 % | -7.3 % | +6.8 % |
-| Videos: SVT-AV1 1.7, preset 5 | -7.6 % | -9.5 % | +10.2 % |
+| Photos and drawings (4:4:4): libaom 3.8, speed 6 | -21.0 % | -22.9 % | -3.8 % |
+| Photos and drawings (4:2:0): libaom 3.8, speed 6 | -20.5 % | -18.9 % | -4.3 % |
+| Screenshots (4:4:4): libaom 3.8, speed 6 | -31.7 % | -29.3 % | -22.0 % |
+| Videos: libaom 3.8, speed 4 | -8.9 % | -7.1 % | +6.1 % |
+| Videos: SVT-AV1 1.7, preset 5 | -7.9 % | -9.4 % | +9.6 % |
 
 ## Tests
 
