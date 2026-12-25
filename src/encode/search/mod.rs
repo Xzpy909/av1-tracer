@@ -27,6 +27,7 @@ use crate::grid::Grid;
 use crate::pool::Shared;
 use crate::predict::intra::{EdgeFilter, IntraMode, IntraPredictor};
 use crate::predict::known::KnownParts;
+use crate::threads::Threads;
 use crate::tile::coefficients::Levels;
 use crate::tile::Partition;
 use inter::InterSearch;
@@ -190,11 +191,16 @@ impl<'a> Search<'a> {
 
     /// Goes through the row. `above` is what the row above leaves behind, if there is one in the
     /// tile, and `below` is where to put the same for the next row.
-    pub fn run(mut self, above: Option<&Shared<RowEnd>>, below: &Shared<RowEnd>) -> SearchedRow {
+    pub fn run(
+        mut self,
+        above: Option<&Shared<RowEnd>>,
+        below: &Shared<RowEnd>,
+        threads: &Threads,
+    ) -> SearchedRow {
         let count = self.columns.len().div_ceil(SUPERBLOCK);
         for i in 0..count {
             match above {
-                Some(above) => self.take_row_above(above, i, count),
+                Some(above) => threads.wait_for(above, |end| self.take_row_above(end, i, count)),
                 None => self.edges.above = Edge::default(),
             }
             let square = Square {
@@ -212,39 +218,38 @@ impl<'a> Search<'a> {
         SearchedRow { planes: self.planes, plan: self.plan }
     }
 
-    /// Waits for the superblock above the next one, and for the one to the right of it.
-    fn take_row_above(&mut self, above: &Shared<RowEnd>, i: usize, count: usize) {
+    /// Takes what is known about the superblock above the next one, and the one to the right of
+    /// it. Gives nothing if they are not finished yet.
+    fn take_row_above(&mut self, end: &mut RowEnd, i: usize, count: usize) -> Option<()> {
         let needed = (i + 2).min(count);
         let first = if i > 0 { i + 1 } else { 0 };
-        above.wait_for(|end| {
-            if end.edges.len() < needed {
-                return None;
-            }
-            self.edges.above = end.edges[i];
-            if i == 0 {
-                self.cdfs = end.cdfs.take().expect("the first superblocks are done");
-            }
-            for (plane, (samples, line)) in self.planes.iter_mut().zip(&end.lines).enumerate() {
-                let width = 64 >> self.frame.shifts(plane).0;
-                let start = samples.columns().start;
-                let columns = start + first.min(needed) * width..start + needed * width;
-                let part = &line[columns.start - start..columns.end - start];
-                let row = samples.rows().start;
-                samples.row_mut(row, columns).copy_from_slice(part);
-            }
-            if self.frame.has_vectors() {
-                for i in first.min(needed)..needed {
-                    let start = self.columns.start + i * SUPERBLOCK;
-                    let blocks = &end.blocks[i * ROWS_ABOVE * SUPERBLOCK..];
-                    let rows = blocks.chunks_exact(SUPERBLOCK).take(ROWS_ABOVE);
-                    for (row, blocks) in (self.row - ROWS_ABOVE..).zip(rows) {
-                        let columns = start..start + SUPERBLOCK;
-                        self.blocks.row_mut(row, columns).copy_from_slice(blocks);
-                    }
+        if end.edges.len() < needed {
+            return None;
+        }
+        self.edges.above = end.edges[i];
+        if i == 0 {
+            self.cdfs = end.cdfs.take().expect("the first superblocks are done");
+        }
+        for (plane, (samples, line)) in self.planes.iter_mut().zip(&end.lines).enumerate() {
+            let width = 64 >> self.frame.shifts(plane).0;
+            let start = samples.columns().start;
+            let columns = start + first.min(needed) * width..start + needed * width;
+            let part = &line[columns.start - start..columns.end - start];
+            let row = samples.rows().start;
+            samples.row_mut(row, columns).copy_from_slice(part);
+        }
+        if self.frame.has_vectors() {
+            for i in first.min(needed)..needed {
+                let start = self.columns.start + i * SUPERBLOCK;
+                let blocks = &end.blocks[i * ROWS_ABOVE * SUPERBLOCK..];
+                let rows = blocks.chunks_exact(SUPERBLOCK).take(ROWS_ABOVE);
+                for (row, blocks) in (self.row - ROWS_ABOVE..).zip(rows) {
+                    let columns = start..start + SUPERBLOCK;
+                    self.blocks.row_mut(row, columns).copy_from_slice(blocks);
                 }
             }
-            Some(())
-        });
+        }
+        Some(())
     }
 
     /// The samples of a superblock in all planes.

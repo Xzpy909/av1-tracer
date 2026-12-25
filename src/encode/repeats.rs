@@ -7,8 +7,8 @@ use super::motion::Offset;
 use super::pyramid::{difference, SmallPlane};
 use crate::block::mode;
 use crate::grid::Grid;
-use crate::pool::in_parallel;
 use crate::predict::intra::{IntraMode, IntraPredictor};
+use crate::threads::Threads;
 
 /// The size of superblocks in luma samples.
 const SUPERBLOCK: usize = 64;
@@ -43,7 +43,7 @@ pub(super) struct Repeats {
 impl Repeats {
     /// Looks for repeated parts. Gives nothing if there are only a few, because images with copies
     /// have to go without all filters.
-    pub fn find(original: &Original, threads: usize) -> Option<Self> {
+    pub fn find(original: &Original, threads: &Threads) -> Option<Self> {
         let plane = &original.luma.planes[0];
         let equal = find_equal(plane);
         for (step, min_share) in MIN_SHARES {
@@ -73,7 +73,7 @@ impl Repeats {
     }
 
     /// Makes errors count more in the squares that others will be copied from.
-    pub fn raise_weights(&self, original: &Original, weights: &mut Grid<f32>, threads: usize) {
+    pub fn raise_weights(&self, original: &Original, weights: &mut Grid<f32>, threads: &Threads) {
         let importance = self.importance(original, threads);
         for (weight, importance) in weights.data_mut().iter_mut().zip(importance.data()) {
             *weight *= importance.powf(IMPORTANCE_POWER);
@@ -82,10 +82,10 @@ impl Repeats {
 
     /// How much each square counts for itself and for those that will be copied from it. This is 1
     /// if there are none.
-    fn importance(&self, original: &Original, threads: usize) -> Grid<f32> {
+    fn importance(&self, original: &Original, threads: &Threads) -> Grid<f32> {
         let (rows, columns) = (self.equal.rows(), self.equal.columns());
         let place = |square: (usize, usize)| self.equal[square].or(self.similar[square]);
-        let shares = in_parallel(threads, rows.clone().collect(), |row| {
+        let shares = threads.in_parallel(rows.clone().collect(), |row| {
             let share = |column: usize| {
                 let (all, saved) = compare(original, (row, column), place((row, column)));
                 saved / all.max(1.0)
@@ -167,10 +167,10 @@ fn compare(
 }
 
 /// Finds the most similar place that is not far away, for one of `step` squares in each direction.
-fn find_similar(plane: &SmallPlane, step: usize, threads: usize) -> Places {
+fn find_similar(plane: &SmallPlane, step: usize, threads: &Threads) -> Places {
     let size = SIZE * step;
     let (rows, columns) = (plane.height.div_ceil(size), plane.width.div_ceil(size));
-    let found = in_parallel(threads, (0..rows).collect(), |row| {
+    let found = threads.in_parallel((0..rows).collect(), |row| {
         let find = |column: usize| Square::new(plane, row * size, column * size).look_around();
         (0..columns).map(find).collect::<Vec<_>>()
     });
@@ -437,12 +437,12 @@ mod tests {
             true => noise[row % 64 * 256 + column],
             false => 100,
         });
-        let repeats = Repeats::find(&original, 2).unwrap();
+        let repeats = Repeats::find(&original, &Threads::new(2)).unwrap();
         let place = |row: usize, column: usize| repeats.offsets((row, column), (8, 8)).last();
         assert_eq!(place(0, 64), None);
         assert_eq!(place(2 * 64, 64), Some((-2 * 64, 0)));
         assert_eq!(place(5 * 64 + 56, 0), Some((-3 * 64, 0)));
-        let importance = repeats.importance(&original, 2);
+        let importance = repeats.importance(&original, &Threads::new(2));
         for (row, expected) in [3.0, 1.0, 2.0, 1.0, 1.0, 1.0].into_iter().enumerate() {
             let squares = (row * 8..row * 8 + 8).flat_map(|row| (0..32).map(move |c| (row, c)));
             for square in squares {
@@ -461,7 +461,7 @@ mod tests {
         });
         let plane = &original.luma.planes[0];
         assert!(find_equal(plane).data().iter().all(Option::is_none));
-        let places = find_similar(plane, 1, 2);
+        let places = find_similar(plane, 1, &Threads::new(2));
         for (row, column) in (0..16).flat_map(|row| (1..48).map(move |column| (row, column))) {
             let expected = (row >= 8).then_some((-64, -5));
             assert_eq!(places[(row, column)], expected, "{row}, {column}");
@@ -504,7 +504,7 @@ mod tests {
             image(7, 5, |row, column| 9 * row + column),
         ];
         for (i, original) in images.iter().enumerate() {
-            assert!(Repeats::find(original, 2).is_none(), "image {i}");
+            assert!(Repeats::find(original, &Threads::new(2)).is_none(), "image {i}");
         }
     }
 }

@@ -28,7 +28,7 @@ use crate::error::{DecodeError, Result};
 use crate::frame::{Frame, Picture};
 use crate::header::{ChromaLayout, ColorInfo, FrameSize};
 use crate::obu::{read_obu, ObuKind};
-use crate::pool::in_parallel;
+use crate::threads::in_parallel;
 use boxes::{Colors, Item, Kind, Meta, Property, Reader, Transform};
 use color::Alpha;
 use raster::{Raster, Sample};

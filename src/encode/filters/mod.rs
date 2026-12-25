@@ -14,6 +14,7 @@ use crate::filter::cdef::filter_directions;
 use crate::filter::CodedFrame;
 use crate::grid::Grid;
 use crate::header::{FrameHeader, FrameSize, SequenceHeader};
+use crate::threads::Threads;
 use std::ops::Range;
 
 /// What the filters need to know about the blocks of a frame.
@@ -74,7 +75,7 @@ pub(super) struct Filters<'a> {
     /// How much squared errors count in each plane, compared with bits.
     pub weights: [f32; 3],
     pub quality: &'a FrameQuality,
-    pub threads: usize,
+    pub threads: &'a Threads,
 }
 
 impl Filters<'_> {

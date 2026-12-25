@@ -11,7 +11,7 @@ use super::pyramid::difference;
 use super::quality::geometric_average;
 use crate::block::Mv;
 use crate::grid::Grid;
-use crate::pool::in_parallel;
+use crate::threads::Threads;
 
 /// How much each 16x16 luma samples of a frame count. This is 1 if no other frame depends on them.
 pub(super) type Importance = Grid<f32>;
@@ -42,10 +42,10 @@ pub(super) fn find_importance(
     frames: &[&Original],
     step: f32,
     goes_on: bool,
-    threads: usize,
+    threads: &Threads,
 ) -> Vec<Importance> {
     let positions = positions(frames.len() - 1);
-    let compared = in_parallel(threads, positions.clone(), |position| {
+    let compared = threads.in_parallel(positions.clone(), |position| {
         let others = position.others.map(|other| other.map(|other| frames[other]));
         compare(frames[position.index], others, step)
     });
@@ -226,7 +226,7 @@ mod tests {
         };
         let frames: Vec<Original> = (0..9).map(&mut change).collect();
         let frames: Vec<&Original> = frames.iter().collect();
-        let find = |goes_on| find_importance(&frames, 10.0, goes_on, 2);
+        let find = |goes_on| find_importance(&frames, 10.0, goes_on, &Threads::new(2));
         let importance = find(false);
         assert_eq!(importance.len(), frames.len());
         // All 8 frames after the first one depend on it, but many also on others.

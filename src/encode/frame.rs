@@ -24,7 +24,8 @@ use crate::header::{
 };
 use crate::motion::{project_motion, save_motion, SavedMotion};
 use crate::obu::ObuKind;
-use crate::pool::{in_parallel, Shared};
+use crate::pool::{FailureGuard, Shared};
+use crate::threads::Threads;
 use crate::tile::candidates::Surroundings;
 use crate::tile::restoration::Previous;
 use std::ops::Range;
@@ -174,7 +175,7 @@ impl<'a> InterContext<'a> {
         header: &FrameHeader,
         references: &'a References,
         luma: &'a Pyramid,
-        threads: usize,
+        threads: &Threads,
     ) -> Self {
         let mut names: Vec<i8> = Vec::new();
         let number = |name: i8| references[name as usize].as_ref().map(|frame| frame.number);
@@ -183,7 +184,7 @@ impl<'a> InterContext<'a> {
                 names.push(name);
             }
         }
-        let found = in_parallel(threads, names.clone(), |name| {
+        let found = threads.in_parallel(names.clone(), |name| {
             let reference = references[name as usize].as_ref()?;
             Some(guess_motion(luma, &reference.luma))
         });
@@ -220,7 +221,7 @@ pub(super) fn encode_frame(
     mut header: FrameHeader,
     sources: Sources,
     quality: &FrameQuality,
-    threads: usize,
+    threads: &Threads,
     data: &mut Vec<u8>,
 ) -> Reference {
     let size = header.size;
@@ -291,33 +292,22 @@ pub(super) fn encode_frame(
     Reference { header: Arc::new(header), picture, cdfs, segments: None, motion }
 }
 
-/// Lets the next row know if a thread panics, so that it does not wait forever.
-struct FailureGuard<'a>(&'a Shared<RowEnd>);
-
-impl Drop for FailureGuard<'_> {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            self.0.fail();
-        }
-    }
-}
-
 /// Decides how to encode the blocks of a tile, and copies the result to the planes of the frame.
 /// Returns a plan for each row of superblocks.
 fn search_tile(
     frame: &FrameContext,
     rows: &Range<usize>,
     columns: &Range<usize>,
-    threads: usize,
+    threads: &Threads,
     planes: &mut [Grid<u16>],
 ) -> Vec<Plan> {
     let starts: Vec<usize> = rows.clone().step_by(1 << (SUPERBLOCK_LOG2 - 2)).collect();
     let ends: Vec<Shared<RowEnd>> = starts.iter().map(|_| Shared::default()).collect();
     // Each row stays two superblocks behind the one above.
-    let results = in_parallel(threads, starts.iter().enumerate().collect(), |(i, &row)| {
+    let results = threads.in_parallel(starts.iter().enumerate().collect(), |(i, &row)| {
         let _guard = FailureGuard(&ends[i]);
         let above = i.checked_sub(1).map(|i| &ends[i]);
-        Search::new(frame, row, rows.clone(), columns.clone()).run(above, &ends[i])
+        Search::new(frame, row, rows.clone(), columns.clone()).run(above, &ends[i], threads)
     });
     let copy = |(&row, result): (&usize, SearchedRow)| {
         for (plane, (output, samples)) in planes.iter_mut().zip(&result.planes).enumerate() {

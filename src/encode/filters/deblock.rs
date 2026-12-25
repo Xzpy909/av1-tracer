@@ -4,7 +4,6 @@ use super::Filters;
 use crate::filter::deblock::Deblock;
 use crate::grid::Grid;
 use crate::header::FrameHeader;
-use crate::pool::in_parallel;
 
 const MAX_LEVEL: u8 = 63;
 
@@ -25,7 +24,7 @@ impl Filters<'_> {
         for (plane, samples) in planes.iter().enumerate().skip(1) {
             self.improve_levels(header, samples, plane, &[plane + 1], 4);
         }
-        in_parallel(self.threads, planes.iter_mut().enumerate().collect(), |(plane, samples)| {
+        self.threads.in_parallel(planes.iter_mut().enumerate().collect(), |(plane, samples)| {
             self.smooth_plane(header, plane, samples);
         });
     }
@@ -54,7 +53,7 @@ impl Filters<'_> {
             let center = best.1;
             let mut levels = vec![center.saturating_sub(step), (center + step).min(MAX_LEVEL)];
             levels.retain(|&level| level != center);
-            let results = in_parallel(self.threads, levels, |level| (error(level), level));
+            let results = self.threads.in_parallel(levels, |level| (error(level), level));
             best = results.into_iter().fold(best, |a, b| if b < a { b } else { a });
             if best.1 == center {
                 step /= 2;

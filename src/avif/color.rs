@@ -5,7 +5,7 @@ use super::{Format, Upsampling};
 use crate::error::{DecodeError, Result};
 use crate::frame::{Frame, Plane};
 use crate::header::{ChromaLayout, ChromaPosition, ColorInfo};
-use crate::pool::in_parallel;
+use crate::threads::in_parallel;
 
 /// How to get from the planes to RGB.
 enum Conversion {

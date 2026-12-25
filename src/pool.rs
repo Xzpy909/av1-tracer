@@ -76,6 +76,11 @@ impl<T> Shared<T> {
         self.changed.notify_all();
     }
 
+    /// Looks for something in the value.
+    pub fn look<R>(&self, find: impl FnOnce(&mut T) -> Option<R>) -> Option<R> {
+        find(&mut lock(&self.state).value)
+    }
+
     /// Waits until something can be found in the value.
     pub fn wait_for<R>(&self, mut find: impl FnMut(&mut T) -> Option<R>) -> R {
         let mut state = lock(&self.state);
@@ -92,6 +97,17 @@ impl<T> Shared<T> {
     pub fn fail(&self) {
         lock(&self.state).has_failed = true;
         self.changed.notify_all();
+    }
+}
+
+/// Lets the others know if this thread panics, so that they do not wait forever.
+pub(crate) struct FailureGuard<'a, T>(pub &'a Shared<T>);
+
+impl<T> Drop for FailureGuard<'_, T> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.fail();
+        }
     }
 }
 
@@ -246,57 +262,10 @@ impl Queue {
     }
 }
 
-/// Does independent pieces of work on several threads, and gives the results in the same order.
-/// This is for work that borrows something, and it returns when everything is done.
-pub(crate) fn in_parallel<I: Send, R: Send>(
-    threads: usize,
-    items: Vec<I>,
-    work: impl Fn(I) -> R + Sync,
-) -> Vec<R> {
-    let helpers = threads.min(items.len()).saturating_sub(1);
-    if helpers == 0 {
-        return items.into_iter().map(work).collect();
-    }
-    let items = Mutex::new(items.into_iter().enumerate());
-    let run = || {
-        let mut results = Vec::new();
-        loop {
-            // The lock must not last while the work is done.
-            let next = lock(&items).next();
-            let Some((index, item)) = next else { return results };
-            results.push((index, work(item)));
-        }
-    };
-    let mut results = std::thread::scope(|scope| {
-        let builder = || std::thread::Builder::new().name("av1-tracer".into());
-        // Without another thread, the ones that are there do all the work.
-        let threads: Vec<_> =
-            (0..helpers).map_while(|_| builder().spawn_scoped(scope, run).ok()).collect();
-        let mut results = run();
-        for thread in threads {
-            match thread.join() {
-                Ok(others) => results.extend(others),
-                Err(panic) => std::panic::resume_unwind(panic),
-            }
-        }
-        results
-    });
-    results.sort_unstable_by_key(|(index, _)| *index);
-    results.into_iter().map(|(_, result)| result).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-
-    #[test]
-    fn results_are_in_order() {
-        for threads in [0, 1, 3, 100] {
-            let results = in_parallel(threads, (0..50).collect(), |i: usize| i * i);
-            assert!(results.into_iter().eq((0..50).map(|i| i * i)));
-        }
-    }
 
     #[test]
     fn all_tasks_run() {

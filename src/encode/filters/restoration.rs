@@ -9,7 +9,6 @@ use crate::encode::restoration::{write_filter, WienerFilter};
 use crate::filter::restoration::{Buffers, Units, REACH, STRIDE};
 use crate::grid::Grid;
 use crate::header::{FrameHeader, Restoration, RestorationKind};
-use crate::pool::in_parallel;
 use crate::tile::restoration::{Previous, RestorationFilter, WIENER_LIMITS};
 
 /// The places of the two directions in a filter
@@ -33,7 +32,7 @@ impl Filters<'_> {
         let unit_size_log2 = if header.quantization.base_index < 100 { 7 } else { 8 };
         header.restoration = [Restoration { kind: RestorationKind::None, unit_size_log2 }; 3];
         let work = planes.iter_mut().zip(deblocked).enumerate().collect();
-        let all = in_parallel(self.threads, work, |(plane, (samples, deblocked))| {
+        let all = self.threads.in_parallel(work, |(plane, (samples, deblocked))| {
             let mut buffers = Buffers::default();
             let mut units = Units::without_filters(self.sequence, header, plane);
             let search = UnitSearch { filters: self, plane, deblocked, samples };

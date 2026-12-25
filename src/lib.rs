@@ -53,6 +53,7 @@ mod predict;
 mod stream;
 mod symbol;
 mod tables;
+mod threads;
 mod tile;
 mod transform;
 

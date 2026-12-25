@@ -6,7 +6,6 @@ use crate::filter::cdef::{add_blocks, mark_outside, Block, Filter};
 use crate::filter::CodedFrame;
 use crate::grid::Grid;
 use crate::header::{Cdef, CdefStrength, FrameHeader};
-use crate::pool::in_parallel;
 
 /// The strengths to choose from: along the lines in a block, and across them. Others are rarely
 /// better than these.
@@ -48,7 +47,7 @@ impl Filters<'_> {
         let frame = self.frame(header, &choices);
         mark_outside(&frame, 0..size.mi_rows * 4, planes);
         let planes = &*planes;
-        let results = in_parallel(self.threads, (0..rows).collect(), |row| {
+        let results = self.threads.in_parallel((0..rows).collect(), |row| {
             let mut errors = Errors::default();
             let mut areas = Vec::new();
             let mut blocks = Vec::new();

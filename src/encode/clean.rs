@@ -8,8 +8,8 @@ use super::frame::Original;
 use super::motion::{guess_motion, refine, Guesses, WholeSamples};
 use super::quality::squared_error;
 use crate::block::Mv;
-use crate::pool::in_parallel;
 use crate::predict::inter::{predict, Buffers, Motion, Scale, Source, ToSamples, SHARP};
+use crate::threads::Threads;
 
 /// So many frames before and after a frame help to clean it.
 pub(super) const REACH: usize = 3;
@@ -45,15 +45,14 @@ pub(super) fn clean(
     original: &Original,
     others: &[&Original],
     step: f32,
-    threads: usize,
+    threads: &Threads,
 ) -> Original {
-    let others = in_parallel(threads, others.to_vec(), |other| {
-        (other, guess_motion(&original.luma, &other.luma))
-    });
+    let others = threads
+        .in_parallel(others.to_vec(), |other| (other, guess_motion(&original.luma, &other.luma)));
     let unit = (1u32 << (2 * (original.picture.bit_depth - 8))) as f32;
     let cleaner = Cleaner { original, others, tolerance: step.powi(2).min(MAX_TOLERANCE) * unit };
     let rows: Vec<usize> = (0..original.planes()[0].rows().end / SIZE).collect();
-    let cleaned = in_parallel(threads, rows, |row| cleaner.clean_row(row));
+    let cleaned = threads.in_parallel(rows, |row| cleaner.clean_row(row));
     let mut planes = original.planes().to_vec();
     for (i, plane) in planes.iter_mut().enumerate() {
         let samples = cleaned.iter().flat_map(|row| &row[i]);
@@ -261,7 +260,7 @@ mod tests {
             })
             .collect();
         let others = [&frames[1], &frames[0], &frames[3], &frames[4]];
-        let result = clean(&frames[2], &others, 20.0, 2);
+        let result = clean(&frames[2], &others, 20.0, &Threads::new(2));
         let (before, after) = (error(&frames[2], &clear), error(&result, &clear));
         assert!(after < 0.35 * before, "the error is {after} instead of {before}");
     }
@@ -275,7 +274,7 @@ mod tests {
             planes[0].data_mut().iter_mut().for_each(|sample| *sample = random.below(256) as u16);
             frame.with_planes(planes)
         };
-        let result = clean(&frame, &[&noise(), &noise()], 20.0, 2);
+        let result = clean(&frame, &[&noise(), &noise()], 20.0, &Threads::new(2));
         // Only a block with a single color can look like the space outside of a frame.
         let samples = result.planes()[0].data().iter().zip(frame.planes()[0].data());
         let largest = samples.map(|(&a, &b)| a.abs_diff(b)).max();
