@@ -127,7 +127,7 @@ fn encode_samples<T: Copy + PartialEq + Into<f32>>(
     let icc_profile = image.icc_profile.as_deref().filter(|profile| !profile.is_empty());
     let layout = options.layout.unwrap_or_else(|| {
         // Not all programs accept a profile for RGB if there is no color.
-        let has_gray_profile = icc_profile.map_or(true, |p| p.get(16..20) == Some(b"GRAY"));
+        let has_gray_profile = icc_profile.is_none_or(|p| p.get(16..20) == Some(b"GRAY"));
         match (is_gray(samples, image.channels as usize), has_gray_profile) {
             (true, true) => ChromaLayout::Monochrome,
             (true, false) => ChromaLayout::Yuv420,

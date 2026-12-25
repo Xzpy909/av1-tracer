@@ -24,12 +24,11 @@ use crate::header::{
 };
 use crate::motion::{project_motion, save_motion, SavedMotion};
 use crate::obu::ObuKind;
-use crate::pool::{FailureGuard, Shared};
 use crate::threads::Threads;
 use crate::tile::candidates::Surroundings;
 use crate::tile::restoration::Previous;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// A frame to encode.
 pub(super) struct Original {
@@ -311,13 +310,22 @@ fn search_tile(
     planes: &mut [Grid<u16>],
 ) -> Vec<Plan> {
     let starts: Vec<usize> = rows.clone().step_by(1 << (SUPERBLOCK_LOG2 - 2)).collect();
-    let ends: Vec<Shared<RowEnd>> = starts.iter().map(|_| Shared::default()).collect();
+    let ends: Vec<Mutex<RowEnd>> = starts.iter().map(|_| Mutex::default()).collect();
+    let count = columns.len().div_ceil(1 << (SUPERBLOCK_LOG2 - 2));
     // Each row stays two superblocks behind the one above.
-    let results = threads.in_parallel(starts.iter().enumerate().collect(), |(i, &row)| {
-        let _guard = FailureGuard(&ends[i]);
-        let above = i.checked_sub(1).map(|i| &ends[i]);
-        Search::new(frame, row, rows.clone(), columns.clone()).run(above, &ends[i], threads)
+    let searches = starts.iter().map(|_| (None, None)).collect();
+    let results = threads.in_rows(searches, count, 2, |i, (started, result)| {
+        let mut search = started.take().unwrap_or_else(|| {
+            Box::new(Search::new(frame, starts[i], rows.clone(), columns.clone()))
+        });
+        search.search_next(i.checked_sub(1).map(|above| &ends[above]), &ends[i]);
+        if search.is_finished() {
+            *result = Some(search.finish());
+        } else {
+            *started = Some(search);
+        }
     });
+    let results = results.into_iter().map(|(_, result)| result.expect("each row gets finished"));
     let copy = |(&row, result): (&usize, SearchedRow)| {
         for (plane, (output, samples)) in planes.iter_mut().zip(&result.planes).enumerate() {
             let start = (row * 4) >> frame.shifts(plane).1;

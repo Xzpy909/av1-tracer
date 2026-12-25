@@ -204,7 +204,7 @@ impl Decoder {
     fn is_wanted(&self, obu: &Obu) -> bool {
         let is_general = matches!(obu.kind, ObuKind::SequenceHeader | ObuKind::TemporalDelimiter);
         let is_included = |point: &OperatingPoint| point.contains(obu.temporal_id, obu.spatial_id);
-        is_general || !obu.has_layers || self.operating_point().map_or(true, is_included)
+        is_general || !obu.has_layers || self.operating_point().is_none_or(is_included)
     }
 
     fn decode_obu(&mut self, obu: &Obu) -> Result<()> {

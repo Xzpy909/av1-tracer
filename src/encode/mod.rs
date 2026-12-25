@@ -23,6 +23,7 @@ mod repeats;
 mod restoration;
 mod scenes;
 mod search;
+mod section;
 mod symbol;
 mod transform;
 mod visibility;
@@ -32,22 +33,23 @@ use crate::decoder::default_threads;
 use crate::error::EncodeError;
 use crate::frame::{check_bit_depth, Frame};
 use crate::header::{
-    skip_mode_references, BlockDeltas, Cdef, Choice, ChromaLayout, ColorInfo, FilmGrain,
-    FrameHeader, FrameSize, FrameType, LoopFilter, OperatingPoint, Segmentation, SequenceHeader,
-    StreamInfo, TileInfo, TxMode, MAX_SEGMENTS,
+    BlockDeltas, Cdef, Choice, ChromaLayout, ColorInfo, FilmGrain, FrameHeader, FrameSize,
+    FrameType, LoopFilter, OperatingPoint, Segmentation, SequenceHeader, StreamInfo, TileInfo,
+    TxMode, MAX_SEGMENTS,
 };
 use crate::obu::ObuKind;
-use crate::threads::{Job, Threads};
+use crate::threads::Threads;
 use bits::write_obu;
 use frame::{encode_frame, Original, Sources};
-use group::{PlannedFrame, References, Slots, Step, BASE_LEVEL, GROUP_SIZE};
-use importance::{find_importance, Importance};
+use group::{Slots, GROUP_SIZE};
 use palette::has_few_colors;
-use quality::{matrix_levels, quantization, segmentation, step_size, FrameQuality, WEIGHT_SIZE};
+use quality::{matrix_levels, quantization, segmentation, step_size, FrameQuality};
 use repeats::Repeats;
 use scenes::is_new_scene;
+use search::SUPERBLOCK_LOG2;
+use section::{Section, Work};
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Settings for an [`Encoder`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -115,42 +117,22 @@ pub struct Encoder {
     /// What all frames have in common. This is known from the first one on.
     sequence: Option<SequenceHeader>,
     /// Frames that wait until enough of those after them are known.
-    waiting: VecDeque<Original>,
+    waiting: VecDeque<Arc<Original>>,
     /// The last frames before those that wait.
-    earlier: Vec<Original>,
+    earlier: Vec<Arc<Original>>,
     /// The number of the first frame that waits.
     next_number: usize,
     /// The number of the next key frame.
     next_key: usize,
     /// The frames that others can refer to.
     slots: Slots,
-    /// How much the parts of the next frames matter for others.
-    importance: Vec<Importance>,
     /// Whether all frames are there.
     is_complete: bool,
-}
-
-/// A frame of a group that should be encoded.
-struct InterFrame {
-    /// The place in the group.
-    index: usize,
-    level: usize,
-    is_shown: bool,
-    /// Where the seven reference frames are, and the same frames by their names.
-    ref_slots: [u8; 7],
-    references: References<PlannedFrame>,
-    /// The slots that this frame goes to, with one bit for each.
-    refresh: u8,
-    /// The same frame for those that refer to it.
-    planned: Arc<PlannedFrame>,
-}
-
-/// What a step for a group adds to the video.
-enum Part<'scope> {
-    /// A new frame, and whether it is shown right away.
-    Encoded(Job<'scope, (Vec<u8>, Frame)>, bool),
-    /// A frame from before, and its slot.
-    ShownAgain(Arc<PlannedFrame>, usize),
+    threads: Threads,
+    /// The number of key frames and groups so far.
+    sections: usize,
+    /// The key frames and groups that threads are working on.
+    in_work: VecDeque<Work>,
 }
 
 impl Encoder {
@@ -160,6 +142,7 @@ impl Encoder {
             return Err(EncodeError::Unsupported("encoding without any loss"));
         }
         settings.bit_depth.map_or(Ok(()), check_bit_depth)?;
+        let threads = Threads::for_jobs(settings.threads);
         Ok(Encoder {
             settings,
             sequence: None,
@@ -168,8 +151,10 @@ impl Encoder {
             next_number: 0,
             next_key: 0,
             slots: Slots::default(),
-            importance: Vec::new(),
             is_complete: false,
+            threads,
+            sections: 0,
+            in_work: VecDeque::new(),
         })
     }
 
@@ -190,11 +175,12 @@ impl Encoder {
         if let Some(last) = self.waiting.back().or(self.earlier.last()) {
             original.starts_scene = is_new_scene(&last.luma, &original.luma);
         }
-        self.waiting.push_back(original);
-        let mut packets = Vec::new();
+        self.waiting.push_back(Arc::new(original));
         while self.waiting.len() > GROUP_SIZE + clean::REACH {
-            self.encode_next(&mut packets);
+            self.start_next();
         }
+        let mut packets = Vec::new();
+        self.finish_work(self.most_in_work(), &mut packets);
         Ok(packets)
     }
 
@@ -203,27 +189,65 @@ impl Encoder {
         let mut packets = Vec::new();
         self.is_complete = true;
         while !self.waiting.is_empty() {
-            self.encode_next(&mut packets);
+            self.start_next();
+            self.finish_work(self.most_in_work(), &mut packets);
         }
+        self.finish_work(0, &mut packets);
         Ok(packets)
     }
 
-    /// Encodes the next key frame or the next group.
-    fn encode_next(&mut self, packets: &mut Vec<Packet>) {
-        let threads = &Threads::new(self.settings.threads);
-        let mut count = self.count_until_key(0).min(GROUP_SIZE).min(self.waiting.len());
+    /// So many frames can be in work when packets are returned. More of them keep more threads busy,
+    /// but need more memory.
+    fn most_in_work(&self) -> usize {
+        let threads = self.settings.threads;
+        let Some(sequence) = self.sequence.as_ref().filter(|_| threads > 1) else { return 0 };
+        let count = |length: u32| (length as usize).div_ceil(1 << SUPERBLOCK_LOG2);
+        let (columns, rows) = (count(sequence.info.max_width), count(sequence.info.max_height));
+        // In a frame, each row of superblocks stays two of them behind the one above. So only this
+        // many threads can work on it at the same time, times two because on average about two
+        // frames of a group can be encoded at once.
+        let busy = (2 * columns * rows / (columns + 2 * rows)).max(1);
+        ((threads + busy / 2) / busy).clamp(1, 4) * GROUP_SIZE
+    }
+
+    /// Starts to encode the next key frame or the next group.
+    fn start_next(&mut self) {
+        let sequence = self.sequence.clone().expect("this is known from the first frame on");
+        let count = self.count_until_key(0).min(GROUP_SIZE).min(self.waiting.len());
         if count == 0 {
-            count = 1;
             self.next_key = self.next_number + self.settings.key_distance.max(1);
-            self.find_importance(1, threads);
-            packets.push(self.encode_key_frame(threads));
-        } else {
-            self.find_importance(0, threads);
-            self.encode_group(count, threads, packets);
         }
-        self.next_number += count;
-        self.earlier.extend(self.waiting.drain(..count));
+        let mut scene_length = self.count_until_key(1);
+        if self.is_complete {
+            scene_length = scene_length.min(self.waiting.len());
+        }
+        let section = Section {
+            settings: self.settings.clone(),
+            sequence,
+            first_number: self.next_number,
+            earlier: self.earlier.clone(),
+            frames: self.waiting.iter().cloned().collect(),
+            scene_length,
+            importance: OnceLock::new(),
+            index: self.sections,
+        };
+        let work = match count {
+            0 => section.start_key_frame(&mut self.slots, &self.threads),
+            _ => section.start_group(count, &mut self.slots, &self.threads),
+        };
+        self.sections += 1;
+        self.next_number += work.count;
+        self.earlier.extend(self.waiting.drain(..work.count));
         self.earlier.drain(..self.earlier.len().saturating_sub(clean::REACH));
+        self.in_work.push_back(work);
+    }
+
+    /// Waits for the oldest frames in work until there are at most so many.
+    fn finish_work(&mut self, limit: usize, packets: &mut Vec<Packet>) {
+        while self.in_work.iter().map(|work| work.count).sum::<usize>() > limit {
+            let work = self.in_work.pop_front().expect("there are frames in work");
+            work.finish(packets);
+        }
     }
 
     /// The number of frames until the next key frame. `first` is the index of the first one that
@@ -241,210 +265,6 @@ impl Encoder {
             (Some(before), Some(after)) => !is_new_scene(&before.luma, &after.luma),
             _ => false,
         }
-    }
-
-    /// Finds out how much the frames of the next group matter for others, and also the one before
-    /// it. `first` is the index of the first frame of the group.
-    fn find_importance(&mut self, first: usize, threads: &Threads) {
-        let mut left = self.count_until_key(1) - first;
-        if self.is_complete {
-            left = left.min(self.waiting.len() - first);
-        }
-        let count = left.min(GROUP_SIZE).min(self.waiting.len() - first);
-        let before = if first > 0 { self.waiting.front() } else { self.earlier.last() };
-        let frames = before.into_iter().chain(self.waiting.iter().skip(first).take(count));
-        let frames: Vec<&Original> = frames.collect();
-        let step = step_size(self.settings.quantizer, self.sequence().info.bit_depth);
-        self.importance = find_importance(&frames, step, left > count, threads);
-    }
-
-    /// Chooses how well the parts of a frame of the next group should look. `position` is that in
-    /// the group, and the frame before the group has the position 0.
-    fn choose_quality(&self, original: &Original, position: usize) -> FrameQuality {
-        /// The size of the steps for parts that no other frames depend on, compared with those of
-        /// the setting.
-        const FACTOR: f32 = 1.25;
-        let bit_depth = self.sequence().info.bit_depth;
-        let step = step_size(self.settings.quantizer, bit_depth) * FACTOR;
-        let importance = importance::weights(&self.importance[position]);
-        let mut weights = visibility::weights(original);
-        for row in weights.rows() {
-            for (column, weight) in weights.row_mut(row, weights.columns()).iter_mut().enumerate() {
-                let (row, column) = (row * WEIGHT_SIZE, column * WEIGHT_SIZE);
-                *weight *= importance[(row / importance::SIZE, column / importance::SIZE)];
-            }
-        }
-        FrameQuality::new(step, weights, bit_depth)
-    }
-
-    /// Removes noise from a frame with the help of those around it, if there are some. `index`
-    /// counts from the first one that waits.
-    fn clean(&self, index: usize, quantizer: u8, threads: &Threads) -> Option<Original> {
-        let original = &self.waiting[index];
-        // Only frames from the same scene show the same.
-        let mut others: Vec<&Original> = Vec::new();
-        let mut is_first = original.starts_scene;
-        for other in self.earlier.iter().chain(self.waiting.iter().take(index)).rev() {
-            if is_first || others.len() == clean::REACH {
-                break;
-            }
-            is_first = other.starts_scene;
-            others.push(other);
-        }
-        let after = self.waiting.iter().skip(index + 1).take(clean::REACH);
-        others.extend(after.take_while(|other| !other.starts_scene));
-        if others.is_empty() {
-            return None;
-        }
-        let step = step_size(quantizer, original.picture.bit_depth);
-        Some(clean::clean(original, &others, step, threads))
-    }
-
-    /// Encodes the next frame without any others.
-    fn encode_key_frame(&mut self, threads: &Threads) -> Packet {
-        let (sequence, number) = (self.sequence(), self.next_number);
-        let mut data = Vec::new();
-        write_obu(ObuKind::TemporalDelimiter, &[], &mut data);
-        write_obu(ObuKind::SequenceHeader, &headers::write_sequence(sequence), &mut data);
-        let quality = self.choose_quality(&self.waiting[0], 0);
-        let cleaned = self.clean(0, quality.base, threads);
-        let original = cleaned.as_ref().unwrap_or(&self.waiting[0]);
-        let header = FrameHeader {
-            disable_frame_end_update_cdf: false,
-            order_hint: order_hint(sequence, number),
-            segmentation: segmentation(
-                self.settings.quantizer,
-                quality.base,
-                sequence.info.bit_depth,
-            ),
-            ..key_frame_header(sequence, original.picture.size, quality.base)
-        };
-        let sources = Sources::Nowhere;
-        let reference =
-            encode_frame(original, sequence, header, sources, &quality, threads, &mut data);
-        let frame = Frame { picture: reference.picture.clone() };
-        let planned = PlannedFrame::new(number, 0);
-        planned.store(reference);
-        self.slots.store(&planned, 0xff);
-        Packet { data, frame }
-    }
-
-    /// Encodes the next frames as a group. Several of them can be in work at the same time.
-    fn encode_group(&mut self, count: usize, threads: &Threads, packets: &mut Vec<Packet>) {
-        let mut slots = std::mem::take(&mut self.slots);
-        let encoder = &*self;
-        std::thread::scope(|scope| {
-            let mut parts = Vec::new();
-            for step in group::steps(count) {
-                parts.push(match step {
-                    Step::Encode { index, level, is_shown, is_reference } => {
-                        let number = encoder.next_number + index;
-                        let ref_slots = slots.choose(number, level, encoder.next_number);
-                        let references = slots.by_name(&ref_slots);
-                        let refresh = if is_reference { 1 << slots.next_slot(number) } else { 0 };
-                        let planned = PlannedFrame::new(number, level);
-                        slots.store(&planned, refresh);
-                        let frame = InterFrame {
-                            index,
-                            level,
-                            is_shown,
-                            ref_slots,
-                            references,
-                            refresh,
-                            planned,
-                        };
-                        let encode = move || encoder.encode_inter_frame(frame, threads);
-                        Part::Encoded(threads.start(scope, encode), is_shown)
-                    }
-                    Step::Show { index } => {
-                        let (frame, slot) = slots.find(encoder.next_number + index);
-                        Part::ShownAgain(frame, slot)
-                    }
-                });
-            }
-            let mut data = Vec::new();
-            for part in parts {
-                if data.is_empty() {
-                    write_obu(ObuKind::TemporalDelimiter, &[], &mut data);
-                }
-                let frame = match part {
-                    Part::Encoded(job, is_shown) => {
-                        let (new, frame) = job.finish(threads);
-                        data.extend_from_slice(&new);
-                        if !is_shown {
-                            continue;
-                        }
-                        frame
-                    }
-                    Part::ShownAgain(frame, slot) => {
-                        let header = headers::write_shown_again(slot);
-                        write_obu(ObuKind::FrameHeader, &header, &mut data);
-                        Frame { picture: frame.wait(threads).reference.picture.clone() }
-                    }
-                };
-                packets.push(Packet { data: std::mem::take(&mut data), frame });
-            }
-        });
-        self.slots = slots;
-    }
-
-    /// Encodes a frame that is predicted from others, as soon as they are there. Gives its data,
-    /// and the frame that a decoder gets from it.
-    fn encode_inter_frame(&self, frame: InterFrame, threads: &Threads) -> (Vec<u8>, Frame) {
-        let InterFrame { index, level, is_shown, ref_slots, references, refresh, planned } = frame;
-        let _guard = planned.guard();
-        let references = references.map(|frame| frame.map(|frame| frame.wait(threads)));
-        let (sequence, number) = (self.sequence(), self.next_number + index);
-        let quality = self.choose_quality(&self.waiting[index], index + 1);
-        // Not many others depend on frames of higher levels.
-        let is_cleaned = level <= BASE_LEVEL;
-        let cleaned = is_cleaned.then(|| self.clean(index, quality.base, threads)).flatten();
-        let original = cleaned.as_ref().unwrap_or(&self.waiting[index]);
-        let order_hint = order_hint(sequence, number);
-        let order_hints = references
-            .each_ref()
-            .map(|frame| frame.as_ref().map_or(0, |frame| frame.reference.header.order_hint));
-        let is_later = |hint: u32| sequence.relative_distance(hint, order_hint) > 0;
-        let header = FrameHeader {
-            frame_type: FrameType::Inter,
-            show_frame: is_shown,
-            showable_frame: true,
-            error_resilient: false,
-            disable_frame_end_update_cdf: false,
-            integer_mv: false,
-            order_hint,
-            primary_ref: group::primary_reference(&references, level),
-            refresh,
-            ref_slots,
-            high_precision_mv: quality.base < 128,
-            interpolation: None,
-            motion_mode_switchable: true,
-            ref_frame_mvs: true,
-            order_hints,
-            sign_bias: order_hints.map(is_later),
-            segmentation: segmentation(
-                self.settings.quantizer,
-                quality.base,
-                sequence.info.bit_depth,
-            ),
-            reference_select: true,
-            skip_mode: skip_mode_references(sequence, order_hint, &order_hints),
-            warped_motion: true,
-            ..key_frame_header(sequence, original.picture.size, quality.base)
-        };
-        let sources = Sources::OtherFrames(&references);
-        let mut data = Vec::new();
-        let reference =
-            encode_frame(original, sequence, header, sources, &quality, threads, &mut data);
-        let frame = Frame { picture: reference.picture.clone() };
-        if refresh > 0 {
-            planned.store(reference);
-        }
-        (data, frame)
-    }
-
-    fn sequence(&self) -> &SequenceHeader {
-        self.sequence.as_ref().expect("this is known from the first frame on")
     }
 }
 

@@ -3,17 +3,16 @@
 //! Frames are encoded in groups. The last frame of a group comes first, then the one in the middle,
 //! and so on. This way most frames can be predicted from both sides. Frames that many others depend
 //! on have a low level, and get more bits. Those of the same level do not depend on each other, so
-//! that several threads can encode them at the same time.
+//! that several threads can encode them at the same time. A group can also start before the one in
+//! front of it is ready, because it only needs frames of the same or lower levels from there.
 
 use super::pyramid::Pyramid;
 use crate::frame::Reference;
 use crate::header::{
     ALTREF2_FRAME, ALTREF_FRAME, BWDREF_FRAME, GOLDEN_FRAME, LAST2_FRAME, LAST3_FRAME, LAST_FRAME,
 };
-use crate::pool::{FailureGuard, Shared};
-use crate::threads::Threads;
 use std::cmp::Reverse;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// The largest number of frames in a group.
 pub(super) const GROUP_SIZE: usize = 16;
@@ -81,12 +80,12 @@ pub(super) struct StoredFrame {
 pub(super) struct PlannedFrame {
     number: usize,
     level: usize,
-    stored: Shared<Option<Arc<StoredFrame>>>,
+    stored: OnceLock<Arc<StoredFrame>>,
 }
 
 impl PlannedFrame {
     pub fn new(number: usize, level: usize) -> Arc<Self> {
-        Arc::new(PlannedFrame { number, level, stored: Shared::default() })
+        Arc::new(PlannedFrame { number, level, stored: OnceLock::new() })
     }
 
     /// Lets others use the frame, after it has been encoded.
@@ -94,17 +93,13 @@ impl PlannedFrame {
         let picture = &reference.picture;
         let luma = Pyramid::new(&picture.band(0)[0], &picture.size, picture.bit_depth);
         let frame = StoredFrame { reference, number: self.number, level: self.level, luma };
-        self.stored.change(|stored| *stored = Some(Arc::new(frame)));
+        let is_new = self.stored.set(Arc::new(frame)).is_ok();
+        debug_assert!(is_new);
     }
 
-    /// Waits until the frame has been encoded.
-    pub fn wait(&self, threads: &Threads) -> Arc<StoredFrame> {
-        threads.wait_for(&self.stored, |stored| stored.clone())
-    }
-
-    /// Lets those that wait know if the thread panics that encodes the frame.
-    pub fn guard(&self) -> FailureGuard<'_, Option<Arc<StoredFrame>>> {
-        FailureGuard(&self.stored)
+    /// The frame, if it has been encoded already.
+    pub fn stored(&self) -> Option<&Arc<StoredFrame>> {
+        self.stored.get()
     }
 }
 
@@ -135,7 +130,7 @@ impl Slots {
         let is_allowed = |frame: &PlannedFrame| {
             let is_ready = match level {
                 BASE_LEVEL => frame.level <= BASE_LEVEL,
-                _ => frame.level < level || frame.number < first,
+                _ => frame.level < level || frame.level == level && frame.number < first,
             };
             is_ready && frame.number.abs_diff(number) <= MAX_DISTANCE
         };
@@ -258,8 +253,8 @@ mod tests {
         }
     }
 
-    /// Frames refer to closer ones on both sides, but only to those of lower levels from their own
-    /// group, and the last frames of groups only to each other.
+    /// Frames refer to closer ones on both sides, but not to those of higher levels, and to the
+    /// same level only in other groups.
     #[test]
     fn frames_of_a_level_do_not_need_each_other() {
         let mut slots = Slots::default();
@@ -278,7 +273,7 @@ mod tests {
                 for frame in references {
                     let highest = match level {
                         BASE_LEVEL => BASE_LEVEL,
-                        _ if frame.number < first => usize::MAX,
+                        _ if frame.number < first => level,
                         _ => level - 1,
                     };
                     assert!(frame.level <= highest, "{number} refers to {}", frame.number);

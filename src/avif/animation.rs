@@ -364,7 +364,7 @@ impl<'a> Track<'a> {
         if equal_count > file.len() / MIN_SIZE {
             return Err(DecodeError::Invalid("the frames are larger than the file"));
         }
-        let equal_sizes = std::iter::repeat(size).take(equal_count);
+        let equal_sizes = std::iter::repeat_n(size, equal_count);
         let mut sizes = equal_sizes.chain(self.sizes.iter().copied()).peekable();
         let mut durations =
             self.durations.iter().flat_map(|&(count, time)| (0..count).map(move |_| time));
@@ -406,7 +406,7 @@ impl<'a> Track<'a> {
     fn is_alpha_of(&self, other: &Track) -> bool {
         self.references.contains(&(*b"auxl", other.id))
             && self.config.is_some()
-            && self.auxiliary.map_or(true, is_alpha_name)
+            && self.auxiliary.is_none_or(is_alpha_name)
     }
 
     fn is_multiplied_by(&self, alpha: &Track) -> bool {

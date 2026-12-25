@@ -92,11 +92,11 @@ pub(crate) fn skip_mode_references(
         let hint = order_hints[frame as usize];
         let distance = seq.relative_distance(hint, order_hint);
         if distance < 0 {
-            if forward.map_or(true, |(_, best)| seq.relative_distance(hint, best) > 0) {
+            if forward.is_none_or(|(_, best)| seq.relative_distance(hint, best) > 0) {
                 forward = Some((frame, hint));
             }
         } else if distance > 0
-            && backward.map_or(true, |(_, best)| seq.relative_distance(hint, best) < 0)
+            && backward.is_none_or(|(_, best)| seq.relative_distance(hint, best) < 0)
         {
             backward = Some((frame, hint));
         }
@@ -110,7 +110,7 @@ pub(crate) fn skip_mode_references(
             for frame in LAST_FRAME..=ALTREF_FRAME {
                 let hint = order_hints[frame as usize];
                 if seq.relative_distance(hint, first_hint) < 0
-                    && second.map_or(true, |(_, best)| seq.relative_distance(hint, best) > 0)
+                    && second.is_none_or(|(_, best)| seq.relative_distance(hint, best) > 0)
                 {
                     second = Some((frame, hint));
                 }
