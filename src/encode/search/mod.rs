@@ -15,6 +15,7 @@ mod motion;
 mod palette;
 mod prediction;
 mod transform;
+mod worth;
 
 use super::costs::{BitCounter, LevelCosts, Rehearsal};
 use super::edges::{Edge, Edges};
@@ -35,6 +36,7 @@ use inter::InterSearch;
 use luma::Candidate;
 use std::ops::Range;
 use transform::TransformCoder;
+use worth::Worth;
 
 /// The base 2 logarithm of the size of superblocks.
 pub(super) const SUPERBLOCK_LOG2: usize = 6;
@@ -348,42 +350,36 @@ impl<'a> Search<'a> {
         }
     }
 
-    /// Tries a square of an inter frame as a single block, and then splits it. Returns whether
-    /// there may be still better ways.
+    /// Tries a square of an inter frame as a single block, and then splits it if this is worth
+    /// trying. Returns whether there may be still better ways.
     fn split_inter(&mut self, tries: &mut Tries) -> bool {
         use Partition::{Horizontal, None, Split, Vertical};
-        self.expect_all_references(tries.square);
+        let square = tries.square;
+        self.expect_all_references(square);
         self.try_partition(tries, None, 1.0);
-        let is_current = tries.comparison.is_current;
-        if is_current && self.plan.sum_from(tries.comparison.start) <= 3 {
-            // Hardly anything is left to improve.
-            return false;
-        }
         let whole = tries.comparison.cost;
-        if tries.square.log2 == 3 {
-            // Quarters are only of use if halves are better than the whole block.
-            self.try_partition(tries, Horizontal, 1.0);
-            self.try_partition(tries, Vertical, 1.0);
-            if tries.comparison.cost < whole {
-                self.try_partition(tries, Split, 1.0);
+        let worth = match tries.comparison.is_current {
+            true => {
+                let block = self.plan.blocks_from(tries.comparison.start)[0];
+                self.guess_worth(square, &block, whole)
             }
-            return false;
-        }
-        let quarters = self.try_partition(tries, Split, 1.0);
-        self.expect_references_of_quarters(tries.square);
-        // Halves are rarely the best way if quarters are much better than the block, or if a large
-        // square is at the edge of the frame.
-        let factor = [0.8, 0.85, 0.9][tries.square.log2 - 4];
-        let is_useless = match whole.is_finite() {
-            true => quarters < factor * whole,
-            false => tries.square.log2 == SUPERBLOCK_LOG2,
+            // At the edge of the frame, large squares are rarely split into halves.
+            false => Worth { quarters: true, others: square.log2 < SUPERBLOCK_LOG2 },
         };
-        if is_useless {
+        if worth.quarters && square.log2 > 3 {
+            self.try_partition(tries, Split, 1.0);
+            self.expect_references_of_quarters(square);
+        }
+        if !worth.others {
             return false;
         }
         self.try_partition(tries, Horizontal, 1.0);
         self.try_partition(tries, Vertical, 1.0);
-        true
+        if square.log2 == 3 && tries.comparison.cost < whole {
+            // Quarters are only of use if halves are better than the whole block.
+            self.try_partition(tries, Split, 1.0);
+        }
+        square.log2 > 3
     }
 
     /// Tries to split a square with 64 or 32 samples on each side into quarters, and then other

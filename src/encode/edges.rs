@@ -1,7 +1,7 @@
 //! What blocks leave behind for those below and to the right of them.
 
 use super::palette::Palette;
-use super::plan::PlannedBlock;
+use super::plan::{PlannedBlock, Square};
 use crate::block::{mode, BlockSize, TxSize};
 use crate::tile::coefficients::{sign_context, zero_context};
 use crate::tile::modes::{mode_context, predict_segment, split_context};
@@ -73,6 +73,16 @@ impl Edges {
 
     pub fn skip_context(&self, (row, column): (usize, usize)) -> usize {
         usize::from(self.above.skips[column % 16]) + usize::from(self.left.skips[row % 16])
+    }
+
+    /// How much of what is directly above and to the left of a square belongs to blocks without
+    /// coefficients, from 0 to 1.
+    pub fn share_of_skips(&self, square: Square) -> f32 {
+        let length = square.length4();
+        let above = &self.above.skips[square.column % 16..][..length];
+        let left = &self.left.skips[square.row % 16..][..length];
+        let count = above.iter().chain(left).filter(|&&skip| skip).count();
+        count as f32 / (2 * length) as f32
     }
 
     /// The segment that a block is likely to have, and the context for writing it.
@@ -228,6 +238,28 @@ impl Edges {
             above.fill(block.chroma.mode);
             let left = &mut self.left.chroma_modes[row % 16..][..uv_size.height4()];
             left.fill(block.chroma.mode);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_skipped_neighbors() {
+        let mut edges = Edges::default();
+        edges.above.skips[4..6].fill(true);
+        edges.left.skips[8..12].fill(true);
+        for (row, column, log2, share) in [
+            (8, 4, 4, 0.75),
+            (40, 20, 4, 0.75),
+            (8, 4, 3, 1.0),
+            (0, 0, 5, 0.125),
+            (0, 0, 6, 0.1875),
+        ] {
+            let square = Square { row, column, log2 };
+            assert_eq!(edges.share_of_skips(square), share, "{square:?}");
         }
     }
 }

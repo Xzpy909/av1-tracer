@@ -986,7 +986,9 @@ pub(crate) mod tests {
         let frames: Vec<Frame> = (0..17).map(|_| frame.clone()).collect();
         let packets = check(&frames, settings(100));
         let sizes: Vec<usize> = packets.iter().map(|packet| packet.data.len()).collect();
-        assert!(sizes[1..].iter().sum::<usize>() < 510, "{sizes:?}");
+        // The second packet is for the last frame. It can improve what the first one left over.
+        assert!(sizes[1] < sizes[0] / 50, "{sizes:?}");
+        assert!(sizes[2..].iter().sum::<usize>() < 330, "{sizes:?}");
     }
 
     #[test]

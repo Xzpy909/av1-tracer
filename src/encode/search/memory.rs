@@ -11,35 +11,43 @@ use std::collections::HashMap;
 const SIZE_LOG2: usize = 5;
 /// The size in units of 4 samples.
 const SIZE: usize = 1 << (SIZE_LOG2 - 2);
-/// The number of squares with 8x8 samples next to each other in such a block.
-const COLUMNS: usize = SIZE / 2;
 
 /// Reference frames, vectors and filters.
 pub(super) type Motion = ([i8; 2], [Mv; 2], [u8; 2]);
 
 /// How much the luma samples of a superblock are off, for all kinds of motion that have been tried.
-#[derive(Default)]
-pub(super) struct Memory(HashMap<u128, Results>);
+pub(super) struct Memory {
+    results: HashMap<u128, Results>,
+    /// The lowest result of all for each square of 8x8 samples, row by row.
+    lowest: [f32; 64],
+}
 
 /// The results for one kind of motion and a quarter of a superblock.
 #[derive(Default)]
 struct Results {
     /// One bit for each square of 8x8 samples that is known.
     known: u16,
-    squares: [f32; COLUMNS * COLUMNS],
+    squares: [f32; SIZE * SIZE / 4],
+}
+
+impl Default for Memory {
+    fn default() -> Self {
+        Memory { results: HashMap::new(), lowest: [f32::INFINITY; 64] }
+    }
 }
 
 impl Memory {
     /// Prepares for the next superblock.
     pub fn clear(&mut self) {
-        self.0.clear();
+        self.results.clear();
+        self.lowest.fill(f32::INFINITY);
     }
 
     /// Adds up the results for a block, if all of them are known.
     pub fn find(&self, place: (usize, usize), size: BlockSize, motion: Motion) -> Option<f32> {
-        let results = self.0.get(&key(place, motion))?;
-        let is_known = squares(place, size).all(|i| results.known >> i & 1 == 1);
-        is_known.then(|| squares(place, size).map(|i| results.squares[i]).sum())
+        let results = self.results.get(&key(place, motion))?;
+        let is_known = squares(place, size, SIZE).all(|i| results.known >> i & 1 == 1);
+        is_known.then(|| squares(place, size, SIZE).map(|i| results.squares[i]).sum())
     }
 
     /// Keeps the results for a block, which come row by row.
@@ -50,11 +58,19 @@ impl Memory {
         motion: Motion,
         differences: &[f32],
     ) {
-        let results = self.0.entry(key(place, motion)).or_default();
-        for (i, &difference) in squares(place, size).zip(differences) {
+        let results = self.results.entry(key(place, motion)).or_default();
+        for (i, &difference) in squares(place, size, SIZE).zip(differences) {
             results.known |= 1 << i;
             results.squares[i] = difference;
         }
+        for (i, &difference) in squares(place, size, SUPERBLOCK).zip(differences) {
+            self.lowest[i] = self.lowest[i].min(difference);
+        }
+    }
+
+    /// Adds up the lowest results for each part of a block, whatever their motion.
+    pub fn lowest(&self, place: (usize, usize), size: BlockSize) -> f32 {
+        squares(place, size, SUPERBLOCK).map(|i| self.lowest[i]).sum()
     }
 }
 
@@ -81,11 +97,17 @@ fn key((row, column): (usize, usize), (references, mv, filters): Motion) -> u128
     numbers.fold(key, |key, number| key << 16 | u128::from(number as u16))
 }
 
-/// The squares of 8x8 samples in a block, row by row.
-fn squares((row, column): (usize, usize), size: BlockSize) -> impl Iterator<Item = usize> {
-    let (row, column) = (row % SIZE / 2, column % SIZE / 2);
+/// The squares of 8x8 samples in a block, row by row. They are counted from the start of an area
+/// with `length` units of 4 samples on each side. This is a superblock or a quarter of it.
+fn squares(
+    (row, column): (usize, usize),
+    size: BlockSize,
+    length: usize,
+) -> impl Iterator<Item = usize> {
+    let (row, column) = (row % length / 2, column % length / 2);
     let (width, height) = (size.width() / 8, size.height() / 8);
-    (row..row + height).flat_map(move |y| (column..column + width).map(move |x| y * COLUMNS + x))
+    let columns = length / 2;
+    (row..row + height).flat_map(move |y| (column..column + width).map(move |x| y * columns + x))
 }
 
 #[cfg(test)]
@@ -109,6 +131,20 @@ mod tests {
         assert_eq!(memory.find((20, 16), B16x16, motion), None);
         memory.clear();
         assert_eq!(memory.find((20, 24), B16x16, motion), None);
+    }
+
+    #[test]
+    fn keeps_the_lowest_results() {
+        let motion = |row| ([1, -1], [Mv::new(row, 0), Mv::ZERO], [0, 0]);
+        let mut memory = Memory::default();
+        memory.add((20, 24), B16x8, motion(0), &[5.0, 2.0]);
+        memory.add((20, 24), B16x8, motion(8), &[3.0, 4.0]);
+        memory.add((22, 24), B16x8, motion(8), &[1.0, 1.0]);
+        assert_eq!(memory.lowest((20, 24), B16x8), 5.0);
+        assert_eq!(memory.lowest((20, 24), B16x16), 7.0);
+        assert_eq!(memory.lowest((20, 26), B8x16), 3.0);
+        memory.clear();
+        assert_eq!(memory.lowest((20, 24), B16x8), f32::INFINITY);
     }
 
     #[test]

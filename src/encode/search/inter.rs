@@ -51,7 +51,7 @@ pub(super) struct InterSearch {
     /// squares.
     likely: [Names; SUPERBLOCK_LOG2 + 1],
     /// What is known about predictions for the superblock.
-    memory: Memory,
+    pub memory: Memory,
 }
 
 /// Some reference frames, with one bit for each name.
