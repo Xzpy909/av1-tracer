@@ -87,14 +87,13 @@ fn weighted_error_any<S: Simd>(
 ) -> f32 {
     let mut total = 0.0;
     let mut x = 0;
+    // At most 32 columns at once, because larger parts would round the sum in another way.
     while x < width {
         let (a, b) = ((&a[x..], a_stride), (&b[x..], b_stride));
         let weights = (&weights[x / part_size.0..], weights_stride);
         let area = Area { a, b, height, weights, part_height: part_size.1 };
         let four = simd.four();
         let (count, error) = match (width - x, part_size.0) {
-            (64.., 8) if S::LANES == 16 => (64, area.error::<_, 64, 32, 4, 2>(simd)),
-            (64.., _) if S::LANES == 16 => (64, area.error::<_, 64, 32, 2, 2>(simd)),
             (32.., 8) if S::LANES == 16 => (32, area.error::<_, 32, 32, 4, 1>(simd)),
             (32.., _) if S::LANES == 16 => (32, area.error::<_, 32, 32, 2, 1>(simd)),
             (32.., 8) => (32, area.error::<_, 32, 16, 4, 2>(simd.eight())),
@@ -112,7 +111,7 @@ fn weighted_error_any<S: Simd>(
     total
 }
 
-/// An area of up to 64 columns in which errors have different weights.
+/// An area of up to 32 columns in which errors have different weights.
 struct Area<'a> {
     a: Samples<'a>,
     b: Samples<'a>,
@@ -148,7 +147,7 @@ impl Area<'_> {
             }
         }
         // The order of this sum is the same for all vectors.
-        let mut parts = Aligned([0.0; 32]);
+        let mut parts = Aligned([0.0; 16]);
         for i in 0..COUNT {
             totals[i].store(&mut parts[i * S::LANES..]);
         }
@@ -201,6 +200,39 @@ mod tests {
                 with_all_vectors!(check_with([(&a, 70), (&b, 65)], (width, height), &expected));
             }
         }
+    }
+
+    /// Sums of weighted errors are rounded, but this must be the same for all vectors.
+    #[test]
+    fn weighted_errors_are_the_same() {
+        let mut random = Random::new(1);
+        let mut samples = || (0..210 * 40).map(|_| random.below(1024) as u16).collect::<Vec<_>>();
+        let (a, b) = (samples(), samples());
+        let weights: Vec<f32> = (0..60 * 10).map(|i| 0.1 + (i * 7 % 60) as f32 / 9.0).collect();
+        for part_size in [(4, 4), (8, 4), (4, 8), (8, 8)] {
+            for size in [(200, 40), (128, 16), (64, 33), (63, 8), (37, 24), (8, 8), (3, 5)] {
+                let mut expected = 0.0;
+                for y in 0..size.1 {
+                    for x in 0..size.0 {
+                        let difference = f64::from(a[y * 205 + x]) - f64::from(b[y * 210 + x]);
+                        let weight = weights[y / part_size.1 * 55 + x / part_size.0];
+                        expected += difference.powi(2) * f64::from(weight);
+                    }
+                }
+                let samples = [(&a[..], 205), (&b[..], 210)];
+                let area = (samples, size, (&weights[..], 55), part_size);
+                let sum = weighted_error(samples[0], samples[1], size, area.2, part_size);
+                assert!((f64::from(sum) / expected - 1.0).abs() < 1e-5, "{sum}, {expected}");
+                with_all_vectors!(check_error(area, sum));
+            }
+        }
+    }
+
+    type WeightedArea<'a> = ([Samples<'a>; 2], (usize, usize), (&'a [f32], usize), (usize, usize));
+
+    fn check_error<S: Simd>(simd: S, area: WeightedArea, expected: f32) {
+        let ([a, b], size, weights, part_size) = area;
+        assert_eq!(weighted_error_any(simd, a, b, size, weights, part_size), expected, "{size:?}");
     }
 
     fn check_with<S: Simd>(simd: S, [a, b]: [Samples; 2], size: (usize, usize), expected: &[i16]) {
