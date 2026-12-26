@@ -8,6 +8,7 @@
 
 mod chroma;
 mod copy;
+mod draft;
 mod inter;
 mod luma;
 mod memory;
@@ -20,6 +21,7 @@ mod worth;
 use super::costs::{BitCounter, LevelCosts, Rehearsal, VectorCosts, PART_PRICE};
 use super::differences::Samples;
 use super::edges::{Edge, Edges};
+use super::effort::Effort;
 use super::frame::FrameContext;
 use super::plan::{Mark, Plan, PlannedBlock, Square};
 use super::quality::Quality;
@@ -33,6 +35,7 @@ use crate::predict::intra::{EdgeFilter, IntraMode, IntraPredictor};
 use crate::predict::known::KnownParts;
 use crate::tile::coefficients::Levels;
 use crate::tile::Partition;
+use draft::Draft;
 use inter::InterSearch;
 use luma::Candidate;
 use std::ops::Range;
@@ -47,18 +50,6 @@ const SUPERBLOCK: usize = 1 << (SUPERBLOCK_LOG2 - 2);
 
 /// So many rows of blocks above a superblock can have motion vectors for the ones inside.
 const ROWS_ABOVE: usize = 8;
-
-/// How much time to spend on a frame.
-#[derive(Clone, Copy)]
-struct Effort {
-    /// For predictions from the same frame, so many luma modes are measured after looking at the
-    /// estimates.
-    measured_modes: usize,
-    /// So many of these are tried then.
-    tried_modes: usize,
-    /// How much it has to be worth to split a square in a certain way, as a logarithm.
-    lowest_worth: f32,
-}
 
 /// What a row of superblocks leaves behind for the next one in the same tile.
 #[derive(Default)]
@@ -110,6 +101,7 @@ pub(super) struct Search<'a> {
     saved: [Saved; 7],
     /// What the last square costs as a single block, or infinity if this is not known.
     whole_cost: f32,
+    draft: Draft,
 }
 
 /// A row of superblocks after everything about it has been decided.
@@ -167,20 +159,6 @@ struct Tries {
     parts: [[f32; 4]; 4],
 }
 
-impl Effort {
-    fn new(frame: &FrameContext) -> Self {
-        let (measured_modes, tried_modes, lowest_worth) = match frame.inter {
-            Some(_) => (4, 1, 0.0),
-            // The weights come from images without copies, so they often misjudge these.
-            None if frame.copies.is_some() => (6, 2, -4.0),
-            None if frame.sequence.info.still_picture => (6, 2, 0.0),
-            // All frames up to the next key frame build on this one.
-            None => (8, 4, -2.0),
-        };
-        Effort { measured_modes, tried_modes, lowest_worth }
-    }
-}
-
 impl<'a> Search<'a> {
     /// Prepares to go through a row of superblocks.
     pub fn new(
@@ -221,7 +199,8 @@ impl<'a> Search<'a> {
             inter: InterSearch::default(),
             saved: Default::default(),
             whole_cost: 0.0,
-            effort: Effort::new(frame),
+            draft: Draft::default(),
+            effort: *frame.effort,
             frame,
             row,
             tile_rows,
@@ -340,6 +319,10 @@ impl<'a> Search<'a> {
         if self.frame.inter.is_some() {
             self.vector_costs.update(&self.cdfs.modes.mv[0], self.frame.header);
         }
+        if self.frame.inter.is_none() {
+            self.draft = Draft::default();
+            self.draw_draft(square);
+        }
         self.search_square(square, f32::INFINITY);
 
         // Lets the probabilities adapt to what has been decided.
@@ -392,12 +375,21 @@ impl<'a> Search<'a> {
         if is_inter {
             self.expect_all_references(square);
         }
-        self.try_partition(tries, None);
+        let signs = (!is_inter).then(|| self.find_signs(square));
+        let is_likely = match &signs {
+            Some(signs) => square.log2 == 3 || self.is_whole_worth(square, signs),
+            Option::None => self.is_whole_worth_inter(square),
+        };
+        if is_likely {
+            self.try_partition(tries, None);
+        } else if is_inter && square.log2 < SUPERBLOCK_LOG2 {
+            self.expect_references_from_above(square);
+        }
         let whole = tries.comparison.cost;
         let worth = match tries.comparison.is_current {
             true => {
                 let block = self.plan.blocks_from(tries.comparison.start)[0];
-                self.guess_worth(square, &block, whole)
+                self.guess_worth(square, signs.as_ref(), &block, whole)
             }
             // The block costs more than the limit. If anything helps, this is most often quarters.
             false if self.allows(square, None) => Worth { quarters: true, others: false },
@@ -416,7 +408,10 @@ impl<'a> Search<'a> {
         self.try_partition(tries, Horizontal);
         self.try_partition(tries, Vertical);
         if square.log2 > 3 {
-            self.try_uneven_parts(tries);
+            if self.effort.uneven_parts.allows(tries.comparison.cost, square.length4().pow(2) * 16)
+            {
+                self.try_uneven_parts(tries);
+            }
         } else if tries.comparison.cost < whole {
             // Quarters are only of use if halves are better than the whole block.
             self.try_partition(tries, Split);

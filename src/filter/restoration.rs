@@ -169,17 +169,14 @@ pub(crate) struct Buffers {
     /// The samples of a stripe with those around it.
     input: Vec<u16>,
     filtered: Vec<i16>,
-    boxes: [BoxFilter; 2],
+    /// For the self-guided filter. This is empty until there is one.
+    boxes: Vec<BoxFilter>,
 }
 
 impl Default for Buffers {
     fn default() -> Self {
         let size = STRIDE * (STRIPE + 2 * REACH);
-        Buffers {
-            input: vec![0; size],
-            filtered: vec![0; size],
-            boxes: [BoxFilter::new(size), BoxFilter::new(size)],
-        }
+        Buffers { input: vec![0; size], filtered: vec![0; size], boxes: Vec::new() }
     }
 }
 
@@ -297,7 +294,10 @@ fn self_guided(
     stride: usize,
 ) {
     let [first, second] = STRENGTHS[usize::from(set)];
-    let [boxes_first, boxes_second] = &mut buffers.boxes;
+    let size = buffers.input.len();
+    buffers.boxes.resize_with(2, || BoxFilter::new(size));
+    let (boxes_first, boxes_second) = buffers.boxes.split_at_mut(1);
+    let (boxes_first, boxes_second) = (&mut boxes_first[0], &mut boxes_second[0]);
     if first > 0 {
         boxes_first.smooth::<2>(&buffers.input, area, first);
     }

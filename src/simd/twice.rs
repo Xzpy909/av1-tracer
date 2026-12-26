@@ -89,6 +89,16 @@ impl<S: Simd> Simd for Twice<S> {
     fn load_rows<T: Short, const W: usize>(self, rows: Rows<T, W>, y: usize) -> Self::Shorts {
         Twice(self.0.load_rows(rows, y), self.1.load_rows(rows, y + 2 * S::LANES / W))
     }
+
+    #[inline(always)]
+    fn find_closest(
+        self,
+        block: Rows<u8, 8>,
+        others: Rows<u8, 16>,
+        prices: &[u16; 8],
+    ) -> (u16, usize) {
+        self.0.find_closest(block, others, prices)
+    }
 }
 
 impl<T: Add<Output = T>> Add for Twice<T> {

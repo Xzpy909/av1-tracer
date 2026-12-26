@@ -3,6 +3,7 @@
 use super::bits::{write_obu, BitWriter};
 use super::copies::{Copies, Finished};
 use super::edges::{Edge, Edges};
+use super::effort::{Effort, Kind};
 use super::filters::{BlockGrids, ChosenFilters, Filters};
 use super::group::References;
 use super::headers;
@@ -97,6 +98,7 @@ pub(super) struct FrameContext<'a> {
     pub inter: Option<&'a InterContext<'a>>,
     /// What is known about repeated patterns, if blocks can be copied from other places.
     pub copies: Option<&'a Copies>,
+    pub effort: &'a Effort,
 }
 
 /// The frames that blocks can be predicted from.
@@ -222,18 +224,25 @@ pub(super) enum Sources<'a> {
     SameFrame(Repeats),
 }
 
-/// Encodes a frame, and adds it to the data. Returns what the decoder gets.
+/// Encodes a frame. Returns the data, and what the decoder gets.
 pub(super) fn encode_frame(
     original: &Original,
     sequence: &SequenceHeader,
     mut header: FrameHeader,
     sources: Sources,
     quality: &FrameQuality,
+    speed: u8,
     threads: &Threads,
-    data: &mut Vec<u8>,
-) -> Reference {
+) -> (Vec<u8>, Reference) {
     let size = header.size;
     let source = original.planes();
+    let kind = match sources {
+        Sources::Nowhere if sequence.info.still_picture => Kind::Image,
+        Sources::Nowhere => Kind::KeyFrame,
+        Sources::OtherFrames(_) => Kind::InterFrame,
+        Sources::SameFrame(_) => Kind::Screenshot,
+    };
+    let effort = &Effort::new(speed, kind);
     let (references, repeats) = match sources {
         Sources::Nowhere => (None, None),
         Sources::OtherFrames(references) => (Some(references), None),
@@ -259,6 +268,7 @@ pub(super) fn encode_frame(
         quality,
         inter: inter.as_ref(),
         copies: copies.as_ref(),
+        effort,
     };
     let mut planes = source.to_vec();
     let mut tiles = Vec::new();
@@ -272,7 +282,7 @@ pub(super) fn encode_frame(
         }
     }
     let weights = usual_weights(sequence, &header);
-    let filters = Filters { sequence, source, grids, weights, quality, threads };
+    let filters = Filters { sequence, source, grids, weights, quality, effort, threads };
     let mut filtered_header = header.clone();
     let chosen = match header.intrabc {
         true => ChosenFilters::none(&size),
@@ -293,11 +303,12 @@ pub(super) fn encode_frame(
 
     let segmentation = primary.map(|frame| &frame.reference.header.segmentation);
     let content = join_tiles(sequence, &mut header, segmentation, &tiles);
-    write_obu(ObuKind::Frame, &content, data);
+    let mut data = Vec::new();
+    write_obu(ObuKind::Frame, &content, &mut data);
     let motion = save_motion(sequence, &header, &blocks);
     let StreamInfo { bit_depth, layout, color, .. } = sequence.info;
     let picture = Arc::new(Picture::from_planes(size, bit_depth, layout, color, planes));
-    Reference { header: Arc::new(header), picture, cdfs, segments: None, motion }
+    (data, Reference { header: Arc::new(header), picture, cdfs, segments: None, motion })
 }
 
 /// Decides how to encode the blocks of a tile, and copies the result to the planes of the frame.

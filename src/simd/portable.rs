@@ -116,6 +116,31 @@ impl<const L: usize> Simd for Portable<L> {
         }
         Vector(result)
     }
+
+    #[inline(always)]
+    fn find_closest(
+        self,
+        block: Rows<u8, 8>,
+        others: Rows<u8, 16>,
+        prices: &[u16; 8],
+    ) -> (u16, usize) {
+        let mut sums = *prices;
+        for y in 0..8 {
+            let (row, others) = (block.row(y), others.row(y));
+            for x in 0..8 {
+                for i in 0..8 {
+                    sums[i] = sums[i].saturating_add(row[x].abs_diff(others[x + i]).into());
+                }
+            }
+        }
+        let mut best = (sums[0], 0);
+        for i in 1..8 {
+            if sums[i] < best.0 {
+                best = (sums[i], i);
+            }
+        }
+        best
+    }
 }
 
 impl<const L: usize> Add for Vector<f32, L> {
@@ -583,7 +608,7 @@ pub(crate) fn add_up_differences<const W: usize>(
 mod tests {
     use super::*;
     use crate::encode::tests::Random;
-    use crate::simd::x86;
+    use crate::simd::{with_all_vectors, x86};
 
     #[test]
     fn differences_match() {
@@ -601,5 +626,34 @@ mod tests {
             )*};
         }
         check!(4 8 16 32 64);
+    }
+
+    #[inline(always)]
+    fn check_closest<S: Simd>(simd: S) {
+        let mut random = Random::new(1);
+        for i in 0..400 {
+            // With few different values, several places are often the same.
+            let limit = [2, 4, 256][i % 3];
+            let samples: Vec<u8> = (0..20 * 8).map(|_| random.below(limit) as u8).collect();
+            let block: Vec<u8> = (0..9 * 8).map(|_| random.below(limit) as u8).collect();
+            let largest = if i % 5 == 0 { 1 << 16 } else { 40 };
+            let prices = [0; 8].map(|_: u16| random.below(largest) as u16);
+            let (block, others) = (Rows::new((&block, 9), 8), Rows::new((&samples, 20), 8));
+            let expected = Portable::<8>.find_closest(block, others, &prices);
+            assert_eq!(simd.find_closest(block, others, &prices), expected);
+            let sum = |i: usize| -> u32 {
+                let rows = (0..8).map(|y| (block.row(y), &others.row(y)[i..]));
+                let differences =
+                    rows.flat_map(|(a, b)| a.iter().zip(b).map(|(a, &b)| a.abs_diff(b)));
+                (u32::from(prices[i]) + differences.map(u32::from).sum::<u32>()).min(65535)
+            };
+            let lowest = (0..8).map(|i| (sum(i), i)).min().unwrap();
+            assert_eq!((u32::from(expected.0), expected.1), lowest);
+        }
+    }
+
+    #[test]
+    fn closest_blocks_are_found() {
+        with_all_vectors!(check_closest());
     }
 }

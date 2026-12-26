@@ -4,7 +4,7 @@ use super::from_rgb::{alpha_plane, is_gray, stored_color, to_planes, Format};
 use super::write::{write_file, NewItem, NewProperty};
 use super::{Image, Pixels};
 use crate::decoder::default_threads;
-use crate::encode::encode_image;
+use crate::encode::{check_speed, encode_image, DEFAULT_SPEED};
 use crate::error::EncodeError;
 use crate::frame::Frame;
 use crate::header::{ChromaLayout, ColorInfo, StreamInfo};
@@ -26,6 +26,9 @@ pub struct EncodeOptions {
     /// image has, or 12 if it has more. With 10 instead of 8, files are about 2 % smaller at the
     /// same quality, because less is lost by rounding.
     pub bit_depth: Option<u8>,
+    /// How fast to encode, from 0 to 7. With 0, files get as small as possible, and each step needs
+    /// less time and a bit more data for the same quality. The default is 2.
+    pub speed: u8,
     /// Exif data, such as the settings of the camera. It begins with the letters `II` or `MM`,
     /// like the data from [`read_exif`](super::read_exif).
     ///
@@ -44,6 +47,7 @@ impl Default for EncodeOptions {
             quality: 80,
             layout: None,
             bit_depth: None,
+            speed: DEFAULT_SPEED,
             exif: None,
             xmp: None,
             threads: default_threads(),
@@ -106,6 +110,7 @@ fn check(image: &Image, options: &EncodeOptions) -> Result<(), EncodeError> {
     if options.quality > 100 {
         return Err(EncodeError::Invalid("the quality must be from 0 to 100"));
     }
+    check_speed(options.speed)?;
     if options.bit_depth.is_some_and(|bit_depth| ![8, 10, 12].contains(&bit_depth)) {
         return Err(EncodeError::Invalid("a file must have 8, 10 or 12 bits per sample"));
     }
@@ -139,7 +144,7 @@ fn encode_samples<T: Copy + PartialEq + Into<f32>>(
         let (width, height) = (width as usize, height as usize);
         let Format { layout, bit_depth, color } = *format;
         let frame = Frame::new(width, height, bit_depth, layout, color, &planes)?;
-        encode_image(&frame, quantizer(quality), options.threads)
+        encode_image(&frame, quantizer(quality), options.speed, options.threads)
     };
 
     let format = Format { layout, bit_depth, color: stored_color(&image.color) };

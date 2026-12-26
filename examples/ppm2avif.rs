@@ -1,8 +1,9 @@
 //! Encodes a PPM, PGM or PAM file as an AVIF image.
 //!
-//! Usage: `ppm2avif [--quality NUMBER] [--420] [--bits NUMBER] INPUT OUTPUT`. The quality goes from
-//! 0 to 100. With `--420`, the color planes have half the size. `--bits` changes the number of bits
-//! per sample to 8, 10 or 12. FFmpeg can make the input from any image:
+//! Usage: `ppm2avif [--quality NUMBER] [--speed NUMBER] [--420] [--bits NUMBER] INPUT OUTPUT`. The
+//! quality goes from 0 to 100, and the speed from 0 for the smallest files to 7 for the least time.
+//! Without it, the speed is 2. With `--420`, the color planes have half the size. `--bits` changes
+//! the number of bits per sample to 8, 10 or 12. FFmpeg can make the input from any image:
 //!
 //! ```text
 //! ffmpeg -i input.png output.pam
@@ -13,11 +14,15 @@ use av1_tracer::ChromaLayout;
 use std::error::Error;
 
 fn main() -> Result<(), Box<dyn Error>> {
-    const USAGE: &str = "usage: ppm2avif [--quality NUMBER] [--420] [--bits NUMBER] INPUT OUTPUT";
+    const USAGE: &str = "usage: ppm2avif [--quality NUMBER] [--speed NUMBER] [--420] \
+                         [--bits NUMBER] INPUT OUTPUT";
     let mut options = EncodeOptions::default();
     let mut arguments = std::env::args().skip(1).peekable();
     if arguments.next_if_eq("--quality").is_some() {
         options.quality = arguments.next().ok_or(USAGE)?.parse()?;
+    }
+    if arguments.next_if_eq("--speed").is_some() {
+        options.speed = arguments.next().ok_or(USAGE)?.parse()?;
     }
     if arguments.next_if_eq("--420").is_some() {
         options.layout = Some(ChromaLayout::Yuv420);

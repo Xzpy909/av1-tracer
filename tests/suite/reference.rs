@@ -134,6 +134,7 @@ fn encoded_videos() {
     let encode = |name: &str, frames: &[Frame], quantizer: u8| {
         let mut settings = EncoderSettings::default();
         (settings.quantizer, settings.key_distance) = (quantizer, 23);
+        settings.speed = quantizer % 8;
         settings.bit_depth = Some(frames[0].bit_depth());
         let packets = encode_video(frames, settings);
         compare_packets(&format!("{quantizer}-{name}"), &frames[0], &packets);
@@ -183,6 +184,7 @@ fn compare_image(name: &str, image: &Image) {
         for (bit_depth, ending) in [(8, ""), (10, "10le"), (12, "12le")] {
             let mut options = EncodeOptions::default();
             (options.layout, options.bit_depth) = (Some(layout), Some(bit_depth));
+            options.speed = (image.width % 8) as u8;
             let file = avif::encode(image, &options).unwrap();
             let name = format!("{name}-{}x{}-{format}{ending}.avif", image.width, image.height);
             let path = format!("{}/{name}", env!("CARGO_TARGET_TMPDIR"));

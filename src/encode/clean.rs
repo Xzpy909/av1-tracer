@@ -9,6 +9,7 @@ use super::motion::{guess_motion, refine, Guesses, WholeSamples};
 use super::quality::squared_error;
 use crate::block::Mv;
 use crate::predict::inter::{predict, Buffers, Motion, Scale, Source, ToSamples, SHARP};
+use crate::simd::{dispatch, Simd};
 use crate::threads::Threads;
 
 /// So many frames before and after a frame help to clean it.
@@ -157,72 +158,128 @@ impl Cleaner<'_> {
         buffers: &mut Buffers,
         planes: &mut [Sums],
     ) {
-        let scale = 1.0 / self.tolerance;
-        let mut luma_errors = [0.0; AREA];
-        let mut block_error = 0.0;
+        let mut luma = Errors { values: [0.0; AREA], average: 0.0, scale: 1.0 / self.tolerance };
         for (i, sums) in planes.iter_mut().enumerate() {
-            let (shift_x, shift_y) = self.original.picture.shifts(i);
-            let (width, height) = (SIZE >> shift_x, SIZE >> shift_y);
+            let shifts = self.original.picture.shifts(i);
+            let (width, height) = (SIZE >> shifts.0, SIZE >> shifts.1);
             let mut predicted = [0; AREA];
             self.predict(i, (row, column), other, mv, buffers, &mut predicted);
             let source = &self.original.planes()[i];
-            let samples = source.tail(row * height, column * width);
-            let mut errors = [0.0; AREA];
-            let rows = samples.chunks(source.stride()).zip(predicted.chunks_exact(width));
-            for ((a, b), errors) in rows.zip(errors.chunks_exact_mut(width)).take(height) {
-                for ((&a, &b), error) in a.iter().zip(b).zip(errors) {
-                    *error = (f32::from(a) - f32::from(b)).powi(2) * scale;
-                }
-            }
-            if i == 0 {
-                luma_errors = errors;
-                block_error = errors.iter().sum::<f32>() / AREA as f32;
-                if block_error > 4.0 {
-                    return;
-                }
-            }
-            blur(&mut errors, width, height);
-            for y in 0..height {
-                let start = y * sums.stride + column * width;
-                let totals = &mut sums.totals[start..start + width];
-                let weights = &mut sums.weights[start..start + width];
-                for x in 0..width {
-                    let mut error = errors[y * width + x];
-                    if i > 0 {
-                        // Color follows luma.
-                        let luma = luma_errors[(y << shift_y) * SIZE + (x << shift_x)];
-                        error = (25.0 * error + 4.0 * luma) / 29.0;
-                    }
-                    let error = (5.0 * error + block_error) / 6.0;
-                    // Close to exp(-error), but without a tail
-                    let weight = (1.0 - error / 4.0).max(0.0).powi(4);
-                    totals[x] += weight * f32::from(predicted[y * width + x]);
-                    weights[x] += weight;
-                }
+            let samples = (source.tail(row * height, column * width), source.stride());
+            let start = column * width;
+            let sums = (&mut sums.totals[start..], &mut sums.weights[start..], sums.stride);
+            if !add_plane(samples, &predicted, (i > 0).then_some(shifts), &mut luma, sums) {
+                return;
             }
         }
     }
 }
 
+/// The squared differences between the luma samples of a block and those from another frame. One
+/// stands for the tolerance.
+struct Errors {
+    values: [f32; AREA],
+    average: f32,
+    /// This makes them from squared differences.
+    scale: f32,
+}
+
+/// Sums of samples and weights from a position on, and the distance between their rows
+type BlockSums<'a> = (&'a mut [f32], &'a mut [f32], usize);
+
+dispatch! {
+    /// Adds a plane of a block. Color planes have a size that differs from luma by `shifts`. Luma
+    /// comes first, and gives its errors. If the block is too different, nothing is added, and the
+    /// result is `false`.
+    fn add_plane(
+        samples: (&[u16], usize),
+        predicted: &[u16; AREA],
+        shifts: Option<(usize, usize)>,
+        luma: &mut Errors,
+        sums: BlockSums,
+    ) -> bool = add_plane_with;
+}
+
+#[inline(always)]
+fn add_plane_with(
+    _: impl Simd,
+    (samples, stride): (&[u16], usize),
+    predicted: &[u16; AREA],
+    shifts: Option<(usize, usize)>,
+    luma: &mut Errors,
+    (totals, weights, sums_stride): BlockSums,
+) -> bool {
+    let (shift_x, shift_y) = shifts.unwrap_or((0, 0));
+    let (width, height) = (SIZE >> shift_x, SIZE >> shift_y);
+    let mut errors = [0.0; AREA];
+    for y in 0..height {
+        let (a, b) = (&samples[y * stride..][..width], &predicted[y * width..][..width]);
+        let errors = &mut errors[y * width..][..width];
+        for x in 0..width {
+            let difference = f32::from(a[x]) - f32::from(b[x]);
+            errors[x] = difference * difference * luma.scale;
+        }
+    }
+    if shifts.is_none() {
+        luma.values = errors;
+        luma.average = errors.iter().sum::<f32>() / AREA as f32;
+        if luma.average > 4.0 {
+            return false;
+        }
+    }
+    blur(&mut errors, width, height);
+    for y in 0..height {
+        let errors = &mut errors[y * width..][..width];
+        if shifts.is_some() {
+            // Color follows luma.
+            let luma = &luma.values[(y << shift_y) * SIZE..][..SIZE];
+            for x in 0..width {
+                errors[x] = (25.0 * errors[x] + 4.0 * luma[x << shift_x]) / 29.0;
+            }
+        }
+        let predicted = &predicted[y * width..][..width];
+        let totals = &mut totals[y * sums_stride..][..width];
+        let weights = &mut weights[y * sums_stride..][..width];
+        for x in 0..width {
+            let error = (5.0 * errors[x] + luma.average) / 6.0;
+            // Close to exp(-error), but without a tail
+            let root = (1.0 - error / 4.0).max(0.0);
+            let weight = (root * root) * (root * root);
+            totals[x] += weight * f32::from(predicted[x]);
+            weights[x] += weight;
+        }
+    }
+    true
+}
+
 /// Replaces each value by the average of the 5x5 around it. At the edges, the outermost ones count
 /// several times.
+#[inline(always)]
 fn blur(values: &mut [f32; AREA], width: usize, height: usize) {
-    let mut row = [0.0; SIZE + 4];
-    for values in values.chunks_exact_mut(width).take(height) {
+    for y in 0..height {
+        let values = &mut values[y * width..][..width];
+        let mut row = [0.0; SIZE + 4];
         row[2..width + 2].copy_from_slice(values);
         row[..2].fill(values[0]);
         row[width + 2..width + 4].fill(values[width - 1]);
-        for (value, window) in values.iter_mut().zip(row.windows(5)) {
-            *value = window.iter().sum::<f32>() / 25.0;
+        add_five([0, 1, 2, 3, 4].map(|i| &row[i..i + width]), values);
+        for value in values {
+            *value /= 25.0;
         }
     }
     let old = *values;
     for y in 0..height {
         let rows = [y.saturating_sub(2), y.saturating_sub(1), y, y + 1, y + 2];
         let rows = rows.map(|y| &old[y.min(height - 1) * width..][..width]);
-        for (x, value) in values[y * width..][..width].iter_mut().enumerate() {
-            *value = rows.iter().map(|row| row[x]).sum();
-        }
+        add_five(rows, &mut values[y * width..][..width]);
+    }
+}
+
+#[inline(always)]
+fn add_five(rows: [&[f32]; 5], output: &mut [f32]) {
+    let [a, b, c, d, e] = rows.map(|row| &row[..output.len()]);
+    for x in 0..output.len() {
+        output[x] = a[x] + b[x] + c[x] + d[x] + e[x];
     }
 }
 

@@ -240,6 +240,9 @@ fn wrong_input() {
     options.quality = 101;
     assert!(is_invalid(&good, &options));
     options = default.clone();
+    options.speed = 8;
+    assert!(is_invalid(&good, &options));
+    options = default.clone();
     options.bit_depth = Some(9);
     assert!(is_invalid(&good, &options));
     options = default;

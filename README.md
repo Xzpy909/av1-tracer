@@ -141,6 +141,12 @@ Videos have at least 10 bits per sample. This makes them about 5 % smaller at th
 if the frames have only 8 bits, because less is lost by rounding. If a player needs 8 bits, set
 `settings.bit_depth`. `Frame::with_bit_depth` converts single frames.
 
+### Speed
+
+`EncoderSettings::speed` and `avif::EncodeOptions::speed` are numbers from 0 to 7. With 0, files get
+as small as possible. Each step needs less time, and a bit more data for the same quality. The default
+is 2. See [Speed and size](#speed-and-size) for the difference.
+
 ### Threads
 
 By default, there is one thread per CPU core. `Decoder::set_threads`, `avif::Options::threads`,

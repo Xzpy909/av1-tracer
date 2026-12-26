@@ -7,8 +7,6 @@ use crate::encode::plan::PlannedBlock;
 use crate::encode::quality::BIT_PRICE;
 use crate::predict::intra::IntraMode;
 
-/// So many palettes are tried after looking at the estimates.
-const TRIED_PALETTES: usize = 3;
 /// Luma colors become the same as in the blocks around if the difference is not larger than this
 /// for samples with 8 bits, because then they need fewer bits.
 const MAX_CHANGE: u16 = 2;
@@ -69,7 +67,7 @@ impl Search<'_> {
             choices.push((bits + error, PaletteChoice { palette, bits }));
         }
         choices.sort_by(|a, b| a.0.total_cmp(&b.0));
-        choices.into_iter().take(TRIED_PALETTES).map(|(_, choice)| choice).collect()
+        choices.into_iter().take(self.effort.tried_palettes).map(|(_, choice)| choice).collect()
     }
 
     /// Replaces luma colors by similar ones from the blocks above and to the left.

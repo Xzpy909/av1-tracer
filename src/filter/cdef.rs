@@ -20,15 +20,14 @@ pub(super) fn is_used(header: &FrameHeader) -> bool {
 }
 
 /// Filters some rows of luma samples, and the same part of the other planes. `outputs` has a copy
-/// of the samples. The input has space around the frame, which this fills.
+/// of the samples. The input has space around the frame, which `mark_outside` must have filled.
 pub(crate) fn filter_directions(
     frame: &CodedFrame,
     rows: Range<usize>,
-    inputs: &mut [Grid<u16>],
+    inputs: &[Grid<u16>],
     outputs: &mut [Grid<u16>],
 ) {
     let cdef = &frame.header.cdef;
-    mark_outside(frame, rows.clone(), inputs);
     let mut blocks = Vec::with_capacity(16);
     for row in (rows.start / 4..rows.end / 4).step_by(2) {
         for column in (0..frame.header.size.mi_cols).step_by(16) {

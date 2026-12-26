@@ -8,7 +8,9 @@ use super::pyramid::{difference, SmallPlane};
 use crate::block::mode;
 use crate::grid::Grid;
 use crate::predict::intra::{IntraMode, IntraPredictor};
+use crate::simd::{dispatch, Shorts, Simd};
 use crate::threads::Threads;
+use std::ops::RangeInclusive;
 
 /// The size of superblocks in luma samples.
 const SUPERBLOCK: usize = 64;
@@ -171,10 +173,81 @@ fn find_similar(plane: &SmallPlane, step: usize, threads: &Threads) -> Places {
     let size = SIZE * step;
     let (rows, columns) = (plane.height.div_ceil(size), plane.width.div_ceil(size));
     let found = threads.in_parallel((0..rows).collect(), |row| {
-        let find = |column: usize| Square::new(plane, row * size, column * size).look_around();
-        (0..columns).map(find).collect::<Vec<_>>()
+        let Some(area) = SearchArea::new(plane, row * size) else { return vec![None; columns] };
+        let find = |column: usize| Square::new(plane, row * size, column * size).look_around(&area);
+        (0..columns).map(find).collect()
     });
     Grid::from_data(0..rows, 0..columns, found.concat())
+}
+
+/// The samples that can be similar to those of the squares in a row.
+struct SearchArea {
+    /// The first rows of the squares to compare.
+    rows: RangeInclusive<usize>,
+    samples: Vec<i16>,
+    stride: usize,
+}
+
+/// So many places are compared at once.
+const PLACES: usize = 16;
+
+impl SearchArea {
+    /// Everything that is not too far above the squares in a row, if there is anything.
+    fn new(plane: &SmallPlane, row: usize) -> Option<Self> {
+        let last = (row / SUPERBLOCK * SUPERBLOCK).checked_sub(SIZE)?;
+        let rows = last.saturating_sub(RANGE.0)..=last;
+        // Places behind the last one are never used, but they are compared too.
+        let stride = plane.width + SIZE + PLACES;
+        let mut samples = vec![0; (last + SIZE - rows.start()) * stride];
+        for (line, row) in samples.chunks_exact_mut(stride).zip(*rows.start()..) {
+            let input = &plane.tail(row as isize, 0)[..plane.width];
+            line.iter_mut().zip(input).for_each(|(output, &input)| *output = input.into());
+        }
+        Some(SearchArea { rows, samples, stride })
+    }
+
+    /// The lines of a square.
+    fn lines(&self, row: usize, column: usize) -> [&[i16]; SIZE] {
+        let first = (row - self.rows.start()) * self.stride + column;
+        std::array::from_fn(|i| &self.samples[first + i * self.stride..])
+    }
+}
+
+dispatch! {
+    /// Adds up the absolute differences between a square and those that start at each of the
+    /// following places. Where all of them are over the limit, the sums are not complete.
+    fn compare_places(
+        square: &[[i16; SIZE]; SIZE],
+        lines: [&[i16]; SIZE],
+        limit: i16,
+        sums: &mut [[i16; PLACES]],
+    ) = compare_with_vectors;
+}
+
+#[inline(always)]
+fn compare_with_vectors<S: Simd>(
+    simd: S,
+    square: &[[i16; SIZE]; SIZE],
+    lines: [&[i16]; SIZE],
+    limit: i16,
+    sums: &mut [[i16; PLACES]],
+) {
+    let simd = simd.eight();
+    let limit = simd.shorts(limit);
+    for (i, sums) in sums.iter_mut().enumerate() {
+        let mut sum = simd.shorts(0);
+        for (count, line) in [0, 4, 2, 6, 1, 3, 5, 7].into_iter().enumerate() {
+            // Most often, two lines are enough to see that these are no good places.
+            if count % 2 == 0 && count > 0 && limit.is_above(sum).is_zero() {
+                break;
+            }
+            for (x, &own) in square[line].iter().enumerate() {
+                let other = simd.load_shorts::<_, PLACES>(&lines[line][i * PLACES + x..]);
+                sum = sum + (other - simd.shorts(own)).abs();
+            }
+        }
+        sum.store::<_, PLACES>(sums);
+    }
 }
 
 /// A square of 8x8 samples in an image.
@@ -201,23 +274,47 @@ impl<'a> Square<'a> {
     }
 
     /// Finds the most similar place that is not far away.
-    fn look_around(&self) -> Option<Offset> {
-        let last_row = (self.row / SUPERBLOCK * SUPERBLOCK).checked_sub(SIZE)?;
+    fn look_around(&self, area: &SearchArea) -> Option<Offset> {
+        let lines = |i: usize| self.plane.tail((self.row + i) as isize, self.column as isize);
+        let square = std::array::from_fn(|i| std::array::from_fn(|x| lines(i)[x].into()));
+        let mut sums = [[0; PLACES]; (2 * RANGE.1 + 1).div_ceil(PLACES)];
+        let first = self.column.saturating_sub(RANGE.1);
         let mut best = None;
-        let mut lowest = u32::MAX;
-        for y in last_row.saturating_sub(RANGE.0)..=last_row {
-            let end = (self.end(y) + 1).saturating_sub(SIZE).min(self.column + RANGE.1 + 1);
-            for x in self.column.saturating_sub(RANGE.1)..end {
-                if let Some(difference) = self.compare(y, x, lowest) {
-                    lowest = difference;
-                    best = Some(self.offset(y, x));
-                }
-            }
+        // A copy is of no use if a line next to the square predicts it just as well.
+        let mut lowest = self.difference_to_lines(&square);
+        for y in area.rows.clone() {
             if lowest == 0 {
                 break;
             }
+            let end = (self.end(y) + 1).saturating_sub(SIZE).min(self.column + RANGE.1 + 1);
+            let count = end.saturating_sub(first);
+            let sums = &mut sums[..count.div_ceil(PLACES)];
+            compare_places(&square, area.lines(y, first), lowest, sums);
+            let sums = &sums.as_flattened()[..count];
+            let sum = sums.iter().fold(lowest, |a, &b| a.min(b));
+            if sum < lowest {
+                lowest = sum;
+                let place = sums.iter().position(|&sum| sum == lowest);
+                best = place.map(|x| self.offset(y, first + x));
+            }
         }
         best
+    }
+
+    /// The sum of the absolute differences between the samples and the line above the square, or the
+    /// one to its left if this is lower.
+    fn difference_to_lines(&self, square: &[[i16; SIZE]; SIZE]) -> i16 {
+        let (row, column) = (self.row as isize, self.column as isize);
+        let above = self.plane.tail(row - 1, column);
+        let mut sums = [0; 2];
+        for (y, line) in square.iter().enumerate() {
+            let left = self.plane.tail(row + y as isize, column - 1)[0];
+            for (&sample, &above) in line.iter().zip(above) {
+                sums[0] += (sample - i16::from(above)).abs();
+                sums[1] += (sample - i16::from(left)).abs();
+            }
+        }
+        sums[0].min(sums[1])
     }
 
     /// The way to another place.
