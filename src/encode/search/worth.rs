@@ -90,8 +90,8 @@ const WHOLE_INTER: [[f32; 6]; 3] = [
     [-0.78, 0.57, -0.14, 1.59, 0.7, 0.73],
 ];
 
-/// Hardly any square had a higher cost when the weights were learned. Then they say nothing, and
-/// all ways are tried.
+/// Hardly any square had a higher cost when the weights were learned, so they only know what is
+/// worth trying up to there.
 const HIGHEST_COST: f32 = 6.0;
 
 /// Which ways to split a square are worth trying.
@@ -105,9 +105,13 @@ impl<const N: usize> Weights<N> {
     /// Finds the ways to split a square that are worth more than a limit. There is one for quarters
     /// and one for the others.
     fn judge(&self, log2: usize, signs: &[f32; N], limits: [f32; 2]) -> Worth {
+        let mut signs = *signs;
+        if signs[1] > HIGHEST_COST {
+            [signs[1], signs[2]] = [HIGHEST_COST, HIGHEST_COST.powi(2)];
+        }
         let is_worth = |weights: &[f32; N], limit: f32| {
             let sum: f32 = weights.iter().zip(signs).map(|(weight, sign)| weight * sign).sum();
-            sum > limit || signs[1] > HIGHEST_COST
+            sum > limit
         };
         Worth {
             quarters: log2 > 3 && is_worth(&self.quarters[log2 - 4], limits[0]),
@@ -295,7 +299,7 @@ mod tests {
         assert_eq!(guess(signs, -3.0), [small, EVERYTHING, EVERYTHING, large]);
         // Far more expensive than anything that the weights know
         let signs = [1.0, 10.0, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        assert_eq!(guess(signs, 0.0), [small, EVERYTHING, EVERYTHING, EVERYTHING]);
+        assert_eq!(guess(signs, 0.0), [small, large, large, large]);
     }
 
     #[test]
