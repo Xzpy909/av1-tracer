@@ -46,14 +46,20 @@ impl Hasher for KeyHasher {
 
     #[inline]
     fn write_u128(&mut self, key: u128) {
-        // Both halves of a product depend on all bits of its factors.
-        let mix = |a: u64, b: u64| {
-            let product = u128::from(a) * u128::from(b);
-            product as u64 ^ (product >> 64) as u64
-        };
-        let half = mix(key as u64 ^ 0x9E37_79B9_7F4A_7C15, 0xD6E8_FEB8_6659_FD93);
-        self.0 = mix(half ^ (key >> 64) as u64, 0xA076_1D64_78BD_642F);
+        self.0 = mix(key);
     }
+}
+
+/// Makes a number from a key that depends on all of its bits.
+#[inline]
+pub(super) fn mix(key: u128) -> u64 {
+    // Both halves of a product depend on all bits of its factors.
+    let multiply = |a: u64, b: u64| {
+        let product = u128::from(a) * u128::from(b);
+        product as u64 ^ (product >> 64) as u64
+    };
+    let half = multiply(key as u64 ^ 0x9E37_79B9_7F4A_7C15, 0xD6E8_FEB8_6659_FD93);
+    multiply(half ^ (key >> 64) as u64, 0xA076_1D64_78BD_642F)
 }
 
 impl Default for Memory {
