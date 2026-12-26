@@ -23,6 +23,7 @@ use super::differences::Samples;
 use super::edges::{Edge, Edges};
 use super::effort::Effort;
 use super::frame::FrameContext;
+use super::palette::PartErrors;
 use super::plan::{Mark, Plan, PlannedBlock, Square};
 use super::quality::Quality;
 use super::writer::BlockWriter;
@@ -93,6 +94,8 @@ pub(super) struct Search<'a> {
     levels: Box<Levels>,
     /// Room for predicting color from luma.
     luma_changes: LumaChanges,
+    /// Room for dividing colors into parts.
+    part_errors: Box<PartErrors>,
     /// Room for modes to choose from.
     candidates: Vec<Candidate>,
     prediction: Box<[u16; 64 * 64]>,
@@ -188,6 +191,7 @@ impl<'a> Search<'a> {
             coder: TransformCoder::default(),
             levels: Default::default(),
             luma_changes: LumaChanges::default(),
+            part_errors: Default::default(),
             candidates: Vec::new(),
             prediction: Box::new([0; 64 * 64]),
             inter: InterSearch::default(),

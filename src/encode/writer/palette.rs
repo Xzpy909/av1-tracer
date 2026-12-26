@@ -117,6 +117,9 @@ impl<S: SymbolSink> BlockWriter<'_, S> {
             _ => &mut modes.palette_uv_color[count - 2],
         };
         self.symbols.below(palette.indices[0].into(), count as u32);
+        if self.symbols.indices(palette, (width, height), cdfs) {
+            return;
+        }
         for diagonal in 1..width + height - 1 {
             let first = diagonal.min(width - 1);
             let last = (diagonal + 1).saturating_sub(height);

@@ -1,5 +1,6 @@
 //! The arithmetic encoder, which writes everything inside tiles.
 
+use super::palette::Palette;
 use crate::symbol::adapt;
 use std::hint::select_unpredictable;
 
@@ -27,6 +28,14 @@ pub(super) trait SymbolSink {
     /// if this is possible. Otherwise its symbols have to come one after the other.
     #[inline(always)]
     fn vector(&mut self, _difference: [i32; 2]) -> bool {
+        false
+    }
+
+    /// Takes the color of each sample in the part of a palette that is inside of the frame, except
+    /// for the first one, if this is possible. Otherwise their symbols have to come one after the
+    /// other.
+    #[inline(always)]
+    fn indices(&mut self, _: &Palette, _visible: (usize, usize), _: &[[u16; 9]; 5]) -> bool {
         false
     }
 
