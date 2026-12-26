@@ -109,8 +109,9 @@ let file = avif::encode(&image, &options)?;
 ```
 
 For other colors and for more than 8 bits, fill in the fields of `Image` yourself. The options also
-have XMP, the size of the color planes, and the number of bits to store. With 10 bits, files are
-about 3 % smaller at the same quality, even if the image has only 8.
+have XMP, the size of the color planes, and the number of bits to store. With 10 bits, photos are
+about 5 % smaller at the same quality if this library decodes them, even if the image has only 8.
+Many other programs round such colors down, and lose most of that again.
 
 A video needs frames that consist of planes:
 
@@ -281,35 +282,35 @@ while the encoder was developed.
 Compared with the default speed, the other levels need this much time on one thread, and make files
 with this size at the same quality:
 
-| Speed | Photos and drawings | | Screenshots | | Videos | |
+| Speed | Photos | | Screenshots | | Videos | |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0 | 4.8 times | -2.5 % | 1.5 times | +0.4 % | 4.7 times | -4.6 % |
-| 1 | 2.2 times | -1.7 % | 1.2 times | -0.8 % | 2.1 times | -2.7 % |
+| 0 | 4.7 times | -2.6 % | 1.5 times | -1.7 % | 4.7 times | -4.6 % |
+| 1 | 2.1 times | -1.5 % | 1.3 times | -1.6 % | 2.1 times | -2.7 % |
 | 2 | 1 | | 1 | | 1 | |
-| 3 | 0.61 times | +1.5 % | 0.79 times | +2.1 % | 0.67 times | +2.4 % |
-| 4 | 0.50 times | +2.3 % | 0.58 times | +3.7 % | 0.46 times | +5.2 % |
-| 5 | 0.34 times | +3.8 % | 0.45 times | +5.8 % | 0.35 times | +7.9 % |
-| 6 | 0.26 times | +5.8 % | 0.31 times | +10.5 % | 0.28 times | +10.6 % |
-| 7 | 0.24 times | +7.3 % | 0.25 times | +13.1 % | 0.22 times | +15.3 % |
+| 3 | 0.59 times | +1.4 % | 0.84 times | +1.1 % | 0.67 times | +2.4 % |
+| 4 | 0.49 times | +2.0 % | 0.68 times | +2.3 % | 0.46 times | +5.2 % |
+| 5 | 0.34 times | +3.7 % | 0.51 times | +4.3 % | 0.35 times | +7.9 % |
+| 6 | 0.27 times | +5.9 % | 0.41 times | +7.3 % | 0.28 times | +10.6 % |
+| 7 | 0.24 times | +7.4 % | 0.32 times | +9.5 % | 0.22 times | +15.3 % |
 
-The sizes are averages for the three scores from above. Screenshots and videos are the same as there.
-For screenshots, the first three levels are so close together that the order between them is partly
-chance. The numbers for photos are from 9 others with 0.25 to 0.4 megapixels, at qualities from 60
-to 90, and newer than those in the first table. Since then, photos with a quality of 80 or more
-need less time, for example 0.36 times as much at 100 with the default speed. The files have become
-about 1 % smaller on average at the same quality, and 2 % if it is above 92.
+The sizes are averages for the three scores from above. The videos are the same as there. The images
+are 9 other photos with 0.25 to 0.4 megapixels, at qualities from 60 to 90, and 10 other screenshots,
+at qualities from 40 to 90. Their numbers are newer than those in the first table. Since then, photos
+with a quality of 80 or more need less time, for example 0.36 times as much at 100 with the default
+speed. Their files are about as large as before at the same quality, and 2 % larger if it is above
+96. Screenshots have become 2 to 3 % smaller at the fast levels.
 
 The higher the quality is, the more there is to encode. For the same 9 photos, one thread of a server
 needs this many seconds per megapixel:
 
 | Quality | Speed 2 | Speed 5 | Speed 7 |
 | ---: | ---: | ---: | ---: |
-| 40 | 0.98 | 0.34 | 0.23 |
-| 60 | 1.52 | 0.46 | 0.29 |
-| 80 | 1.65 | 0.58 | 0.36 |
-| 90 | 1.51 | 0.62 | 0.47 |
-| 96 | 1.55 | 0.65 | 0.53 |
-| 100 | 1.60 | 0.93 | 0.91 |
+| 40 | 0.90 | 0.34 | 0.24 |
+| 60 | 1.37 | 0.43 | 0.30 |
+| 80 | 1.36 | 0.54 | 0.37 |
+| 90 | 1.42 | 0.59 | 0.43 |
+| 96 | 1.51 | 0.63 | 0.49 |
+| 100 | 1.49 | 0.64 | 0.55 |
 
 ## Tests
 
