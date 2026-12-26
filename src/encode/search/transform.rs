@@ -3,11 +3,11 @@
 use super::{Around, Search};
 use crate::block::{mode, TxSize};
 use crate::encode::coefficients::{summary, Order, TypeContext};
-use crate::encode::costs::TypeCosts;
+use crate::encode::costs::{LevelCosts, TypeCosts};
 use crate::encode::differences::subtract;
 use crate::encode::effort::Effort;
 use crate::encode::levels::{Choice, LevelChooser};
-use crate::encode::matrix::Matrix;
+use crate::encode::matrix::{Matrices, Matrix};
 use crate::encode::plan::{PlannedBlock, PlannedTransform};
 use crate::encode::quality::BIT_PRICE;
 use crate::encode::quantizer::{Quantizer, DIGITS};
@@ -17,6 +17,7 @@ use crate::predict::intra::{EdgeFilter, IntraPredictor};
 use crate::simd::Aligned;
 use crate::tile::coefficients::{type_for_mode, Class};
 use crate::transform::{Coefficients, Transform, TxType};
+use std::ops::Range;
 
 /// Room for the steps of a transform.
 pub(super) struct TransformCoder {
@@ -24,30 +25,48 @@ pub(super) struct TransformCoder {
     /// The sum of their squares.
     energy: f32,
     forward: ForwardTransform,
+    /// For which types it has transformed these differences.
+    transformed: Transformed,
     chooser: LevelChooser,
     coefficients: Coefficients,
 }
 
-/// A type of transform that is worth trying.
-#[derive(Clone, Copy, Default)]
-struct RankedType {
-    kind: TxType,
-    /// Which of the results of the forward transform it has.
-    result: usize,
-    /// What it costs to write the type.
-    bits: f32,
+/// The types with which the forward transform has been done.
+#[derive(Clone, Copy)]
+enum Transformed {
+    No,
+    /// All types of the task at once.
+    Together,
+    /// One type of the task after the other, which are the first results.
+    Separately,
+}
+
+/// What the best type and levels of a transform depend on, besides the differences.
+#[derive(Clone, Copy)]
+pub(super) struct Task {
+    pub plane: usize,
+    /// The position in units of 4 samples of the plane.
+    pub place: (usize, usize),
+    pub size: TxSize,
+    /// See `Edges::coefficient_contexts`.
+    contexts: (usize, usize),
+    /// Selects the types for luma.
+    type_context: TypeContext,
+    /// The only type for color, if the size allows it.
+    color_type: TxType,
+    segment: u8,
 }
 
 /// Finds the types of transforms with the lowest costs.
-struct Ranking([u64; Effort::MAX_TYPES]);
+#[derive(Clone, Copy)]
+pub(super) struct Ranking([u64; Effort::MAX_TYPES]);
 
-/// A transform with its levels, which the chooser remembers.
+/// The best type of a transform. Its levels are in `Results`.
+#[derive(Clone, Copy)]
 pub(super) struct Coded {
     pub kind: TxType,
     /// The number of levels.
     pub count: usize,
-    /// Which of the results of the forward transform they are for.
-    result: usize,
     /// The cost of all bits.
     pub bits: f32,
     /// What the rest of the error costs.
@@ -60,7 +79,13 @@ impl Default for Coded {
     /// This is worse than anything else.
     fn default() -> Self {
         let (kind, error) = (TxType::DctDct, f32::INFINITY);
-        Coded { kind, count: 0, result: 0, bits: 0.0, error, visibility: [1.0; 2] }
+        Coded { kind, count: 0, bits: 0.0, error, visibility: [1.0; 2] }
+    }
+}
+
+impl Default for Ranking {
+    fn default() -> Self {
+        Ranking([u64::MAX; Effort::MAX_TYPES])
     }
 }
 
@@ -70,6 +95,7 @@ impl Default for TransformCoder {
             differences: Box::new(Aligned([0; 64 * 64])),
             energy: 0.0,
             forward: ForwardTransform::default(),
+            transformed: Transformed::No,
             chooser: LevelChooser::default(),
             coefficients: Coefficients::default(),
         }
@@ -164,11 +190,12 @@ impl Search<'_> {
         let source = &self.frame.source[plane];
         let predicted = self.planes[plane].tail(y, x);
         self.coder.subtract((source.tail(y, x), source.stride()), (predicted, stride), size);
-        let color_type = type_for_mode(block.chroma.mode);
-        let coded = self.choose_levels(block, plane, place, size, color_type, Effort::MAX_TYPES);
-        self.add_levels(plane, place, size, &coded);
+        let task = self.task(block, plane, place, size, type_for_mode(block.chroma.mode));
+        let number = self.choose_levels(&task, Effort::MAX_TYPES);
+        self.add_levels(&task, number);
 
-        let levels = &self.plan.levels[self.plan.levels.len() - coded.count..];
+        let coded = self.results.entry(number).best;
+        let levels = self.results.levels(number);
         let output = self.planes[plane].tail_mut(y, x);
         let quantizer = &self.quality.quantizers()[plane];
         let matrix = self.quality.matrices(plane).get(size, coded.kind);
@@ -178,104 +205,100 @@ impl Search<'_> {
         self.error_cost(plane, place, area) * coded.visibility[1] + coded.bits
     }
 
-    /// Adds the levels of a transform to the plan. They are the last ones that were chosen.
-    pub(super) fn add_levels(
-        &mut self,
-        plane: usize,
-        place: (usize, usize),
-        size: TxSize,
-        coded: &Coded,
-    ) {
-        let &Coded { kind, count, result, .. } = coded;
-        let start = self.plan.levels.len();
-        if count > 0 {
-            let coefficients = self.coder.forward.results(result);
-            let output = &mut self.plan.levels;
-            self.coder.chooser.read(count, Order::new(size, kind), coefficients, output);
-        }
+    /// Adds the best levels of a transform to the plan. `number` is that of the result.
+    pub(super) fn add_levels(&mut self, task: &Task, number: usize) {
+        let Coded { kind, count, .. } = self.results.entry(number).best;
+        let levels = self.results.levels(number);
+        self.plan.levels.extend_from_slice(levels);
         self.plan.transforms.push(PlannedTransform { kind, count: count as u16 });
-        let end = self.frame.plane_end4(plane);
-        let summary = summary(&self.plan.levels[start..]);
-        self.edges.set_coefficients(plane, place, size, end, summary);
+        let end = self.frame.plane_end4(task.plane);
+        self.edges.set_coefficients(task.plane, task.place, task.size, end, summary(levels));
     }
 
-    /// Finds out what a transform costs for an area that is predicted in a certain way. The
-    /// prediction is in `self.prediction`. This changes nothing else.
-    pub(super) fn measure_transform(
-        &mut self,
-        block: &PlannedBlock,
-        plane: usize,
-        place: (usize, usize),
-        size: TxSize,
-    ) -> f32 {
-        let source = &self.frame.source[plane];
+    /// Finds out what the luma transform of a block costs that has the largest size. The prediction
+    /// is in `self.prediction`. This changes nothing else.
+    pub(super) fn measure_transform(&mut self, block: &PlannedBlock) -> f32 {
+        let (place, size) = ((block.row, block.column), block.size.max_tx_size());
+        let source = &self.frame.source[0];
         let source = (source.tail(place.0 * 4, place.1 * 4), source.stride());
         self.coder.subtract(source, (&self.prediction[..], size.width()), size);
-        let color_type = type_for_mode(block.chroma.mode);
-        let types = self.effort.measured_types;
-        let coded = self.choose_levels(block, plane, place, size, color_type, types);
-        coded.error + coded.bits
+        let task = self.task(block, 0, place, size, TxType::DctDct);
+        let number = self.choose_levels(&task, self.effort.measured_types);
+        self.results.entry(number).measured
     }
 
-    /// Finds the best type and levels for the differences of a transform. The color planes have a
-    /// certain type if the size allows it.
-    pub(super) fn choose_levels(
-        &mut self,
+    /// Prepares to find the best type and levels for a transform. The color planes have a certain
+    /// type if the size allows it.
+    pub(super) fn task(
+        &self,
         block: &PlannedBlock,
         plane: usize,
         place: (usize, usize),
         size: TxSize,
         color_type: TxType,
-        tried_types: usize,
-    ) -> Coded {
-        let (zero_context, sign_context) =
-            self.edges.coefficient_contexts(block, plane, place, size);
-        let context = TypeContext::new(block);
-        let types = context.types(size);
-        let only = [color_type];
-        let types = match plane {
-            0 => types,
-            _ if types.contains(&only[0]) => &only,
-            _ => &[TxType::DctDct],
-        };
-        let (ranking, count) = self.rank_types(plane, size, types, context, tried_types);
-        let ranking = &ranking[..count];
+    ) -> Task {
+        let contexts = self.edges.coefficient_contexts(block, plane, place, size);
+        let (type_context, segment) = (TypeContext::new(block), self.quality.segment);
+        Task { plane, place, size, contexts, type_context, color_type, segment }
+    }
+
+    /// Finds the best type and levels for the differences of a transform, with a limited number of
+    /// types. Returns the number of the result.
+    pub(super) fn choose_levels(&mut self, task: &Task, count: usize) -> usize {
+        let samples = task.size.width() * task.size.height();
+        let number = self.results.find(task.number(), &self.coder.differences[..samples]);
+        let known = self.results.entry(number).tried;
+        let count = count.min(task.types().len());
+        if known < count {
+            self.try_types(task, number, known..count);
+        }
+        number
+    }
+
+    /// Tries the types with some of the lowest estimates, after those with lower ones. Keeps the
+    /// result if it is better.
+    fn try_types(&mut self, task: &Task, number: usize, ranks: Range<usize>) {
+        let &Task { plane, place, size, contexts: (zero_context, sign_context), .. } = task;
         let weight = self.transform_weight(plane, place, size);
-        let coder = &mut self.coder;
+        let (coder, entry) = (&mut self.coder, self.results.entry(number));
         let quantizer = &self.quality.quantizers()[plane];
         let matrices = self.quality.matrices(plane);
+        if ranks.start == 0 {
+            entry.ranking = coder.rank_types(task, quantizer, matrices, &self.costs);
+        }
         let empty = self.costs.for_transform(size, plane, 0).all_zero(zero_context, true);
         let error = coder.energy;
-        let average = matrices.average();
-        let mut share = average;
-        let has_matrix = |ranked: &RankedType| matrices.get(size, ranked.kind).is_some();
-        if let Some(matrix) = matrices.get(size, TxType::DctDct) {
-            if plane == 0 && !ranking.iter().all(has_matrix) {
-                // Most of what is left has low frequencies, which people see better than the
-                // average. The DCT knows more about this than types without a matrix.
-                let is_dct = |&kind: &TxType| kind == TxType::DctDct;
-                let result = if size.longer() == 3 {
-                    types.iter().position(is_dct).unwrap_or(0)
-                } else {
-                    coder.forward.take(TxType::DctDct, Effort::MAX_TYPES);
-                    Effort::MAX_TYPES
-                };
-                let visible = matrix.visible_error(error, coder.forward.results(result));
-                share = visible / error.max(1.0);
+        let price = BIT_PRICE / (1 << DIGITS) as f32;
+        let lowest = entry.ranking.cost(0) as f32 * price;
+        // What types without a matrix share, and the scan and the coefficients of the best type
+        let (mut share_without, mut best) = (None, None);
+        entry.tried = ranks.end;
+        for rank in ranks {
+            let estimate = entry.ranking.cost(rank) as f32 * price;
+            let samples = size.width() * size.height();
+            if rank > 0 && estimate > self.effort.tried_types.limit(rank, lowest, samples) {
+                // The others are even worse.
+                entry.tried = task.types().len();
+                break;
             }
-        }
-        let mut best = Coded::default();
-        for &RankedType { kind, result, bits: type_bits } in ranking {
-            let coefficients = coder.forward.results(result);
+            let (columns, rows) = entry.ranking.best(rank);
+            let kind = KINDS[columns][rows];
+            let result = coder.transform(task, kind, matrices, rank);
+            let (visible, share) = match matrices.get(size, kind) {
+                Some(matrix) => {
+                    (matrix.visible_error(error, coder.forward.results(result)), matrix.weight)
+                }
+                None => {
+                    let share =
+                        share_without.get_or_insert_with(|| coder.share_of_dct(task, matrices));
+                    (error * *share, *share)
+                }
+            };
             let order = Order::new(size, kind);
             let class = usize::from(order.class != Class::Both);
             let costs = self.costs.for_transform(size, plane, class);
-            let (visible, share) = match matrices.get(size, kind) {
-                Some(matrix) => (matrix.visible_error(error, coefficients), matrix.weight),
-                None => (error * share, share),
-            };
             let choice = coder.chooser.choose(
-                coefficients,
+                coder.forward.results(result),
                 order,
                 quantizer,
                 weight * share,
@@ -283,33 +306,42 @@ impl Search<'_> {
                 sign_context,
             );
             let visibility = visible / error.max(1.0);
-            let zero_bits = costs.all_zero(zero_context, false) + type_bits;
+            let mut zero_bits = costs.all_zero(zero_context, false);
+            if task.types().len() > 1 {
+                let costs = self.costs.for_types(size, task.type_context);
+                zero_bits += costs.costs[columns][rows] as f32 * price;
+            }
             let choice = choice.filter(|choice| choice.bits + zero_bits - choice.gain < empty);
             let coded = match choice {
                 Some(Choice { bits, gain, count }) => Coded {
                     kind,
                     count,
-                    result,
                     bits: bits + zero_bits,
                     error: visible * weight - gain,
                     // What is left is about the same for all frequencies.
-                    visibility: [visibility, average],
+                    visibility: [visibility, matrices.average()],
                 },
                 None => Coded {
                     kind: TxType::DctDct,
                     count: 0,
-                    result,
                     bits: empty,
                     error: visible * weight,
                     visibility: [visibility; 2],
                 },
             };
-            if coded.bits + coded.error < best.bits + best.error {
-                best = coded;
+            if coded.cost() < entry.best.cost() {
+                entry.best = coded;
+                best = Some((order, result));
                 coder.chooser.keep();
             }
+            if rank < self.effort.measured_types {
+                entry.measured = entry.best.cost();
+            }
         }
-        best
+        if let Some((order, result)) = best {
+            let levels = self.results.new_levels(number);
+            coder.chooser.read(order, coder.forward.results(result), levels);
+        }
     }
 
     /// How much squared errors count in the area of a transform.
@@ -319,78 +351,45 @@ impl Search<'_> {
         let size = (size.width4() << shift_x, size.height4() << shift_y);
         self.frame.quality.average_weight(place, size) * self.quality.usual_weights[plane]
     }
+}
 
-    /// Transforms the differences with all types that could be good, and finds the best ones with
-    /// estimates of their costs. Returns them with their number, which is `count` at most.
-    fn rank_types(
-        &mut self,
-        plane: usize,
-        size: TxSize,
-        types: &[TxType],
-        context: TypeContext,
-        count: usize,
-    ) -> ([RankedType; Effort::MAX_TYPES], usize) {
-        let coder = &mut self.coder;
-        let quantizer = &self.quality.quantizers()[plane];
-        let matrices = self.quality.matrices(plane);
-        let differences = &coder.differences[..size.width() * size.height()];
-        coder.forward.start(size);
-        let mut run = |kind: TxType, result: usize| {
-            let coefficients = coder.forward.run(kind, differences, result);
-            if let Some(matrix) = matrices.get(size, kind) {
-                matrix.scale(coefficients);
-            }
+impl Task {
+    /// The types that the transform can have.
+    fn types(&self) -> &[TxType] {
+        let types = self.type_context.types(self.size);
+        match self.plane {
+            0 => types,
+            _ if types.contains(&self.color_type) => std::slice::from_ref(&self.color_type),
+            _ => &[TxType::DctDct],
+        }
+    }
+
+    /// A number that stands for all of this.
+    fn number(&self) -> u64 {
+        let types = match self.plane {
+            0 => self.type_context.index(),
+            _ => TypeContext::COUNT + self.types()[0] as usize,
         };
-        let mut best = [RankedType::default(); Effort::MAX_TYPES];
-        if plane > 0 || types.len() == 1 {
-            // There is no choice.
-            run(types[0], 0);
-            best[0].kind = types[0];
-            return (best, 1);
-        }
+        let parts = [
+            (self.place.0, 16),
+            (self.place.1, 16),
+            (self.plane, 2),
+            (self.size as usize, 5),
+            (self.contexts.0, 4),
+            (self.contexts.1, 2),
+            (types, 5),
+            (usize::from(self.segment), 3),
+        ];
+        parts.iter().fold(0, |number, &(part, bits)| {
+            debug_assert!(part < 1 << bits, "{parts:?}");
+            number << bits | part as u64
+        })
+    }
+}
 
-        let TypeCosts { costs, allowed } = self.costs.for_types(size, context);
-        let mut ranking = Ranking([u64::MAX; Effort::MAX_TYPES]);
-        let is_large = size.longer() == 3;
-        if is_large {
-            for (result, &kind) in types.iter().enumerate() {
-                run(kind, result);
-            }
-            for (result, kind) in types.iter().enumerate() {
-                let (columns, rows) = kind.kernels();
-                let (columns, rows) = (columns as usize, rows as usize);
-                let estimate = quantizer.estimate(coder.forward.results(result));
-                ranking.add(estimate + costs[columns][rows], columns, rows);
-            }
-        } else {
-            let mut estimates = [[0; 4]; 4];
-            let matrix = matrices.for_size(size).map(|matrix| &matrix.all_ways[..]);
-            let factor = quantizer.estimate_factor();
-            coder.forward.start_all(allowed.iter().fold(0, |all, set| all | set), differences);
-            coder.forward.finish_all(*allowed, matrix, factor, &mut estimates);
-            ranking.add_all(*allowed, &estimates, costs);
-        }
-        let price = BIT_PRICE / (1 << DIGITS) as f32;
-        let samples = size.width() * size.height();
-        let lowest = ranking.cost(0) as f32 * price;
-        let count = count.min(types.len());
-        for place in 0..count {
-            let estimate = ranking.cost(place) as f32 * price;
-            if place > 0 && estimate > self.effort.tried_types.limit(place, lowest, samples) {
-                return (best, place);
-            }
-            let (columns, rows) = ranking.best(place);
-            let best = &mut best[place];
-            best.kind = KINDS[columns][rows];
-            best.bits = costs[columns][rows] as f32 * price;
-            if is_large {
-                best.result = types.iter().position(|&kind| kind == best.kind).unwrap_or(0);
-            } else {
-                best.result = place;
-                coder.forward.take(best.kind, place);
-            }
-        }
-        (best, count)
+impl Coded {
+    fn cost(&self) -> f32 {
+        self.bits + self.error
     }
 }
 
@@ -439,6 +438,90 @@ impl TransformCoder {
     ) {
         let size = (size.width(), size.height());
         self.energy = subtract(samples, predicted, size, &mut self.differences[..]);
+        self.transformed = Transformed::No;
+    }
+
+    /// Transforms the differences with all types that could be good, and finds the best ones with
+    /// estimates of their costs.
+    fn rank_types(
+        &mut self,
+        task: &Task,
+        quantizer: &Quantizer,
+        matrices: &Matrices,
+        costs: &LevelCosts,
+    ) -> Ranking {
+        let (size, types) = (task.size, task.types());
+        let mut ranking = Ranking::default();
+        if types.len() == 1 || size.longer() == 3 {
+            for (number, &kind) in types.iter().enumerate() {
+                self.run(task, kind, matrices, number);
+            }
+            self.transformed = Transformed::Separately;
+        }
+        if types.len() == 1 {
+            // There is no choice.
+            let (columns, rows) = types[0].kernels();
+            ranking.add(0, columns as usize, rows as usize);
+            return ranking;
+        }
+        let TypeCosts { costs, allowed } = costs.for_types(size, task.type_context);
+        if size.longer() == 3 {
+            for (number, kind) in types.iter().enumerate() {
+                let (columns, rows) = kind.kernels();
+                let (columns, rows) = (columns as usize, rows as usize);
+                let estimate = quantizer.estimate(self.forward.results(number));
+                ranking.add(estimate + costs[columns][rows], columns, rows);
+            }
+        } else {
+            let mut estimates = [[0; 4]; 4];
+            let matrix = matrices.for_size(size).map(|matrix| &matrix.all_ways[..]);
+            let factor = quantizer.estimate_factor();
+            let kernels = allowed.iter().fold(0, |all, set| all | set);
+            self.forward.start(size);
+            self.forward.start_all(kernels, &self.differences[..size.width() * size.height()]);
+            self.forward.finish_all(*allowed, matrix, factor, &mut estimates);
+            self.transformed = Transformed::Together;
+            ranking.add_all(*allowed, &estimates, costs);
+        }
+        ranking
+    }
+
+    /// Transforms the differences with a type if this has not been done yet. Returns the number of
+    /// the results, for which `number` is still free.
+    fn transform(
+        &mut self,
+        task: &Task,
+        kind: TxType,
+        matrices: &Matrices,
+        number: usize,
+    ) -> usize {
+        match self.transformed {
+            Transformed::No => self.run(task, kind, matrices, number),
+            Transformed::Together => self.forward.take(kind, number),
+            Transformed::Separately => {
+                return task.types().iter().position(|&other| other == kind).unwrap_or(0);
+            }
+        }
+        number
+    }
+
+    fn run(&mut self, task: &Task, kind: TxType, matrices: &Matrices, number: usize) {
+        let differences = &self.differences[..task.size.width() * task.size.height()];
+        self.forward.start(task.size);
+        let coefficients = self.forward.run(kind, differences, number);
+        if let Some(matrix) = matrices.get(task.size, kind) {
+            matrix.scale(coefficients);
+        }
+    }
+
+    /// How well people see the error if its type has no matrix. Most of what is left has low
+    /// frequencies, which people see better than the average. The DCT knows more about this than
+    /// types without a matrix.
+    fn share_of_dct(&mut self, task: &Task, matrices: &Matrices) -> f32 {
+        let matrix = matrices.get(task.size, TxType::DctDct).filter(|_| task.plane == 0);
+        let Some(matrix) = matrix else { return matrices.average() };
+        let number = self.transform(task, TxType::DctDct, matrices, Effort::MAX_TYPES);
+        matrix.visible_error(self.energy, self.forward.results(number)) / self.energy.max(1.0)
     }
 
     /// Adds what the decoder gets from the levels to the prediction.

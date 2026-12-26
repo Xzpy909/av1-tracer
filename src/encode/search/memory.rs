@@ -3,6 +3,7 @@
 //! Blocks of many sizes are tried for each part of a superblock, and often with the same motion.
 //! Then the predicted samples are the same too, and the result can be put together from before.
 
+use super::keys::mix;
 use super::SUPERBLOCK;
 use crate::block::{BlockSize, Mv};
 
@@ -41,18 +42,6 @@ struct Results {
     /// One bit for each square of 8x8 samples that is known.
     known: u16,
     squares: [f32; COLUMNS * COLUMNS],
-}
-
-/// Makes a number from a key that depends on all of its bits.
-#[inline]
-pub(super) fn mix(key: u128) -> u64 {
-    // Both halves of a product depend on all bits of its factors.
-    let multiply = |a: u64, b: u64| {
-        let product = u128::from(a) * u128::from(b);
-        product as u64 ^ (product >> 64) as u64
-    };
-    let half = multiply(key as u64 ^ 0x9E37_79B9_7F4A_7C15, 0xD6E8_FEB8_6659_FD93);
-    multiply(half ^ (key >> 64) as u64, 0xA076_1D64_78BD_642F)
 }
 
 impl Default for Memory {

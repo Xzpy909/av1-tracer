@@ -57,15 +57,13 @@ impl Search<'_> {
         // Looks closer at the best ones.
         let samples = block.size.width() * block.size.height();
         keep_best(&mut candidates, self.effort.measured_modes, samples);
-        let size = block.size.max_tx_size();
-        let place = (block.row, block.column);
         if candidates.len() > 1 {
-            let around = self.predictor(block, 0, place, size);
+            let place = (block.row, block.column);
+            let around = self.predictor(block, 0, place, block.size.max_tx_size());
             for candidate in candidates.iter_mut() {
                 let block = PlannedBlock { luma: candidate.mode, ..*block };
                 self.predict_apart(candidate.mode, &around);
-                candidate.estimate =
-                    candidate.bits + self.measure_transform(&block, 0, place, size);
+                candidate.estimate = candidate.bits + self.measure_transform(&block);
             }
             candidates.sort_by(|a, b| a.estimate.total_cmp(&b.estimate));
         }
