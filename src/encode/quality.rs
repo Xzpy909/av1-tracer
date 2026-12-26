@@ -156,6 +156,19 @@ impl Quality {
         self.estimate_prices = self.weights.map(|weight| ESTIMATE_PRICE * weight.sqrt());
     }
 
+    /// What it costs on average if the current block is in a certain segment, and not in one with
+    /// the best steps for its weight. `count` is the number of luma samples.
+    pub fn mismatch(&self, segment: u8, count: usize) -> f32 {
+        /// How much of the squared step the squared error of a sample is. This is much less than in
+        /// theory, because most levels are zero anyway.
+        const ERROR: f32 = 0.0186;
+        let step = self.quantizers[usize::from(segment)][0].step();
+        // The squared step, compared with the best one. The error grows with it, and the number of
+        // bits goes down with its logarithm.
+        let ratio = step * step * self.weights[0];
+        ERROR * count as f32 * (ratio - 1.0 - ratio.ln())
+    }
+
     pub fn matrices(&self, plane: usize) -> &Matrices {
         &self.matrices[plane.min(1)]
     }
@@ -373,6 +386,13 @@ mod tests {
                 let ratio = quality.quantizers()[0].step() / step * weight.sqrt();
                 assert!((0.84..1.2).contains(&ratio), "{ratio}");
             }
+            // Other segments cost more, above all those that are far away.
+            let costs = [0, 1, 2, 3, 4, 5, 6, 7].map(|segment| quality.mismatch(segment, 64));
+            let (finer, coarser) = costs.split_at(usize::from(segment));
+            assert!(finer.windows(2).all(|pair| pair[0] > pair[1]), "{costs:?}");
+            assert!(coarser.windows(2).all(|pair| pair[0] < pair[1]), "{costs:?}");
+            assert!(finer.last().is_none_or(|cost| cost > &coarser[0]), "{costs:?}");
+            assert_eq!(quality.mismatch(segment, 128), 2.0 * coarser[0]);
         }
         // Errors count more if the steps are smaller.
         quality.start_block(1.0);

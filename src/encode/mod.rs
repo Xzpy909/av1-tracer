@@ -300,7 +300,7 @@ pub(crate) fn encode_image(
     let threads = &Threads::new(threads);
     let repeats = Repeats::find(&original, threads);
     // Repeated parts are most often letters and symbols, and texture hides less there.
-    let masking = if repeats.is_some() { visibility::USUAL } else { visibility::STRONG };
+    let masking = if repeats.is_some() { visibility::TEXT } else { visibility::PHOTO };
     let mut weights = visibility::weights(&original, masking);
     if let Some(repeats) = &repeats {
         repeats.raise_weights(&original, &mut weights, threads);
@@ -674,7 +674,7 @@ pub(crate) mod tests {
         let original = Original::new(frame);
         let step = step_size(quantizer, bit_depth);
         let quality =
-            FrameQuality::new(step, visibility::weights(&original, visibility::USUAL), bit_depth);
+            FrameQuality::new(step, visibility::weights(&original, visibility::TEXT), bit_depth);
         let header = FrameHeader {
             screen_content: tools != Tools::Usual,
             intrabc: tools == Tools::Copies,

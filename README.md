@@ -38,9 +38,9 @@ Not supported:
 
 The encoder makes AVIF images and videos with 8, 10 and 12 bits, in all chroma layouts. dav1d and
 libaom decode its videos to exactly the frames that it expects, and libavif reads its images with
-everything in them. If all encoders get the same time and the results should look equally good,
-videos are 3 to 8 % smaller than those from SVT-AV1 and libaom, and photos are 3 % smaller than
-those from libaom with `tune=iq`, see [Speed and size](#speed-and-size).
+everything in them. If all encoders get the same time, videos with the same SSIMULACRA2 score are 3
+to 8 % smaller than those from SVT-AV1 and libaom, and photos are 3 % smaller than those from libaom
+with `tune=iq`. Videos with the same PSNR are larger, see [Speed and size](#speed-and-size).
 
 ## Use
 
@@ -206,10 +206,10 @@ clips that were not used while the encoder was developed. The clips have 65 fram
 | Photos and drawings (4:2:0): libaom, speed 5 | 0.89 times | -3.4 % | -8.2 % | -6.2 % |
 | Screenshots (4:4:4): libaom, speed 6 | 8.8 times | -26.1 % | -26.5 % | -25.6 % |
 | Screenshots (4:4:4): libaom, speed 3 | 1.1 times | -8.5 % | -10.4 % | -8.2 % |
-| Videos: libaom, speed 4 | 1.9 times | -10.1 % | -11.3 % | +7.8 % |
-| Videos: libaom, speed 3 | 1.2 times | -7.7 % | -10.1 % | +11.6 % |
-| Videos: SVT-AV1, preset 2 | 4.4 times | -10.4 % | -16.7 % | +8.2 % |
-| Videos: SVT-AV1, preset 0 | 0.82 times | -2.6 % | -9.4 % | +17.5 % |
+| Videos: libaom, speed 4 | 1.9 times | -10.6 % | -11.1 % | +7.6 % |
+| Videos: libaom, speed 3 | 1.2 times | -8.2 % | -9.8 % | +11.4 % |
+| Videos: SVT-AV1, preset 2 | 4.4 times | -10.8 % | -16.6 % | +8.0 % |
+| Videos: SVT-AV1, preset 0 | 0.82 times | -3.0 % | -9.3 % | +17.3 % |
 
 These are libaom 3.15.3 and SVT-AV1 4.3.0. For images, libaom has the options `--allintra` and
 `--tune=iq`, which make it much better there. With `--tune=ssimulacra2`, its photos are another 3 %
@@ -222,6 +222,9 @@ the mean squared error. People see errors in smooth areas better than in texture
 spends more bits there, although this makes the squared error larger. The numbers are averages over a
 range of qualities (BD-rate). Screenshots, comics and other images with text or repeated patterns gain
 the most, because their blocks can have a palette, or be copied from another place in the image.
+
+Other measures judge the videos differently. Compared with libaom at speed 3, they are 1 % smaller at
+the same PSNR-HVS and CIEDE2000, but 3 % larger at the same MS-SSIM, and 15 % at the same VMAF.
 
 ## Tests
 

@@ -177,7 +177,7 @@ impl Section {
         let importance = importance::weights(&importance[position]);
         let bit_depth = self.sequence.info.bit_depth;
         let step = step_size(self.settings.quantizer, bit_depth) * FACTOR;
-        let mut weights = visibility::weights(&self.frames[index], visibility::USUAL);
+        let mut weights = visibility::weights(&self.frames[index], visibility::VIDEO);
         for row in weights.rows() {
             for (column, weight) in weights.row_mut(row, weights.columns()).iter_mut().enumerate() {
                 let (row, column) = (row * WEIGHT_SIZE, column * WEIGHT_SIZE);
