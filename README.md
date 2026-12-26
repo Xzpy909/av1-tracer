@@ -39,8 +39,9 @@ Not supported:
 The encoder makes AVIF images and videos with 8, 10 and 12 bits, in all chroma layouts. dav1d and
 libaom decode its videos to exactly the frames that it expects, and libavif reads its images with
 everything in them. If all encoders get about the same time, videos with the same SSIMULACRA2 score
-are 2 to 8 % smaller than those from SVT-AV1 and libaom, and photos are 3 % smaller than those from
-libaom with `tune=iq`. Videos with the same PSNR are larger, see [Speed and size](#speed-and-size).
+are 5 to 10 % smaller than those from SVT-AV1 and libaom, photos are 2 to 7 % smaller than those
+from libaom with `tune=iq`, and screenshots 12 to 18 %. Videos with the same PSNR are larger, see
+[Speed and size](#speed-and-size).
 
 ## Use
 
@@ -209,25 +210,29 @@ On x86-64, the decoder and the encoder use SSE4.1, AVX2 or AVX-512 for most of t
 out which of these the processor has while they run, so this needs no special build. On other
 processors, the compiler has to find vector instructions by itself. The results are always the same.
 
-On one thread, encoding takes about 2 seconds per megapixel for photos and videos, and 6 for
-screenshots. The table shows how long this is compared with other encoders, and how much smaller the
-files are with the same score. It is for 14 photos and drawings, 4 screenshots and 9 clips that were
-not used while the encoder was developed. The clips have 65 frames with about 640x270 pixels, and all
-encoders store them with 10 bits per sample. Images have 8.
+At the default speed, encoding takes about 1 second per megapixel for photos and videos on one
+thread, and 2 for screenshots. The table compares the encoder with others, which also have one
+thread. Each row has the speed level that takes about as long, or less, and shows how much smaller
+the files are with the same score. It is for 14 photos and drawings, 4 screenshots and 9 clips that
+were not used while the encoder was developed. The clips have 65 frames with about 640x270 pixels,
+and all encoders store them with 10 bits per sample. Images have 8.
 
-| Compared with | Time | Same SSIMULACRA2 | Same Butteraugli | Same PSNR |
-| --- | ---: | ---: | ---: | ---: |
-| Photos and drawings (4:4:4): libaom, speed 6 | 4.9 times | -9.1 % | -13.8 % | -12.4 % |
-| Photos and drawings (4:4:4): libaom, speed 5 | 0.89 times | -2.7 % | -9.1 % | -6.0 % |
-| Photos and drawings (4:4:4): libaom, speed 3 | 0.32 times | +1.5 % | -5.2 % | +0.3 % |
-| Photos and drawings (4:2:0): libaom, speed 6 | 4.6 times | -9.9 % | -13.4 % | -12.9 % |
-| Photos and drawings (4:2:0): libaom, speed 5 | 0.89 times | -3.4 % | -8.2 % | -6.2 % |
-| Screenshots (4:4:4): libaom, speed 6 | 8.8 times | -26.1 % | -26.5 % | -25.6 % |
-| Screenshots (4:4:4): libaom, speed 3 | 1.1 times | -8.5 % | -10.4 % | -8.2 % |
-| Videos: libaom, speed 4 | 1.9 times | -10.1 % | -9.8 % | +7.6 % |
-| Videos: libaom, speed 3 | 1.2 times | -7.8 % | -8.5 % | +11.4 % |
-| Videos: SVT-AV1, preset 2 | 4.4 times | -10.0 % | -14.5 % | +8.0 % |
-| Videos: SVT-AV1, preset 0 | 0.82 times | -2.1 % | -7.2 % | +17.3 % |
+| Compared with | Our speed | Time | Same SSIMULACRA2 | Same Butteraugli | Same PSNR |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Photos and drawings (4:4:4): libaom, speed 6 | 5 | 0.79 times | -6.2 % | -11.3 % | -7.6 % |
+| Photos and drawings (4:4:4): libaom, speed 5 | 1 | 1.0 times | -5.5 % | -11.5 % | -8.3 % |
+| Photos and drawings (4:4:4): libaom, speed 3 | 0 | 0.71 times | -2.4 % | -8.9 % | -3.5 % |
+| Photos and drawings (4:2:0): libaom, speed 6 | 5 | 0.78 times | -7.0 % | -10.8 % | -8.8 % |
+| Photos and drawings (4:2:0): libaom, speed 5 | 1 | 1.1 times | -6.3 % | -10.8 % | -8.5 % |
+| Photos and drawings (4:2:0): libaom, speed 3 | 0 | 0.80 times | -3.6 % | -7.6 % | -5.2 % |
+| Screenshots (4:4:4): libaom, speed 6 | 7 | 0.90 times | -15.3 % | -13.3 % | -17.3 % |
+| Screenshots (4:4:4): libaom, speed 5 | 2 | 0.97 times | -18.4 % | -21.6 % | -19.2 % |
+| Screenshots (4:4:4): libaom, speed 3 | 0 | 0.57 times | -12.3 % | -11.9 % | -10.5 % |
+| Videos: libaom, speed 4 | 2 | 0.93 times | -10.0 % | -8.8 % | +7.4 % |
+| Videos: libaom, speed 3 | 2 | 0.63 times | -7.6 % | -7.6 % | +11.2 % |
+| Videos: libaom, speed 2 | 1 | 0.54 times | -7.5 % | -7.8 % | +12.8 % |
+| Videos: SVT-AV1, preset 2 | 4 | 1.0 times | -4.8 % | -9.0 % | +13.1 % |
+| Videos: SVT-AV1, preset 0 | 1 | 0.86 times | -5.1 % | -9.2 % | +13.7 % |
 
 These are libaom 3.15.3 and SVT-AV1 4.3.0. For images, libaom has the options `--allintra` and
 `--tune=iq`, which make it much better there. With `--tune=ssimulacra2`, its photos are another 3 %
@@ -241,26 +246,28 @@ spends more bits there, although this makes the squared error larger. The number
 range of qualities (BD-rate). Screenshots, comics and other images with text or repeated patterns gain
 the most, because their blocks can have a palette, or be copied from another place in the image.
 
-Other measures judge the videos differently. Compared with libaom at speed 3, they are 1 % smaller at
-the same PSNR-HVS and CIEDE2000, but 3 % larger at the same MS-SSIM, and 15 % at the same VMAF.
+Other measures judge the videos differently. At the default speed, they are 3 % smaller than those
+from libaom at speed 4 with the same PSNR-HVS, 4 % with the same CIEDE2000, and as large with the
+same MS-SSIM, but 10 % larger with the same VMAF. Compared with libaom at speed 3, which needs more
+time, they are 2 % larger with the same MS-SSIM and 16 % with the same VMAF.
 
-All of this is at the default speed. Compared with it, the other levels need this much time on one
-thread, and make files with this size at the same quality:
+Compared with the default speed, the other levels need this much time on one thread, and make files
+with this size at the same quality:
 
 | Speed | Photos and drawings | | Screenshots | | Videos | |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0 | 4.1 times | -2.5 % | 1.4 times | -0.4 % | 4.6 times | -3.9 % |
-| 1 | 2.0 times | -1.4 % | 1.2 times | -0.9 % | 2.1 times | -2.3 % |
+| 0 | 4.6 times | -3.4 % | 1.5 times | +0.4 % | 4.7 times | -4.6 % |
+| 1 | 2.3 times | -2.1 % | 1.2 times | -0.8 % | 2.1 times | -2.7 % |
 | 2 | 1 | | 1 | | 1 | |
-| 3 | 0.63 times | +1.7 % | 0.79 times | +0.5 % | 0.65 times | +2.0 % |
-| 4 | 0.45 times | +2.1 % | 0.58 times | +2.3 % | 0.44 times | +5.0 % |
-| 5 | 0.31 times | +4.5 % | 0.44 times | +4.5 % | 0.35 times | +7.5 % |
-| 6 | 0.23 times | +7.8 % | 0.31 times | +10.9 % | 0.28 times | +9.6 % |
-| 7 | 0.20 times | +10.5 % | 0.25 times | +13.7 % | 0.22 times | +13.7 % |
+| 3 | 0.62 times | +1.4 % | 0.79 times | +2.1 % | 0.67 times | +2.4 % |
+| 4 | 0.46 times | +2.1 % | 0.58 times | +3.7 % | 0.46 times | +5.2 % |
+| 5 | 0.31 times | +4.6 % | 0.45 times | +5.8 % | 0.35 times | +7.9 % |
+| 6 | 0.23 times | +8.3 % | 0.31 times | +10.5 % | 0.28 times | +10.6 % |
+| 7 | 0.20 times | +10.9 % | 0.25 times | +13.1 % | 0.22 times | +15.3 % |
 
-The sizes are averages for the three scores from above. The photos, drawings and clips are the same,
-and there are 4 other screenshots. For those, the first three levels are so close together that the
-order between them is partly chance.
+The sizes are averages for the three scores from above, with the same images and clips. For
+screenshots, the first three levels are so close together that the order between them is partly
+chance.
 
 ## Tests
 
