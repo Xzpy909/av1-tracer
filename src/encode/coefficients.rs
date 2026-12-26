@@ -69,28 +69,6 @@ impl Order {
         }
     }
 
-    /// The index of a place in a list of coefficients, which are stored column after column.
-    #[inline(always)]
-    pub fn index(&self, place: Place) -> usize {
-        (place.x << self.height_log2) + place.y
-    }
-
-    /// The column and row of an index.
-    #[inline(always)]
-    pub fn position(&self, index: usize) -> (usize, usize) {
-        (index >> self.height_log2, index & ((1 << self.height_log2) - 1))
-    }
-
-    /// The same for a number in the order of the scan.
-    #[inline(always)]
-    pub fn index_of(&self, i: usize) -> usize {
-        match self.class {
-            Class::Both => usize::from(self.scan[i]) & 1023,
-            Class::Rows => i,
-            Class::Columns => self.index(self.place(i)),
-        }
-    }
-
     /// The index of a place in `Levels`.
     #[inline(always)]
     pub fn level_index(&self, place: Place) -> usize {
@@ -149,12 +127,7 @@ impl TypeContext {
         }
     }
 
-    /// All contexts, one after the other.
-    pub fn all() -> impl Iterator<Item = Self> {
-        (0..13).map(TypeContext::Intra).chain([TypeContext::Inter])
-    }
-
-    /// The position in this list.
+    /// A number for each context.
     pub fn index(self) -> usize {
         match self {
             TypeContext::Intra(mode) => usize::from(mode),

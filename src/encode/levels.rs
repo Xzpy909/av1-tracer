@@ -40,8 +40,6 @@ struct Task<'a> {
     size: TxSize,
     class: Class,
     places: Places,
-    /// The first coefficient has its own.
-    kinds: [Kind; 2],
     costs: &'a TransformCosts<'a>,
     /// By how much the sign of the first level costs more than a bit.
     first_sign: i32,
@@ -76,8 +74,8 @@ struct Room {
     /// `TOO_MUCH` if the latter is not worth a try. The error with the nearest level counts as 0.
     errors: List,
     lower_errors: List,
-    /// The levels that count as 15.
-    high: [i32; AREA],
+    /// The coefficients whose levels count as 15, with these levels.
+    high: Vec<(usize, i32)>,
     /// For each place, the sum of the levels around it that have been chosen, see `Spot::sum`. The
     /// lower eight bits have 1 more, so that half of them is rounded up.
     sums: Aligned<[u16; 18 * PART]>,
@@ -99,8 +97,6 @@ struct Summary {
     /// What the error costs if all levels are zero, with and without rounding.
     errors: i32,
     exact_errors: f32,
-    /// Whether there are levels above 14.
-    has_high: bool,
 }
 
 /// A level for a coefficient that is not close to zero.
@@ -137,7 +133,7 @@ impl Default for Room {
             nearest: list,
             errors: list,
             lower_errors: list,
-            high: [0; AREA],
+            high: Vec::new(),
             sums: Aligned([0; 18 * PART]),
             added: std::array::from_fn(|level| (level | level.min(3) << 8) as u16),
         }
@@ -154,9 +150,10 @@ impl LevelChooser {
     /// the last ones that the chooser had to remember.
     pub fn read(&self, coefficients: &[f32], (size, class): (TxSize, Class), output: &mut [i32]) {
         let spots = Places::new(size, class).spots;
-        for (output, (&level, spot)) in output.iter_mut().zip(self.results[1].iter().zip(spots)) {
-            let is_negative = coefficients[usize::from(spot.index)] < 0.0;
-            *output = if is_negative { -level } else { level };
+        for (output, (level, spot)) in output.iter_mut().zip(self.results[1].iter().zip(spots)) {
+            // Processors cannot predict signs, so this has to work without a branch.
+            let sign = coefficients[usize::from(spot.index)].to_bits() as i32 >> 31;
+            *output = (level ^ sign) - sign;
         }
     }
 
@@ -179,34 +176,41 @@ impl LevelChooser {
         });
         let first_sign = costs.signs[sign_context][usize::from(coefficients[0] < 0.0)] - BIT;
         let places = Places::new(size, class);
-        let task = Task { coefficients, size, class, places, kinds, costs, first_sign };
-        let summary = examine(&mut self.room, &task);
+        let task = Task { coefficients, size, class, places, costs, first_sign };
+        let summary = examine(&mut self.room, &task, kinds[0], kinds[1]);
         self.room.choose(&task, &summary, &mut self.results[0])
     }
 }
 
 dispatch! {
-    /// Finds the nearest levels, and what the errors cost.
-    fn examine(room: &mut Room, task: &Task) -> Summary = examine_with;
+    /// Finds the nearest levels, and what the errors cost. The first coefficient has its own
+    /// properties. They have just been worked out, and it would take longer to get them from memory.
+    fn examine(room: &mut Room, task: &Task, first: Kind, others: Kind) -> Summary = examine_with;
 }
 
 #[inline(always)]
-fn examine_with<S: Simd>(simd: S, room: &mut Room, task: &Task) -> Summary {
+fn examine_with<S: Simd>(
+    simd: S,
+    room: &mut Room,
+    task: &Task,
+    first: Kind,
+    others: Kind,
+) -> Summary {
     // All processors have to add up the costs in the same order.
-    examine_eight(simd.eight(), room, task)
+    examine_eight(simd.eight(), room, task, [first, others])
 }
 
 #[inline(always)]
-fn examine_eight<S: Simd>(simd: S, room: &mut Room, task: &Task) -> Summary {
+fn examine_eight<S: Simd>(simd: S, room: &mut Room, task: &Task, kinds: [Kind; 2]) -> Summary {
     let zero = simd.ints(0);
     let is_first = simd.load_ints(&[1, 0, 0, 0, 0, 0, 0, 0]).is_above(zero);
     let is_other = simd.load_ints(&[0, 1, 1, 1, 1, 1, 1, 1]).is_above(zero);
-    let first = [task.kinds[0].inverse, task.kinds[0].price].map(|value| simd.floats(value));
+    let first = [kinds[0].inverse, kinds[0].price].map(|value| simd.floats(value));
     let [mut inverse, mut price] =
-        [task.kinds[1].inverse, task.kinds[1].price].map(|value| simd.floats(value));
+        [kinds[1].inverse, kinds[1].price].map(|value| simd.floats(value));
     let (large, most) = (simd.floats(LARGE), simd.floats(MOST));
     let (mut last, mut errors, mut exact_errors) = (zero, zero, simd.floats(0.0));
-    let mut has_high = false;
+    room.high.clear();
     let area = task.places.counts.len().min(AREA);
     let (coefficients, counts) = (&task.coefficients[..area], &task.places.counts[..area]);
     // The first coefficients are usually the largest ones. If they are last, then rounding does less
@@ -242,7 +246,6 @@ fn examine_eight<S: Simd>(simd: S, room: &mut Room, task: &Task) -> Summary {
         while high != 0 {
             room.move_digits(start + high.trailing_zeros() as usize);
             high &= high - 1;
-            has_high = true;
         }
     }
     let (mut counts, mut parts) = ([0; 8], [0.0; 8]);
@@ -253,7 +256,7 @@ fn examine_eight<S: Simd>(simd: S, room: &mut Room, task: &Task) -> Summary {
         count = count.max(counts[i]);
         exact_errors += parts[i];
     }
-    Summary { count: count as usize, errors: errors.sum(), exact_errors, has_high }
+    Summary { count: count as usize, errors: errors.sum(), exact_errors }
 }
 
 /// What the digits of a level above 14 cost.
@@ -274,20 +277,21 @@ impl Room {
         let level = self.nearest[index];
         let (own, lower) = (cost_of_digits(level), cost_of_digits(level - 1));
         let lower_error = self.lower_errors[index];
-        self.high[index] = level;
         if level == 15 {
             self.errors[index] -= own;
             self.lower_errors[index] -= own;
+            self.high.push((index, level));
             return;
         }
         // Both levels count as 15, so all other costs are the same.
         self.nearest[index] = 15;
         self.lower_errors[index] = TOO_MUCH;
         if lower + lower_error <= own {
-            self.high[index] = level - 1;
             self.errors[index] -= lower + lower_error;
+            self.high.push((index, level - 1));
         } else {
             self.errors[index] -= own;
+            self.high.push((index, level));
         }
     }
 
@@ -314,12 +318,11 @@ impl Room {
         if levels[0] > 0 {
             saved += task.first_sign;
         }
-        if summary.has_high {
-            for (level, spot) in levels[..count].iter_mut().zip(task.places.spots) {
-                if *level == 15 {
-                    *level = self.high[usize::from(spot.index)];
-                    saved += cost_of_digits(*level);
-                }
+        for &(index, high) in &self.high {
+            let place = usize::from(task.places.counts[index]) - 1;
+            if place < count && levels[place] == 15 {
+                levels[place] = high;
+                saved += cost_of_digits(high);
             }
         }
         let left = (summary.errors - saved) as f32;
@@ -374,15 +377,16 @@ impl Candidate {
     fn best(
         nearest: usize,
         lower_error: i32,
-        base: &[i32; 8],
-        range: &[i32; 16],
+        base: &[u16; 8],
+        range: &[u16; 16],
         others: i32,
     ) -> Self {
         // From 3 on, all levels have the same base.
         let place = nearest.min(4);
-        let own = base[place] + range[nearest % 16] + others;
         let below = nearest.saturating_sub(1);
-        let lower = base[place.saturating_sub(1)] + range[below % 16] + others + lower_error;
+        let own = i32::from(base[place]) + i32::from(range[nearest % 16]) + others;
+        let lower = i32::from(base[place.saturating_sub(1)]) + i32::from(range[below % 16]);
+        let lower = lower + others + lower_error;
         match lower <= own {
             true => Candidate { level: below, cost: lower, error: lower_error },
             false => Candidate { level: nearest, cost: own, error: 0 },
@@ -421,8 +425,9 @@ fn walk<const LINE: usize, const HAS_LINES: bool>(
         let base = &costs.levels.base[usize::from(spot.base) + usize::from(sum >> 8)];
         let index = usize::from(spot.index) % AREA;
         let nearest = room.nearest[index] as usize % 16;
+        let zero = i32::from(base[0]);
         if nearest == 0 {
-            total.net += base[0];
+            total.net += zero;
             *output = 0;
             continue;
         }
@@ -430,8 +435,8 @@ fn walk<const LINE: usize, const HAS_LINES: bool>(
         let range = &costs.levels.ranges[usize::from(spot.range) + context];
         let mut best = Candidate::best(nearest, room.lower_errors[index], base, range, 0);
         let error = room.errors[index];
-        if base[0] + error <= best.cost {
-            best = Candidate { level: 0, cost: base[0] + error, error };
+        if zero + error <= best.cost {
+            best = Candidate { level: 0, cost: zero + error, error };
         }
         best.cost += total.net;
         // It could be better to leave out everything behind this level. The number of levels alone
@@ -457,7 +462,7 @@ fn walk<const LINE: usize, const HAS_LINES: bool>(
 mod tests {
     use super::*;
     use crate::cdf::Cdfs;
-    use crate::encode::coefficients::{CoefficientWriter, Order};
+    use crate::encode::coefficients::{CoefficientWriter, Order, Place};
     use crate::encode::costs::{count_kind, size, size_context, BitCounter, LevelCosts};
     use crate::encode::tests::Random;
     use crate::simd::with_all_vectors;
@@ -489,6 +494,7 @@ mod tests {
     /// A transform, and what its levels are written with.
     struct Example<'a> {
         task: Task<'a>,
+        kinds: [Kind; 2],
         kind: TxType,
         cdfs: &'a Cdfs,
         /// This is 1 for all color planes.
@@ -500,12 +506,16 @@ mod tests {
         /// Goes from the last coefficient to the first, like the writer. Also returns the levels in
         /// the order of the scan.
         fn choose(&self) -> Option<(Choice, Vec<i32>)> {
-            let Task { coefficients, size, kinds, costs, .. } = self.task;
+            let Task { coefficients, size, costs, .. } = self.task;
+            let kinds = self.kinds;
             let coeffs = &self.cdfs.coeffs;
             let order = Order::new(size, self.kind);
+            let coefficient = |i: usize| {
+                let Place { x, y, .. } = order.place(i);
+                coefficients[x * size.height().min(32) + y]
+            };
             let size_of = |i: usize| {
-                let size =
-                    coefficients[order.index_of(i)].abs() * kinds[usize::from(i > 0)].inverse;
+                let size = coefficient(i).abs() * kinds[usize::from(i > 0)].inverse;
                 (size, size.round_ties_even() as i32)
             };
             let last = (0..coefficients.len()).rev().find(|&i| size_of(i).1 > 0)?;
@@ -521,7 +531,7 @@ mod tests {
                 let round = |cost: f32| cost.min(MOST).round_ties_even() as i32;
                 let exact = (size * size - rest * rest) * price;
                 let lower_error = round((1.0 + 2.0 * rest) * price);
-                let is_negative = coefficients[order.index_of(i)] < 0.0;
+                let is_negative = coefficient(i) < 0.0;
 
                 let context = order.contexts(i, place, &around);
                 let base = &coeffs.coeff_base[size_context(self.task.size)][self.plane][context.0];
@@ -612,7 +622,8 @@ mod tests {
         ) {
             let task = &self.task;
             let name = (task.size, self.kind, S::LANES);
-            let summary = examine_with(simd, &mut chooser.room, task);
+            let [first_kind, others] = self.kinds;
+            let summary = examine_with(simd, &mut chooser.room, task, first_kind, others);
             let choice = chooser.room.choose(task, &summary, &mut chooser.results[0]);
             chooser.keep();
             assert_eq!(choice.is_some(), expected.is_some(), "{name:?}");
@@ -654,7 +665,10 @@ mod tests {
         let mut random = Random::new(1);
         let mut tables = [10, 50, 100, 200].map(|index| (Cdfs::new(index), LevelCosts::default()));
         for (cdfs, costs) in &mut tables {
-            costs.update(cdfs);
+            costs.restart(cdfs);
+            for (size, plane) in SIZES.into_iter().flat_map(|size| [(size, 0), (size, 1)]) {
+                costs.prepare(cdfs, size, plane, None);
+            }
         }
         let mut chooser = LevelChooser::default();
         let mut found = [0; 3];
@@ -686,8 +700,8 @@ mod tests {
             let costs = costs.for_transform(size, plane, class);
             let first_sign = costs.signs[sign_context][usize::from(coefficients[0] < 0.0)] - BIT;
             let (coefficients, places) = (&coefficients[..], Places::new(size, class));
-            let task = Task { coefficients, size, class, places, kinds, costs: &costs, first_sign };
-            let example = Example { task, kind, cdfs, plane, sign_context };
+            let task = Task { coefficients, size, class, places, costs: &costs, first_sign };
+            let example = Example { task, kinds, kind, cdfs, plane, sign_context };
             let expected = example.choose();
             if let Some((choice, levels)) = expected.as_ref().filter(|_| plane == 1) {
                 example.check_writer(choice, levels);

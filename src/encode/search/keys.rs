@@ -29,8 +29,8 @@ pub(super) fn mix_differences(differences: &[i16]) -> u64 {
     };
     // The processor can work on four products at the same time. Each of them starts with two
     // different factors, because their order does not matter.
-    let mut states = FACTORS;
-    states.rotate_left(1);
+    let [a, b, c, d] = FACTORS;
+    let mut states = [b, c, d, a];
     for group in differences.chunks(32) {
         let (parts, _) = group.as_chunks::<8>();
         for ((state, factor), &[a, b, c, d, e, f, g, h]) in
