@@ -11,8 +11,11 @@ pub(crate) const DEFAULT_SPEED: u8 = 2;
 pub(super) enum Kind {
     /// An image that is not part of a video.
     Image,
-    /// An image where blocks can have a palette, and maybe be copied from other places. This is most
-    /// often text.
+    /// An image where blocks can have a palette, but few of them will. This is a flat drawing, or a
+    /// photo of the stars.
+    Drawing,
+    /// An image or a key frame where blocks can have a palette, and maybe be copied from other
+    /// places. This is most often text.
     Screenshot,
     /// A frame of a video that can only be predicted from itself.
     KeyFrame,
@@ -183,6 +186,16 @@ const IMAGES: [Prices; 8] = [
     prices(1.9, -0.3, 2.0, 0.2),
     prices(3.1, 0.2, 2.4, 0.2),
 ];
+const DRAWINGS: [Prices; 8] = [
+    prices(-4.0, -6.0, -6.0, -13.0),
+    prices(-2.6, -3.5, -4.0, -5.0),
+    prices(-2.2, -3.0, -2.3, -4.2),
+    prices(-2.0, -3.0, -1.3, -3.5),
+    prices(-1.6, -3.0, 0.1, -2.8),
+    prices(-1.0, -3.0, 2.2, -1.8),
+    prices(0.5, -2.8, 2.5, -1.0),
+    prices(1.0, -1.1, 2.5, -0.9),
+];
 const SCREENSHOTS: [Prices; 8] = [
     prices(-4.0, -8.0, -8.0, -13.0),
     prices(-3.0, -6.0, -6.0, -13.0),
@@ -246,13 +259,14 @@ impl Effort {
         let speed = usize::from(speed);
         let levels = match kind {
             Kind::Image => IMAGES,
+            Kind::Drawing => DRAWINGS,
             Kind::Screenshot => SCREENSHOTS,
             Kind::KeyFrame => KEY_FRAMES,
             Kind::InterFrame => INTER_FRAMES,
         };
         let prices = match kind {
             // Letters and symbols need small blocks with a high quality too.
-            Kind::Image => levels[speed].for_cost(cost),
+            Kind::Image | Kind::Drawing => levels[speed].for_cost(cost),
             _ => levels[speed],
         };
         let rule = |base, growth, rank, distance, count| {
@@ -282,7 +296,7 @@ impl Effort {
             sizes: [rule(9.5, 1.2, 0.0, 1.0, 1), rule(7.0, 1.0, 0.0, 1.0, 1)],
             color_modes: rule(3.4, 0.2, 0.9, 20.0, 6),
             color_rounds: [2, 1, 0, 0, 0, 0, 0, 0][speed],
-            tried_palettes: [8, 5, 3, 3, 3, 3, 1, 1][speed],
+            tried_palettes: [8, 5, 3, 2, 2, 2, 1, 1][speed],
             tried_types: match is_inter {
                 true => rule(7.3, 0.6, 1.0, 16.0, 4),
                 false => rule(4.0, 0.35, 1.0, 14.0, 4),
@@ -292,7 +306,7 @@ impl Effort {
             level_rows: if speed < 2 { 1 } else { 4 },
             level_step: [1, 1, 2, 2, 2, 4, 4, 4][speed],
             direction_blocks: match kind {
-                Kind::Image | Kind::Screenshot => [1, 1, 2, 2, 2, 4, 4, 4][speed],
+                Kind::Image | Kind::Drawing | Kind::Screenshot => [1, 1, 2, 2, 2, 4, 4, 4][speed],
                 // Others are predicted from these frames, so they need the best filters.
                 Kind::KeyFrame | Kind::InterFrame => 1,
             },
@@ -304,7 +318,8 @@ impl Effort {
 mod tests {
     use super::*;
 
-    const KINDS: [Kind; 4] = [Kind::Image, Kind::Screenshot, Kind::KeyFrame, Kind::InterFrame];
+    const KINDS: [Kind; 5] =
+        [Kind::Image, Kind::Drawing, Kind::Screenshot, Kind::KeyFrame, Kind::InterFrame];
 
     #[test]
     fn logarithms_are_close() {
@@ -331,12 +346,13 @@ mod tests {
         assert_eq!(limits, [2048.0, 1536.0, 1024.0, f32::NEG_INFINITY]);
     }
 
-    /// If all of a photo costs much, less is worth its time. Nothing changes for other frames.
+    /// If all of a photo or a drawing costs much, less is worth its time. Nothing changes for other
+    /// frames.
     #[test]
     fn prices_rise_with_the_cost() {
         for kind in KINDS {
             let [low, usual, high] = [0.0, 0.25, 4.0].map(|cost| Effort::new(2, kind, cost));
-            if kind == Kind::Image {
+            if matches!(kind, Kind::Image | Kind::Drawing) {
                 assert!(low.quarters < usual.quarters && usual.quarters < high.quarters);
                 assert!(low.others == usual.others && usual.others < high.others);
                 assert!(low.tried_modes.lowest < usual.tried_modes.lowest);

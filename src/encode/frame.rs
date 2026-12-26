@@ -40,6 +40,8 @@ pub(super) struct Original {
     pub starts_scene: bool,
     /// For an image that was a JPEG file before, see `squares::jpeg_share`.
     pub jpeg_share: Option<f32>,
+    /// For an image that can have palettes, but is not made of text.
+    pub is_drawing: bool,
 }
 
 impl Original {
@@ -73,7 +75,7 @@ impl Original {
 
     fn from_picture(picture: Picture, threads: &Threads) -> Self {
         let luma = Pyramid::new(&picture.band(0)[0], &picture.size, picture.bit_depth, threads);
-        Original { picture, luma, starts_scene: false, jpeg_share: None }
+        Original { picture, luma, starts_scene: false, jpeg_share: None, is_drawing: false }
     }
 
     pub fn planes(&self) -> &[Grid<u16>] {
@@ -238,12 +240,13 @@ pub(super) fn encode_frame(
     let source = original.planes();
     let kind = match sources {
         Sources::OtherFrames(_) => Kind::InterFrame,
+        _ if original.is_drawing => Kind::Drawing,
         _ if header.screen_content => Kind::Screenshot,
         _ if sequence.info.still_picture => Kind::Image,
         _ => Kind::KeyFrame,
     };
     let cost = match kind {
-        Kind::Image => {
+        Kind::Image | Kind::Drawing => {
             let weight = usual_weights(sequence, &header)[0];
             quality.usual_cost(&source[0], weight, sequence.info.bit_depth)
         }

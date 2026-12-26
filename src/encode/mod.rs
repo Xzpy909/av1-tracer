@@ -51,7 +51,7 @@ pub(crate) use effort::DEFAULT_SPEED;
 use effort::FASTEST;
 use frame::{encode_frame, Original, Sources};
 use group::{Slots, GROUP_SIZE};
-use palette::has_few_colors;
+use palette::few_colors;
 use quality::{
     image_quantization, matrix_change, quantization, segmentation, step_size, FrameQuality,
 };
@@ -365,10 +365,15 @@ pub(crate) fn encode_image(
         let quantizer = Quantizer::new(&header.quantization, 0, bit_depth);
         original.jpeg_share = jpeg_share(&original.planes()[0], &quantizer);
     }
+    header.screen_content = repeats.is_some();
     // In former JPEG files, squares with only a few coefficients can also have few colors. But
     // palettes are of no use there.
-    header.screen_content =
-        repeats.is_some() || original.jpeg_share.is_none() && has_few_colors(&original, threads);
+    if repeats.is_none() && original.jpeg_share.is_none() {
+        let share = few_colors(&original, threads);
+        header.screen_content = share > 0.01;
+        // Most images with text have several times as much.
+        original.is_drawing = header.screen_content && share < 0.04;
+    }
     let sources = repeats.map_or(Sources::Nowhere, Sources::SameFrame);
     let (frame, _) = encode_frame(&original, &sequence, header, sources, &quality, speed, threads);
     data.extend(frame);

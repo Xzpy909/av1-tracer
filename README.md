@@ -221,10 +221,11 @@ out which of these the processor has while they run, so this needs no special bu
 processors, the compiler has to find vector instructions by itself. The results are always the same.
 
 At the default speed, encoding takes about 1 second per megapixel for photos and videos on one
-thread, and 2 for screenshots. Photos with a high quality can take longer, see below. The table
-compares the encoder with others, which also have one thread. Each row has the speed level that
-takes about as long, or less, and shows how much smaller the files are with the same score. It is
-for 14 photos and drawings, 4 screenshots and 9 clips that were not used while the encoder was
+thread, and 2 for screenshots. Photos with a high quality can take longer, see below. So do flat
+drawings and photos of the stars, about 3 times as long as others, because they can have palettes.
+The table compares the encoder with others, which also have one thread. Each row has the speed level
+that takes about as long, or less, and shows how much smaller the files are with the same score. It
+is for 14 photos and drawings, 4 screenshots and 9 clips that were not used while the encoder was
 developed. The clips have 65 frames with about 640x270 pixels, and all encoders store them with 10
 bits per sample. Images have 8.
 

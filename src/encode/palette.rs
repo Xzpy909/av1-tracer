@@ -436,9 +436,9 @@ impl Palette {
     }
 }
 
-/// Whether an image has text or other sharp shapes with few colors, so that palettes could be of
-/// use.
-pub(super) fn has_few_colors(original: &Original, threads: &Threads) -> bool {
+/// The share of an image with text or other sharp shapes that have few colors, where palettes could
+/// be of use.
+pub(super) fn few_colors(original: &Original, threads: &Threads) -> f32 {
     /// The size of the parts to look at.
     const SIZE: usize = 16;
     /// So many colors can be in such a part.
@@ -453,11 +453,12 @@ pub(super) fn has_few_colors(original: &Original, threads: &Threads) -> bool {
         };
         (0..columns).filter(is_simple).count()
     });
-    found.into_iter().sum::<usize>() * 100 > rows * columns
+    // Very small images have no such part.
+    found.into_iter().sum::<usize>() as f32 / (rows * columns).max(1) as f32
 }
 
 /// Whether a frame of a video has text or other sharp shapes in front of plain backgrounds, like
-/// most screen recordings. This is stricter than `has_few_colors`, because the edges of black bars
+/// most screen recordings. This is stricter than `few_colors`, because the edges of black bars
 /// and smooth drawings have few colors, too, but do not gain from palettes.
 pub(super) fn has_sharp_shapes(original: &Original, threads: &Threads) -> bool {
     /// The size of the parts to look at.
@@ -527,7 +528,7 @@ fn is_simple(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::encode::tests::Random;
+    use crate::encode::tests::{part, Random};
     use crate::simd::with_all_vectors;
     use crate::tile::palette::NearColors;
 
@@ -544,6 +545,27 @@ mod tests {
         assert!(!part(|x, y| if x % 5 == 1 && y % 8 < 6 { 210 } else { 230 }));
         assert!(!part(|x, y| if y < 9 { 16 } else { 90 + x as u16 }));
         assert!(!part(|x, y| 60 + 9 * (x + y) as u16));
+    }
+
+    #[test]
+    fn parts_with_few_colors_are_counted() {
+        let share = |parts: usize| {
+            // One step after the other from dark to bright, with a black shape in some places
+            let sample = |i: usize| {
+                let (x, y) = (i % 160, i / 160);
+                let is_shape = x / 16 + y / 16 * 10 < parts;
+                match is_shape {
+                    true => 200 - 180 * u16::from(x % 16 > y % 16),
+                    false => 40 + (x + y / 2) as u16 / 2,
+                }
+            };
+            let picture = Grid::from_data(0..160, 0..160, (0..160 * 160).map(sample).collect());
+            few_colors(&part(&picture, 0, 0, 160), &Threads::new(1))
+        };
+        assert_eq!([0, 3, 100].map(share), [0.0, 0.03, 1.0]);
+        // Too small to have any parts
+        let picture = Grid::new(0..64, 0..64, 100);
+        assert_eq!(few_colors(&part(&picture, 0, 0, 9), &Threads::new(1)), 0.0);
     }
 
     /// Blocks with up to eight colors stay as they are.
