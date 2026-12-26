@@ -299,6 +299,30 @@ fn total<V: Ints>(sums: [V; 3]) -> Sums {
     Sums { samples: sums[0].sum(), squares: sums[1].sum(), error: sums[2].sum() }
 }
 
+dispatch! {
+    /// Adds up the errors of all areas with the same strengths for luma and color, or with others if
+    /// `before` is lower.
+    fn add_smallest(luma: &[f32], chroma: &[f32], before: &[f32]) -> f32 = add_with_vectors;
+}
+
+/// The compiler turns the first loop into vector instructions.
+#[inline(always)]
+fn add_with_vectors<S: Simd>(_: S, luma: &[f32], chroma: &[f32], before: &[f32]) -> f32 {
+    const LANES: usize = 16;
+    let mut sums = [0.0; LANES];
+    let [luma, chroma, before] = [luma, chroma, before].map(<[f32]>::as_chunks::<LANES>);
+    for ((luma, chroma), before) in luma.0.iter().zip(chroma.0).zip(before.0) {
+        for (i, sum) in sums.iter_mut().enumerate() {
+            let error = luma[i] + chroma[i];
+            *sum += if error < before[i] { error } else { before[i] };
+        }
+    }
+    for ((luma, chroma), before) in luma.1.iter().zip(chroma.1).zip(before.1) {
+        sums[0] += (luma + chroma).min(*before);
+    }
+    sums.iter().sum()
+}
+
 /// Chooses up to 8 pairs of strengths for luma and color, and one of them for each area.
 fn choose_strengths(errors: &Errors) -> (Cdef, Vec<usize>) {
     let areas = errors[0][0].len();
@@ -313,9 +337,8 @@ fn choose_strengths(errors: &Errors) -> (Cdef, Vec<usize>) {
     // The pair that helps most in addition to others
     let find_next = |pairs: &[(usize, usize)]| {
         let before = smallest(pairs);
-        let total = |&(luma, chroma): &(usize, usize)| -> f32 {
-            let parts = errors[0][luma].iter().zip(&errors[1][chroma]).zip(&before);
-            parts.map(|((&luma, &chroma), &before)| (luma + chroma).min(before)).sum()
+        let total = |&(luma, chroma): &(usize, usize)| {
+            add_smallest(&errors[0][luma], &errors[1][chroma], &before)
         };
         let all = (0..STRENGTHS.len() * STRENGTHS.len())
             .map(|i| (i / STRENGTHS.len(), i % STRENGTHS.len()));

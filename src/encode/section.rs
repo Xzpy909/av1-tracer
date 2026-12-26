@@ -169,7 +169,7 @@ impl Section {
 
     /// Chooses how well the parts of a frame should look. `position` is that in the group, and the
     /// frame before the group has the position 0.
-    fn choose_quality(&self, index: usize, position: usize) -> FrameQuality {
+    fn choose_quality(&self, index: usize, position: usize, threads: &Threads) -> FrameQuality {
         /// The size of the steps for parts that no other frames depend on, compared with those of
         /// the setting.
         const FACTOR: f32 = 1.25;
@@ -177,7 +177,7 @@ impl Section {
         let importance = importance::weights(&importance[position]);
         let bit_depth = self.sequence.info.bit_depth;
         let step = step_size(self.settings.quantizer, bit_depth) * FACTOR;
-        let mut weights = visibility::weights(&self.frames[index], visibility::VIDEO);
+        let mut weights = visibility::weights(&self.frames[index], visibility::VIDEO, threads);
         for row in weights.rows() {
             for (column, weight) in weights.row_mut(row, weights.columns()).iter_mut().enumerate() {
                 let (row, column) = (row * WEIGHT_SIZE, column * WEIGHT_SIZE);
@@ -212,7 +212,7 @@ impl Section {
     /// Encodes the first frame without any others.
     fn encode_key_frame(&self, planned: &PlannedFrame, threads: &Threads) -> Encoded {
         let sequence = &self.sequence;
-        let quality = self.choose_quality(0, 0);
+        let quality = self.choose_quality(0, 0, threads);
         let mut data = Vec::new();
         write_obu(ObuKind::SequenceHeader, &headers::write_sequence(sequence), &mut data);
         let cleaned = self.clean(0, quality.base, threads);
@@ -239,7 +239,7 @@ impl Section {
         );
         data.extend(frame);
         let frame = Frame { picture: reference.picture.clone() };
-        planned.store(reference);
+        planned.store(reference, threads);
         (data, frame)
     }
 
@@ -248,7 +248,7 @@ impl Section {
         let references = frame.references.map(|planned| {
             planned.map(|planned| planned.stored().expect("frames wait for others").clone())
         });
-        let quality = self.choose_quality(frame.index, frame.index + 1);
+        let quality = self.choose_quality(frame.index, frame.index + 1, threads);
         let sequence = &self.sequence;
         // Not many others depend on frames of higher levels.
         let is_cleaned = frame.level <= BASE_LEVEL;
@@ -298,7 +298,7 @@ impl Section {
         );
         let output = Frame { picture: reference.picture.clone() };
         if frame.refresh > 0 {
-            frame.planned.store(reference);
+            frame.planned.store(reference, threads);
         }
         (data, output)
     }

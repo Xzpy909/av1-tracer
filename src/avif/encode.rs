@@ -6,8 +6,10 @@ use super::{Image, Pixels};
 use crate::decoder::default_threads;
 use crate::encode::{check_speed, encode_image, DEFAULT_SPEED};
 use crate::error::EncodeError;
-use crate::frame::Frame;
-use crate::header::{ChromaLayout, ColorInfo, StreamInfo};
+use crate::frame::{all_bits, Frame};
+use crate::grid::Grid;
+use crate::header::{ChromaLayout, ColorInfo, FrameSize, StreamInfo};
+use crate::threads::Threads;
 
 /// Settings for [`encode`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,7 +105,7 @@ fn check(image: &Image, options: &EncodeOptions) -> Result<(), EncodeError> {
         return Err(EncodeError::Invalid("the bit depth does not fit the type of the samples"));
     }
     if let Pixels::U16(samples) = &image.pixels {
-        if samples.iter().any(|&sample| u32::from(sample) >> image.bit_depth != 0) {
+        if u32::from(all_bits(samples)) >> image.bit_depth != 0 {
             return Err(EncodeError::Invalid("a sample is too large for the bit depth"));
         }
     }
@@ -117,7 +119,7 @@ fn check(image: &Image, options: &EncodeOptions) -> Result<(), EncodeError> {
     Ok(())
 }
 
-fn encode_samples<T: Copy + PartialEq + Into<f32>>(
+fn encode_samples<T: Copy + PartialEq + Into<f32> + Sync>(
     samples: &[T],
     image: &Image,
     options: &EncodeOptions,
@@ -139,16 +141,16 @@ fn encode_samples<T: Copy + PartialEq + Into<f32>>(
             (false, _) => ChromaLayout::Yuv444,
         }
     });
-    let encode_planes = |planes: Vec<Vec<u16>>, format: &Format, quality: u8| {
-        let planes: Vec<&[u16]> = planes.iter().map(Vec::as_slice).collect();
-        let (width, height) = (width as usize, height as usize);
+    let threads = &Threads::new(options.threads);
+    let encode_planes = |planes: Vec<Grid<u16>>, format: &Format, quality: u8| {
+        let size = FrameSize::new(width as usize, height as usize);
         let Format { layout, bit_depth, color } = *format;
-        let frame = Frame::new(width, height, bit_depth, layout, color, &planes)?;
-        encode_image(&frame, quantizer(quality), options.speed, options.threads)
+        let frame = Frame::from_planes(size, bit_depth, layout, color, planes);
+        encode_image(&frame, quantizer(quality), options.speed, threads)
     };
 
     let format = Format { layout, bit_depth, color: stored_color(&image.color) };
-    let planes = to_planes(samples, image, &format);
+    let planes = to_planes(samples, image, &format, threads);
     let (info, data) = encode_planes(planes, &format, options.quality)?;
     let mut properties = image_properties(width, height, &info);
     properties.extend(icc_profile.map(NewProperty::icc_profile));
@@ -157,7 +159,7 @@ fn encode_samples<T: Copy + PartialEq + Into<f32>>(
 
     let color = ColorInfo { full_range: true, ..ColorInfo::default() };
     let format = Format { layout: ChromaLayout::Monochrome, bit_depth, color };
-    if let Some(alpha) = alpha_plane(samples, image, &format) {
+    if let Some(alpha) = alpha_plane(samples, image, &format, threads) {
         let (info, data) = encode_planes(vec![alpha], &format, (options.quality + 100) / 2)?;
         let mut properties = image_properties(width, height, &info);
         properties.push(NewProperty::is_alpha());

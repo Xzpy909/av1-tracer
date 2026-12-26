@@ -27,6 +27,8 @@ const MAX_OFFSET: usize = 2048;
 /// Copies are only worth it if they save a certain share of the data. To find this out, it is enough
 /// to look at one of so many rows and columns of squares. Most images fail already with a few.
 const MIN_SHARES: [(usize, f32); 2] = [(8, 0.02), (4, 0.045)];
+/// There can be even fewer in large images, but not less than so many squares.
+const MIN_COUNT: usize = 500;
 
 /// How much the weight of a square depends on how many others are copied from it.
 const IMPORTANCE_POWER: f32 = 0.7;
@@ -47,14 +49,19 @@ impl Repeats {
     /// have to go without all filters.
     pub fn find(original: &Original, threads: &Threads) -> Option<Self> {
         let plane = &original.luma.planes[0];
-        let equal = find_equal(plane);
-        for (step, min_share) in MIN_SHARES {
-            let similar = find_similar(plane, step, threads);
+        let find =
+            |step: usize| (find_similar(plane, step, threads), find_equal(plane, step, threads));
+        let count =
+            (plane.width / SIZE / MIN_SHARES[0].0) * (plane.height / SIZE / MIN_SHARES[0].0);
+        let factor = 1 << ((count / MIN_COUNT).max(1).ilog2() / 2);
+        for (step, min_share) in MIN_SHARES.map(|(step, share)| (step * factor, share)) {
+            let (similar, equal) = find(step);
             if share_of_repeats(original, [&similar, &equal], step) < min_share {
                 return None;
             }
         }
-        Some(Repeats { similar: find_similar(plane, 1, threads), equal })
+        let (similar, equal) = find(1);
+        Some(Repeats { similar, equal })
     }
 
     /// Places that a block could be copied from. Its position and size are in luma samples.
@@ -121,14 +128,13 @@ fn spread(output: &mut Grid<f32>, (row, column): (usize, usize), offset: Offset,
 }
 
 /// How much of the data of an image is not needed with copies, if only those squares count where
-/// they save a lot. `similar` has the places for one of `step` rows and columns.
+/// they save a lot. The places are for one of `step` rows and columns.
 fn share_of_repeats(original: &Original, [similar, equal]: [&Places; 2], step: usize) -> f32 {
     let min_saved = f32::from(200u16 << (original.picture.bit_depth - 8));
     let (mut all, mut copied) = (0.0, 0.0);
     for (row, column) in similar.rows().flat_map(|row| similar.columns().map(move |c| (row, c))) {
-        let square = (row * step, column * step);
-        let place = equal[square].or(similar[(row, column)]);
-        let (usual, saved) = compare(original, square, place);
+        let place = equal[(row, column)].or(similar[(row, column)]);
+        let (usual, saved) = compare(original, (row * step, column * step), place);
         all += usual;
         copied += (saved - min_saved).max(0.0);
     }
@@ -185,11 +191,15 @@ struct SearchArea {
     /// The first rows of the squares to compare.
     rows: RangeInclusive<usize>,
     samples: Vec<i16>,
+    /// The sums of the samples in each quarter of a square that starts at a place.
+    quarters: Vec<i16>,
     stride: usize,
 }
 
 /// So many places are compared at once.
 const PLACES: usize = 16;
+/// The length of a quarter of a square.
+const HALF: usize = SIZE / 2;
 
 impl SearchArea {
     /// Everything that is not too far above the squares in a row, if there is anything.
@@ -203,41 +213,83 @@ impl SearchArea {
             let input = &plane.tail(row as isize, 0)[..plane.width];
             line.iter_mut().zip(input).for_each(|(output, &input)| *output = input.into());
         }
-        Some(SearchArea { rows, samples, stride })
+        let mut quarters = vec![0; samples.len()];
+        add_up_quarters(&samples, stride, &mut quarters);
+        Some(SearchArea { rows, samples, quarters, stride })
     }
 
-    /// The lines of a square.
-    fn lines(&self, row: usize, column: usize) -> [&[i16]; SIZE] {
+    /// The lines of a square, and the sums of its quarters.
+    fn square(&self, row: usize, column: usize) -> ([&[i16]; SIZE], [&[i16]; 4]) {
         let first = (row - self.rows.start()) * self.stride + column;
-        std::array::from_fn(|i| &self.samples[first + i * self.stride..])
+        let quarter = |i: usize| first + i / 2 * HALF * self.stride + i % 2 * HALF;
+        (
+            std::array::from_fn(|i| &self.samples[first + i * self.stride..]),
+            std::array::from_fn(|i| &self.quarters[quarter(i)..]),
+        )
     }
 }
 
 dispatch! {
+    /// Adds up the 4x4 samples that start at each place, except for the last rows and columns.
+    fn add_up_quarters(samples: &[i16], stride: usize, sums: &mut [i16]) = add_up_with_vectors;
+
     /// Adds up the absolute differences between a square and those that start at each of the
     /// following places. Where all of them are over the limit, the sums are not complete.
     fn compare_places(
         square: &[[i16; SIZE]; SIZE],
-        lines: [&[i16]; SIZE],
+        places: ([&[i16]; SIZE], [&[i16]; 4]),
         limit: i16,
         sums: &mut [[i16; PLACES]],
     ) = compare_with_vectors;
+}
+
+/// The compiler turns these loops into vector instructions.
+#[inline(always)]
+fn add_up_with_vectors<S: Simd>(_: S, samples: &[i16], stride: usize, sums: &mut [i16]) {
+    let mut columns = vec![0; stride];
+    let lines = samples.windows(HALF * stride).step_by(stride);
+    for (output, lines) in sums.chunks_exact_mut(stride).zip(lines) {
+        let (a, b) = lines.split_at(2 * stride);
+        let ((a, b), (c, d)) = (a.split_at(stride), b.split_at(stride));
+        for ((((sum, a), b), c), d) in columns.iter_mut().zip(a).zip(b).zip(c).zip(d) {
+            *sum = a + b + c + d;
+        }
+        for (output, sums) in output.iter_mut().zip(columns.windows(HALF)) {
+            *output = sums[0] + sums[1] + sums[2] + sums[3];
+        }
+    }
 }
 
 #[inline(always)]
 fn compare_with_vectors<S: Simd>(
     simd: S,
     square: &[[i16; SIZE]; SIZE],
-    lines: [&[i16]; SIZE],
+    (lines, quarters): ([&[i16]; SIZE], [&[i16]; 4]),
     limit: i16,
     sums: &mut [[i16; PLACES]],
 ) {
     let simd = simd.eight();
     let limit = simd.shorts(limit);
+    let mut own_quarters = [simd.shorts(0); 4];
+    for (i, sum) in own_quarters.iter_mut().enumerate() {
+        let lines = &square[i / 2 * HALF..][..HALF];
+        let line = |line: &[i16; SIZE]| line[i % 2 * HALF..][..HALF].iter().sum::<i16>();
+        *sum = simd.shorts(lines.iter().map(line).sum());
+    }
     for (i, sums) in sums.iter_mut().enumerate() {
+        // The differences between the sums are never larger than those between the samples. Most
+        // often, they are enough to see that these are no good places.
+        let mut sum = simd.shorts(0);
+        for (own, others) in own_quarters.iter().zip(quarters) {
+            let other = simd.load_shorts::<_, PLACES>(&others[i * PLACES..]);
+            sum = sum + (other - *own).abs();
+        }
+        if limit.is_above(sum).is_zero() {
+            sum.store::<_, PLACES>(sums);
+            continue;
+        }
         let mut sum = simd.shorts(0);
         for (count, line) in [0, 4, 2, 6, 1, 3, 5, 7].into_iter().enumerate() {
-            // Most often, two lines are enough to see that these are no good places.
             if count % 2 == 0 && count > 0 && limit.is_above(sum).is_zero() {
                 break;
             }
@@ -289,7 +341,7 @@ impl<'a> Square<'a> {
             let end = (self.end(y) + 1).saturating_sub(SIZE).min(self.column + RANGE.1 + 1);
             let count = end.saturating_sub(first);
             let sums = &mut sums[..count.div_ceil(PLACES)];
-            compare_places(&square, area.lines(y, first), lowest, sums);
+            compare_places(&square, area.square(y, first), lowest, sums);
             let sums = &sums.as_flattened()[..count];
             let sum = sums.iter().fold(lowest, |a, &b| a.min(b));
             if sum < lowest {
@@ -352,19 +404,29 @@ fn line_pair(samples: &[u8], stride: usize) -> [u8; 2 * SIZE] {
     pair
 }
 
-/// Finds squares with exactly the same samples.
-fn find_equal(plane: &SmallPlane) -> Places {
-    let (rows, columns) = (plane.height.div_ceil(SIZE), plane.width.div_ceil(SIZE));
+/// Finds a place with exactly the same samples, for one of `step` squares in each direction.
+fn find_equal(plane: &SmallPlane, step: usize, threads: &Threads) -> Places {
+    let size = SIZE * step;
+    let (rows, columns) = (plane.height.div_ceil(size), plane.width.div_ceil(size));
     let mut found = Grid::new(0..rows, 0..columns, None);
     if plane.width < SIZE || plane.height < SIZE {
         return found;
     }
-    let mut squares = KnownSquares::new(plane);
-    for row in 0..plane.height / SIZE {
-        // Everything down to the end of this row of superblocks
-        squares.add_rows((row * SIZE / SUPERBLOCK + 1) * SUPERBLOCK);
-        for column in 0..plane.width / SIZE {
-            found[(row, column)] = squares.find(&Square::new(plane, row * SIZE, column * SIZE));
+    let rows = (0..=plane.height - SIZE).step_by(size);
+    let columns = (0..=plane.width - SIZE).step_by(size);
+    let mut lists = NeededLists::default();
+    for (row, column) in rows.clone().flat_map(|row| columns.clone().map(move |c| (row, c))) {
+        lists.add(hash(plane, row, column));
+    }
+    let bands = (0..plane.height.div_ceil(SUPERBLOCK)).collect();
+    let candidates = threads.in_parallel(bands, |band| find_candidates(plane, band, &lists));
+    let mut known = KnownSquares::new(plane);
+    for (band, candidates) in candidates.iter().enumerate() {
+        known.add(candidates);
+        for row in rows.clone().filter(|row| row / SUPERBLOCK == band) {
+            for column in columns.clone() {
+                found[(row / size, column / size)] = known.find(&Square::new(plane, row, column));
+            }
         }
     }
     found
@@ -372,76 +434,94 @@ fn find_equal(plane: &SmallPlane) -> Places {
 
 /// The base 2 logarithm of how many lists of places there are.
 const LISTS_LOG2: u32 = 17;
-/// Stands for no place.
-const NOWHERE: u32 = u32::MAX;
 /// So many places are compared with a square.
 const MAX_PLACES: usize = 64;
-/// The factor between the lines of a square, for `hash`.
-const LINE_FACTOR: u64 = 0x9e37_79b9_7f4a_7c15;
 
-/// The squares at all places of a plane, so that equal ones can be found quickly.
+/// The lists of places that someone will look at. All others stay empty.
+struct NeededLists(Vec<u64>);
+
+impl Default for NeededLists {
+    fn default() -> Self {
+        NeededLists(vec![0; (1 << LISTS_LOG2) / u64::BITS as usize])
+    }
+}
+
+impl NeededLists {
+    /// Adds the list for squares with a hash.
+    fn add(&mut self, hash: i32) {
+        let list = list_of(hash);
+        self.0[list / u64::BITS as usize] |= 1 << (list % u64::BITS as usize);
+    }
+
+    #[inline(always)]
+    fn has(&self, list: usize) -> bool {
+        self.0[list / u64::BITS as usize] >> (list % u64::BITS as usize) & 1 == 1
+    }
+}
+
+/// A square that others could be copied from.
+struct Candidate {
+    row: u16,
+    column: u16,
+    list: u32,
+}
+
+/// Looks for the squares that end in a row of superblocks and belong into one of the lists.
+fn find_candidates(plane: &SmallPlane, band: usize, lists: &NeededLists) -> Vec<Candidate> {
+    let first = (band * SUPERBLOCK).saturating_sub(SIZE - 1);
+    let end = ((band + 1) * SUPERBLOCK).min(plane.height) - (SIZE - 1);
+    let line = |row: usize| &plane.tail(row as isize, 0)[..plane.width];
+    // Room for `move_down`, and the hashes of the squares in a row and in the one above
+    let mut room = [(); 2].map(|_| vec![0; plane.width]);
+    let [mut hashes, mut above] = [(); 2].map(|_| vec![0; plane.width - SIZE + 1]);
+    let start = first.saturating_sub(1);
+    let nothing = vec![0; plane.width];
+    for row in start..start + SIZE {
+        std::mem::swap(&mut hashes, &mut above);
+        move_down(&above, [&nothing, line(row)], &mut room, &mut hashes);
+    }
+    if first == 0 {
+        above.fill(0);
+    }
+    let mut candidates = Vec::new();
+    for row in start..end {
+        if row > start {
+            std::mem::swap(&mut hashes, &mut above);
+            move_down(&above, [line(row - 1), line(row + SIZE - 1)], &mut room, &mut hashes);
+        }
+        if row < first {
+            continue;
+        }
+        for (x, &hash) in hashes.iter().enumerate() {
+            let list = list_of(hash);
+            // It is easy to predict straight lines from the samples next to them.
+            if lists.has(list) && hash != above[x] && (x == 0 || hash != hashes[x - 1]) {
+                candidates.push(Candidate { row: row as u16, column: x as u16, list: list as u32 });
+            }
+        }
+    }
+    candidates
+}
+
+/// Squares at different places of a plane, so that equal ones can be found quickly.
 struct KnownSquares<'a> {
     plane: &'a SmallPlane,
-    /// The number of places in a row.
-    width: usize,
-    /// The next row, and the hashes of the squares there and in the row before.
-    row: usize,
-    hashes: Vec<u64>,
-    hashes_above: Vec<u64>,
-    /// The last place in each list. Places are counted row after row.
+    /// The number of places after the last one of each list was added, or zero.
     last: Vec<u32>,
-    /// For each place, the one before it in the same list. Those that are too far away are
-    /// replaced by later ones.
-    before: Vec<u32>,
+    /// The row and column of each place, and what was in `last` before.
+    places: Vec<([u16; 2], u32)>,
 }
 
 impl<'a> KnownSquares<'a> {
-    /// Starts without any squares. There must be space for at least one in the plane.
     fn new(plane: &'a SmallPlane) -> Self {
-        let width = plane.width - SIZE + 1;
-        let rows = (plane.height - SIZE + 1).min(MAX_OFFSET + SUPERBLOCK);
-        KnownSquares {
-            plane,
-            width,
-            row: 0,
-            hashes: (0..width).map(|x| hash(plane, 0, x)).collect(),
-            hashes_above: vec![0; width],
-            last: vec![NOWHERE; 1 << LISTS_LOG2],
-            before: vec![NOWHERE; width * rows],
-        }
+        KnownSquares { plane, last: vec![0; 1 << LISTS_LOG2], places: Vec::new() }
     }
 
-    /// Adds all squares that end before a row.
-    fn add_rows(&mut self, end: usize) {
-        while self.row + SIZE <= end.min(self.plane.height) {
-            for (x, &hash) in self.hashes.iter().enumerate() {
-                // It is easy to predict straight lines from the samples next to them.
-                if hash == self.hashes_above[x] || x > 0 && hash == self.hashes[x - 1] {
-                    continue;
-                }
-                let place = self.row * self.width + x;
-                let last = &mut self.last[list_of(hash)];
-                let count = self.before.len();
-                self.before[place % count] = *last;
-                *last = place as u32;
-            }
-            self.hashes_above.copy_from_slice(&self.hashes);
-            self.row += 1;
-            if self.row + SIZE <= self.plane.height {
-                self.move_down();
-            }
-        }
-    }
-
-    /// Finds the hashes for the next row. Those of the row above have all lines but one.
-    fn move_down(&mut self) {
-        let removed = self.plane.tail(self.row as isize - 1, 0);
-        let added = self.plane.tail((self.row + SIZE - 1) as isize, 0);
-        let factor = LINE_FACTOR.wrapping_pow(SIZE as u32);
-        for (x, hash) in self.hashes.iter_mut().enumerate() {
-            let removed = hash_line(&removed[x..]).wrapping_mul(factor);
-            let added = hash_line(&added[x..]);
-            *hash = hash.wrapping_mul(LINE_FACTOR).wrapping_sub(removed).wrapping_add(added);
+    fn add(&mut self, candidates: &[Candidate]) {
+        for &Candidate { row, column, list } in candidates {
+            let last = &mut self.last[list as usize];
+            self.places.push(([row, column], *last));
+            *last = self.places.len() as u32;
         }
     }
 
@@ -459,16 +539,14 @@ impl<'a> KnownSquares<'a> {
             let more = SIZE as isize / 2;
             (self.plane.tail(y as isize - more, x as isize - more), self.plane.stride)
         };
-        let oldest = (self.row * self.width).saturating_sub(self.before.len());
         let mut best = None;
         let mut lowest = u32::MAX;
-        let mut place = self.last[list_of(value)];
+        let mut next = self.last[list_of(value)];
         for _ in 0..MAX_PLACES {
-            if place == NOWHERE || (place as usize) < oldest {
-                break;
-            }
-            let (y, x) = (place as usize / self.width, place as usize % self.width);
-            place = self.before[place as usize % self.before.len()];
+            let Some(index) = next.checked_sub(1) else { break };
+            let (place, before) = self.places[index as usize];
+            let [y, x] = place.map(usize::from);
+            next = before;
             let is_near = row.abs_diff(y).max(column.abs_diff(x)) < MAX_OFFSET;
             if !is_near || x + SIZE > square.end(y) || square.compare(y, x, 1).is_none() {
                 continue;
@@ -483,22 +561,61 @@ impl<'a> KnownSquares<'a> {
     }
 }
 
+/// The factors between the lines of a square and between the samples of a line, for `hash`.
+const LINE_FACTOR: i32 = 0x9e37_79b1_u32 as i32;
+const SAMPLE_FACTOR: i32 = 0x85eb_ca77_u32 as i32;
+
 /// A number for the samples of a square. Different squares can have the same one, but this is rare.
-fn hash(plane: &SmallPlane, row: usize, column: usize) -> u64 {
-    let lines = (row..row + SIZE).map(|row| hash_line(plane.tail(row as isize, column as isize)));
-    lines.fold(0, |sum, line| sum.wrapping_mul(LINE_FACTOR).wrapping_add(line))
+fn hash(plane: &SmallPlane, row: usize, column: usize) -> i32 {
+    let add = |sum: i32, factor: i32, value: i32| sum.wrapping_mul(factor).wrapping_add(value);
+    let lines = (row..row + SIZE).map(|row| &plane.tail(row as isize, column as isize)[..SIZE]);
+    let lines = lines.map(|line| line.iter().fold(0, |sum, &s| add(sum, SAMPLE_FACTOR, s.into())));
+    lines.fold(0, |sum, line| add(sum, LINE_FACTOR, line))
 }
 
-/// A number for the first samples of a line.
-fn hash_line(samples: &[u8]) -> u64 {
-    let samples: [u8; SIZE] = *samples.first_chunk().expect("there are enough samples");
-    let value = u64::from_le_bytes(samples);
-    (value ^ value >> 29).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+/// The list that a square belongs to, by its hash. All samples have an influence on the upper bits
+/// of the product, even the last ones.
+fn list_of(hash: i32) -> usize {
+    (hash.wrapping_mul(LINE_FACTOR) as u32 >> (u32::BITS - LISTS_LOG2)) as usize
 }
 
-/// The list that a square belongs to, by its hash.
-fn list_of(hash: u64) -> usize {
-    (hash >> (u64::BITS - LISTS_LOG2)) as usize
+dispatch! {
+    /// Finds the hashes of all squares in a row from those in the row above. `changes` are the line
+    /// that they do not have any more, and the one that is new.
+    fn move_down(
+        above: &[i32],
+        changes: [&[u8]; 2],
+        lines: &mut [Vec<i32>; 2],
+        hashes: &mut [i32],
+    ) = move_down_with_vectors;
+}
+
+/// The compiler turns these loops into vector instructions.
+#[inline(always)]
+fn move_down_with_vectors<S: Simd>(
+    _: S,
+    above: &[i32],
+    [removed, added]: [&[u8]; 2],
+    [first, second]: &mut [Vec<i32>; 2],
+    hashes: &mut [i32],
+) {
+    const REMOVED: i32 = LINE_FACTOR.wrapping_pow(SIZE as u32);
+    const TWO: i32 = SAMPLE_FACTOR.wrapping_pow(2);
+    const FOUR: i32 = SAMPLE_FACTOR.wrapping_pow(4);
+    for ((output, &added), &removed) in first.iter_mut().zip(added).zip(removed) {
+        *output = i32::from(added).wrapping_sub(i32::from(removed).wrapping_mul(REMOVED));
+    }
+    // The sums for 2, 4 and 8 samples
+    for ((output, &a), &b) in second.iter_mut().zip(&*first).zip(&first[1..]) {
+        *output = a.wrapping_mul(SAMPLE_FACTOR).wrapping_add(b);
+    }
+    for ((output, &a), &b) in first.iter_mut().zip(&*second).zip(&second[2..]) {
+        *output = a.wrapping_mul(TWO).wrapping_add(b);
+    }
+    for (((hash, &above), &a), &b) in hashes.iter_mut().zip(above).zip(&*first).zip(&first[4..]) {
+        let change = a.wrapping_mul(FOUR).wrapping_add(b);
+        *hash = above.wrapping_mul(LINE_FACTOR).wrapping_add(change);
+    }
 }
 
 #[cfg(test)]
@@ -507,6 +624,7 @@ mod tests {
     use crate::encode::tests::Random;
     use crate::frame::Frame;
     use crate::header::{ChromaLayout, ColorInfo};
+    use crate::simd::with_all_vectors;
 
     /// Makes an image without color, whose samples depend on their row and column.
     fn image(
@@ -517,7 +635,8 @@ mod tests {
         let samples: Vec<u16> =
             (0..width * height).map(|i| sample(i / width, i % width) as u16).collect();
         let (layout, color) = (ChromaLayout::Monochrome, ColorInfo::default());
-        Original::new(&Frame::new(width, height, 8, layout, color, &[&samples]).unwrap())
+        let frame = Frame::new(width, height, 8, layout, color, &[&samples]).unwrap();
+        Original::new(&frame, &Threads::new(2))
     }
 
     fn noise(count: usize) -> Vec<usize> {
@@ -557,11 +676,87 @@ mod tests {
             _ => noise[(row - 64) * 400 + column] + (row + column) % 3,
         });
         let plane = &original.luma.planes[0];
-        assert!(find_equal(plane).data().iter().all(Option::is_none));
+        assert!(find_equal(plane, 1, &Threads::new(2)).data().iter().all(Option::is_none));
         let places = find_similar(plane, 1, &Threads::new(2));
         for (row, column) in (0..16).flat_map(|row| (1..48).map(move |column| (row, column))) {
             let expected = (row >= 8).then_some((-64, -5));
             assert_eq!(places[(row, column)], expected, "{row}, {column}");
+        }
+    }
+
+    /// Sums below the limit are exact, and all others are not below it.
+    #[test]
+    fn places_are_compared() {
+        fn check<S: Simd>(
+            simd: S,
+            square: &[[i16; SIZE]; SIZE],
+            places: ([&[i16]; SIZE], [&[i16]; 4]),
+            limit: i16,
+        ) {
+            let mut sums = [[0; PLACES]; 3];
+            compare_with_vectors(simd, square, places, limit, &mut sums);
+            for (x, &sum) in sums.as_flattened().iter().enumerate() {
+                let lines = square.iter().zip(places.0).map(|(own, other)| {
+                    let pairs = own.iter().zip(&other[x..]);
+                    pairs.map(|(own, other)| (own - other).abs()).sum::<i16>()
+                });
+                let expected = lines.sum::<i16>();
+                assert_eq!(sum < limit, expected < limit);
+                assert!(sum == expected || sum >= limit, "{sum}, not {expected}");
+            }
+        }
+        let noise = noise(100 * 128);
+        // Some parts of the image have less contrast.
+        let original =
+            image(100, 128, |row, column| 20 + noise[row * 100 + column] / (1 + column / 20));
+        let plane = &original.luma.planes[0];
+        let area = SearchArea::new(plane, 120).unwrap();
+        for (row, column) in [(0, 0), (0, 30), (17, 5), (56, 44)] {
+            let line = |i: usize| plane.tail((64 + i) as isize, column as isize);
+            let square = std::array::from_fn(|i| std::array::from_fn(|x| line(i)[x].into()));
+            for limit in [1, 900, 2000, 3500, i16::MAX] {
+                with_all_vectors!(check(&square, area.square(row, column), limit));
+            }
+        }
+    }
+
+    /// Squares that end in a row of superblocks are candidates, except for those that only continue
+    /// a line.
+    #[test]
+    fn candidates_are_complete() {
+        for (width, height) in [(8, 8), (9, 20), (31, 64), (100, 135)] {
+            let noise = noise(width * height);
+            let original = image(width, height, |row, column| match column / 20 {
+                0 | 4 => noise[row * width + column],
+                1 => 100 + column,
+                2 => 100 + row,
+                _ => 100 + (row + column) % 4,
+            });
+            let plane = &original.luma.planes[0];
+            let hash = |(row, column): (usize, usize)| hash(plane, row, column);
+            let all: Vec<(usize, usize)> = (0..=height - SIZE)
+                .flat_map(|row| (0..=width - SIZE).map(move |column| (row, column)))
+                .collect();
+            let mut lists = NeededLists::default();
+            all.iter().step_by(3).for_each(|&place| lists.add(hash(place)));
+            let is_candidate = |&&(row, column): &&(usize, usize)| {
+                let own = hash((row, column));
+                lists.has(list_of(own))
+                    && (row == 0 || own != hash((row - 1, column)))
+                    && (column == 0 || own != hash((row, column - 1)))
+            };
+            let expected: Vec<(usize, usize)> = all.iter().filter(is_candidate).copied().collect();
+            let mut found = Vec::new();
+            for band in 0..height.div_ceil(SUPERBLOCK) {
+                for candidate in find_candidates(plane, band, &lists) {
+                    let place = (candidate.row.into(), candidate.column.into());
+                    assert_eq!((place.0 + SIZE - 1) / SUPERBLOCK, band);
+                    assert_eq!(candidate.list as usize, list_of(hash(place)));
+                    found.push(place);
+                }
+            }
+            assert!(found == expected && !found.is_empty(), "{width}x{height}");
+            assert!(width < 40 || found.len() < all.len() / 2, "there are lines");
         }
     }
 
@@ -578,7 +773,7 @@ mod tests {
             let start = if is_middle { 0 } else { kind * 64 * 64 };
             noise[start + row * 64 + column]
         });
-        let places = find_equal(&original.luma.planes[0]);
+        let places = find_equal(&original.luma.planes[0], 1, &Threads::new(2));
         let offset = |row: usize| places[(row * 8 + 3, 4 * 8 + 3)].map(|offset| offset.0);
         assert_eq!([1, 2, 4, 5].map(offset), [Some(-64), Some(-64), Some(-64), Some(-5 * 64)]);
     }

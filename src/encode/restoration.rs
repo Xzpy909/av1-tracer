@@ -4,7 +4,6 @@ use super::filters::UnitFilters;
 use super::frame::FrameContext;
 use super::search::SUPERBLOCK_LOG2;
 use super::symbol::SymbolSink;
-use crate::cdf::Cdfs;
 use crate::header::RestorationKind;
 use crate::tile::restoration::{Previous, WIENER_LIMITS};
 
@@ -20,7 +19,7 @@ impl FrameContext<'_> {
         filters: &[UnitFilters],
         previous: &mut [Previous; 3],
         symbols: &mut impl SymbolSink,
-        cdfs: &mut Cdfs,
+        cdf: &mut [u16; 3],
     ) {
         let size = 1 << (SUPERBLOCK_LOG2 - 2);
         for (plane, (filters, previous)) in filters.iter().zip(previous).enumerate() {
@@ -36,7 +35,7 @@ impl FrameContext<'_> {
             for row in restoration.units_from(area(row, shift_y), (1, 1), height) {
                 for column in columns.clone() {
                     let filter = &filters[(row, column)];
-                    write_filter(symbols, &mut cdfs.modes.use_wiener, plane, filter, previous);
+                    write_filter(symbols, cdf, plane, filter, previous);
                 }
             }
         }

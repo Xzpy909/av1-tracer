@@ -245,15 +245,26 @@ impl Frame {
             if samples.len() != width * height {
                 return Err(EncodeError::Invalid("a plane has the wrong number of samples"));
             }
-            if samples.iter().any(|&sample| sample > max) {
+            if all_bits(samples) > max {
                 return Err(EncodeError::Invalid("a sample is too large for the bit depth"));
             }
             let mut grid = Grid::new(0..height, 0..width, 0);
             grid.tail_mut(0, 0).copy_from_slice(samples);
             grids.push(grid);
         }
-        let picture = Picture::from_planes(size, bit_depth, layout, color, grids);
-        Ok(Frame { picture: Arc::new(picture) })
+        Ok(Self::from_planes(size, bit_depth, layout, color, grids))
+    }
+
+    /// The same for planes that have the right size and no values that are too large.
+    pub(crate) fn from_planes(
+        size: FrameSize,
+        bit_depth: u8,
+        layout: ChromaLayout,
+        color: ColorInfo,
+        planes: Vec<Grid<u16>>,
+    ) -> Frame {
+        let picture = Picture::from_planes(size, bit_depth, layout, color, planes);
+        Frame { picture: Arc::new(picture) }
     }
 
     /// The same frame with another number of bits per sample: 8, 10 or 12.
@@ -280,8 +291,7 @@ impl Frame {
             }
             output
         });
-        let picture = Picture::from_planes(size, bit_depth, layout, color, planes.collect());
-        Ok(Frame { picture: Arc::new(picture) })
+        Ok(Self::from_planes(size, bit_depth, layout, color, planes.collect()))
     }
 
     /// The width in samples of the first plane.
@@ -324,6 +334,12 @@ impl Frame {
             Plane { picture: &self.picture, index, shift_y, width, height }
         })
     }
+}
+
+/// The bits that are set in any of the samples. This finds values that are too large faster than
+/// looking at each of them.
+pub(crate) fn all_bits(samples: &[u16]) -> u16 {
+    samples.iter().fold(0, |bits, &sample| bits | sample)
 }
 
 /// What becomes of each value of a sample if the number of bits changes from the first to the second

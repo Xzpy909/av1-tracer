@@ -28,9 +28,9 @@ pub(super) struct BlockWriter<'a, S> {
     pub surroundings: Surroundings<'a>,
     /// Room for levels, see `CoefficientWriter`.
     pub levels: &'a mut Levels,
-    /// Which directional filter to use for the superblock. The first block with coefficients
-    /// takes it.
-    pub cdef: Option<u32>,
+    /// Whether the directional filter of the superblock is still missing. It belongs to the first
+    /// block with coefficients.
+    pub needs_filter: bool,
 }
 
 impl<S: SymbolSink> BlockWriter<'_, S> {
@@ -74,10 +74,8 @@ impl<S: SymbolSink> BlockWriter<'_, S> {
         let block = plan.block();
         self.skip(block);
         self.segment(block);
-        if !block.skip {
-            if let Some(index) = self.cdef.take() {
-                self.symbols.bits(index, u32::from(self.frame.header.cdef.bits));
-            }
+        if !block.skip && std::mem::take(&mut self.needs_filter) {
+            self.symbols.directional_filter();
         }
         if !block.skip_mode {
             self.is_inter(block);

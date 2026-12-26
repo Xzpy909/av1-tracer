@@ -30,7 +30,8 @@ impl Search<'_> {
         const MIN_BITS: (f32, f32) = (20.0, 0.1);
         let size = block.plane_size(plane);
         let is_small = block.size.width().min(block.size.height()) < 8;
-        let min_bits = MIN_BITS.0 + MIN_BITS.1 * (size.width() * size.height()) as f32;
+        let count = size.width() * size.height();
+        let min_bits = MIN_BITS.0 + MIN_BITS.1 * count as f32;
         let allows_palettes = self.frame.allows_palettes(block.size) && !is_small;
         if !allows_palettes || min_bits * BIT_PRICE > limit {
             return Vec::new();
@@ -42,16 +43,16 @@ impl Search<'_> {
         let rows = || place.0..place.0 + size.height();
         let line = |plane: usize, y: usize| self.frame.source[plane].row(y, columns.clone());
         let found = if plane == 0 {
-            Colors::new(rows().flat_map(|y| line(0, y)).map(|&sample| [sample, 0]))
+            Colors::new(rows().flat_map(|y| line(0, y)).map(|&sample| [sample, 0]), count)
         } else {
             let pairs = rows().flat_map(|y| line(1, y).iter().zip(line(2, y)));
-            Colors::new(pairs.map(|(&u, &v)| [u, v]))
+            Colors::new(pairs.map(|(&u, &v)| [u, v]), count)
         };
         let Some(found) = found else { return Vec::new() };
 
         let visible = block.visible_size(plane, (shift_x, shift_y), &self.frame.header.size);
         let mut choices = Vec::new();
-        for mut colors in found.palettes() {
+        for mut colors in found.palettes(&mut self.part_errors) {
             if plane == 0 {
                 self.use_known_colors(block, &mut colors);
             }

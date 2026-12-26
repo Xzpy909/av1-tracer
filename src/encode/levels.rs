@@ -4,17 +4,14 @@ use super::coefficients::{Order, Place};
 use super::costs::{TransformCosts, BIT, PART_PRICE};
 use super::quantizer::{Quantizer, SCALE};
 use crate::simd::{dispatch, Aligned, Floats, Ints, Mask, Simd};
-use crate::tile::coefficients::{Class, Levels};
+use crate::tile::coefficients::Class;
 use std::cmp::Ordering;
 use std::ops::Range;
 
 /// Chooses levels, and has room for them.
 pub(super) struct LevelChooser {
-    /// The levels around each place. All are zero between two transforms.
-    levels: Levels,
-    /// The nearest levels without their signs, in the order of the coefficients.
-    nearest: Box<[i32; 32 * 32]>,
-    sizes: Box<Diagonals>,
+    diagonals: Box<Diagonals>,
+    lines: Box<Lines>,
     /// The last result, and the best one so far. If both rows and columns are transformed, these
     /// are levels without signs, with 32 places for each diagonal. Otherwise they have signs, and
     /// are in the order of the scan.
@@ -26,9 +23,8 @@ type Results = Aligned<[i32; 64 * 32]>;
 impl Default for LevelChooser {
     fn default() -> Self {
         LevelChooser {
-            levels: Levels::default(),
-            nearest: Box::new([0; 32 * 32]),
-            sizes: Box::default(),
+            diagonals: Box::default(),
+            lines: Box::default(),
             results: [(); 2].map(|_| Box::new(Aligned([0; 64 * 32]))),
         }
     }
@@ -210,94 +206,12 @@ impl LevelChooser {
             let step = step as f32;
             Kind { inverse: 1.0 / step, price: step * step * weight / (SCALE * PART_PRICE) }
         });
+        let first_signs = costs.signs[sign_context];
+        let input = Input { coefficients, order, kinds, costs, first_signs };
+        let levels = &mut self.results[0];
         match order.class {
-            Class::Both => {
-                let first_signs = costs.signs[sign_context];
-                let input = Input { coefficients, order, kinds, costs, first_signs };
-                choose_by_diagonals(&mut self.sizes, &mut self.results[0], &input)
-            }
-            Class::Rows => {
-                let order = order.with_class(Class::Rows);
-                self.one_by_one(coefficients, order, kinds, costs, sign_context)
-            }
-            Class::Columns => {
-                let order = order.with_class(Class::Columns);
-                self.one_by_one(coefficients, order, kinds, costs, sign_context)
-            }
-        }
-    }
-
-    /// Finds the nearest level for each coefficient. Returns zero if all of them are zero.
-    fn round(&mut self, coefficients: &[f32], kinds: [Kind; 2]) -> i32 {
-        let mut any = 0;
-        for (level, coefficient) in self.nearest.iter_mut().zip(coefficients) {
-            *level = round(coefficient.abs() * kinds[1].inverse);
-            any |= *level;
-        }
-        any -= any.min(self.nearest[0]);
-        self.nearest[0] = round(coefficients[0].abs() * kinds[0].inverse);
-        any | self.nearest[0]
-    }
-
-    /// Goes from the last coefficient to the first, like the decoder.
-    #[inline(always)]
-    fn one_by_one(
-        &mut self,
-        coefficients: &[f32],
-        order: Order,
-        kinds: [Kind; 2],
-        costs: &TransformCosts,
-        sign_context: usize,
-    ) -> Option<Choice> {
-        if self.round(coefficients, kinds) == 0 {
-            return None;
-        }
-        let last = (0..coefficients.len()).rev();
-        let last = last.into_iter().find(|&i| self.nearest[order.index_of(i) % 1024] > 0)?;
-
-        let mut total = Total::new();
-        // The costs of the errors if all levels were zero
-        let mut sum = 0.0;
-        for i in (0..=last).rev() {
-            let place = order.place(i);
-            let index = order.index(place) % 1024;
-            let nearest = self.nearest[index];
-            let contexts = order.contexts(i, place, &self.levels);
-            self.results[0][i % 1024] = 0;
-            if nearest == 0 {
-                total.add_zero(costs.base[contexts.0][0]);
-                continue;
-            }
-            let is_negative = coefficients[index] < 0.0;
-            let sign = match i {
-                0 => costs.signs[sign_context][usize::from(is_negative)],
-                _ => BIT,
-            };
-            let kind = kinds[usize::from(i > 0)];
-            let (candidate, square) = kind.examine(coefficients[index].abs() * kind.inverse);
-            sum += square * kind.price;
-            let last_contexts = order.last_contexts(i, place);
-            let count = total.count;
-            let (level, is_last) = total.add(candidate, i, contexts, last_contexts, sign, costs);
-            if is_last {
-                self.clear(order, i + 1..count);
-            }
-            if level > 0 {
-                self.results[0][i % 1024] = if is_negative { -level } else { level };
-                self.levels.set(order.level_index(place), level.min(15) as usize);
-            }
-        }
-        self.clear(order, 0..total.count);
-        Some(total.choice(sum))
-    }
-
-    /// Sets the levels in a part of the scan to zero.
-    #[inline(always)]
-    fn clear(&mut self, order: Order, range: std::ops::Range<usize>) {
-        for i in range {
-            if self.results[0][i] != 0 {
-                self.levels.set(order.level_index(order.place(i)), 0);
-            }
+            Class::Both => choose_by_diagonals(&mut self.diagonals, levels, &input),
+            Class::Rows | Class::Columns => choose_by_lines(&mut self.lines, levels, &input),
         }
     }
 }
@@ -363,6 +277,12 @@ dispatch! {
         levels: &mut Results,
         input: &Input,
     ) -> Option<Choice> = diagonals_of_any_size;
+
+    fn choose_by_lines(
+        room: &mut Lines,
+        levels: &mut Results,
+        input: &Input,
+    ) -> Option<Choice> = lines_of_any_length;
 }
 
 #[inline(always)]
@@ -839,17 +759,7 @@ fn examine<S: Simd>(
     (around, diagonal, lane): (S::Ints, usize, usize),
     costs: &TransformCosts,
 ) -> (Found<S>, S::Floats) {
-    let large = simd.floats(LARGE);
-    let rounded = sizes + large;
-    let nearest = rounded.to_bits().offset(-(LARGE.to_bits() as i32));
-    let rests = sizes - (rounded - large);
-    let squares = sizes * sizes - rests * rests;
-    let most = simd.floats(MOST);
-    let error = (squares * price).min(most).round();
-    let lower_error = (simd.floats(price) + rests * (2.0 * price)).min(most).round();
-    let is_too_high = simd.floats(0.0).is_above(rests).and(nearest.is_above(simd.ints(1)));
-    let lower_error = simd.ints(TOO_MUCH).replace(is_too_high, lower_error);
-
+    let ([nearest, error, lower_error], squares) = examine_nearest(simd, sizes, price);
     let [zero, one, two, three] = bits;
     let (is_one, is_two) = (nearest.is(simd.ints(1)), nearest.is(simd.ints(2)));
     let mut own = three.replace(is_two, two).replace(is_one, one);
@@ -887,6 +797,21 @@ fn examine<S: Simd>(
     bits = bits.replace(is_better, own);
     level = level.replace(is_better, nearest);
     (Found { level, bits, total, nearest, error, lower_error }, squares)
+}
+
+/// Finds what `Candidate` has for several coefficients, see `Kind::examine`.
+#[inline(always)]
+fn examine_nearest<S: Simd>(simd: S, sizes: S::Floats, price: f32) -> ([S::Ints; 3], S::Floats) {
+    let large = simd.floats(LARGE);
+    let rounded = sizes + large;
+    let nearest = rounded.to_bits().offset(-(LARGE.to_bits() as i32));
+    let rests = sizes - (rounded - large);
+    let squares = sizes * sizes - rests * rests;
+    let most = simd.floats(MOST);
+    let error = (squares * price).min(most).round();
+    let lower_error = (simd.floats(price) + rests * (2.0 * price)).min(most).round();
+    let is_too_high = simd.floats(0.0).is_above(rests).and(nearest.is_above(simd.ints(1)));
+    ([nearest, error, simd.ints(TOO_MUCH).replace(is_too_high, lower_error)], squares)
 }
 
 /// How many places there are before a diagonal.
@@ -946,6 +871,164 @@ fn measure<S: Simd, const SIDE: usize, const PARTS: usize>(
     set & !1
 }
 
+/// Room for transforms of only rows or only columns.
+///
+/// Their scan goes along lines of places with the same frequency. A level depends on the one behind
+/// it in the line, and on the same place in the four lines behind. So the levels are chosen one
+/// after the other, and vectors do everything that comes before.
+///
+/// All of this is in the order of the scan.
+struct Lines {
+    coefficients: Aligned<[f32; 256]>,
+    /// The numbers of a `Candidate`: the nearest level, and the two errors.
+    candidates: Aligned<[[i32; 256]; 3]>,
+    /// The squares of the sizes minus the squares of the errors, see `Kind::examine`.
+    squares: Aligned<[f32; 256]>,
+}
+
+impl Default for Lines {
+    fn default() -> Self {
+        Lines {
+            coefficients: Aligned([0.0; 256]),
+            candidates: Aligned([[0; 256]; 3]),
+            squares: Aligned([0.0; 256]),
+        }
+    }
+}
+
+#[inline(always)]
+fn lines_of_any_length<S: Simd>(
+    simd: S,
+    room: &mut Lines,
+    levels: &mut Results,
+    input: &Input,
+) -> Option<Choice> {
+    let (width, height) = input.order.size();
+    match if input.order.class == Class::Rows { height } else { width } {
+        4 => lines::<_, 4>(simd, room, levels, input),
+        8 => lines::<_, 8>(simd, room, levels, input),
+        _ => lines::<_, 16>(simd, room, levels, input),
+    }
+}
+
+/// Does the work for lines with `LENGTH` places.
+#[inline(always)]
+fn lines<S: Simd, const LENGTH: usize>(
+    simd: S,
+    room: &mut Lines,
+    levels: &mut Results,
+    input: &Input,
+) -> Option<Choice> {
+    let Input { coefficients, order, kinds, costs, first_signs } = *input;
+    let count = coefficients.len();
+    if order.class == Class::Rows {
+        room.coefficients[..count].copy_from_slice(coefficients);
+    } else {
+        let height = count / LENGTH;
+        for (y, line) in room.coefficients[..count].chunks_exact_mut(LENGTH).enumerate() {
+            for (x, value) in line.iter_mut().enumerate() {
+                *value = coefficients[x * height + y];
+            }
+        }
+    }
+    // Has a bit for each place whose nearest level is not zero, in groups of 16 places.
+    let mut set = [0u32; 16];
+    for start in (0..count).step_by(S::LANES) {
+        let sizes = simd.load_floats(&room.coefficients[start..]).abs() * kinds[1].inverse;
+        let (found, squares) = examine_nearest(simd, sizes, kinds[1].price);
+        set[start / 16] |= found[0].is_above(simd.ints(0)).bits() << (start % 16);
+        for (numbers, found) in room.candidates.iter_mut().zip(found) {
+            found.store(&mut numbers[start..]);
+        }
+        squares.store(&mut room.squares[start..]);
+    }
+    // The first coefficient has its own step size.
+    let (first, first_square) = kinds[0].examine(coefficients[0].abs() * kinds[0].inverse);
+    set[0] = set[0] & !1 | u32::from(first.nearest > 0);
+    for (numbers, first) in
+        room.candidates.iter_mut().zip([first.nearest, first.error, first.lower_error])
+    {
+        numbers[0] = first;
+    }
+    let group = set.iter().rposition(|&set| set != 0)?;
+    let last = group * 16 + set[group].ilog2() as usize;
+
+    let mut total = Total::new();
+    // The costs of the errors if all levels were zero
+    let mut sum = 0.0;
+    // The levels of the four lines behind: up to 15 in the lower bits, and up to 3 in the upper ones
+    let mut behind = [[0u16; LENGTH]; 4];
+    for line in (0..=last / LENGTH).rev() {
+        // The sums for the two parts of a level, without the place behind in the same line
+        let (mut near, mut all) = ([0; LENGTH], [0; LENGTH]);
+        for i in 0..LENGTH {
+            near[i] = behind[0][i] + behind[1][i];
+            all[i] = near[i] + behind[2][i] + behind[3][i];
+        }
+        let start = line * LENGTH;
+        let first_context = 26 + 5 * line.min(2);
+        let base = &costs.base[first_context..first_context + 5];
+        let context = |all: u16| usize::from((all >> 8).div_ceil(2)).min(4);
+        let mut own = [0; LENGTH];
+        if set[start / 16] >> (start % 16) & ((1 << LENGTH) - 1) == 0 {
+            // All levels are zero.
+            let mut cost = 0;
+            for all in all {
+                cost += base[context(all)][0];
+            }
+            total.add_zero(cost);
+            levels[start..start + LENGTH].fill(0);
+        } else {
+            let mut next = 0;
+            for place in (0..LENGTH.min(last + 1 - start)).rev() {
+                let i = start + place;
+                let around = [near, all].map(|sums| sums[place] + next);
+                let base_context = context(around[1]);
+                let [nearest, error, lower_error] = [0, 1, 2].map(|k| room.candidates[k][i]);
+                levels[i] = 0;
+                next = 0;
+                if nearest == 0 {
+                    total.add_zero(base[base_context][0]);
+                    continue;
+                }
+                let is_negative = room.coefficients[i] < 0.0;
+                let (sign, range, last_context, square) = match i {
+                    0 => {
+                        let sign = first_signs[usize::from(is_negative)];
+                        (sign, 0, 0, first_square * kinds[0].price)
+                    }
+                    _ => {
+                        let range = if line == 0 { 7 } else { 14 };
+                        (BIT, range, order.last_context(i), room.squares[i] * kinds[1].price)
+                    }
+                };
+                sum += square;
+                let range_context = usize::from((around[0] & 255).div_ceil(2)).min(6) + range;
+                let (level, is_last) = total.add(
+                    Candidate { nearest, error, lower_error },
+                    i,
+                    (first_context + base_context, range_context),
+                    (last_context, range),
+                    sign,
+                    costs,
+                );
+                if is_last {
+                    // Everything behind is left out.
+                    behind = [[0; LENGTH]; 4];
+                    [near, all, own] = [[0; LENGTH]; 3];
+                }
+                if level > 0 {
+                    levels[i] = if is_negative { -level } else { level };
+                    next = (level.min(15) | level.min(3) << 8) as u16;
+                    own[place] = next;
+                }
+            }
+        }
+        behind = [own, behind[0], behind[1], behind[2]];
+    }
+    Some(total.choice(sum))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -954,6 +1037,7 @@ mod tests {
     use crate::encode::costs::LevelCosts;
     use crate::encode::tests::Random;
     use crate::simd::with_all_vectors;
+    use crate::tile::coefficients::Levels;
     use crate::transform::TxType;
 
     const SIZES: [TxSize; 19] = [
@@ -978,45 +1062,99 @@ mod tests {
         TxSize::T64x16,
     ];
 
-    /// Whole diagonals give the same levels as one coefficient after the other.
+    /// Goes from the last coefficient to the first, like the decoder. Also returns the levels in
+    /// the order of the scan.
+    fn one_by_one(input: &Input) -> Option<(Choice, Vec<i32>)> {
+        let Input { coefficients, order, kinds, costs, first_signs } = *input;
+        let kind = |i: usize| kinds[usize::from(i > 0)];
+        let size = |i: usize| coefficients[order.index_of(i)].abs() * kind(i).inverse;
+        let last = (0..coefficients.len()).rev().find(|&i| round(size(i)) > 0)?;
+        let mut around = Levels::default();
+        let mut levels = vec![0i32; last + 1];
+        let mut total = Total::new();
+        // The costs of the errors if all levels were zero
+        let mut sum = 0.0;
+        for i in (0..=last).rev() {
+            let place = order.place(i);
+            let contexts = order.contexts(i, place, &around);
+            let (candidate, square) = kind(i).examine(size(i));
+            if candidate.nearest == 0 {
+                total.add_zero(costs.base[contexts.0][0]);
+                continue;
+            }
+            let is_negative = coefficients[order.index_of(i)] < 0.0;
+            let sign = if i == 0 { first_signs[usize::from(is_negative)] } else { BIT };
+            sum += square * kind(i).price;
+            let last_contexts = order.last_contexts(i, place);
+            let (level, is_last) = total.add(candidate, i, contexts, last_contexts, sign, costs);
+            if is_last {
+                around = Levels::default();
+            }
+            levels[i] = if is_negative { -level } else { level };
+            around.set(order.level_index(place), level.min(15) as usize);
+        }
+        levels.truncate(total.count);
+        Some((total.choice(sum), levels))
+    }
+
+    /// Vectors give the same levels as one coefficient after the other.
     #[test]
-    fn diagonals_match_simple_way() {
+    fn vectors_match_simple_way() {
         let mut random = Random::new(1);
         let mut costs = LevelCosts::default();
         costs.update(&mut Cdfs::new(100));
-        let mut chooser = LevelChooser::default();
-        let mut found = 0;
-        for i in 0..4000 {
+        let mut found = [0; 3];
+        for i in 0..8000 {
             let size = SIZES[i % SIZES.len()];
             let (width, height) = (size.width().min(32), size.height().min(32));
+            let kind = match width.max(height) {
+                0..=16 => [TxType::DctDct, TxType::HDct, TxType::VDct][random.below(3)],
+                _ => TxType::DctDct,
+            };
+            let order = Order::new(size, kind);
             // Coefficients get smaller with their distance from the first one.
             let (strength, range) = (random.below(3000) as f32, 1 + random.below(20));
             let coefficients: Vec<f32> = (0..width * height)
                 .map(|i| {
-                    let distance = (i / height + i % height) as f32;
-                    let limit = strength * (-distance / range as f32).exp();
+                    let distance = match order.class {
+                        Class::Both => i / height + i % height,
+                        Class::Rows => i / height,
+                        Class::Columns => i % height,
+                    };
+                    let limit = strength * (-(distance as f32) / range as f32).exp();
                     limit * (random.below(2001) as f32 / 1000.0 - 1.0)
                 })
                 .collect();
             let kinds = [90.0, 100.0]
                 .map(|step| Kind { inverse: 1.0 / step, price: (1 + random.below(30_000)) as f32 });
-            let plane = random.below(2);
-            let order = Order::new(size, TxType::DctDct);
-            let costs = costs.for_transform(size, plane, 0);
-            let sign_context = random.below(3);
-            let expected = chooser.one_by_one(&coefficients, order, kinds, &costs, sign_context);
-            let count = expected.map_or(0, |choice| choice.count);
-            let levels = chooser.results[0][..count].to_vec();
-            found += usize::from(levels.len() > 1);
-            let signs = costs.signs[sign_context];
-            let coefficients = &coefficients[..];
-            let input = Input { coefficients, order, kinds, costs: &costs, first_signs: signs };
-            with_all_vectors!(check_with(&input, expected, &levels));
+            let class = usize::from(order.class != Class::Both);
+            let costs = costs.for_transform(size, random.below(2), class);
+            let first_signs = costs.signs[random.below(3)];
+            let input =
+                Input { coefficients: &coefficients, order, kinds, costs: &costs, first_signs };
+            let expected = one_by_one(&input);
+            let count = expected.as_ref().map_or(0, |(choice, _)| choice.count);
+            found[order.class as usize] += usize::from(count > 1);
+            with_all_vectors!(check_with(&input, expected.as_ref()));
         }
-        assert!(found > 1000, "{found}");
+        assert!(found.iter().all(|&count| count > 500), "{found:?}");
     }
 
-    fn check_with<S: Simd>(simd: S, input: &Input, expected: Option<Choice>, levels: &[i32]) {
+    fn check_with<S: Simd>(simd: S, input: &Input, expected: Option<&(Choice, Vec<i32>)>) {
+        match input.order.class {
+            Class::Both => check_diagonals(simd, input, expected),
+            Class::Rows | Class::Columns => check_lines(simd, input, expected),
+        }
+    }
+
+    fn check_lines<S: Simd>(simd: S, input: &Input, expected: Option<&(Choice, Vec<i32>)>) {
+        let mut levels = Aligned([5; 64 * 32]);
+        let choice = lines_of_any_length(simd, &mut Lines::default(), &mut levels, input);
+        let result = choice.map(|choice| (choice, levels[..choice.count].to_vec()));
+        assert_eq!(result.as_ref(), expected, "{:?}", (S::LANES, input.order.size()));
+    }
+
+    fn check_diagonals<S: Simd>(simd: S, input: &Input, expected: Option<&(Choice, Vec<i32>)>) {
         let mut room = Diagonals::default();
         // The last results are still there.
         room.sizes.fill(5.0);
@@ -1024,7 +1162,7 @@ mod tests {
         let size = (S::LANES, input.order.size());
         let choice = diagonals_of_any_size(simd, &mut room, &mut result, input);
         assert_eq!(choice.is_some(), expected.is_some(), "{size:?}");
-        let (Some(choice), Some(expected)) = (choice, expected) else {
+        let (Some(choice), Some((expected, levels))) = (choice, expected) else {
             return;
         };
         assert_eq!((choice.count, choice.bits), (expected.count, expected.bits), "{size:?}");
@@ -1033,6 +1171,6 @@ mod tests {
         let limit = 1e-4 * (expected.gain.abs() + expected.bits);
         assert!(difference <= limit, "{size:?} {choice:?} {expected:?}");
         let chosen = input.order.read_diagonals(&result[..], input.coefficients, choice.count);
-        assert_eq!(chosen.collect::<Vec<_>>(), levels, "{size:?}");
+        assert_eq!(&chosen.collect::<Vec<_>>(), levels, "{size:?}");
     }
 }

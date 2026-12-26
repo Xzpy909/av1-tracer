@@ -45,16 +45,26 @@ impl Filters<'_> {
         let results = self.threads.in_parallel(bands.clone(), |band| search.restore_band(band));
         let chosen = search.choose(cdfs, &bands, &results);
         let units = search.units;
-        for ((plane, rows), (restored, _)) in bands.into_iter().zip(results) {
-            for part in units[plane].parts(rows) {
-                if chosen[plane][part.unit].is_some() {
-                    for row in part.rows {
-                        let samples = restored.row(row, part.columns.clone());
-                        planes[plane].row_mut(row, part.columns.clone()).copy_from_slice(samples);
+        let outputs = planes.iter_mut().enumerate().flat_map(|(plane, output)| {
+            let height = (BAND * 4) >> self.sequence.shifts(plane).1;
+            let stride = output.stride();
+            output.data_mut().chunks_mut(height * stride)
+        });
+        let work = bands.into_iter().zip(results).zip(outputs).collect();
+        self.threads.in_parallel(
+            work,
+            |(((plane, rows), (restored, _)), output): (_, &mut [u16])| {
+                for part in units[plane].parts(rows.clone()) {
+                    if chosen[plane][part.unit].is_some() {
+                        for row in part.rows {
+                            let samples = restored.row(row, part.columns.clone());
+                            let start = (row - rows.start) * restored.stride() + part.columns.start;
+                            output[start..start + samples.len()].copy_from_slice(samples);
+                        }
                     }
                 }
-            }
-        }
+            },
+        );
         for (restoration, filters) in header.restoration.iter_mut().zip(&chosen) {
             if filters.data().iter().any(Option::is_some) {
                 restoration.kind = RestorationKind::Wiener;

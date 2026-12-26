@@ -2,9 +2,14 @@
 
 use super::frame::Original;
 use crate::grid::Grid;
+use crate::simd::{dispatch, Simd};
+use crate::threads::Threads;
 
 /// The largest number of colors in a palette.
 pub(super) const MAX_COLORS: usize = 8;
+
+/// How many contexts `NearColors` has, and some that are not used.
+const CONTEXTS: usize = 8;
 
 /// Blocks with more different colors than this are not a good fit for a palette.
 const MAX_DIFFERENT: usize = 64;
@@ -27,46 +32,53 @@ pub(super) struct Palette {
 pub(super) struct Colors {
     /// Each color with the number of its samples, sorted along the line that fits them best.
     list: Vec<(Color, u32)>,
+    /// Both values of each color.
+    values: [[i32; MAX_DIFFERENT]; 2],
     /// The place in the list for each sample.
     places: Vec<u8>,
 }
 
-/// Sums over a part of a list of colors.
-#[derive(Clone, Copy, Default)]
-struct Sums {
-    count: f64,
-    values: [f64; 2],
-    squares: f64,
+/// Sums over a part of a list of colors: the number of samples, both of their values, and the
+/// squares of these.
+type Sums = [f64; 4];
+
+/// Vectors have up to so many of these numbers.
+const LANES: usize = 8;
+
+/// A number for each color of a list.
+type Row = [[f64; LANES]; MAX_DIFFERENT / LANES];
+
+/// The squared errors when the parts of a list of colors are replaced by their averages.
+pub(super) struct PartErrors {
+    /// For a part up to each color, by the place where it starts.
+    parts: [Row; MAX_DIFFERENT],
+    /// The lowest error of all colors before each place, by the number of their parts.
+    lowest: [Row; MAX_COLORS],
 }
 
-impl Sums {
-    fn with(self, (color, count): (Color, u32)) -> Self {
-        let (count, values) = (f64::from(count), color.map(f64::from));
-        Sums {
-            count: self.count + count,
-            values: [0, 1].map(|i| self.values[i] + count * values[i]),
-            squares: self.squares + count * (values[0] * values[0] + values[1] * values[1]),
-        }
-    }
-
-    /// The squared error if all colors after `start` are replaced by their average.
-    fn error_since(self, start: Self) -> f64 {
-        let values = [0, 1].map(|i| self.values[i] - start.values[i]);
-        let square = values[0] * values[0] + values[1] * values[1];
-        self.squares - start.squares - square / (self.count - start.count)
+impl Default for PartErrors {
+    fn default() -> Self {
+        PartErrors { parts: [Row::default(); MAX_DIFFERENT], lowest: Default::default() }
     }
 }
 
 impl Colors {
-    /// Finds the colors of a block. Returns nothing if there are too many, or only one.
-    pub fn new(samples: impl Iterator<Item = Color>) -> Option<Self> {
+    /// Finds the colors of a block with `count` samples. Returns nothing if there are too many, or
+    /// only one.
+    pub fn new(samples: impl Iterator<Item = Color>, count: usize) -> Option<Self> {
         // The index of a color in the list, at a place that depends on its value. If two colors
         // have the same place, the second one takes the next.
         const EMPTY: u8 = u8::MAX;
         let mut table = [EMPTY; 256];
-        let mut list: Vec<(Color, u32)> = Vec::new();
-        let mut places = Vec::new();
+        let mut list: Vec<(Color, u32)> = Vec::with_capacity(MAX_DIFFERENT);
+        let mut places = Vec::with_capacity(count);
+        let mut last = [0; 2];
         for color in samples {
+            // Most often, a color comes several times in a row.
+            if let Some(&place) = places.last().filter(|_| color == last) {
+                places.push(place);
+                continue;
+            }
             let mut at = (usize::from(color[0]) * 7 + usize::from(color[1]) * 67) % 256;
             while table[at] != EMPTY && list[usize::from(table[at])].0 != color {
                 at = (at + 1) % 256;
@@ -78,88 +90,284 @@ impl Colors {
                 table[at] = list.len() as u8;
                 list.push((color, 0));
             }
-            list[usize::from(table[at])].1 += 1;
             places.push(table[at]);
+            last = color;
         }
         if list.len() < 2 {
             return None;
         }
+        places.iter().for_each(|&place| list[usize::from(place)].1 += 1);
 
         let (x, y) = main_direction(&list);
         let position = |color: Color| f64::from(color[0]) * x + f64::from(color[1]) * y;
         let mut order: Vec<usize> = (0..list.len()).collect();
         order.sort_by(|&a, &b| position(list[a].0).total_cmp(&position(list[b].0)));
         let mut new_places = [0; MAX_DIFFERENT];
+        let mut values = [[0; MAX_DIFFERENT]; 2];
         for (new, &old) in order.iter().enumerate() {
             new_places[old] = new as u8;
+            values[0][new] = list[old].0[0].into();
+            values[1][new] = list[old].0[1].into();
         }
         places.iter_mut().for_each(|place| *place = new_places[usize::from(*place)]);
-        Some(Colors { list: order.into_iter().map(|i| list[i]).collect(), places })
+        Some(Colors { list: order.into_iter().map(|i| list[i]).collect(), values, places })
     }
 
     /// Finds good palettes with 2 to 8 colors. Each part of the list becomes a color, and the
     /// parts are chosen so that the squared error is as low as possible.
-    pub fn palettes(&self) -> Vec<Vec<Color>> {
-        let count = self.list.len();
-        let mut sums = vec![Sums::default()];
-        for &entry in &self.list {
-            sums.push(sums[sums.len() - 1].with(entry));
-        }
-        // The lowest error for the start of the list up to each place, and where the last part of
-        // it starts, for each number of parts
-        let mut errors: Vec<f64> = (0..=count).map(|_| f64::INFINITY).collect();
-        errors[0] = 0.0;
-        let mut starts: Vec<Vec<usize>> = Vec::new();
-        let mut palettes = Vec::new();
-        for parts in 1..=count.min(MAX_COLORS) {
-            let best = |end: usize| {
-                let ways = (parts - 1..end)
-                    .map(|start| (errors[start] + sums[end].error_since(sums[start]), start));
-                ways.min_by(|a, b| a.0.total_cmp(&b.0)).unwrap_or((f64::INFINITY, 0))
-            };
-            let row: Vec<(f64, usize)> = (0..=count).map(best).collect();
-            errors = row.iter().map(|way| way.0).collect();
-            starts.push(row.iter().map(|way| way.1).collect());
-            if parts > 1 {
-                let mut colors = Vec::new();
-                let mut end = count;
-                for starts in starts.iter().rev() {
-                    colors.push(typical_color(&self.list[starts[end]..end]));
-                    end = starts[end];
-                }
-                colors.sort_unstable();
-                colors.dedup();
-                palettes.push(colors);
+    pub fn palettes(&self, errors: &mut PartErrors) -> impl Iterator<Item = Vec<Color>> + '_ {
+        let ends = divide(&self.list, errors);
+        (2..=self.list.len().min(MAX_COLORS)).map(move |parts| {
+            let mut start = 0;
+            let mut colors = Vec::with_capacity(parts);
+            for end in ends[parts - 1][..parts].iter().copied().map(usize::from) {
+                colors.push(typical_color(&self.list[start..end]));
+                start = end;
             }
-        }
-        palettes
+            colors.sort_unstable();
+            colors.dedup();
+            colors
+        })
     }
 
     /// Gives each sample the closest color. Also returns the squared error in each plane.
     pub fn apply(&self, colors: Vec<Color>, width: usize) -> (Palette, [f32; 2]) {
-        let mut nearest = [0; MAX_DIFFERENT];
+        let nearest = find_nearest(&self.values, self.list.len(), &colors);
         let mut errors = [0.0; 2];
-        for (nearest, &(color, count)) in nearest.iter_mut().zip(&self.list) {
-            let squares = |other: Color| {
-                [0, 1].map(|i| (i32::from(color[i]) - i32::from(other[i])).pow(2) as f32)
-            };
-            let sum = |other: Color| squares(other).iter().sum::<f32>();
-            let index = (0..colors.len())
-                .min_by(|&a, &b| sum(colors[a]).total_cmp(&sum(colors[b])))
-                .expect("a palette has colors");
-            *nearest = index as u8;
-            let squares = squares(colors[index]);
-            errors = [0, 1].map(|i| errors[i] + squares[i] * count as f32);
+        for (&(color, count), &nearest) in self.list.iter().zip(&nearest) {
+            let other = colors[usize::from(nearest)];
+            for (i, error) in errors.iter_mut().enumerate() {
+                let square = (i32::from(color[i]) - i32::from(other[i])).pow(2);
+                *error += square as f32 * count as f32;
+            }
         }
         let indices = self.places.iter().map(|&place| nearest[usize::from(place)]).collect();
         (Palette { colors, indices, width }, errors)
     }
 }
 
+dispatch! {
+    /// Divides a list of colors into up to 8 parts, so that the squared error is as low as possible
+    /// if each part is replaced by its average. Gives the ends of the parts for each number of
+    /// them, starting with 1.
+    fn divide(list: &[(Color, u32)], errors: &mut PartErrors) -> [[u8; MAX_COLORS]; MAX_COLORS] =
+        divide_with_vectors;
+
+    /// Finds the closest of a few other colors for each one in a list. `values` has both values of
+    /// each color.
+    fn find_nearest(
+        values: &[[i32; MAX_DIFFERENT]; 2],
+        count: usize,
+        others: &[Color],
+    ) -> [u8; MAX_DIFFERENT] = compare_with_vectors;
+
+    /// Counts the samples with each context and place in the list of `NearColors`. The first one
+    /// is not counted, because it has no list.
+    fn count_places(
+        indices: &[u8],
+        stride: usize,
+        size: (usize, usize),
+    ) -> [[u32; MAX_COLORS]; CONTEXTS] = count_with_vectors;
+}
+
+/// The compiler turns the inner loops into vector instructions, and those below too.
+#[inline(always)]
+fn divide_with_vectors<S: Simd>(
+    _: S,
+    list: &[(Color, u32)],
+    PartErrors { parts: part_errors, lowest }: &mut PartErrors,
+) -> [[u8; MAX_COLORS]; MAX_COLORS] {
+    let count = list.len();
+    // The sums of all colors before each place
+    let mut before = [Row::default(); 4];
+    let mut after = [Sums::default(); MAX_DIFFERENT];
+    let mut sums = Sums::default();
+    for (i, (&entry, after)) in list.iter().zip(&mut after).enumerate() {
+        for (before, sum) in before.iter_mut().zip(sums) {
+            before[i / LANES][i % LANES] = sum;
+        }
+        sums = add(sums, entry);
+        *after = sums;
+    }
+    for (last, (sums, errors)) in after[..count].iter().zip(&mut *part_errors).enumerate() {
+        for (chunk, errors) in errors.iter_mut().enumerate().take(last / LANES + 1) {
+            let [counts, a, b, squares] = before.each_ref().map(|before| &before[chunk]);
+            for i in 0..LANES {
+                let (a, b) = (sums[1] - a[i], sums[2] - b[i]);
+                errors[i] = sums[3] - squares[i] - (a * a + b * b) / (sums[0] - counts[i]);
+            }
+        }
+        // Parts do not start after their end.
+        errors[last / LANES][last % LANES + 1..].fill(f64::INFINITY);
+    }
+
+    let most = count.min(MAX_COLORS);
+    lowest.fill([[f64::INFINITY; LANES]; MAX_DIFFERENT / LANES]);
+    lowest[0][0][0] = 0.0;
+    for parts in 1..most {
+        for end in parts..count {
+            lowest[parts][end / LANES][end % LANES] =
+                lowest_sum(&lowest[parts - 1], &part_errors[end - 1], end);
+        }
+    }
+
+    let mut ends = [[0; MAX_COLORS]; MAX_COLORS];
+    for (parts, ends) in (1..=most).zip(&mut ends) {
+        let mut end = count;
+        for (part, place) in ends[..parts].iter_mut().enumerate().rev() {
+            *place = end as u8;
+            // The part starts where the error is the lowest.
+            let (before, errors) = (&lowest[part], &part_errors[end - 1]);
+            let sum = lowest_sum(before, errors, end);
+            let sums = before.as_flattened().iter().zip(errors.as_flattened());
+            end = sums.take(end).position(|(a, b)| a + b == sum).unwrap_or(0);
+        }
+    }
+    ends
+}
+
+/// The lowest of the first sums of two numbers.
+#[inline(always)]
+fn lowest_sum(a: &Row, b: &Row, count: usize) -> f64 {
+    let mut lowest = [f64::INFINITY; LANES];
+    for (a, b) in a.iter().zip(b).take(count.div_ceil(LANES)) {
+        for i in 0..LANES {
+            let sum = a[i] + b[i];
+            lowest[i] = if sum < lowest[i] { sum } else { lowest[i] };
+        }
+    }
+    let mut count = LANES;
+    while count > 1 {
+        count /= 2;
+        for i in 0..count {
+            let other = lowest[count + i];
+            lowest[i] = if other < lowest[i] { other } else { lowest[i] };
+        }
+    }
+    lowest[0]
+}
+
+#[inline(always)]
+fn compare_with_vectors<S: Simd>(
+    _: S,
+    values: &[[i32; MAX_DIFFERENT]; 2],
+    count: usize,
+    others: &[Color],
+) -> [u8; MAX_DIFFERENT] {
+    const LANES: usize = 16;
+    let mut nearest = [[0; LANES]; MAX_DIFFERENT / LANES];
+    let [a, b] = values.each_ref().map(|values| values.as_chunks::<LANES>().0);
+    for ((nearest, a), b) in nearest.iter_mut().zip(a).zip(b).take(count.div_ceil(LANES)) {
+        let mut lowest = [i32::MAX; LANES];
+        let mut best = [0; LANES];
+        for (index, other) in others.iter().enumerate() {
+            let other = other.map(i32::from);
+            for i in 0..LANES {
+                let (a, b) = (a[i] - other[0], b[i] - other[1]);
+                let square = a * a + b * b;
+                best[i] = if square < lowest[i] { index as i32 } else { best[i] };
+                lowest[i] = square.min(lowest[i]);
+            }
+        }
+        *nearest = best.map(|index| index as u8);
+    }
+    let mut output = [0; MAX_DIFFERENT];
+    output.copy_from_slice(nearest.as_flattened());
+    output
+}
+
+#[inline(always)]
+fn count_with_vectors<S: Simd>(
+    _: S,
+    indices: &[u8],
+    stride: usize,
+    (width, height): (usize, usize),
+) -> [[u32; MAX_COLORS]; CONTEXTS] {
+    const LANES: usize = 16;
+    const MAX_WIDTH: usize = 64;
+    // It takes a while until the same number can change again, so there are several lists.
+    let mut counts = [[0; CONTEXTS * MAX_COLORS]; 4];
+    let mut add = |list: usize, place: u8| {
+        counts[list][usize::from(place) % (CONTEXTS * MAX_COLORS)] += 1;
+    };
+    let pairs = indices[1..width].iter().zip(indices);
+    pairs.for_each(|(&own, &near)| add(0, place_after(own, near)));
+    let pairs = indices[stride..].iter().zip(indices).step_by(stride).take(height - 1);
+    pairs.for_each(|(&own, &near)| add(0, place_after(own, near)));
+
+    // With a sample before the first one, there is always one to the left.
+    let mut lines = [[0; 1 + MAX_WIDTH]; 2];
+    let mut places = [[0; LANES]; MAX_WIDTH / LANES];
+    lines[0][1..=width].copy_from_slice(&indices[..width]);
+    for row in indices.chunks(stride).take(height).skip(1) {
+        lines[1][1..=width].copy_from_slice(&row[..width]);
+        let [corner, left] = lines.each_ref().map(|line| line[..MAX_WIDTH].as_chunks::<LANES>().0);
+        let [above, own] = lines.each_ref().map(|line| line[1..].as_chunks::<LANES>().0);
+        for (chunk, places) in places.iter_mut().enumerate().take(width.div_ceil(LANES)) {
+            let (own, left) = (&own[chunk], &left[chunk]);
+            let (above, corner) = (&above[chunk], &corner[chunk]);
+            for i in 0..LANES {
+                places[i] = place_between(own[i], left[i], above[i], corner[i]);
+            }
+        }
+        for places in places.as_flattened()[1..width].chunks(4) {
+            places.iter().enumerate().for_each(|(list, &place)| add(list, place));
+        }
+        lines.swap(0, 1);
+    }
+    let mut output = [[0; MAX_COLORS]; CONTEXTS];
+    for counts in counts {
+        output.as_flattened_mut().iter_mut().zip(counts).for_each(|(sum, count)| *sum += count);
+    }
+    output
+}
+
+/// The place of a color in the list if there is only one sample next to it. The context is 0.
+#[inline(always)]
+fn place_after(own: u8, near: u8) -> u8 {
+    if own == near {
+        0
+    } else {
+        own + u8::from(near > own)
+    }
+}
+
+/// The place of a color in the list, plus `MAX_COLORS` times the context. This does the same as
+/// `NearColors` for three samples, but without any jumps.
+#[inline(always)]
+fn place_between(own: u8, left: u8, above: u8, corner: u8) -> u8 {
+    let (low, high) = (left.min(above), left.max(above));
+    let is_pair = low == high;
+    let is_known = corner == low || corner == high;
+    let context = 1 + u8::from(is_known) + 2 * u8::from(is_pair);
+
+    // The one that comes twice is the first one.
+    let first = if is_known { corner } else { low };
+    let other = if corner == high { low } else { high };
+    let second = if is_pair { corner } else { other };
+    let is_third = !is_pair && !is_known;
+    // If the color is not one of these, every larger one before it moves it back.
+    let moves = u8::from(first > own)
+        + u8::from(second > own && second != first)
+        + u8::from(corner > own && is_third);
+    let place = own + moves;
+    let place = if own == corner { 2 } else { place };
+    let place = if own == second { 1 } else { place };
+    let place = if own == first { 0 } else { place };
+    place + context * MAX_COLORS as u8
+}
+
+/// Adds a color to the sums.
+#[inline(always)]
+fn add(sums: Sums, (color, count): (Color, u32)) -> Sums {
+    let (count, a, b) = (f64::from(count), f64::from(color[0]), f64::from(color[1]));
+    [sums[0] + count, sums[1] + count * a, sums[2] + count * b, sums[3] + count * (a * a + b * b)]
+}
+
 /// The direction of the line that fits a list of colors best.
 fn main_direction(list: &[(Color, u32)]) -> (f64, f64) {
-    let sums = list.iter().fold(Sums::default(), |sums, &entry| sums.with(entry));
-    let center = sums.values.map(|value| value / sums.count);
+    let sums = list.iter().fold(Sums::default(), |sums, &entry| add(sums, entry));
+    let center = [sums[1], sums[2]].map(|value| value / sums[0]);
     let (mut squares, mut product) = ([0.0; 2], 0.0);
     for &(color, count) in list {
         let offsets = [0, 1].map(|i| f64::from(color[i]) - center[i]);
@@ -176,14 +384,21 @@ fn main_direction(list: &[(Color, u32)]) -> (f64, f64) {
 /// between, which should not change the color of the areas around.
 fn typical_color(list: &[(Color, u32)]) -> Color {
     let most = list.iter().max_by_key(|entry| entry.1).expect("the part is not empty");
-    let sums = list.iter().fold(Sums::default(), |sums, &entry| sums.with(entry));
-    if f64::from(most.1) > 0.5 * sums.count {
+    let sums = list.iter().fold(Sums::default(), |sums, &entry| add(sums, entry));
+    if f64::from(most.1) > 0.5 * sums[0] {
         return most.0;
     }
-    sums.values.map(|value| (value / sums.count).round() as u16)
+    [sums[1], sums[2]].map(|value| (value / sums[0]).round() as u16)
 }
 
 impl Palette {
+    /// Counts the samples in the part inside of the frame except for the first one: how many of
+    /// them have each place in the list of `NearColors`, for each context. There are more contexts
+    /// than needed.
+    pub fn count_places(&self, visible: (usize, usize)) -> [[u32; MAX_COLORS]; CONTEXTS] {
+        count_places(&self.indices, self.width, visible)
+    }
+
     /// Lets the samples outside of the frame repeat the last ones inside, as the decoder does it.
     /// `visible` is the size of the part inside.
     pub fn repeat_edges(&mut self, visible: (usize, usize)) {
@@ -223,7 +438,7 @@ impl Palette {
 
 /// Whether an image has text or other sharp shapes with few colors, so that palettes could be of
 /// use.
-pub(super) fn has_few_colors(original: &Original) -> bool {
+pub(super) fn has_few_colors(original: &Original, threads: &Threads) -> bool {
     /// The size of the parts to look at.
     const SIZE: usize = 16;
     /// So many colors can be in such a part.
@@ -231,14 +446,14 @@ pub(super) fn has_few_colors(original: &Original) -> bool {
     let samples = &original.planes()[0];
     let min_contrast = 32 << (original.picture.bit_depth - 8);
     let size = &original.picture.size;
-    let (mut found, mut total) = (0, 0);
-    for y in (0..size.height.saturating_sub(SIZE - 1)).step_by(SIZE) {
-        for x in (0..size.width.saturating_sub(SIZE - 1)).step_by(SIZE) {
-            total += 1;
-            found += usize::from(is_simple(samples, (y, x), SIZE, COLORS, min_contrast));
-        }
-    }
-    found * 100 > total
+    let (rows, columns) = (size.height / SIZE, size.width / SIZE);
+    let found = threads.in_parallel((0..rows).collect(), |row| {
+        let is_simple = |&column: &usize| {
+            is_simple(samples, (row * SIZE, column * SIZE), SIZE, COLORS, min_contrast)
+        };
+        (0..columns).filter(is_simple).count()
+    });
+    found.into_iter().sum::<usize>() * 100 > rows * columns
 }
 
 /// Whether a square has few colors, and a high contrast between them.
@@ -268,6 +483,8 @@ fn is_simple(
 mod tests {
     use super::*;
     use crate::encode::tests::Random;
+    use crate::simd::with_all_vectors;
+    use crate::tile::palette::NearColors;
 
     /// Blocks with up to eight colors stay as they are.
     #[test]
@@ -280,8 +497,9 @@ mod tests {
                     (0..count).map(|_| [color(), if is_luma { 0 } else { color() }]).collect();
                 let samples: Vec<Color> =
                     (0..16 * 32).map(|i| colors[random.below(i + 1).min(count - 1)]).collect();
-                let found = Colors::new(samples.iter().copied()).unwrap();
-                let (palette, errors) = found.apply(found.palettes().pop().unwrap(), 16);
+                let found = Colors::new(samples.iter().copied(), samples.len()).unwrap();
+                let colors = found.palettes(&mut PartErrors::default()).last().unwrap();
+                let (palette, errors) = found.apply(colors, 16);
                 assert_eq!(errors, [0.0; 2]);
                 for plane in 0..2 {
                     let mut output = vec![0; 8 * 20];
@@ -304,9 +522,9 @@ mod tests {
         let samples: Vec<Color> = (0..32 * 32)
             .map(|_| groups[random.below(3)].map(|value| value + random.below(4) as u16))
             .collect();
-        let found = Colors::new(samples.iter().copied()).unwrap();
+        let found = Colors::new(samples.iter().copied(), samples.len()).unwrap();
         let mut last = f32::INFINITY;
-        for (i, colors) in found.palettes().into_iter().enumerate() {
+        for (i, colors) in found.palettes(&mut PartErrors::default()).enumerate() {
             assert!(colors.len() <= i + 2);
             assert!(colors.windows(2).all(|pair| pair[0][0] <= pair[1][0]));
             let (_, errors) = found.apply(colors, 32);
@@ -318,8 +536,120 @@ mod tests {
             }
         }
         let noise = (0..1024).map(|_| [random.below(256) as u16, 0]);
-        assert!(Colors::new(noise).is_none());
-        assert!(Colors::new((0..64).map(|_| [5, 5])).is_none());
+        assert!(Colors::new(noise, 1024).is_none());
+        assert!(Colors::new((0..64).map(|_| [5, 5]), 64).is_none());
+    }
+
+    /// The squared error if each part of a list becomes a single color.
+    fn error_of(parts: &[&[(Color, u32)]]) -> f64 {
+        let error = |part: &&[(Color, u32)]| {
+            let samples = || part.iter().flat_map(|&(c, count)| (0..count).map(move |_| c));
+            let count = samples().count() as f64;
+            let square = |plane: usize| {
+                let average = samples().map(|c| f64::from(c[plane])).sum::<f64>() / count;
+                samples().map(|c| (f64::from(c[plane]) - average).powi(2)).sum::<f64>()
+            };
+            square(0) + square(1)
+        };
+        parts.iter().map(error).sum()
+    }
+
+    /// The lowest error of all ways to divide a list into parts.
+    fn lowest_error(list: &[(Color, u32)], parts: usize) -> f64 {
+        if parts == 1 {
+            return error_of(&[list]);
+        }
+        let ways = (parts - 1..list.len()).map(|start| {
+            let (before, last) = list.split_at(start);
+            lowest_error(before, parts - 1) + error_of(&[last])
+        });
+        ways.fold(f64::INFINITY, f64::min)
+    }
+
+    #[test]
+    fn parts_have_the_lowest_error() {
+        fn check<S: Simd>(simd: S, list: &[(Color, u32)], errors: &mut PartErrors) {
+            let ends = divide_with_vectors(simd, list, errors);
+            for parts in 1..=list.len().min(MAX_COLORS) {
+                let ends = &ends[parts - 1][..parts];
+                assert_eq!(usize::from(ends[parts - 1]), list.len());
+                let starts = std::iter::once(&0).chain(ends);
+                let found: Vec<&[(Color, u32)]> =
+                    starts.zip(ends).map(|(&a, &b)| &list[a.into()..b.into()]).collect();
+                assert!(found.iter().all(|part| !part.is_empty()));
+                // It takes too long to try everything for long lists.
+                if list.len() > 11 && parts > 2 {
+                    continue;
+                }
+                let (error, expected) = (error_of(&found), lowest_error(list, parts));
+                assert!((error - expected).abs() < 1e-3, "{parts}: {error}, not {expected}");
+            }
+        }
+        let mut random = Random::new(3);
+        // What is left from the last list makes no difference.
+        let mut errors = PartErrors::default();
+        for count in [64, 2, 3, 9, 7, 8, 11, 33, 17, 63] {
+            let mut color = || [random.below(1024) as u16, random.below(1024) as u16];
+            let list: Vec<(Color, u32)> = (0..count).map(|_| (color(), 1)).collect();
+            let list: Vec<_> = list.iter().map(|c| (c.0, 1 + random.below(20) as u32)).collect();
+            with_all_vectors!(check(&list, &mut errors));
+        }
+    }
+
+    #[test]
+    fn colors_become_the_nearest_ones() {
+        fn check<S: Simd>(
+            simd: S,
+            values: &[[i32; MAX_DIFFERENT]; 2],
+            count: usize,
+            others: &[Color],
+        ) {
+            let nearest = compare_with_vectors(simd, values, count, others);
+            for i in 0..count {
+                let distance = |other: &Color| {
+                    let difference = |plane: usize| values[plane][i] - i32::from(other[plane]);
+                    difference(0).pow(2) + difference(1).pow(2)
+                };
+                let expected = (0..others.len()).min_by_key(|&other| distance(&others[other]));
+                assert_eq!(Some(nearest[i].into()), expected);
+            }
+        }
+        let mut random = Random::new(4);
+        for count in [2, 15, 16, 17, 64] {
+            for colors in 1..=MAX_COLORS {
+                // With few different values, several colors are often equally close.
+                let values =
+                    [0; 2].map(|_| [0; MAX_DIFFERENT].map(|_| 90 * random.below(9) as i32));
+                let others: Vec<Color> =
+                    (0..colors).map(|_| [0; 2].map(|_| 45 * random.below(20) as u16)).collect();
+                with_all_vectors!(check(&values, count, &others));
+            }
+        }
+    }
+
+    #[test]
+    fn places_are_counted() {
+        fn check<S: Simd>(simd: S, indices: &[u8], stride: usize, (width, height): (usize, usize)) {
+            let mut expected = [[0; MAX_COLORS]; CONTEXTS];
+            for i in 1..width * height {
+                let (x, y) = (i % width, i / width);
+                let near = NearColors::new(indices, stride, x, y);
+                expected[near.context][near.place_of(indices[y * stride + x])] += 1;
+            }
+            assert_eq!(count_with_vectors(simd, indices, stride, (width, height)), expected);
+        }
+        let mut random = Random::new(5);
+        for stride in [4, 8, 16, 32, 64] {
+            for colors in 2..=MAX_COLORS {
+                for height in [1, 5, 32] {
+                    let indices: Vec<u8> =
+                        (0..stride * 32).map(|_| random.below(colors) as u8).collect();
+                    for width in [1, 3, stride - 1, stride] {
+                        with_all_vectors!(check(&indices, stride, (width, height)));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

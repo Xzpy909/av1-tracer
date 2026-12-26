@@ -1,6 +1,7 @@
 //! How many bits symbols would take, to compare several ways to encode something.
 
 use super::coefficients::{tx_type_cdf, TypeContext};
+use super::palette::Palette;
 use super::quality::BIT_PRICE;
 use super::quantizer::DIGITS;
 use super::symbol::SymbolSink;
@@ -94,6 +95,21 @@ impl SymbolSink for BitCounter<'_> {
             return false;
         };
         self.total += parts;
+        true
+    }
+
+    fn indices(
+        &mut self,
+        palette: &Palette,
+        visible: (usize, usize),
+        cdfs: &[[u16; 9]; 5],
+    ) -> bool {
+        let colors = palette.colors.len();
+        for (counts, cdf) in palette.count_places(visible).iter().zip(cdfs) {
+            for (place, &count) in counts[..colors].iter().enumerate() {
+                self.total += count * size(place, cdf);
+            }
+        }
         true
     }
 }

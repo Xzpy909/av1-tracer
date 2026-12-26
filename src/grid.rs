@@ -1,6 +1,7 @@
 //! Two-dimensional arrays that may cover only a part of the frame.
 
 use std::ops::{Index, IndexMut, Range};
+use std::slice::ChunksExactMut;
 
 /// A rectangular part of a frame. Positions are always those within the frame, so the code for
 /// tiles can ignore where the tile is.
@@ -125,6 +126,26 @@ impl<T: Copy> IndexMut<(usize, usize)> for Grid<T> {
     }
 }
 
+/// Divides planes into bands, so that several threads can change them at the same time. `rows` are
+/// in luma samples like the `height` of the bands, and `shift` tells how much smaller a plane is, as
+/// a power of two. Gives the rows of each plane for each band. They start at the first column.
+pub(crate) fn split_into_bands<T: Copy>(
+    planes: &mut [Grid<T>],
+    rows: Range<usize>,
+    height: usize,
+    shift: impl Fn(usize) -> usize,
+) -> Vec<Vec<ChunksExactMut<'_, T>>> {
+    let mut bands: Vec<Vec<_>> = rows.clone().step_by(height).map(|_| Vec::new()).collect();
+    for (plane, grid) in planes.iter_mut().enumerate() {
+        let (shift, stride) = (shift(plane), grid.stride);
+        let parts = grid.tail_mut(rows.start >> shift, 0).chunks_mut((height >> shift) * stride);
+        for (band, part) in bands.iter_mut().zip(parts) {
+            band.push(part.chunks_exact_mut(stride));
+        }
+    }
+    bands
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,6 +157,21 @@ mod tests {
         part.fill(2..3, 3..5, 9);
         assert_eq!(part.row(2, 3..6), [9, 9, 1]);
         assert_eq!(part.tail(3, 4), [1, 7]);
+    }
+
+    #[test]
+    fn bands_have_rows_of_all_planes() {
+        // The second plane has half the height.
+        let mut planes = [Grid::new(0..11, 0..4, 0), Grid::new(0..6, 0..2, 0)];
+        for (i, band) in
+            split_into_bands(&mut planes, 2..11, 4, |plane| plane).into_iter().enumerate()
+        {
+            let count = band.into_iter().map(|rows| rows.map(|row| row.fill(i + 1)).count());
+            assert!(count.eq([[4, 2], [4, 2], [1, 1]][i]));
+        }
+        let first = |plane: usize| planes[plane].data().iter().step_by(4 >> plane);
+        assert!(first(0).eq(&[0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3]));
+        assert!(first(1).eq(&[0, 1, 1, 2, 2, 3]));
     }
 
     #[test]

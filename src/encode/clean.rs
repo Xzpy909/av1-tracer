@@ -59,7 +59,7 @@ pub(super) fn clean(
         let samples = cleaned.iter().flat_map(|row| &row[i]);
         plane.data_mut().iter_mut().zip(samples).for_each(|(output, &sample)| *output = sample);
     }
-    original.with_planes(planes)
+    original.with_planes(planes, threads)
 }
 
 impl Cleaner<'_> {
@@ -313,7 +313,7 @@ mod tests {
                 for sample in planes[0].data_mut() {
                     *sample = *sample + random.below(9) as u16 - 4;
                 }
-                clear.with_planes(planes)
+                clear.with_planes(planes, &Threads::new(1))
             })
             .collect();
         let others = [&frames[1], &frames[0], &frames[3], &frames[4]];
@@ -329,7 +329,7 @@ mod tests {
         let mut noise = || {
             let mut planes = frame.planes().to_vec();
             planes[0].data_mut().iter_mut().for_each(|sample| *sample = random.below(256) as u16);
-            frame.with_planes(planes)
+            frame.with_planes(planes, &Threads::new(1))
         };
         let result = clean(&frame, &[&noise(), &noise()], 20.0, &Threads::new(2));
         // Only a block with a single color can look like the space outside of a frame.

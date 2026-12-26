@@ -23,6 +23,7 @@ use super::differences::Samples;
 use super::edges::{Edge, Edges};
 use super::effort::Effort;
 use super::frame::FrameContext;
+use super::palette::PartErrors;
 use super::plan::{Mark, Plan, PlannedBlock, Square};
 use super::quality::Quality;
 use super::writer::BlockWriter;
@@ -46,7 +47,7 @@ use worth::Worth;
 /// The base 2 logarithm of the size of superblocks.
 pub(super) const SUPERBLOCK_LOG2: usize = 6;
 /// The size in units of 4 luma samples.
-const SUPERBLOCK: usize = 1 << (SUPERBLOCK_LOG2 - 2);
+pub(super) const SUPERBLOCK: usize = 1 << (SUPERBLOCK_LOG2 - 2);
 
 /// So many rows of blocks above a superblock can have motion vectors for the ones inside.
 const ROWS_ABOVE: usize = 8;
@@ -93,6 +94,8 @@ pub(super) struct Search<'a> {
     levels: Box<Levels>,
     /// Room for predicting color from luma.
     luma_changes: LumaChanges,
+    /// Room for dividing colors into parts.
+    part_errors: Box<PartErrors>,
     /// Room for modes to choose from.
     candidates: Vec<Candidate>,
     prediction: Box<[u16; 64 * 64]>,
@@ -102,12 +105,6 @@ pub(super) struct Search<'a> {
     /// What the last square costs as a single block, or infinity if this is not known.
     whole_cost: f32,
     draft: Draft,
-}
-
-/// A row of superblocks after everything about it has been decided.
-pub(super) struct SearchedRow {
-    pub planes: Vec<Grid<u16>>,
-    pub plan: Plan,
 }
 
 /// The samples of an area, and the edges after it.
@@ -194,6 +191,7 @@ impl<'a> Search<'a> {
             coder: TransformCoder::default(),
             levels: Default::default(),
             luma_changes: LumaChanges::default(),
+            part_errors: Default::default(),
             candidates: Vec::new(),
             prediction: Box::new([0; 64 * 64]),
             inter: InterSearch::default(),
@@ -235,8 +233,10 @@ impl<'a> Search<'a> {
         self.finished == self.count()
     }
 
-    pub fn finish(self) -> SearchedRow {
-        SearchedRow { planes: self.planes, plan: self.plan }
+    /// The samples that the decoder will get before the filters, with one line above the row, and
+    /// what has been decided.
+    pub fn finish(self) -> (Vec<Grid<u16>>, Plan) {
+        (self.planes, self.plan)
     }
 
     /// The number of superblocks in the row.
@@ -334,7 +334,7 @@ impl<'a> Search<'a> {
             edges: &mut self.edges,
             surroundings: self.frame.surroundings(&self.tile_rows, &self.columns, &self.blocks),
             levels: &mut self.levels,
-            cdef: None,
+            needs_filter: false,
         };
         writer.square(square, &mut self.plan.read_from(start));
         debug_assert_eq!(self.edges, after);
@@ -647,7 +647,7 @@ impl<'a> Search<'a> {
             edges: &mut self.edges,
             surroundings: self.frame.surroundings(&self.tile_rows, &self.columns, &self.blocks),
             levels: &mut self.levels,
-            cdef: None,
+            needs_filter: false,
         });
         counter.parts()
     }

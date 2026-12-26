@@ -13,7 +13,7 @@ use crate::block::{BlockInfo, TxSize};
 use crate::cdf::Cdfs;
 use crate::filter::cdef::filter_directions;
 use crate::filter::CodedFrame;
-use crate::grid::Grid;
+use crate::grid::{split_into_bands, Grid};
 use crate::header::{FrameHeader, FrameSize, SequenceHeader};
 use crate::threads::Threads;
 use std::ops::Range;
@@ -25,14 +25,25 @@ pub(super) struct BlockGrids {
 }
 
 impl BlockGrids {
-    pub fn new(size: &FrameSize) -> Self {
+    /// Makes room for the blocks of a tile.
+    pub fn new(rows: &Range<usize>, columns: &Range<usize>) -> Self {
         // Blocks can reach behind the end of the frame.
-        let (rows, columns) =
-            (size.mi_rows.next_multiple_of(16), size.mi_cols.next_multiple_of(16));
+        let [rows, columns] = [rows, columns].map(|tile| tile.start..tile.end.next_multiple_of(16));
         BlockGrids {
-            blocks: Grid::new(0..rows, 0..columns, BlockInfo::default()),
-            tx_sizes: Grid::new(0..rows, 0..columns, TxSize::T4x4),
+            blocks: Grid::new(rows.clone(), columns.clone(), BlockInfo::default()),
+            tx_sizes: Grid::new(rows, columns, TxSize::T4x4),
         }
+    }
+
+    /// Puts all tiles of a frame together.
+    pub fn join(mut tiles: Vec<Self>, size: &FrameSize, threads: &Threads) -> Self {
+        if tiles.len() == 1 {
+            return tiles.remove(0);
+        }
+        let mut frame = Self::new(&(0..size.mi_rows), &(0..size.mi_cols));
+        fill_from_parts(&mut frame.blocks, tiles.iter().map(|tile| &tile.blocks), threads);
+        fill_from_parts(&mut frame.tx_sizes, tiles.iter().map(|tile| &tile.tx_sizes), threads);
+        frame
     }
 
     /// Adds the blocks of a plan.
@@ -49,6 +60,20 @@ impl BlockGrids {
             }
         }
     }
+}
+
+/// Fills an array from others that have a part of it each.
+fn fill_from_parts<'a, T: Copy + Send + Sync + 'a>(
+    output: &mut Grid<T>,
+    parts: impl Iterator<Item = &'a Grid<T>> + Clone + Sync,
+    threads: &Threads,
+) {
+    let width = output.stride();
+    threads.fill_rows(output.data_mut(), width, BAND, |row, line| {
+        for part in parts.clone().filter(|part| part.rows().contains(&row)) {
+            line[part.columns()].copy_from_slice(part.row(row, part.columns()));
+        }
+    });
 }
 
 /// The filters of a frame that are written with its blocks.
@@ -125,21 +150,14 @@ impl Filters<'_> {
         outputs: &mut [Grid<u16>],
         work: impl Fn(Range<usize>) -> Vec<Grid<u16>> + Sync,
     ) {
-        let count = self.grids.blocks.rows().end.div_ceil(BAND);
-        let mut bands: Vec<(usize, Vec<_>)> = (0..count).map(|i| (i, Vec::new())).collect();
-        for (plane, output) in outputs.iter_mut().enumerate() {
-            let height = (BAND * 4) >> self.sequence.shifts(plane).1;
-            let stride = output.stride();
-            let parts = output.tail_mut(0, 0).chunks_mut(height * stride);
-            for ((_, band), part) in bands.iter_mut().zip(parts) {
-                band.push((part, stride, height));
-            }
-        }
-        self.threads.in_parallel(bands, |(i, outputs)| {
+        let shift = |plane: usize| self.sequence.shifts(plane).1;
+        let end = self.grids.blocks.rows().end * 4;
+        let bands = split_into_bands(outputs, 0..end, BAND * 4, shift);
+        self.threads.in_parallel(bands.into_iter().enumerate().collect(), |(i, outputs)| {
             let results = work(i * BAND..(i + 1) * BAND);
-            for (samples, (output, stride, height)) in results.into_iter().zip(outputs) {
-                for (y, line) in output.chunks_mut(stride).take(height).enumerate() {
-                    let samples = samples.row(i * height + y, samples.columns());
+            for (plane, (samples, output)) in results.iter().zip(outputs).enumerate() {
+                for (y, line) in ((i * BAND * 4) >> shift(plane)..).zip(output) {
+                    let samples = samples.row(y, samples.columns());
                     line[..samples.len()].copy_from_slice(samples);
                 }
             }
@@ -177,14 +195,11 @@ impl Filters<'_> {
     }
 }
 
-/// Copies samples into a larger array, which has space for two more on each side.
-fn with_border(samples: &Grid<u16>) -> Grid<u16> {
+/// Makes a plane of the same size, which has space for two more samples on each side.
+fn with_border(plane: &Grid<u16>) -> Grid<u16> {
     const BORDER: usize = 2;
-    let (rows, columns) = (samples.rows(), samples.columns());
+    let (rows, columns) = (plane.rows(), plane.columns());
     let mut output = Grid::with_border(rows.len() + 2 * BORDER, columns.len(), BORDER, 0);
     output.move_to(rows.start, BORDER);
-    for row in rows {
-        output.row_mut(row, columns.clone()).copy_from_slice(samples.row(row, columns.clone()));
-    }
     output
 }

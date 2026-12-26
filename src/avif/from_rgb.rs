@@ -2,7 +2,10 @@
 
 use super::color::luma_weights;
 use super::Image;
+use crate::grid::{split_into_bands, Grid};
 use crate::header::{ChromaLayout, ColorInfo};
+use crate::simd::{dispatch, Simd};
+use crate::threads::Threads;
 
 /// How to store an image as planes.
 pub(super) struct Format {
@@ -21,11 +24,6 @@ impl Format {
     fn scale(&self, image: &Image) -> f32 {
         self.max() / ((1u32 << image.bit_depth) - 1) as f32
     }
-
-    #[inline(always)]
-    fn round(&self, value: f32) -> u16 {
-        (value + 0.5).clamp(0.0, self.max()) as u16
-    }
 }
 
 /// The colors to store an image with. The matrix can be chosen freely, because the pixels are RGB.
@@ -41,66 +39,193 @@ pub(super) fn is_gray<T: Copy + PartialEq>(samples: &[T], channels: usize) -> bo
     channels < 3 || samples.chunks_exact(channels).all(is_same)
 }
 
+/// Each thread converts so many rows at once.
+const ROWS: usize = 64;
+
 /// Makes the planes for the colors of an image. A smaller color plane gets the average of the
 /// pixels that share a sample.
-pub(super) fn to_planes<T: Copy + Into<f32>>(
+pub(super) fn to_planes<T: Copy + Into<f32> + Sync>(
     samples: &[T],
     image: &Image,
     format: &Format,
-) -> Vec<Vec<u16>> {
-    let (width, channels) = (image.width as usize, image.channels as usize);
+    threads: &Threads,
+) -> Vec<Grid<u16>> {
+    let (width, height) = (image.width as usize, image.height as usize);
+    let channels = image.channels as usize;
     let (red, blue) = luma_weights(&format.color).unwrap_or((0.299, 0.114));
     let (red, blue) = (red as f32, blue as f32);
-    let green = 1.0 - red - blue;
-    let (to_cb, to_cr) = (0.5 / (1.0 - blue), 0.5 / (1.0 - red));
-    let scale = format.scale(image);
+    let colors = Colors {
+        weights: [red, 1.0 - red - blue, blue],
+        scale: format.scale(image),
+        max: format.max(),
+    };
     let middle = f32::from(1u16 << (format.bit_depth - 1));
-    let has_color = format.layout != ChromaLayout::Monochrome;
-    let (shift_x, shift_y) = if has_color { format.layout.shifts() } else { (0, 0) };
+    let shifts = |plane: usize| if plane > 0 { format.layout.shifts() } else { (0, 0) };
+    let new_plane = |plane: usize| {
+        let (shift_x, shift_y) = shifts(plane);
+        Grid::new(0..(height + shift_y) >> shift_y, 0..(width + shift_x) >> shift_x, 0)
+    };
+    let mut planes: Vec<Grid<u16>> = (0..format.layout.planes()).map(new_plane).collect();
 
-    let mut planes = vec![Vec::new(); format.layout.planes()];
-    let mut differences = vec![[0.0; 2]; (width + shift_x) >> shift_x];
-    for rows in samples.chunks((width * channels) << shift_y) {
-        differences.fill([0.0; 2]);
-        for row in rows.chunks_exact(width * channels) {
-            for (x, pixel) in row.chunks_exact(channels).enumerate() {
-                let rgb = if channels < 3 { [pixel[0]; 3] } else { [pixel[0], pixel[1], pixel[2]] };
-                let [r, g, b] = rgb.map(|sample| sample.into() * scale);
-                let luma = red * r + green * g + blue * b;
-                planes[0].push(format.round(luma));
-                let [to_blue, to_red] = &mut differences[x >> shift_x];
-                *to_blue += b - luma;
-                *to_red += r - luma;
+    let (shift_x, shift_y) = shifts(planes.len() - 1);
+    let bands = split_into_bands(&mut planes, 0..height, ROWS, |plane| shifts(plane).1);
+    let work = samples.chunks(ROWS * width * channels).zip(bands).collect();
+    threads.in_parallel(work, |(samples, mut planes): (&[T], Vec<_>)| {
+        let mut differences = [(); 2].map(|_| vec![0.0; width]);
+        let mut sums = [(); 2].map(|_| vec![0.0; (width + shift_x) >> shift_x]);
+        for rows in samples.chunks((width * channels) << shift_y) {
+            sums.iter_mut().for_each(|sums| sums.fill(0.0));
+            for (row, luma) in rows.chunks_exact(width * channels).zip(planes[0].by_ref()) {
+                split_colors(&colors, row, channels, luma, &mut differences);
+                for (sums, differences) in sums.iter_mut().zip(&differences) {
+                    add_differences(differences, 1 << shift_x, sums);
+                }
+            }
+            let count = (rows.len() / (width * channels)) << shift_x;
+            let factors = [blue, red].map(|weight| 0.5 / (1.0 - weight) / count as f32);
+            for ((plane, sums), factor) in planes[1..].iter_mut().zip(&mut sums).zip(factors) {
+                if width % (1 << shift_x) > 0 {
+                    // The last one has only half as many pixels.
+                    sums[width >> shift_x] *= 2.0;
+                }
+                let line = plane.next().expect("there is a row for every other one");
+                store_differences(sums, factor, middle, colors.max, line);
             }
         }
-        if !has_color {
-            continue;
-        }
-        let row_count = rows.len() / (width * channels);
-        for (x, [to_blue, to_red]) in differences.iter().enumerate() {
-            let column_count = (width - (x << shift_x)).min(1 << shift_x);
-            let factor = 1.0 / (row_count * column_count) as f32;
-            planes[1].push(format.round(to_blue * to_cb * factor + middle));
-            planes[2].push(format.round(to_red * to_cr * factor + middle));
-        }
-    }
+    });
     planes
 }
 
+/// How to turn pixels into samples.
+struct Colors {
+    /// How much red, green and blue there is in luma.
+    weights: [f32; 3],
+    /// What the samples of the image have to be multiplied by.
+    scale: f32,
+    /// The largest value of a sample.
+    max: f32,
+}
+
+dispatch! {
+    /// Finds the luma samples for a row of pixels, and how much more blue and red there is.
+    fn split_colors[T: Copy + Into<f32>](
+        colors: &Colors,
+        pixels: &[T],
+        channels: usize,
+        luma: &mut [u16],
+        differences: &mut [Vec<f32>; 2],
+    ) = split_any_colors;
+
+    /// Adds all differences to the sums. One or two of them belong to the same sum.
+    fn add_differences(
+        differences: &[f32],
+        count: usize,
+        sums: &mut [f32],
+    ) = add_with_vectors;
+
+    /// Turns differences into color samples.
+    fn store_differences(
+        differences: &[f32],
+        factor: f32,
+        middle: f32,
+        max: f32,
+        output: &mut [u16],
+    ) = store_with_vectors;
+}
+
+#[inline(always)]
+fn split_any_colors<S: Simd, T: Copy + Into<f32>>(
+    _: S,
+    colors: &Colors,
+    pixels: &[T],
+    channels: usize,
+    luma: &mut [u16],
+    differences: &mut [Vec<f32>; 2],
+) {
+    match channels {
+        1 => split_with_vectors::<T, 1>(colors, pixels, luma, differences),
+        2 => split_with_vectors::<T, 2>(colors, pixels, luma, differences),
+        3 => split_with_vectors::<T, 3>(colors, pixels, luma, differences),
+        _ => split_with_vectors::<T, 4>(colors, pixels, luma, differences),
+    }
+}
+
+/// The compiler turns this loop into vector instructions, and those below.
+#[inline(always)]
+fn split_with_vectors<T: Copy + Into<f32>, const CHANNELS: usize>(
+    colors: &Colors,
+    pixels: &[T],
+    luma: &mut [u16],
+    [to_blue, to_red]: &mut [Vec<f32>; 2],
+) {
+    let &Colors { weights: [red, green, blue], scale, max } = colors;
+    let pixels = pixels.chunks_exact(CHANNELS);
+    for (((pixel, luma), to_blue), to_red) in pixels.zip(luma).zip(to_blue).zip(to_red) {
+        let rgb = if CHANNELS < 3 { [pixel[0]; 3] } else { [pixel[0], pixel[1], pixel[2]] };
+        let [r, g, b] = rgb.map(|sample| sample.into() * scale);
+        let sum = red * r + green * g + blue * b;
+        *luma = round(sum, max);
+        *to_blue = b - sum;
+        *to_red = r - sum;
+    }
+}
+
+#[inline(always)]
+fn add_with_vectors<S: Simd>(_: S, differences: &[f32], count: usize, sums: &mut [f32]) {
+    if count == 1 {
+        for (sum, difference) in sums.iter_mut().zip(differences) {
+            *sum += difference;
+        }
+        return;
+    }
+    let (pairs, last) = differences.as_chunks::<2>();
+    for (sum, pair) in sums.iter_mut().zip(pairs) {
+        *sum = *sum + pair[0] + pair[1];
+    }
+    if let ([last], Some(sum)) = (last, sums.last_mut()) {
+        *sum += last;
+    }
+}
+
+#[inline(always)]
+fn store_with_vectors<S: Simd>(
+    _: S,
+    differences: &[f32],
+    factor: f32,
+    middle: f32,
+    max: f32,
+    output: &mut [u16],
+) {
+    for (output, difference) in output.iter_mut().zip(differences) {
+        *output = round(difference * factor + middle, max);
+    }
+}
+
+#[inline(always)]
+fn round(value: f32, max: f32) -> u16 {
+    (value + 0.5).clamp(0.0, max) as u16
+}
+
 /// The transparency of an image, if there is some. It is always the last channel.
-pub(super) fn alpha_plane<T: Copy + Into<f32>>(
+pub(super) fn alpha_plane<T: Copy + Into<f32> + Sync>(
     samples: &[T],
     image: &Image,
     format: &Format,
-) -> Option<Vec<u16>> {
-    if image.channels % 2 == 1 {
+    threads: &Threads,
+) -> Option<Grid<u16>> {
+    let (width, channels) = (image.width as usize, image.channels as usize);
+    if channels % 2 == 1 {
         return None;
     }
-    let scale = format.scale(image);
-    let alpha = samples.iter().skip(image.channels as usize - 1).step_by(image.channels as usize);
-    let plane: Vec<u16> = alpha.map(|&sample| format.round(sample.into() * scale)).collect();
-    let opaque = format.max() as u16;
-    plane.iter().any(|&sample| sample != opaque).then_some(plane)
+    let (scale, max) = (format.scale(image), format.max());
+    let mut plane = Grid::new(0..image.height as usize, 0..width, 0);
+    threads.fill_rows(plane.data_mut(), width, ROWS, |y, line| {
+        let pixels = samples[y * width * channels..].chunks_exact(channels);
+        for (output, pixel) in line.iter_mut().zip(pixels) {
+            *output = round(pixel[channels - 1].into() * scale, max);
+        }
+    });
+    plane.data().iter().any(|&sample| sample != max as u16).then_some(plane)
 }
 
 #[cfg(test)]
@@ -122,7 +247,8 @@ mod tests {
 
     fn planes(image: &Image, format: &Format) -> Vec<Vec<u16>> {
         let Pixels::U8(samples) = &image.pixels else { panic!("there should be 8 bits") };
-        to_planes(samples, image, format)
+        let planes = to_planes(samples, image, format, &Threads::new(2));
+        planes.into_iter().map(Grid::into_data).collect()
     }
 
     #[test]
@@ -190,7 +316,7 @@ mod tests {
         let format = format(ChromaLayout::Monochrome, 10, 6);
         let alpha = |channels: u32, samples: &[u8]| {
             let image = image(samples.len() as u32 / channels, 1, channels, samples);
-            alpha_plane(samples, &image, &format)
+            alpha_plane(samples, &image, &format, &Threads::new(2)).map(Grid::into_data)
         };
         assert_eq!(alpha(4, &[1, 2, 3, 0, 4, 5, 6, 255]), Some(vec![0, 1023]));
         assert_eq!(alpha(2, &[9, 128, 9, 255]), Some(vec![514, 1023]));
