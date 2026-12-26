@@ -222,6 +222,7 @@ and all encoders store them with 10 bits per sample. Images have 8.
 | Photos and drawings (4:4:4): libaom, speed 6 | 5 | 0.79 times | -6.2 % | -11.3 % | -7.6 % |
 | Photos and drawings (4:4:4): libaom, speed 5 | 1 | 1.0 times | -5.5 % | -11.5 % | -8.3 % |
 | Photos and drawings (4:4:4): libaom, speed 3 | 0 | 0.71 times | -2.4 % | -8.9 % | -3.5 % |
+| Photos and drawings (4:4:4): libaom, speed 0 | 0 | 0.21 times | -1.5 % | -7.8 % | -2.0 % |
 | Photos and drawings (4:2:0): libaom, speed 6 | 5 | 0.78 times | -7.0 % | -10.8 % | -8.8 % |
 | Photos and drawings (4:2:0): libaom, speed 5 | 1 | 1.1 times | -6.3 % | -10.8 % | -8.5 % |
 | Photos and drawings (4:2:0): libaom, speed 3 | 0 | 0.80 times | -3.6 % | -7.6 % | -5.2 % |
@@ -250,6 +251,17 @@ Other measures judge the videos differently. At the default speed, they are 3 % 
 from libaom at speed 4 with the same PSNR-HVS, 4 % with the same CIEDE2000, and as large with the
 same MS-SSIM, but 10 % larger with the same VMAF. Compared with libaom at speed 3, which needs more
 time, they are 2 % larger with the same MS-SSIM and 16 % with the same VMAF.
+
+Larger videos gain about as much. With the same speed levels as in the table, four clips with
+1280x534 to 1920x800 pixels are 11 % smaller than those from libaom at speed 4, and 6 % smaller than
+those from SVT-AV1 at preset 2, if they have the same SSIMULACRA2 score. This takes about three
+quarters of the time. With the same PSNR, they are 13 and 16 % larger. Smaller versions of three of
+these clips were used while the encoder was developed.
+
+Most photos were a JPEG file before. 14 photos and drawings that had been saved as a JPEG with
+quality 75 and 85 are 4 to 6 % smaller at the default speed than those from libaom at speed 5, if
+they have the same SSIMULACRA2 score, and take less time. But with a very high quality, where the
+score is 90, they are 2 to 3 % larger. The same photos were used while the encoder was developed.
 
 Compared with the default speed, the other levels need this much time on one thread, and make files
 with this size at the same quality:
