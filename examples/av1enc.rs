@@ -1,7 +1,7 @@
 //! Encodes a video and writes an IVF file.
 //!
-//! Usage: `av1enc [--quantizer NUMBER] [--speed NUMBER] [--bits NUMBER] [--screen on|off] INPUT
-//! OUTPUT`. The input is a `.y4m` file, which holds raw video, and `-` stands for the standard input
+//! Usage: `av1enc [--quantizer NUMBER] [--speed NUMBER] [--bits NUMBER] [--screen on|off]
+//! [--grain PERCENT] INPUT OUTPUT`. The input is a `.y4m` file, which holds raw video, and `-` stands for the standard input
 //! or output. FFmpeg can make such files, so this encodes any video:
 //!
 //! ```text
@@ -12,7 +12,8 @@
 //! larger the file gets. The speed goes from 0 for the smallest files to 7 for the least time, and
 //! is 2 by default. `--bits` changes the number of bits per sample to 8, 10 or 12. Without it, the
 //! output has as many as the input, but at least 10. `--screen` tells whether the video is a screen
-//! recording. Without it, the encoder checks each frame.
+//! recording. Without it, the encoder checks each frame. `--grain` is how much of the noise that gets
+//! lost is added again by decoders, from 0, which is the default, to 100.
 
 use av1_tracer::{
     ChromaLayout, ChromaPosition, ColorInfo, Encoder, EncoderSettings, Frame, IvfWriter,
@@ -23,7 +24,7 @@ use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 
 fn main() -> Result<(), Box<dyn Error>> {
     const USAGE: &str = "usage: av1enc [--quantizer NUMBER] [--speed NUMBER] [--bits NUMBER] \
-                         [--screen on|off] INPUT OUTPUT";
+                         [--screen on|off] [--grain PERCENT] INPUT OUTPUT";
     let mut settings = EncoderSettings::default();
     let mut arguments = std::env::args().skip(1).peekable();
     if arguments.next_if_eq("--quantizer").is_some() {
@@ -41,6 +42,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             "off" => Some(false),
             _ => return Err(USAGE.into()),
         };
+    }
+    if arguments.next_if_eq("--grain").is_some() {
+        settings.film_grain = arguments.next().ok_or(USAGE)?.parse()?;
     }
     let input: Box<dyn Read> = match arguments.next().ok_or(USAGE)?.as_str() {
         "-" => Box::new(std::io::stdin().lock()),

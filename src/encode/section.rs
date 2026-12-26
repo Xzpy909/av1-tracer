@@ -6,6 +6,7 @@
 use super::bits::write_obu;
 use super::clean;
 use super::frame::{encode_frame, Original, Sources};
+use super::grain::Noise;
 use super::group::{self, PlannedFrame, References, Slots, Step, BASE_LEVEL, GROUP_SIZE};
 use super::headers;
 use super::importance::{self, find_importance, Importance};
@@ -14,8 +15,9 @@ use super::quality::{segmentation, step_size, FrameQuality, WEIGHT_SIZE};
 use super::repeats::Repeats;
 use super::visibility;
 use super::{key_frame_header, order_hint, EncoderSettings, Packet};
-use crate::frame::Frame;
-use crate::header::{skip_mode_references, FrameHeader, FrameType, SequenceHeader};
+use crate::frame::{Frame, Reference};
+use crate::grain::with_grain;
+use crate::header::{skip_mode_references, FilmGrain, FrameHeader, FrameType, SequenceHeader};
 use crate::obu::ObuKind;
 use crate::threads::{Job, Threads};
 use std::sync::{Arc, OnceLock};
@@ -218,10 +220,28 @@ impl Section {
         choice.unwrap_or_else(|| has_sharp_shapes(&self.frames[index], threads))
     }
 
+    /// Measures the noise in the scene of the first frame, if decoders should add it again.
+    fn find_noise(&self, threads: &Threads) -> Option<Noise> {
+        let amount = self.settings.film_grain;
+        let count = self.frames.len().min(self.scene_length);
+        // The first frame can be darker than those that follow.
+        let mut places = vec![0, count / 2, count - 1];
+        places.dedup();
+        let frames: Vec<&Original> = places.iter().map(|&index| &*self.frames[index]).collect();
+        (amount > 0).then(|| Noise::find(&frames, amount, threads))
+    }
+
+    /// A number that is different for frames close to each other. It must not be 0, because there
+    /// would be no grain at all.
+    fn grain_seed(&self, index: usize) -> u16 {
+        ((self.first_number + index) as u16).wrapping_mul(7919).wrapping_add(1234).max(1)
+    }
+
     /// Encodes the first frame without any others.
     fn encode_key_frame(&self, planned: &PlannedFrame, threads: &Threads) -> Encoded {
         let sequence = &self.sequence;
-        let quality = self.choose_quality(0, 0, threads);
+        let mut quality = self.choose_quality(0, 0, threads);
+        quality.noise = self.find_noise(threads);
         let mut data = Vec::new();
         write_obu(ObuKind::SequenceHeader, &headers::write_sequence(sequence), &mut data);
         let cleaned = self.clean(0, quality.base, threads);
@@ -236,6 +256,7 @@ impl Section {
                 quality.base,
                 sequence.info.bit_depth,
             ),
+            film_grain: FilmGrain { seed: self.grain_seed(0), ..FilmGrain::default() },
             screen_content: is_screen,
             intrabc: repeats.is_some(),
             ..key_frame_header(sequence, original.picture.size, quality.base)
@@ -251,7 +272,7 @@ impl Section {
             threads,
         );
         data.extend(frame);
-        let frame = Frame { picture: reference.picture.clone() };
+        let frame = shown_frame(&reference);
         planned.store(reference, threads);
         (data, frame)
     }
@@ -271,6 +292,9 @@ impl Section {
         let order_hints = references
             .each_ref()
             .map(|frame| frame.as_ref().map_or(0, |frame| frame.reference.header.order_hint));
+        // All frames up to the next key frame have the same grain, but each one with another seed.
+        let mut known = references.iter().flatten();
+        let grain = known.next().map(|frame| frame.reference.header.film_grain).unwrap_or_default();
         let is_later = |hint: u32| sequence.relative_distance(hint, order_hint) > 0;
         let header = FrameHeader {
             frame_type: FrameType::Inter,
@@ -297,6 +321,7 @@ impl Section {
             reference_select: true,
             skip_mode: skip_mode_references(sequence, order_hint, &order_hints),
             warped_motion: true,
+            film_grain: FilmGrain { seed: self.grain_seed(frame.index), ..grain },
             screen_content: self.is_screen(frame.index, threads),
             ..key_frame_header(sequence, original.picture.size, quality.base)
         };
@@ -310,12 +335,20 @@ impl Section {
             self.settings.speed,
             threads,
         );
-        let output = Frame { picture: reference.picture.clone() };
+        let output = shown_frame(&reference);
         if frame.refresh > 0 {
             frame.planned.store(reference, threads);
         }
         (data, output)
     }
+}
+
+/// What decoders show: a frame with its film grain.
+fn shown_frame(reference: &Reference) -> Frame {
+    let grain = &reference.header.film_grain;
+    let picture = &reference.picture;
+    let with_grain = grain.apply.then(|| Arc::new(with_grain(picture, grain)));
+    Frame { picture: with_grain.unwrap_or_else(|| picture.clone()) }
 }
 
 impl Work {
@@ -340,7 +373,7 @@ impl Work {
                     let header = headers::write_shown_again(slot);
                     write_obu(ObuKind::FrameHeader, &header, &mut data);
                     let stored = frame.stored().expect("the frame was encoded before");
-                    Frame { picture: stored.reference.picture.clone() }
+                    shown_frame(&stored.reference)
                 }
             };
             packets.push(Packet { data: std::mem::take(&mut data), frame });

@@ -30,6 +30,13 @@ impl ScalingCurve {
         Ok(curve)
     }
 
+    /// There can be up to 14 points for luma, and 10 for a color plane.
+    pub fn new(list: &[(u8, u8)]) -> Self {
+        let mut curve = ScalingCurve { count: list.len(), ..Default::default() };
+        curve.points[..list.len()].copy_from_slice(list);
+        curve
+    }
+
     pub fn points(&self) -> &[(u8, u8)] {
         &self.points[..self.count]
     }

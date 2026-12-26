@@ -207,6 +207,9 @@ fn wrong_input() {
     let mut with_9_bits = settings(100);
     with_9_bits.bit_depth = Some(9);
     assert!(matches!(Encoder::new(with_9_bits), Err(EncodeError::Invalid(_))));
+    let mut too_much_grain = settings(100);
+    too_much_grain.film_grain = 101;
+    assert!(matches!(Encoder::new(too_much_grain), Err(EncodeError::Invalid(_))));
     let mut too_fast = settings(100);
     too_fast.speed = 8;
     assert!(matches!(Encoder::new(too_fast), Err(EncodeError::Invalid(_))));
