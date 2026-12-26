@@ -7,9 +7,12 @@ use super::quantizer::DIGITS;
 use super::symbol::SymbolSink;
 use super::transform::{ForPairs, KernelSet};
 use crate::block::TxSize;
-use crate::cdf::{Cdfs, CoeffCdfs, MvCdfs, MvComponentCdfs};
+use crate::cdf::{Cdfs, MvCdfs, MvComponentCdfs};
 use crate::header::FrameHeader;
+use crate::simd::Aligned;
 use crate::symbol::adapt;
+use crate::tile::coefficients::Class;
+use std::mem::replace;
 
 /// Bits are counted in units of 1 / `PARTS`.
 const PARTS: u32 = 1 << 10;
@@ -50,7 +53,7 @@ const fn size_of_symbol(probability: u32) -> u16 {
 
 /// The size of a symbol with a certain value, in units of 1 / `PARTS` bits.
 #[inline(always)]
-fn size(value: usize, cdf: &[u16]) -> u32 {
+pub(super) fn size(value: usize, cdf: &[u16]) -> u32 {
     let start = if value > 0 { cdf[value - 1] >> 6 } else { 512 };
     u32::from(SIZES[usize::from(start - (cdf[value] >> 6)) % 513])
 }
@@ -213,17 +216,57 @@ impl VectorPartCosts {
     }
 }
 
-/// What each part of the coefficients costs, in units of 1 / `PARTS` bits.
+/// What each part of the levels costs, in units of 1 / `PARTS` bits.
+#[derive(Default)]
 pub(super) struct LevelCosts {
-    /// By the size of the transform, see `size_context`.
-    sizes: Box<[SizeCosts; 5]>,
-    /// For the part of a level above 3.
-    ranges: Box<[[[RangeCosts; 21]; 2]; 4]>,
-    /// How many coefficients there are: by the number of all places, color, and class.
-    counts: [[[[i32; 12]; 2]; 2]; 7],
+    /// For a transform that has levels, and for one without them: by the size of the transform (see
+    /// `size_context`) and the context.
+    all_zero: [[[i32; 2]; 13]; 5],
     signs: [[[i32; 2]; 3]; 2],
+    /// By the size of the transform (see `size_context`) and color.
+    tables: Box<[[LevelTables; 2]; 5]>,
+    /// How many levels there are: by the number of all places and the size of the transform (see
+    /// `count_index`), color, and class.
+    counts: Box<[[[CountCosts; 2]; 2]; 8]>,
     /// By the size of the transform, and `TypeContext::index`.
     types: Box<[[TypeCosts; TypeContext::COUNT]; 19]>,
+    known: Known,
+}
+
+/// Which of the costs with these names have been worked out. Many are never needed.
+#[derive(Default)]
+struct Known {
+    tables: [[bool; 2]; 5],
+    counts: [[bool; 2]; 8],
+    types: [[bool; TypeContext::COUNT]; 19],
+}
+
+/// What levels cost. There are two parts that have to be added, and both depend on the levels
+/// around a place.
+pub(super) struct LevelTables {
+    /// The part up to 3, with the sign. A row has the levels 0 to 4, where 4 also stands for all
+    /// above. There are 16 rows for each group of places: one for each sum of the levels around,
+    /// which count up to 3. The probabilities are for half of these sums, but this is faster.
+    pub base: Aligned<[[u16; 8]; 9 * 16]>,
+    /// The part above 3, for the levels 0 to 15. There is a row for each context.
+    pub ranges: Aligned<[[u16; 16]; 21]>,
+    /// The part up to 3 of the last level, with the sign, for the same levels as in `base`.
+    pub last: [[u16; 8]; 4],
+}
+
+/// What the kinds of numbers of levels cost, see `count_kind`.
+type CountCosts = [i32; COUNT_KINDS];
+const COUNT_KINDS: usize = 20;
+
+/// Numbers of levels with the same kind cost the same.
+pub(super) const fn count_kind(count: usize) -> usize {
+    if count <= 2 {
+        return count - 1;
+    }
+    // The position of the highest bit matters, and the bit below it. All others are written as they
+    // are.
+    let bits = (count - 1).ilog2() as usize;
+    2 * bits + ((count - 1) >> (bits - 1) & 1)
 }
 
 /// What it costs to write the type of a luma transform.
@@ -235,151 +278,118 @@ pub(super) struct TypeCosts {
     pub allowed: [KernelSet; 4],
 }
 
-/// More than anything else costs, but small enough so that this can be added.
-const IMPOSSIBLE: i32 = i32::MAX / 4;
-
-/// The contexts for the part of a level up to 3 if there is nothing around it, for all places but
-/// the first one, and transforms of both rows and columns.
-pub(super) const DIAGONAL_CONTEXTS: [usize; 5] = [1, 6, 11, 16, 21];
-
-/// What it costs that a level is higher than 3 by the index of the entry. The last entry also
-/// stands for everything above.
-type RangeCosts = [i32; 13];
-
-#[derive(Clone, Copy, Default)]
-struct SizeCosts {
-    all_zero: [[i32; 2]; 13],
-    /// By color.
-    planes: [PlaneCosts; 2],
+impl TypeCosts {
+    fn new(cdfs: &mut Cdfs, tx_size: TxSize, context: TypeContext) -> Self {
+        let mut costs = TypeCosts::default();
+        if let Some(cdf) = tx_type_cdf(cdfs, tx_size, context) {
+            for (i, kind) in context.types(tx_size).iter().enumerate() {
+                let (columns, rows) = kind.kernels();
+                let cost = size(i, cdf) << (DIGITS - PARTS.ilog2());
+                costs.costs[columns as usize][rows as usize] = cost as i32;
+                costs.allowed[rows as usize] |= 1 << columns as u8;
+            }
+        }
+        costs
+    }
 }
 
-#[derive(Clone, Copy)]
-struct PlaneCosts {
-    base: [[i32; 4]; 42],
-    diagonals: [[[i32; 8]; 4]; 5],
-    base_last: [[i32; 3]; 4],
-    least_last: [[i32; 8]; 5],
-    count_extra: [[i32; 2]; 9],
-    least_extra: [i32; 12],
-}
-
-impl Default for PlaneCosts {
+impl Default for LevelTables {
     fn default() -> Self {
-        PlaneCosts {
-            base: [[0; 4]; 42],
-            diagonals: [[[0; 8]; 4]; 5],
-            base_last: [[0; 3]; 4],
-            least_last: [[0; 8]; 5],
-            count_extra: [[0; 2]; 9],
-            least_extra: [0; 12],
+        let (base, ranges) = (Aligned([[0; 8]; 9 * 16]), Aligned([[0; 16]; 21]));
+        LevelTables { base, ranges, last: [[0; 8]; 4] }
+    }
+}
+
+impl LevelTables {
+    /// Works out the costs from the probabilities of the part up to 3, of the same for the last
+    /// level, and of the part above 3.
+    fn update(&mut self, base: &[[u16; 5]; 42], last: &[[u16; 4]; 4], ranges: &[[u16; 5]; 21]) {
+        const SIGN: u16 = BIT as u16;
+        let row = |[zero, one, two, more]: [u16; 4]| {
+            let more = more + SIGN;
+            [zero, one + SIGN, two + SIGN, more, more, more, more, more]
+        };
+        // The first place always has the same context. All other groups have five of them: for the
+        // sum 0, three times for two sums, and for the rest. The last context is never used.
+        self.base[..16].fill(row(costs(&base[0])));
+        for (rows, cdfs) in self.base[16..].chunks_exact_mut(16).zip(base[1..].chunks_exact(5)) {
+            for (half, cdf) in cdfs.iter().enumerate() {
+                let end = if half < 4 { 2 * half + 1 } else { 16 };
+                rows[(2 * half).saturating_sub(1)..end].fill(row(costs(cdf)));
+            }
+        }
+        for (rows, cdf) in self.last.iter_mut().zip(last) {
+            // This level is never zero.
+            let [one, two, more] = costs(cdf);
+            *rows = row([0, one, two, more]);
+        }
+        for (row, cdf) in self.ranges.iter_mut().zip(ranges) {
+            // Up to four steps of up to 3
+            let steps: [u16; 4] = costs(cdf);
+            for (above, cost) in row[3..].iter_mut().enumerate() {
+                let last = if above < 12 { steps[above % 3] } else { 0 };
+                *cost = (above / 3) as u16 * steps[3] + last;
+            }
         }
     }
 }
 
-impl Default for LevelCosts {
-    fn default() -> Self {
-        LevelCosts {
-            sizes: Default::default(),
-            ranges: Box::new([[[[0; 13]; 21]; 2]; 4]),
-            counts: [[[[0; 12]; 2]; 2]; 7],
-            signs: [[[0; 2]; 3]; 2],
-            types: Box::new([[TypeCosts::default(); TypeContext::COUNT]; 19]),
-        }
-    }
+/// What the first values of a symbol cost.
+#[inline(always)]
+fn costs<const N: usize>(cdf: &[u16]) -> [u16; N] {
+    std::array::from_fn(|value| size(value, cdf) as u16)
 }
 
 impl LevelCosts {
-    /// Works out the costs.
-    pub fn update(&mut self, cdfs: &mut Cdfs) {
-        self.update_types(cdfs);
-        let fill = |costs: &mut [i32], cdf: &[u16]| {
-            for (value, cost) in costs.iter_mut().enumerate().take(cdf.len() - 1) {
-                *cost = size(value, cdf) as i32;
-            }
-        };
-        let CoeffCdfs { all_zero, eob_extra, coeff_base, coeff_base_eob, coeff_br, .. } =
-            &cdfs.coeffs;
-        for (size, costs) in self.sizes.iter_mut().enumerate() {
-            for (costs, cdf) in costs.all_zero.iter_mut().zip(&all_zero[size]) {
-                fill(costs, cdf);
-            }
-            for (plane, costs) in costs.planes.iter_mut().enumerate() {
-                for (costs, cdf) in costs.base.iter_mut().zip(&coeff_base[size][plane]) {
-                    fill(costs, cdf);
-                }
-                for (offset, table) in DIAGONAL_CONTEXTS.into_iter().zip(&mut costs.diagonals) {
-                    for (level, table) in table.iter_mut().enumerate() {
-                        for (context, cost) in table.iter_mut().enumerate().take(5) {
-                            let sign = if level > 0 { BIT } else { 0 };
-                            *cost = costs.base[offset + context][level] + sign;
-                        }
-                    }
-                }
-                for (costs, cdf) in costs.base_last.iter_mut().zip(&coeff_base_eob[size][plane]) {
-                    fill(costs, cdf);
-                }
-                for (i, table) in costs.least_last.iter_mut().enumerate() {
-                    let (a, b) = (costs.base_last[1 + i / 2], costs.base_last[1 + i.div_ceil(2)]);
-                    let [one, two, more] = [0, 1, 2].map(|level| a[level].min(b[level]) + BIT);
-                    *table = [IMPOSSIBLE, one, two, more, 0, 0, 0, IMPOSSIBLE];
-                }
-                for (i, cdf) in eob_extra[size][plane].iter().enumerate() {
-                    let costs_of_bit = &mut costs.count_extra[i];
-                    fill(costs_of_bit, cdf);
-                    let least = costs_of_bit[0].min(costs_of_bit[1]);
-                    costs.least_extra[i + 2] = least + i as i32 * BIT;
-                }
-            }
+    /// Forgets the costs, because the probabilities are different now. `prepare` has to be called
+    /// before the new ones are used.
+    pub fn restart(&mut self, cdfs: &Cdfs) {
+        self.known = Known::default();
+        let all_zero = self.all_zero.iter_mut().flatten();
+        for (cost, cdf) in all_zero.zip(cdfs.coeffs.all_zero.iter().flatten()) {
+            *cost = costs(cdf).map(i32::from);
         }
-        for plane in 0..2 {
-            for (costs, cdfs) in self.ranges.iter_mut().zip(coeff_br) {
-                for (costs, cdf) in costs[plane].iter_mut().zip(&cdfs[plane]) {
-                    // Up to four steps of up to 3
-                    let mut steps = [0; 4];
-                    fill(&mut steps, cdf);
-                    for (above, cost) in costs.iter_mut().enumerate() {
-                        let last = if above < 12 { steps[above % 3] } else { 0 };
-                        *cost = (above / 3) as i32 * steps[3] + last;
-                    }
-                }
-            }
-            for class in 0..2 {
-                let coeffs = &cdfs.coeffs;
-                let rows: [&[u16]; 7] = [
-                    &coeffs.eob_pt_16[plane][class],
-                    &coeffs.eob_pt_32[plane][class],
-                    &coeffs.eob_pt_64[plane][class],
-                    &coeffs.eob_pt_128[plane][class],
-                    &coeffs.eob_pt_256[plane][class],
-                    &coeffs.eob_pt_512[plane],
-                    &coeffs.eob_pt_1024[plane],
-                ];
-                for (area, cdf) in rows.into_iter().enumerate() {
-                    fill(&mut self.counts[area][plane][class], cdf);
-                }
-            }
-            for (costs, cdf) in self.signs[plane].iter_mut().zip(&cdfs.coeffs.dc_sign[plane]) {
-                fill(costs, cdf);
-            }
+        let signs = self.signs.iter_mut().flatten();
+        for (cost, cdf) in signs.zip(cdfs.coeffs.dc_sign.iter().flatten()) {
+            *cost = costs(cdf).map(i32::from);
         }
     }
 
-    fn update_types(&mut self, cdfs: &mut Cdfs) {
-        // Larger ones have only one type.
-        let sizes = (2..=5usize).flat_map(|width| (2..=5usize).map(move |height| (width, height)));
-        for (width, height) in sizes.filter(|(width, height)| width.abs_diff(*height) <= 2) {
-            let tx_size = TxSize::from_log2(width, height);
-            for (context, costs) in TypeContext::all().zip(&mut self.types[tx_size as usize]) {
-                *costs = TypeCosts::default();
-                let Some(cdf) = tx_type_cdf(cdfs, tx_size, context) else {
-                    continue;
+    /// Works out the costs for the transforms of a size if they are not known yet. `types` is for
+    /// luma transforms with a choice of types.
+    pub fn prepare(
+        &mut self,
+        cdfs: &mut Cdfs,
+        size: TxSize,
+        plane: usize,
+        types: Option<TypeContext>,
+    ) {
+        let (context, index, plane) = (size_context(size), count_index(size), plane.min(1));
+        let coeffs = &cdfs.coeffs;
+        if !replace(&mut self.known.tables[context][plane], true) {
+            self.tables[context][plane].update(
+                &coeffs.coeff_base[context][plane],
+                &coeffs.coeff_base_eob[context][plane],
+                &coeffs.coeff_br[context.min(3)][plane],
+            );
+        }
+        if !replace(&mut self.known.counts[index][plane], true) {
+            for (class, costs) in self.counts[index][plane].iter_mut().enumerate() {
+                let lengths: &[u16] = match index {
+                    0 => &coeffs.eob_pt_16[plane][class],
+                    1 => &coeffs.eob_pt_32[plane][class],
+                    2 => &coeffs.eob_pt_64[plane][class],
+                    3 => &coeffs.eob_pt_128[plane][class],
+                    4 => &coeffs.eob_pt_256[plane][class],
+                    5 => &coeffs.eob_pt_512[plane],
+                    _ => &coeffs.eob_pt_1024[plane],
                 };
-                for (i, kind) in context.types(tx_size).iter().enumerate() {
-                    let (columns, rows) = kind.kernels();
-                    let cost = size(i, cdf) << (DIGITS - PARTS.ilog2());
-                    costs.costs[columns as usize][rows as usize] = cost as i32;
-                    costs.allowed[rows as usize] |= 1 << columns as u8;
-                }
+                *costs = count_costs(lengths, &coeffs.eob_extra[context][plane]);
+            }
+        }
+        if let Some(types) = types {
+            if !replace(&mut self.known.types[size as usize][types.index()], true) {
+                self.types[size as usize][types.index()] = TypeCosts::new(cdfs, size, types);
             }
         }
     }
@@ -389,27 +399,21 @@ impl LevelCosts {
         &self.types[size as usize][context.index()]
     }
 
-    /// The costs that matter for the transforms of a size. `class` is 1 if only the rows or the
-    /// columns are transformed.
-    pub fn for_transform(&self, size: TxSize, plane: usize, class: usize) -> TransformCosts<'_> {
+    /// The costs that matter for the transforms of a size.
+    #[inline(always)]
+    pub fn for_transform(&self, size: TxSize, plane: usize, class: Class) -> TransformCosts<'_> {
         let plane = plane.min(1);
-        let context = size_context(size);
-        let area_log2 = size.width_log2().min(5) + size.height_log2().min(5);
-        let costs = &self.sizes[context];
-        let PlaneCosts { base, diagonals, base_last, least_last, count_extra, least_extra } =
-            &costs.planes[plane];
+        let is_line = usize::from(class != Class::Both);
         TransformCosts {
-            all_zero: &costs.all_zero,
-            base,
-            diagonals,
-            base_last,
-            least_last,
-            count_extra,
-            least_extra,
-            ranges: &self.ranges[context.min(3)][plane],
-            counts: &self.counts[area_log2 - 4][plane][class],
+            levels: &self.tables[size_context(size)][plane],
+            counts: &self.counts[count_index(size)][plane][is_line],
             signs: &self.signs[plane],
         }
+    }
+
+    /// What it costs to say whether all levels of a transform are zero, with the price of a bit.
+    pub fn all_zero(&self, size: TxSize, context: usize, is_empty: bool) -> f32 {
+        self.all_zero[size_context(size)][context][usize::from(is_empty)] as f32 * PART_PRICE
     }
 }
 
@@ -418,68 +422,36 @@ pub(super) fn size_context(size: TxSize) -> usize {
     (size.shorter() + size.longer()).div_ceil(2)
 }
 
-/// What the coefficients of a transform cost, in units of 1 / `PARTS` bits.
-pub(super) struct TransformCosts<'a> {
-    /// For a transform with coefficients, and for one without them.
-    all_zero: &'a [[i32; 2]; 13],
-    /// The part of a level up to 3.
-    pub base: &'a [[i32; 4]; 42],
-    /// The same for `DIAGONAL_CONTEXTS`: by level, and then by what the levels around it add to the
-    /// context. This contains the sign. All entries after the first five are zero.
-    pub diagonals: &'a [[[i32; 8]; 4]; 5],
-    /// The same for the last coefficient, whose level is at least 1.
-    pub base_last: &'a [[i32; 3]; 4],
-    /// The least of these for one or two of the contexts after the first one: 1, 1 and 2, 2, 2 and
-    /// 3, or 3. This contains the sign. The entries are for levels from 0 to 3, where 0 is
-    /// `IMPOSSIBLE`. This is also in the last entry.
-    pub least_last: &'a [[i32; 8]; 5],
-    count_extra: &'a [[i32; 2]; 9],
-    /// What a number of coefficients costs in addition to `counts`, at least.
-    least_extra: &'a [i32; 12],
-    ranges: &'a [RangeCosts; 21],
-    counts: &'a [i32; 12],
-    /// The sign of the first coefficient. That of others is one bit.
-    pub signs: &'a [[i32; 2]; 3],
+/// The position in `LevelCosts::counts`. The largest number of places is in the list twice, because
+/// transforms with more than 32 rows or columns also have it, but not the same probabilities.
+fn count_index(size: TxSize) -> usize {
+    let area_log2 = size.width_log2().min(5) + size.height_log2().min(5);
+    area_log2 - 4 + usize::from(size_context(size) == 4)
 }
 
-impl TransformCosts<'_> {
-    /// What it costs to say whether all levels are zero, with the price of a bit.
-    pub fn all_zero(&self, context: usize, is_empty: bool) -> f32 {
-        self.all_zero[context][usize::from(is_empty)] as f32 * PART_PRICE
-    }
-
-    /// What the number of coefficients costs.
-    #[inline(always)]
-    pub fn count(&self, count: usize) -> i32 {
-        if count <= 2 {
-            return self.counts[count - 1];
-        }
-        let bits = (count - 1).ilog2() as usize;
-        let high = (count - 1) >> (bits - 1) & 1;
-        self.counts[bits + 1] + self.count_extra[bits - 1][high] + (bits as i32 - 1) * BIT
-    }
-
-    /// What any number of coefficients from the first to the last one costs at least. The first one
-    /// is not below 2, and the last one is not more than twice as large.
-    #[inline(always)]
-    pub fn least_count(&self, first: usize, last: usize) -> i32 {
-        let least = |count: usize| {
-            let kind = ((count - 1).ilog2() as usize + 1) % 12;
-            self.counts[kind] + self.least_extra[kind]
+/// What the kinds of numbers cost, see `count_kind`. This needs the probabilities of the position of
+/// the highest bit, and those of the bit below.
+fn count_costs(lengths: &[u16], next_bits: &[[u16; 3]; 9]) -> CountCosts {
+    // The last entry is not for a value.
+    let values = lengths.len() - 1;
+    std::array::from_fn(|kind| {
+        let bits = kind / 2;
+        let cost = match kind {
+            0 | 1 => size(kind, lengths),
+            _ if bits + 1 >= values => 0,
+            _ => size(bits + 1, lengths) + size(kind % 2, &next_bits[bits - 1]),
         };
-        least(first).min(least(last))
-    }
+        cost as i32 + bits.saturating_sub(1) as i32 * BIT
+    })
+}
 
-    /// What the part of a level above 3 costs.
-    #[inline(always)]
-    pub fn range(&self, context: usize, level: i32) -> i32 {
-        let costs = &self.ranges[context];
-        if level < 15 {
-            return costs[(level - 3) as usize];
-        }
-        let length = (level - 14).ilog2() as i32;
-        costs[12] + (2 * length + 1) * BIT
-    }
+/// What the levels of a transform cost, in units of 1 / `PARTS` bits.
+pub(super) struct TransformCosts<'a> {
+    pub levels: &'a LevelTables,
+    /// What the number of levels costs, see `count_kind`.
+    pub counts: &'a CountCosts,
+    /// The sign of the first level, by its context. That of others is one bit.
+    pub signs: &'a [[i32; 2]; 3],
 }
 
 #[cfg(test)]

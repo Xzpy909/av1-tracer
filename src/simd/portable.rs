@@ -52,14 +52,6 @@ impl<const L: usize> Simd for Portable<L> {
     }
 
     #[inline(always)]
-    fn load_four_floats(self, values: &[f32]) -> Self::Floats {
-        let values: &[f32; 4] = first(values);
-        let mut result = [0.0; L];
-        result[..4].copy_from_slice(values);
-        Vector(result)
-    }
-
-    #[inline(always)]
     fn repeat_floats<const GROUP: usize>(self, values: &[f32]) -> Self::Floats {
         vector!(|i| values[i / GROUP])
     }
@@ -207,11 +199,6 @@ impl<const L: usize> Floats for Vector<f32, L> {
     }
 
     #[inline(always)]
-    fn take_turns<const GROUP: usize>(self, other: Self) -> Self {
-        vector!(|i| if i / GROUP % 2 == 0 { self.0[i] } else { other.0[i] })
-    }
-
-    #[inline(always)]
     fn is_above(self, other: Self) -> Vector<bool, L> {
         vector!(|i| self.0[i] > other.0[i])
     }
@@ -274,18 +261,8 @@ impl<const L: usize> Ints for Vector<i32, L> {
     }
 
     #[inline(always)]
-    fn shift_left(self, bits: u32) -> Self {
-        vector!(|i| self.0[i] << bits)
-    }
-
-    #[inline(always)]
     fn shift_right(self, bits: u32) -> Self {
         vector!(|i| self.0[i] >> bits)
-    }
-
-    #[inline(always)]
-    fn min(self, other: Self) -> Self {
-        vector!(|i| Ord::min(self.0[i], other.0[i]))
     }
 
     #[inline(always)]
@@ -337,11 +314,6 @@ impl<const L: usize> Ints for Vector<i32, L> {
     }
 
     #[inline(always)]
-    fn is(self, other: Self) -> Vector<bool, L> {
-        vector!(|i| self.0[i] == other.0[i])
-    }
-
-    #[inline(always)]
     fn is_above(self, other: Self) -> Vector<bool, L> {
         vector!(|i| self.0[i] > other.0[i])
     }
@@ -349,16 +321,6 @@ impl<const L: usize> Ints for Vector<i32, L> {
     #[inline(always)]
     fn replace(self, mask: Vector<bool, L>, other: Self) -> Self {
         vector!(|i| if mask.0[i] { other.0[i] } else { self.0[i] })
-    }
-
-    #[inline(always)]
-    fn look_up(self, table: &[i32; 8]) -> Self {
-        vector!(|i| table[self.0[i] as usize % 8])
-    }
-
-    #[inline(always)]
-    fn move_on<const N: usize>(self, next: Self) -> Self {
-        vector!(|i| if i + N < L { self.0[i + N] } else { next.0[i + N - L] })
     }
 
     #[inline(always)]

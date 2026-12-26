@@ -2,12 +2,13 @@
 
 use super::{Around, Search};
 use crate::block::{mode, TxSize};
-use crate::encode::coefficients::{summary, Order, TypeContext};
+use crate::encode::coefficients::{summary, TypeContext};
 use crate::encode::costs::{LevelCosts, TypeCosts};
 use crate::encode::differences::subtract;
 use crate::encode::effort::Effort;
 use crate::encode::levels::{Choice, LevelChooser};
 use crate::encode::matrix::{Matrices, Matrix};
+use crate::encode::places::Places;
 use crate::encode::plan::{PlannedBlock, PlannedTransform};
 use crate::encode::quality::BIT_PRICE;
 use crate::encode::quantizer::{Quantizer, DIGITS};
@@ -192,7 +193,6 @@ impl Search<'_> {
         self.coder.subtract((source.tail(y, x), source.stride()), (predicted, stride), size);
         let task = self.task(block, plane, place, size, type_for_mode(block.chroma.mode));
         let number = self.choose_levels(&task, Effort::MAX_TYPES);
-        self.add_levels(&task, number);
 
         let coded = self.results.entry(number).best;
         let levels = self.results.levels(number);
@@ -200,6 +200,7 @@ impl Search<'_> {
         let quantizer = &self.quality.quantizers()[plane];
         let matrix = self.quality.matrices(plane).get(size, coded.kind);
         self.coder.rebuild(coded.kind, size, (quantizer, matrix), levels, output, stride);
+        self.add_levels(&task, number);
         let area = (size.width4(), size.height4());
         self.known.mark(plane, place, area);
         self.error_cost(plane, place, area) * coded.visibility[1] + coded.bits
@@ -260,17 +261,19 @@ impl Search<'_> {
     fn try_types(&mut self, task: &Task, number: usize, ranks: Range<usize>) {
         let &Task { plane, place, size, contexts: (zero_context, sign_context), .. } = task;
         let weight = self.transform_weight(plane, place, size);
+        let types = (task.types().len() > 1).then_some(task.type_context);
+        self.costs.prepare(&mut self.cdfs, size, plane, types);
         let (coder, entry) = (&mut self.coder, self.results.entry(number));
         let quantizer = &self.quality.quantizers()[plane];
         let matrices = self.quality.matrices(plane);
         if ranks.start == 0 {
             entry.ranking = coder.rank_types(task, quantizer, matrices, &self.costs);
         }
-        let empty = self.costs.for_transform(size, plane, 0).all_zero(zero_context, true);
+        let empty = self.costs.all_zero(size, zero_context, true);
         let error = coder.energy;
         let price = BIT_PRICE / (1 << DIGITS) as f32;
         let lowest = entry.ranking.cost(0) as f32 * price;
-        // What types without a matrix share, and the scan and the coefficients of the best type
+        // What types without a matrix share, and the class and the coefficients of the best type
         let (mut share_without, mut best) = (None, None);
         entry.tried = ranks.end;
         for rank in ranks {
@@ -294,19 +297,17 @@ impl Search<'_> {
                     (error * *share, *share)
                 }
             };
-            let order = Order::new(size, kind);
-            let class = usize::from(order.class != Class::Both);
-            let costs = self.costs.for_transform(size, plane, class);
+            let class = Class::new(kind);
             let choice = coder.chooser.choose(
                 coder.forward.results(result),
-                order,
+                (size, class),
                 quantizer,
                 weight * share,
-                &costs,
+                &self.costs.for_transform(size, plane, class),
                 sign_context,
             );
             let visibility = visible / error.max(1.0);
-            let mut zero_bits = costs.all_zero(zero_context, false);
+            let mut zero_bits = self.costs.all_zero(size, zero_context, false);
             if task.types().len() > 1 {
                 let costs = self.costs.for_types(size, task.type_context);
                 zero_bits += costs.costs[columns][rows] as f32 * price;
@@ -331,16 +332,16 @@ impl Search<'_> {
             };
             if coded.cost() < entry.best.cost() {
                 entry.best = coded;
-                best = Some((order, result));
+                best = Some((class, result));
                 coder.chooser.keep();
             }
             if rank < self.effort.measured_types {
                 entry.measured = entry.best.cost();
             }
         }
-        if let Some((order, result)) = best {
+        if let Some((class, result)) = best {
             let levels = self.results.new_levels(number);
-            coder.chooser.read(order, coder.forward.results(result), levels);
+            coder.chooser.read(coder.forward.results(result), (size, class), levels);
         }
     }
 
@@ -537,18 +538,19 @@ impl TransformCoder {
         if levels.is_empty() {
             return;
         }
-        let order = Order::new(size, kind);
         let bit_depth = quantizer.bit_depth;
         let quantizer = quantizer.inverse(size);
+        let spots = Places::new(size, Class::new(kind)).spots;
+        let height_log2 = size.height_log2().min(5);
         let (mut columns, mut rows) = (0, 0);
-        for (i, &level) in levels.iter().enumerate() {
-            if level != 0 {
-                let index = order.index_of(i);
-                let (x, y) = order.position(index);
-                (columns, rows) = (columns.max(x + 1), rows.max(y + 1));
-                let factor = matrix.map_or(32, |matrix| matrix.factor(index));
-                self.coefficients.values[index] = quantizer.run(level, i == 0, factor);
-            }
+        for (i, (&level, spot)) in levels.iter().zip(spots).enumerate() {
+            let index = usize::from(spot.index);
+            let (x, y) = (index >> height_log2, index % (1 << height_log2));
+            // Processors cannot predict which levels are zero, so there is no branch for that.
+            let is_set = usize::from(level == 0).wrapping_sub(1);
+            (columns, rows) = (columns.max((x + 1) & is_set), rows.max((y + 1) & is_set));
+            let factor = matrix.map_or(32, |matrix| matrix.factor(index));
+            self.coefficients.values[index] = quantizer.run(level, i == 0, factor);
         }
         let transform = Transform { size, kind, lossless: false, columns, rows, bit_depth };
         transform.add(&mut self.coefficients, output, stride);
