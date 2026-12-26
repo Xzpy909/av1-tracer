@@ -145,7 +145,7 @@ if the frames have only 8 bits, because less is lost by rounding. If a player ne
 
 `EncoderSettings::speed` and `avif::EncodeOptions::speed` are numbers from 0 to 7. With 0, files get
 as small as possible. Each step needs less time, and a bit more data for the same quality. The default
-is 2. See [Speed and size](#speed-and-size) for the difference.
+is 2. The last table in [Speed and size](#speed-and-size) shows the difference.
 
 ### Threads
 
@@ -169,7 +169,7 @@ cargo run --release --example av1dec -- input.ivf output.yuv
 cargo run --release --example av1info -- input.ivf
 cargo run --release --example avif2ppm -- input.avif output.ppm
 cargo run --release --example ppm2avif -- --quality 70 input.ppm output.avif
-cargo run --release --example av1enc -- --quantizer 60 input.y4m output.ivf
+cargo run --release --example av1enc -- --quantizer 60 --speed 4 input.y4m output.ivf
 ```
 
 ## Speed and size
@@ -228,6 +228,24 @@ the most, because their blocks can have a palette, or be copied from another pla
 
 Other measures judge the videos differently. Compared with libaom at speed 3, they are 1 % smaller at
 the same PSNR-HVS and CIEDE2000, but 3 % larger at the same MS-SSIM, and 15 % at the same VMAF.
+
+All of this is at the default speed. Compared with it, the other levels need this much time on one
+thread, and make files with this size at the same quality:
+
+| Speed | Photos and drawings | | Screenshots | | Videos | |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 4.1 times | -2.5 % | 1.4 times | -0.4 % | 4.6 times | -3.9 % |
+| 1 | 2.0 times | -1.4 % | 1.1 times | -0.9 % | 2.1 times | -2.3 % |
+| 2 | 1 | | 1 | | 1 | |
+| 3 | 0.60 times | +1.7 % | 0.80 times | +0.5 % | 0.65 times | +2.0 % |
+| 4 | 0.46 times | +2.1 % | 0.62 times | +2.3 % | 0.44 times | +5.0 % |
+| 5 | 0.32 times | +4.5 % | 0.50 times | +4.5 % | 0.35 times | +7.5 % |
+| 6 | 0.25 times | +7.8 % | 0.34 times | +10.9 % | 0.28 times | +9.6 % |
+| 7 | 0.23 times | +10.5 % | 0.28 times | +13.7 % | 0.22 times | +13.7 % |
+
+The sizes are averages for the three scores from above. The photos, drawings and clips are the same,
+and there are 4 other screenshots. For those, the first three levels are so close together that the
+order between them is partly chance.
 
 ## Tests
 
