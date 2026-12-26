@@ -1,7 +1,10 @@
 //! How many bits symbols would take, to compare several ways to encode something.
 
+use super::coefficients::{tx_type_cdf, TypeContext};
 use super::quality::BIT_PRICE;
+use super::quantizer::DIGITS;
 use super::symbol::SymbolSink;
+use super::transform::{ForPairs, KernelSet};
 use crate::block::TxSize;
 use crate::cdf::{Cdfs, CoeffCdfs, MvCdfs, MvComponentCdfs};
 use crate::header::FrameHeader;
@@ -203,6 +206,17 @@ pub(super) struct LevelCosts {
     /// How many coefficients there are: by the number of all places, color, and class.
     counts: [[[[i32; 12]; 2]; 2]; 7],
     signs: [[[i32; 2]; 3]; 2],
+    /// By the size of the transform, and `TypeContext::index`.
+    types: Box<[[TypeCosts; TypeContext::COUNT]; 19]>,
+}
+
+/// What it costs to write the type of a luma transform.
+#[derive(Clone, Copy, Default)]
+pub(super) struct TypeCosts {
+    /// The costs of all types, in the same units as `Quantizer::estimate`.
+    pub costs: ForPairs<i32>,
+    /// Which types there are: for each kernel for the rows, the ones for the columns.
+    pub allowed: [KernelSet; 4],
 }
 
 /// More than anything else costs, but small enough so that this can be added.
@@ -253,13 +267,15 @@ impl Default for LevelCosts {
             ranges: Box::new([[[[0; 13]; 21]; 2]; 4]),
             counts: [[[[0; 12]; 2]; 2]; 7],
             signs: [[[0; 2]; 3]; 2],
+            types: Box::new([[TypeCosts::default(); TypeContext::COUNT]; 19]),
         }
     }
 }
 
 impl LevelCosts {
     /// Works out the costs.
-    pub fn update(&mut self, cdfs: &Cdfs) {
+    pub fn update(&mut self, cdfs: &mut Cdfs) {
+        self.update_types(cdfs);
         let fill = |costs: &mut [i32], cdf: &[u16]| {
             for (value, cost) in costs.iter_mut().enumerate().take(cdf.len() - 1) {
                 *cost = size(value, cdf) as i32;
@@ -330,6 +346,31 @@ impl LevelCosts {
                 fill(costs, cdf);
             }
         }
+    }
+
+    fn update_types(&mut self, cdfs: &mut Cdfs) {
+        // Larger ones have only one type.
+        let sizes = (2..=5usize).flat_map(|width| (2..=5usize).map(move |height| (width, height)));
+        for (width, height) in sizes.filter(|(width, height)| width.abs_diff(*height) <= 2) {
+            let tx_size = TxSize::from_log2(width, height);
+            for (context, costs) in TypeContext::all().zip(&mut self.types[tx_size as usize]) {
+                *costs = TypeCosts::default();
+                let Some(cdf) = tx_type_cdf(cdfs, tx_size, context) else {
+                    continue;
+                };
+                for (i, kind) in context.types(tx_size).iter().enumerate() {
+                    let (columns, rows) = kind.kernels();
+                    let cost = size(i, cdf) << (DIGITS - PARTS.ilog2());
+                    costs.costs[columns as usize][rows as usize] = cost as i32;
+                    costs.allowed[rows as usize] |= 1 << columns as u8;
+                }
+            }
+        }
+    }
+
+    /// What it costs to write the type of a luma transform. There has to be a choice.
+    pub fn for_types(&self, size: TxSize, context: TypeContext) -> &TypeCosts {
+        &self.types[size as usize][context.index()]
     }
 
     /// The costs that matter for the transforms of a size. `class` is 1 if only the rows or the

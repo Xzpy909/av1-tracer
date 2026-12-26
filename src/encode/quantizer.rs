@@ -32,12 +32,15 @@ impl Quantizer {
     }
 
     /// Estimates how many bits a transform with these coefficients costs, where lost detail also
-    /// counts as bits.
-    pub fn estimate(&self, coefficients: &[f32]) -> f32 {
-        // This is the sum of `log2(1 + 13 * (coefficient / step)^2)`, which is close to the cost
-        // both for coefficients that become zero and for others.
-        let sum = add_up_logarithms(coefficients, 13f32.sqrt() / self.steps[1] as f32);
-        sum as f32 * (1.0 / (1 << DIGITS) as f32)
+    /// counts as bits. The result is in units of `1 / 2^DIGITS` bits.
+    pub fn estimate(&self, coefficients: &[f32]) -> i32 {
+        add_up_logarithms(coefficients, self.estimate_factor())
+    }
+
+    /// The factor for `logarithms`. The estimate is the sum of `log2(1 + 13 * (coefficient /
+    /// step)^2)`, which is close to the cost both for coefficients that become zero and for others.
+    pub fn estimate_factor(&self) -> f32 {
+        13f32.sqrt() / self.steps[1] as f32
     }
 
     /// Finds out what the decoder gets for the levels of a transform.
@@ -70,24 +73,28 @@ impl InverseQuantizer {
 }
 
 /// How many digits of logarithms count.
-const DIGITS: u32 = 13;
+pub(super) const DIGITS: u32 = 13;
 
 dispatch! {
     /// The sum of `log2(1 + (factor * value)^2)` for at least 16 values, in units of
     /// `1 / 2^DIGITS`.
-    fn add_up_logarithms(values: &[f32], factor: f32) -> i32 = add_up_logarithms_with;
+    pub(super) fn add_up_logarithms(values: &[f32], factor: f32) -> i32 = add_up_logarithms_with;
 }
 
 #[inline(always)]
 fn add_up_logarithms_with<S: Simd>(simd: S, values: &[f32], factor: f32) -> i32 {
-    let ones = simd.floats(1.0);
     let mut sum = simd.ints(0);
     for values in values.chunks_exact(S::LANES) {
-        let values = simd.load_floats(values) * factor;
-        // The bits of a number are close to its logarithm, in units of 1 / 2^23. Those of the
-        // number 1.0 are not zero.
-        let bits = (ones + values * values).to_bits().offset(-0x3F80_0000);
-        sum = sum + bits.shift_right(23 - DIGITS);
+        sum = sum + logarithms(simd, simd.load_floats(values) * factor);
     }
     sum.sum()
+}
+
+/// Gives `log2(1 + value^2)` for each value, in units of `1 / 2^DIGITS`.
+#[inline(always)]
+pub(super) fn logarithms<S: Simd>(simd: S, values: S::Floats) -> S::Ints {
+    // The bits of a number are close to its logarithm, in units of 1 / 2^23. Those of the number
+    // 1.0 are not zero.
+    let bits = (simd.floats(1.0) + values * values).to_bits().offset(-0x3F80_0000);
+    bits.shift_right(23 - DIGITS)
 }

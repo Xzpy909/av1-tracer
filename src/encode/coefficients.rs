@@ -184,10 +184,26 @@ pub(super) enum TypeContext {
 }
 
 impl TypeContext {
+    /// How many there are.
+    pub const COUNT: usize = 14;
+
     pub fn new(block: &PlannedBlock) -> Self {
         match block.inter {
             Some(_) => TypeContext::Inter,
             None => TypeContext::Intra(mode_for_type(block.luma.mode, block.luma.filter)),
+        }
+    }
+
+    /// All contexts, one after the other.
+    pub fn all() -> impl Iterator<Item = Self> {
+        (0..13).map(TypeContext::Intra).chain([TypeContext::Inter])
+    }
+
+    /// The position in this list.
+    pub fn index(self) -> usize {
+        match self {
+            TypeContext::Intra(mode) => usize::from(mode),
+            TypeContext::Inter => 13,
         }
     }
 

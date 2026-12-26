@@ -332,7 +332,7 @@ impl<'a> Search<'a> {
         let tile_end = (self.tile_rows.end, self.columns.end);
         self.known.start((square.row, square.column), SUPERBLOCK, tile_end);
         self.inter.clear();
-        self.costs.update(&self.cdfs);
+        self.costs.update(&mut self.cdfs);
         if self.frame.inter.is_some() {
             self.vector_costs.update(&self.cdfs.modes.mv[0], self.frame.header);
         }

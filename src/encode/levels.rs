@@ -983,7 +983,7 @@ mod tests {
     fn diagonals_match_simple_way() {
         let mut random = Random::new(1);
         let mut costs = LevelCosts::default();
-        costs.update(&Cdfs::new(100));
+        costs.update(&mut Cdfs::new(100));
         let mut chooser = LevelChooser::default();
         let mut found = 0;
         for i in 0..4000 {
