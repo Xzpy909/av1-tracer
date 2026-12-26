@@ -77,6 +77,7 @@ const INTER_TWELVE: TypeSet = &[
 ];
 const INTER_TWO: TypeSet = &[TxType::Identity, TxType::DctDct];
 
+#[inline]
 pub(crate) fn type_set(size: TxSize, is_inter: bool, reduced: bool) -> TypeSet {
     match (is_inter, size.longer()) {
         (_, 4..) | (false, 3) => DCT_ONLY,

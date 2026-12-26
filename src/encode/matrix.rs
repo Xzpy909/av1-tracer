@@ -3,6 +3,7 @@
 
 use super::quantizer::SCALE;
 use crate::block::TxSize;
+use crate::simd::{dispatch, Floats, Simd};
 use crate::tile::coefficients::QuantizerMatrix;
 use crate::transform::TxType;
 
@@ -16,7 +17,10 @@ pub(super) struct Matrix {
     factors: Vec<u8>,
     /// The inverse of each factor. It says how well errors are seen.
     inverse: Vec<f32>,
-    /// The same for `ForwardTransform::finish_all`, if it takes this size. Each column comes for all
+    /// The square of each factor, which is what turns the squares of scaled coefficients into those
+    /// of the original ones.
+    squares: Vec<f32>,
+    /// The same as `inverse` for `ForwardTransform::finish_all`, if it takes this size. Each column comes for all
     /// kernels. The last one is `Kernel::Identity`, which does not go with a matrix.
     pub all_ways: Vec<f32>,
     /// How much squared errors count that are the same for all coefficients.
@@ -67,6 +71,7 @@ impl Matrix {
         let places = (0..1 << width_log2).flat_map(|x| (0..1 << height_log2).map(move |y| (x, y)));
         let factors: Vec<u8> = places.map(|(x, y)| matrix.get(x, y) as u8).collect();
         let inverse: Vec<f32> = factors.iter().map(|&factor| 32.0 / f32::from(factor)).collect();
+        let squares = factors.iter().map(|&factor| (f32::from(factor) / 32.0).powi(2)).collect();
         let average = inverse.iter().map(|v| v * v).sum::<f32>() / inverse.len() as f32;
         let mut all_ways = Vec::new();
         if width_log2.max(height_log2) <= 4 {
@@ -75,7 +80,7 @@ impl Matrix {
                 all_ways.resize(all_ways.len() + column.len(), 1.0);
             }
         }
-        Matrix { factors, inverse, all_ways, average, weight: 1.0 }
+        Matrix { factors, inverse, squares, all_ways, average, weight: 1.0 }
     }
 
     /// The factor for the step of a coefficient, in units of 1/32.
@@ -92,27 +97,74 @@ impl Matrix {
 
     /// The part of a squared error that is seen, given its scaled coefficients.
     pub fn visible_error(&self, error: f32, coefficients: &[f32]) -> f32 {
-        const LANES: usize = 8;
-        let (mut visible, mut all) = ([0.0; LANES], [0.0; LANES]);
-        let parts = coefficients.chunks_exact(LANES).zip(self.inverse.chunks_exact(LANES));
-        for (values, inverse) in parts {
-            for i in 0..LANES {
-                let original = values[i] / inverse[i];
-                visible[i] += values[i] * values[i];
-                all[i] += original * original;
-            }
-        }
+        let [visible, all] = add_up_squares(coefficients, &self.squares);
         // Large transforms do not store the highest frequencies.
-        let lost = (error - all.iter().sum::<f32>() / SCALE).max(0.0);
+        let lost = (error - all / SCALE).max(0.0);
         let last = self.inverse[self.inverse.len() - 1];
-        (visible.iter().sum::<f32>() / SCALE + lost * last * last) * self.weight
+        (visible / SCALE + lost * last * last) * self.weight
     }
+}
+
+dispatch! {
+    /// The sum of the squares of at least 16 values, and the same after they have been multiplied
+    /// with their weights.
+    fn add_up_squares(values: &[f32], weights: &[f32]) -> [f32; 2] = add_up_squares_with;
+}
+
+#[inline(always)]
+fn add_up_squares_with<S: Simd>(simd: S, values: &[f32], weights: &[f32]) -> [f32; 2] {
+    // All processors have to add up the squares in the same order.
+    add_up_squares_of_eight(simd.eight(), values, weights)
+}
+
+#[inline(always)]
+fn add_up_squares_of_eight<S: Simd>(simd: S, values: &[f32], weights: &[f32]) -> [f32; 2] {
+    // An addition takes longer than it takes to start the next one, so there are two of each sum.
+    let mut sums = [[simd.floats(0.0); 2]; 2];
+    let parts = values.chunks_exact(8 * 2).zip(weights.chunks_exact(8 * 2));
+    for (values, weights) in parts {
+        for (i, [plain, weighted]) in sums.iter_mut().enumerate() {
+            let values = simd.load_floats(&values[8 * i..]);
+            let squares = values * values;
+            *plain = *plain + squares;
+            *weighted = *weighted + squares * simd.load_floats(&weights[8 * i..]);
+        }
+    }
+    [0, 1].map(|kind| {
+        let mut parts = [0.0; 8];
+        (sums[0][kind] + sums[1][kind]).store(&mut parts);
+        parts.iter().sum()
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encode::tests::Random;
     use crate::encode::transform::ForwardTransform;
+    use crate::simd::with_all_vectors;
+
+    #[test]
+    fn sums_of_squares_are_the_same() {
+        let mut random = Random::new(1);
+        for count in [16, 32, 64, 256, 1024] {
+            let mut numbers = |most| (0..count).map(|_| random.below(most) as f32 / 7.0).collect();
+            let (values, weights): (Vec<f32>, Vec<f32>) = (numbers(20_000), numbers(100));
+            let sums = add_up_squares(&values, &weights);
+            let exact = |weights: &[f32]| -> f64 {
+                let parts = values.iter().zip(weights);
+                parts.map(|(&value, &weight)| f64::from(value).powi(2) * f64::from(weight)).sum()
+            };
+            for (sum, exact) in sums.into_iter().zip([exact(&vec![1.0; count]), exact(&weights)]) {
+                assert!((f64::from(sum) / exact - 1.0).abs() < 1e-5, "{sum} {exact}");
+            }
+            with_all_vectors!(check_sums(&values, &weights, sums));
+        }
+    }
+
+    fn check_sums<S: Simd>(simd: S, values: &[f32], weights: &[f32], expected: [f32; 2]) {
+        assert_eq!(add_up_squares_with(simd, values, weights), expected);
+    }
 
     #[test]
     fn fine_texture_is_less_visible() {

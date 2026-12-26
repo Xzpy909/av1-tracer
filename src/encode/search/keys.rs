@@ -24,8 +24,12 @@ pub(super) fn mix_differences(differences: &[i16]) -> u64 {
         0x5899_65CC_7537_4CC3,
     ];
     let join = |part: [i16; 4]| {
-        let [a, b, c, d] = part.map(|difference| u64::from(difference as u16));
-        a | b << 16 | c << 32 | d << 48
+        // The compiler turns this into a single step only if it is written like this.
+        let [a, b, c, d] = part;
+        u64::from(a as u16)
+            | u64::from(b as u16) << 16
+            | u64::from(c as u16) << 32
+            | u64::from(d as u16) << 48
     };
     // The processor can work on four products at the same time. Each of them starts with two
     // different factors, because their order does not matter.

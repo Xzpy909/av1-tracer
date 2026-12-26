@@ -827,7 +827,7 @@ impl Search<'_> {
         let samples = (source.tail(y, x), source.stride());
         self.coder.subtract(samples, (predicted.tail(y, x), predicted.stride()), size);
         let task = self.task(block, plane, place, size, color_type);
-        let number = self.choose_levels(&task, Effort::MAX_TYPES);
+        let number = self.choose_levels(&task, Effort::MAX_TYPES, f32::INFINITY);
         self.add_levels(&task, number);
         let Entry { best: coded, errors, .. } = *self.results.entry(number);
         let [first_error, error] = errors.unwrap_or_else(|| {

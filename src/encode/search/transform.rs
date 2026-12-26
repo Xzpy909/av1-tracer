@@ -32,6 +32,9 @@ pub(super) struct TransformCoder {
     coefficients: Coefficients,
 }
 
+/// Another type than the first ones rarely makes the cost lower than this part of it.
+const LEAST_SHARE: f32 = 0.9;
+
 /// The types with which the forward transform has been done.
 #[derive(Clone, Copy)]
 enum Transformed {
@@ -109,7 +112,7 @@ impl Search<'_> {
         let shifts = self.frame.shifts(plane);
         let mut cost = 0.0;
         for (place, size) in block.transforms(plane, shifts, &self.frame.header.size) {
-            cost += self.encode_transform(block, plane, place, size);
+            cost += self.encode_transform(block, plane, place, size, limit - cost);
             if cost >= limit {
                 return f32::INFINITY;
             }
@@ -176,13 +179,15 @@ impl Search<'_> {
     }
 
     /// Predicts the area of a transform, and finds the best levels for what is left. Adds them to
-    /// the plan, and rebuilds the samples. Returns the cost.
+    /// the plan, and rebuilds the samples. Returns the cost. If it is clearly more than the limit,
+    /// it can be higher than necessary.
     fn encode_transform(
         &mut self,
         block: &PlannedBlock,
         plane: usize,
         place: (usize, usize),
         size: TxSize,
+        limit: f32,
     ) -> f32 {
         self.predict(block, plane, place, size);
 
@@ -192,7 +197,7 @@ impl Search<'_> {
         let predicted = self.planes[plane].tail(y, x);
         self.coder.subtract((source.tail(y, x), source.stride()), (predicted, stride), size);
         let task = self.task(block, plane, place, size, type_for_mode(block.chroma.mode));
-        let number = self.choose_levels(&task, Effort::MAX_TYPES);
+        let number = self.choose_levels(&task, Effort::MAX_TYPES, limit);
 
         let coded = self.results.entry(number).best;
         let levels = self.results.levels(number);
@@ -224,7 +229,7 @@ impl Search<'_> {
         let source = (source.tail(place.0 * 4, place.1 * 4), source.stride());
         self.coder.subtract(source, (&self.prediction[..], size.width()), size);
         let task = self.task(block, 0, place, size, TxType::DctDct);
-        let number = self.choose_levels(&task, self.effort.measured_types);
+        let number = self.choose_levels(&task, self.effort.measured_types, f32::INFINITY);
         self.results.entry(number).measured
     }
 
@@ -244,21 +249,22 @@ impl Search<'_> {
     }
 
     /// Finds the best type and levels for the differences of a transform, with a limited number of
-    /// types. Returns the number of the result.
-    pub(super) fn choose_levels(&mut self, task: &Task, count: usize) -> usize {
+    /// types. Those after the first are left out if the cost will probably stay above the limit.
+    /// Returns the number of the result.
+    pub(super) fn choose_levels(&mut self, task: &Task, count: usize, limit: f32) -> usize {
         let samples = task.size.width() * task.size.height();
         let number = self.results.find(task.number(), &self.coder.differences[..samples]);
         let known = self.results.entry(number).tried;
         let count = count.min(task.types().len());
         if known < count {
-            self.try_types(task, number, known..count);
+            self.try_types(task, number, known..count, limit);
         }
         number
     }
 
     /// Tries the types with some of the lowest estimates, after those with lower ones. Keeps the
     /// result if it is better.
-    fn try_types(&mut self, task: &Task, number: usize, ranks: Range<usize>) {
+    fn try_types(&mut self, task: &Task, number: usize, ranks: Range<usize>, limit: f32) {
         let &Task { plane, place, size, contexts: (zero_context, sign_context), .. } = task;
         let weight = self.transform_weight(plane, place, size);
         let types = (task.types().len() > 1).then_some(task.type_context);
@@ -282,6 +288,10 @@ impl Search<'_> {
             if rank > 0 && estimate > self.effort.tried_types.limit(rank, lowest, samples) {
                 // The others are even worse.
                 entry.tried = task.types().len();
+                break;
+            }
+            if rank > 0 && entry.best.cost() * LEAST_SHARE > limit {
+                entry.tried = rank;
                 break;
             }
             let (columns, rows) = entry.ranking.best(rank);
