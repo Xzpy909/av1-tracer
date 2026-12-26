@@ -227,7 +227,7 @@ pub(super) fn segmentation(quantizer: u8, base: u8, bit_depth: u8) -> Segmentati
 }
 
 /// The size of the steps for a quantizer, in samples with 8 bits.
-pub(super) fn step_size(quantizer: u8, bit_depth: u8) -> f32 {
+pub(crate) fn step_size(quantizer: u8, bit_depth: u8) -> f32 {
     f32::from(AC[usize::from(bit_depth - 8) / 2][usize::from(quantizer)]) / unit(bit_depth)
 }
 

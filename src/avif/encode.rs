@@ -4,7 +4,7 @@ use super::from_rgb::{alpha_plane, is_gray, stored_color, to_planes, Format};
 use super::write::{write_file, NewItem, NewProperty};
 use super::{Image, Pixels};
 use crate::decoder::default_threads;
-use crate::encode::{check_speed, encode_image, DEFAULT_SPEED};
+use crate::encode::{check_speed, encode_image, step_size, DEFAULT_SPEED};
 use crate::error::EncodeError;
 use crate::frame::{all_bits, Frame};
 use crate::grid::Grid;
@@ -25,8 +25,9 @@ pub struct EncodeOptions {
     /// blurs the edges of colored areas.
     pub layout: Option<ChromaLayout>,
     /// How many bits each sample has in the file: 8, 10 or 12. By default there are as many as the
-    /// image has, or 12 if it has more. With 10 instead of 8, files are about 2 % smaller at the
-    /// same quality, because less is lost by rounding.
+    /// image has, or 12 if it has more. With 10 instead of 8, less is lost by rounding, and photos
+    /// get about 5 % smaller at the same quality. This is not the default, because many other
+    /// decoders round 10 bits down when they show an image with 8, and lose most of that again.
     pub bit_depth: Option<u8>,
     /// How fast to encode, from 0 to 7. With 0, files get as small as possible, and each step needs
     /// less time and a bit more data for the same quality. The default is 2.
@@ -126,11 +127,13 @@ fn encode_samples<T: Copy + PartialEq + Into<f32> + Sync>(
 ) -> Result<Vec<u8>, EncodeError> {
     let Image { width, height, .. } = *image;
     let exif = options.exif.as_deref().map(find_exif).transpose()?;
-    let bit_depth = options.bit_depth.unwrap_or(match image.bit_depth {
+    // The bits of the image, as far as a file can store them
+    let own_depth = match image.bit_depth {
         ..=8 => 8,
         9 | 10 => 10,
         _ => 12,
-    });
+    };
+    let bit_depth = options.bit_depth.unwrap_or(own_depth);
     let icc_profile = image.icc_profile.as_deref().filter(|profile| !profile.is_empty());
     let layout = options.layout.unwrap_or_else(|| {
         // Not all programs accept a profile for RGB if there is no color.
@@ -146,7 +149,9 @@ fn encode_samples<T: Copy + PartialEq + Into<f32> + Sync>(
         let size = FrameSize::new(width as usize, height as usize);
         let Format { layout, bit_depth, color } = *format;
         let frame = Frame::from_planes(size, bit_depth, layout, color, planes);
-        encode_image(&frame, quantizer(quality), options.speed, threads)
+        // The quality means the same if there are more bits in the file than in the image.
+        let step = step(quality, own_depth.min(bit_depth));
+        encode_image(&frame, step, options.speed, threads)
     };
 
     let format = Format { layout, bit_depth, color: stored_color(&image.color) };
@@ -206,8 +211,9 @@ fn image_properties(width: u32, height: u32, info: &StreamInfo) -> Vec<NewProper
     ]
 }
 
-/// The quantizer for a quality from 0 to 100.
-fn quantizer(quality: u8) -> u8 {
+/// How large the steps between levels are for a quality from 0 to 100, in samples with 8 bits. The
+/// finest ones depend on the number of bits.
+fn step(quality: u8, bit_depth: u8) -> f32 {
     let quantizer = (u32::from(100 - quality.min(100)) * 255 + 50) / 100;
-    quantizer.max(1) as u8
+    step_size(quantizer.max(1) as u8, bit_depth)
 }

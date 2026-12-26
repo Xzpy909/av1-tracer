@@ -52,9 +52,8 @@ use effort::FASTEST;
 use frame::{encode_frame, Original, Sources};
 use group::{Slots, GROUP_SIZE};
 use palette::few_colors;
-use quality::{
-    image_quantization, matrix_change, quantization, segmentation, step_size, FrameQuality,
-};
+pub(crate) use quality::step_size;
+use quality::{image_quantization, matrix_change, quantization, segmentation, FrameQuality};
 use quantizer::Quantizer;
 use repeats::Repeats;
 use scenes::is_new_scene;
@@ -313,11 +312,12 @@ fn order_hint(sequence: &SequenceHeader, number: usize) -> u32 {
     number as u32 & ((1 << sequence.order_hint_bits) - 1)
 }
 
-/// Encodes a frame as a single image, like those in AVIF files. Gives the facts about the image
-/// that a file has to repeat, and the data.
+/// Encodes a frame as a single image, like those in AVIF files. The steps between levels usually
+/// have about the size `step`, see `step_size`. Gives the facts about the image that a file has to
+/// repeat, and the data.
 pub(crate) fn encode_image(
     frame: &Frame,
-    quantizer: u8,
+    mut step: f32,
     speed: u8,
     threads: &Threads,
 ) -> Result<(StreamInfo, Vec<u8>), EncodeError> {
@@ -337,7 +337,6 @@ pub(crate) fn encode_image(
     write_obu(ObuKind::SequenceHeader, &headers::write_sequence(&sequence), &mut data);
     let mut original = Original::new(frame, threads);
     let bit_depth = frame.bit_depth();
-    let mut step = step_size(quantizer, bit_depth);
     let repeats = Repeats::find(&original, threads);
     // Repeated parts are most often letters and symbols, and texture hides less there.
     let masking = if repeats.is_some() { visibility::TEXT } else { visibility::PHOTO };
@@ -899,7 +898,7 @@ pub(crate) mod tests {
         let [aligned, shifted] = [0, 4].map(|start| {
             let part = part(&original.planes()[0], start, start, 256);
             let frame = Frame { picture: Arc::new(part.picture) };
-            encode_image(&frame, 30, 7, threads).unwrap().1.len()
+            encode_image(&frame, step_size(30, 8), 7, threads).unwrap().1.len()
         });
         assert!(aligned * 10 < shifted * 9, "{aligned} of {shifted}");
     }
@@ -1076,8 +1075,8 @@ pub(crate) mod tests {
         });
         assert!(sizes[0] < sizes[1], "{sizes:?} for a video");
         let frame = test_frame(300, 200, 8, ChromaLayout::Yuv444);
-        let sizes =
-            [0, 7].map(|speed| encode_image(&frame, 100, speed, &Threads::new(2)).unwrap().1.len());
+        let (step, threads) = (step_size(100, 8), &Threads::new(2));
+        let sizes = [0, 7].map(|speed| encode_image(&frame, step, speed, threads).unwrap().1.len());
         assert!(sizes[0] < sizes[1], "{sizes:?} for an image");
     }
 
