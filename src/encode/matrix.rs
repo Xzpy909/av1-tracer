@@ -20,8 +20,8 @@ pub(super) struct Matrix {
     /// The square of each factor, which is what turns the squares of scaled coefficients into those
     /// of the original ones.
     squares: Vec<f32>,
-    /// The same as `inverse` for `ForwardTransform::finish_all`, if it takes this size. Each column comes for all
-    /// kernels. The last one is `Kernel::Identity`, which does not go with a matrix.
+    /// The same as `inverse` for `ForwardTransform::finish_all`, if it takes this size. Each column
+    /// comes for all kernels. The last one is `Kernel::Identity`, which does not go with a matrix.
     pub all_ways: Vec<f32>,
     /// How much squared errors count that are the same for all coefficients.
     average: f32,

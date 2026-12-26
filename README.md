@@ -211,11 +211,12 @@ out which of these the processor has while they run, so this needs no special bu
 processors, the compiler has to find vector instructions by itself. The results are always the same.
 
 At the default speed, encoding takes about 1 second per megapixel for photos and videos on one
-thread, and 2 for screenshots. The table compares the encoder with others, which also have one
-thread. Each row has the speed level that takes about as long, or less, and shows how much smaller
-the files are with the same score. It is for 14 photos and drawings, 4 screenshots and 9 clips that
-were not used while the encoder was developed. The clips have 65 frames with about 640x270 pixels,
-and all encoders store them with 10 bits per sample. Images have 8.
+thread, and 2 for screenshots. Photos with a high quality take a bit longer, see below. The table
+compares the encoder with others, which also have one thread. Each row has the speed level that
+takes about as long, or less, and shows how much smaller the files are with the same score. It is
+for 14 photos and drawings, 4 screenshots and 9 clips that were not used while the encoder was
+developed. The clips have 65 frames with about 640x270 pixels, and all encoders store them with 10
+bits per sample. Images have 8.
 
 | Compared with | Our speed | Time | Same SSIMULACRA2 | Same Butteraugli | Same PSNR |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -268,18 +269,32 @@ with this size at the same quality:
 
 | Speed | Photos and drawings | | Screenshots | | Videos | |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0 | 4.6 times | -3.4 % | 1.5 times | +0.4 % | 4.7 times | -4.6 % |
-| 1 | 2.3 times | -2.1 % | 1.2 times | -0.8 % | 2.1 times | -2.7 % |
+| 0 | 5.3 times | -3.1 % | 1.5 times | +0.4 % | 4.7 times | -4.6 % |
+| 1 | 2.3 times | -1.6 % | 1.2 times | -0.8 % | 2.1 times | -2.7 % |
 | 2 | 1 | | 1 | | 1 | |
-| 3 | 0.62 times | +1.4 % | 0.79 times | +2.1 % | 0.67 times | +2.4 % |
-| 4 | 0.46 times | +2.1 % | 0.58 times | +3.7 % | 0.46 times | +5.2 % |
-| 5 | 0.31 times | +4.6 % | 0.45 times | +5.8 % | 0.35 times | +7.9 % |
-| 6 | 0.23 times | +8.3 % | 0.31 times | +10.5 % | 0.28 times | +10.6 % |
-| 7 | 0.20 times | +10.9 % | 0.25 times | +13.1 % | 0.22 times | +15.3 % |
+| 3 | 0.69 times | +0.9 % | 0.79 times | +2.1 % | 0.67 times | +2.4 % |
+| 4 | 0.61 times | +1.3 % | 0.58 times | +3.7 % | 0.46 times | +5.2 % |
+| 5 | 0.42 times | +2.7 % | 0.45 times | +5.8 % | 0.35 times | +7.9 % |
+| 6 | 0.31 times | +5.0 % | 0.31 times | +10.5 % | 0.28 times | +10.6 % |
+| 7 | 0.27 times | +6.4 % | 0.25 times | +13.1 % | 0.22 times | +15.3 % |
 
-The sizes are averages for the three scores from above, with the same images and clips. For
-screenshots, the first three levels are so close together that the order between them is partly
-chance.
+The sizes are averages for the three scores from above. Screenshots and videos are the same as there.
+For screenshots, the first three levels are so close together that the order between them is partly
+chance. The numbers for photos are from 9 others with 0.25 to 0.4 megapixels, at qualities from 60
+to 90, and newer than those in the first table: since then, photos need less time at a quality of 80
+or more, and are about 0.5 % larger.
+
+The higher the quality is, the more there is to encode. For the same 9 photos, one thread of a server
+needs this many seconds per megapixel:
+
+| Quality | Speed 2 | Speed 5 | Speed 7 |
+| ---: | ---: | ---: | ---: |
+| 40 | 0.75 | 0.28 | 0.21 |
+| 60 | 1.27 | 0.41 | 0.28 |
+| 80 | 1.23 | 0.58 | 0.35 |
+| 90 | 1.38 | 0.65 | 0.42 |
+| 96 | 1.55 | 0.77 | 0.50 |
+| 100 | 1.72 | 1.15 | 0.83 |
 
 ## Tests
 
