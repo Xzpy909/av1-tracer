@@ -50,12 +50,6 @@ impl Order {
         }
     }
 
-    /// The same order. If `class` is a constant, the compiler can make faster code for it.
-    #[inline(always)]
-    pub fn with_class(self, class: Class) -> Self {
-        Order { class, ..self }
-    }
-
     /// The number of coefficients that can be written.
     pub fn area_log2(&self) -> usize {
         self.width_log2 + self.height_log2
