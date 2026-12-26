@@ -373,7 +373,7 @@ pub(super) fn tx_type_cdf(
 /// bits 0 to 5 (at most 63). Bits 6 and 7 are 1 if the first level is negative, and 2 if it is
 /// positive.
 pub(super) fn summary(levels: &[i32]) -> u8 {
-    let total = levels.iter().fold(0u32, |sum, level| sum.saturating_add(level.unsigned_abs()));
+    let total = levels.iter().map(|level| level.unsigned_abs().min(63)).sum::<u32>();
     let sign = match levels.first() {
         Some(1..) => 2,
         Some(0) | None => 0,

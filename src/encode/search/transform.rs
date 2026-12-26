@@ -11,7 +11,7 @@ use crate::encode::plan::{PlannedBlock, PlannedTransform};
 use crate::encode::quality::BIT_PRICE;
 use crate::encode::quantizer::{Quantizer, DIGITS};
 use crate::encode::transform::{ForPairs, ForwardTransform, KernelSet, KINDS};
-use crate::predict::cfl::{luma_end, LumaChanges};
+use crate::predict::cfl::luma_end;
 use crate::predict::intra::{EdgeFilter, IntraPredictor};
 use crate::simd::Aligned;
 use crate::tile::coefficients::{type_for_mode, Class};
@@ -124,28 +124,30 @@ impl Search<'_> {
         let mode = if plane > 0 { block.chroma } else { block.luma };
         let (predictor, filter) = self.predictor(block, plane, place, size);
         let is_cfl = plane > 0 && mode.mode == mode::CFL;
-        let changes = is_cfl.then(|| self.luma_changes(block, place, size));
+        if is_cfl {
+            self.update_luma_changes(block, place, size);
+        }
         let samples = &mut self.planes[plane];
         let stride = samples.stride();
         let output = samples.tail_mut(place.0 * 4, place.1 * 4);
         predictor.run(mode, || filter, output, stride);
-        if let Some(changes) = changes {
+        if is_cfl {
             let bit_depth = self.frame.sequence.info.bit_depth;
-            changes.add(block.cfl_alpha[plane - 1], output, stride, bit_depth);
+            self.luma_changes.add(block.cfl_alpha[plane - 1], output, stride, bit_depth);
         }
     }
 
-    /// The luma samples of a block for an area of the color planes, whose position is in units of
-    /// 4 samples of these planes.
-    pub(super) fn luma_changes(
-        &self,
+    /// Looks at the luma samples of a block for an area of the color planes, whose position is in
+    /// units of 4 samples of these planes.
+    pub(super) fn update_luma_changes(
+        &mut self,
         block: &PlannedBlock,
         place: (usize, usize),
         size: TxSize,
-    ) -> LumaChanges {
+    ) {
         let frame_size = &self.frame.header.size;
         let end = luma_end((block.row, block.column), block.size, block.tx_size, frame_size);
-        LumaChanges::new(&self.planes[0], place, size, self.frame.shifts(1), end)
+        self.luma_changes.update(&self.planes[0], place, size, self.frame.shifts(1), end);
     }
 
     /// Predicts the area of a transform, and finds the best levels for what is left. Adds them to

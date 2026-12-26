@@ -257,7 +257,8 @@ impl<'a> Painter<'a> {
         let luma_size = if block.lossless { TxSize::T4x4 } else { block.tx_size };
         let end = luma_end((block.row, block.column), block.info.size, luma_size, frame_size);
         let shifts = self.drawing.shifts(plane);
-        let changes = LumaChanges::new(&luma[0], (row, column), size, shifts, end);
+        let mut changes = LumaChanges::default();
+        changes.update(&luma[0], (row, column), size, shifts, end);
         let color = &mut color[plane - 1];
         let stride = color.stride();
         let output = color.tail_mut(row * 4, column * 4);

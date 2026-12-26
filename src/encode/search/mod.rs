@@ -28,6 +28,7 @@ use crate::block::{BlockInfo, BlockSize};
 use crate::cdf::Cdfs;
 use crate::grid::Grid;
 use crate::pool::lock;
+use crate::predict::cfl::LumaChanges;
 use crate::predict::intra::{EdgeFilter, IntraMode, IntraPredictor};
 use crate::predict::known::KnownParts;
 use crate::tile::coefficients::Levels;
@@ -99,6 +100,8 @@ pub(super) struct Search<'a> {
 
     coder: TransformCoder,
     levels: Box<Levels>,
+    /// Room for predicting color from luma.
+    luma_changes: LumaChanges,
     /// Room for modes to choose from.
     candidates: Vec<Candidate>,
     prediction: Box<[u16; 64 * 64]>,
@@ -212,6 +215,7 @@ impl<'a> Search<'a> {
             blocks,
             coder: TransformCoder::default(),
             levels: Default::default(),
+            luma_changes: LumaChanges::default(),
             candidates: Vec::new(),
             prediction: Box::new([0; 64 * 64]),
             inter: InterSearch::default(),

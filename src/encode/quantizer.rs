@@ -67,8 +67,9 @@ impl InverseQuantizer {
     pub fn run(&self, level: i32, is_first: bool, factor: u32) -> i32 {
         let step = (self.steps[usize::from(!is_first)] * factor + 16) >> 5;
         let value = (level.unsigned_abs().wrapping_mul(step) & 0xFF_FFFF) >> self.shift;
-        let value = if level < 0 { -(value as i32) } else { value as i32 };
-        value.clamp(-self.limit, self.limit - 1)
+        // Changes the sign without a branch, because it is hard to guess.
+        let sign = level >> 31;
+        ((value as i32 ^ sign) - sign).clamp(-self.limit, self.limit - 1)
     }
 }
 
