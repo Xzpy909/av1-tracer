@@ -393,7 +393,7 @@ macro_rules! shorts {
         others: $shift:ident, $shift_unsigned:ident, $abs:ident,
         masks: $above:ident, $and:ident, $replace:ident, $is_zero:ident,
         interleave: $low:ident, $high:ident,
-        multiply: $multiply:ident,
+        multiply: $multiply:ident, $multiply_high:ident,
     })*) => {$(
         impl Shorts for $shorts {
             type Ints = $ints;
@@ -422,6 +422,11 @@ macro_rules! shorts {
             #[inline(always)]
             fn abs(self) -> Self {
                 run!($shorts($abs(self.0)))
+            }
+
+            #[inline(always)]
+            fn min(self, other: Self) -> Self {
+                run!($shorts($min(self.0, other.0)))
             }
 
             #[inline(always)]
@@ -458,6 +463,11 @@ macro_rules! shorts {
             fn multiply_pairs(self, other: Self) -> $ints {
                 run!($ints($multiply(self.0, other.0)))
             }
+
+            #[inline(always)]
+            fn multiply_high(self, other: Self) -> Self {
+                run!($shorts($multiply_high(self.0, other.0)))
+            }
         }
     )*};
 }
@@ -468,7 +478,7 @@ shorts! {
         others: _mm_sra_epi16, _mm_srl_epi16, _mm_abs_epi16,
         masks: is_short_above8, _mm_and_si128, replace_shorts8, is_zero8,
         interleave: _mm_unpacklo_epi16, _mm_unpackhi_epi16,
-        multiply: _mm_madd_epi16,
+        multiply: _mm_madd_epi16, _mm_mulhrs_epi16,
     }
     Shorts16, Ints8 {
         store: store_shorts16,
@@ -476,7 +486,7 @@ shorts! {
         others: _mm256_sra_epi16, _mm256_srl_epi16, _mm256_abs_epi16,
         masks: is_short_above16, _mm256_and_si256, replace_shorts16, is_zero16,
         interleave: _mm256_unpacklo_epi16, _mm256_unpackhi_epi16,
-        multiply: _mm256_madd_epi16,
+        multiply: _mm256_madd_epi16, _mm256_mulhrs_epi16,
     }
     Shorts32, Ints16 {
         store: store_shorts32,
@@ -484,7 +494,7 @@ shorts! {
         others: _mm512_sra_epi16, _mm512_srl_epi16, _mm512_abs_epi16,
         masks: is_short_above32, _mm512_and_si512, replace_shorts32, is_zero32,
         interleave: _mm512_unpacklo_epi16, _mm512_unpackhi_epi16,
-        multiply: _mm512_madd_epi16,
+        multiply: _mm512_madd_epi16, _mm512_mulhrs_epi16,
     }
 }
 

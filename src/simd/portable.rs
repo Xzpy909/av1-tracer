@@ -408,6 +408,11 @@ impl<const L: usize> Shorts for Vector<[i16; 2], L> {
     }
 
     #[inline(always)]
+    fn min(self, other: Self) -> Self {
+        vector!(|i| [self.0[i][0].min(other.0[i][0]), self.0[i][1].min(other.0[i][1])])
+    }
+
+    #[inline(always)]
     fn max(self, other: Self) -> Self {
         vector!(|i| [self.0[i][0].max(other.0[i][0]), self.0[i][1].max(other.0[i][1])])
     }
@@ -460,6 +465,16 @@ impl<const L: usize> Shorts for Vector<[i16; 2], L> {
         vector!(|i| {
             let ([a, b], [c, d]) = (self.0[i], other.0[i]);
             (i32::from(a) * i32::from(c)).wrapping_add(i32::from(b) * i32::from(d))
+        })
+    }
+
+    #[inline(always)]
+    fn multiply_high(self, other: Self) -> Self {
+        vector!(|i| {
+            let ([a, b], [c, d]) = (self.0[i], other.0[i]);
+            let first = i32::from(a) * i32::from(c) + (1 << 14);
+            let second = i32::from(b) * i32::from(d) + (1 << 14);
+            [(first >> 15) as i16, (second >> 15) as i16]
         })
     }
 }

@@ -59,6 +59,11 @@ pub(crate) trait Simd: Copy {
 
     /// Repeats two numbers in turns.
     fn short_pairs(self, first: i16, second: i16) -> Self::Shorts;
+    /// Repeats a number.
+    #[inline(always)]
+    fn shorts(self, value: i16) -> Self::Shorts {
+        self.short_pairs(value, value)
+    }
     /// Loads `N` numbers. If the vector has 128 bits, this can also be 2 or 4 instead of 8, and then
     /// the others are zero.
     fn load_shorts<T: Short, const N: usize>(self, values: &[T]) -> Self::Shorts;
@@ -155,6 +160,7 @@ pub(crate) trait Shorts: Copy + Add<Output = Self> + Sub<Output = Self> {
     /// The same for numbers from 0 to 65535.
     fn shift_right_unsigned(self, bits: u32) -> Self;
     fn abs(self) -> Self;
+    fn min(self, other: Self) -> Self;
     fn max(self, other: Self) -> Self;
     /// Compares each number: sets all bits of those that are larger than the others, and none of
     /// the rest. The result can be used as a mask.
@@ -169,6 +175,8 @@ pub(crate) trait Shorts: Copy + Add<Output = Self> + Sub<Output = Self> {
     fn interleave(self, other: Self) -> [Self; 2];
     /// Multiplies the numbers of both vectors, and adds the products of neighbors.
     fn multiply_pairs(self, other: Self) -> Self::Ints;
+    /// Multiplies the numbers of both vectors, divides by 2^15, and rounds.
+    fn multiply_high(self, other: Self) -> Self;
 }
 
 /// Numbers in memory that vectors treat like `i16`.

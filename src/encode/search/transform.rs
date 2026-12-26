@@ -113,7 +113,7 @@ impl Search<'_> {
             return self.draw_palette(block, plane, place, size);
         }
         let mode = if plane > 0 { block.chroma } else { block.luma };
-        let (mut predictor, filter) = self.predictor(block, plane, place, size);
+        let (predictor, filter) = self.predictor(block, plane, place, size);
         let is_cfl = plane > 0 && mode.mode == mode::CFL;
         let changes = is_cfl.then(|| self.luma_changes(block, place, size));
         let samples = &mut self.planes[plane];

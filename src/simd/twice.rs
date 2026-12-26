@@ -323,6 +323,11 @@ impl<T: Shorts> Shorts for Twice<T> {
     }
 
     #[inline(always)]
+    fn min(self, other: Self) -> Self {
+        Twice(self.0.min(other.0), self.1.min(other.1))
+    }
+
+    #[inline(always)]
     fn max(self, other: Self) -> Self {
         Twice(self.0.max(other.0), self.1.max(other.1))
     }
@@ -356,6 +361,11 @@ impl<T: Shorts> Shorts for Twice<T> {
     #[inline(always)]
     fn multiply_pairs(self, other: Self) -> Self::Ints {
         Twice(self.0.multiply_pairs(other.0), self.1.multiply_pairs(other.1))
+    }
+
+    #[inline(always)]
+    fn multiply_high(self, other: Self) -> Self {
+        Twice(self.0.multiply_high(other.0), self.1.multiply_high(other.1))
     }
 }
 
