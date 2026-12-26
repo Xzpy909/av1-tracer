@@ -142,7 +142,7 @@ macro_rules! numbers {
         limits: $max:ident, $min:ident, $add:ident, $subtract:ident, $set:ident,
         casts: $to_floats:ident, $to_ints:ident,
         shorts: $pack:ident, $alternate:ident,
-        others: $transpose:ident, $store_samples:ident, $sum:ident,
+        others: $transpose:ident, $store_samples:ident, $sum:ident, $shuffle:ident,
     })*) => {$(
         impl Neg for $floats {
             type Output = Self;
@@ -294,6 +294,16 @@ macro_rules! numbers {
             }
 
             #[inline(always)]
+            fn add_neighbors(self, other: Self) -> Self {
+                run! {
+                    let (first, second) = ($to_floats(self.0), $to_floats(other.0));
+                    let even = $to_ints($shuffle::<0b10_00_10_00>(first, second));
+                    let odd = $to_ints($shuffle::<0b11_01_11_01>(first, second));
+                    $ints($add(even, odd))
+                }
+            }
+
+            #[inline(always)]
             fn store_samples(self, output: &mut [u16]) {
                 $store_samples(self, first_mut(output));
             }
@@ -324,7 +334,7 @@ numbers! {
         limits: _mm_max_epi32, _mm_min_epi32, _mm_add_epi32, _mm_sub_epi32, _mm_set1_epi32,
         casts: _mm_castsi128_ps, _mm_castps_si128,
         shorts: _mm_packs_epi32, alternate8,
-        others: transpose4, store_samples4, sum4,
+        others: transpose4, store_samples4, sum4, _mm_shuffle_ps,
     }
     Floats8, Ints8, Shorts16, Mask8 {
         floats: _mm256_xor_ps, _mm256_andnot_ps, _mm256_min_ps, _mm256_cvtps_epi32, _mm256_set1_ps,
@@ -335,7 +345,7 @@ numbers! {
         limits: _mm256_max_epi32, _mm256_min_epi32, _mm256_add_epi32, _mm256_sub_epi32, _mm256_set1_epi32,
         casts: _mm256_castsi256_ps, _mm256_castps_si256,
         shorts: _mm256_packs_epi32, alternate16,
-        others: transpose8, store_samples8, sum8,
+        others: transpose8, store_samples8, sum8, _mm256_shuffle_ps,
     }
     Floats16, Ints16, Shorts32, Mask16 {
         floats: _mm512_xor_ps, _mm512_andnot_ps, _mm512_min_ps, _mm512_cvtps_epi32, _mm512_set1_ps,
@@ -346,7 +356,7 @@ numbers! {
         limits: _mm512_max_epi32, _mm512_min_epi32, _mm512_add_epi32, _mm512_sub_epi32, _mm512_set1_epi32,
         casts: _mm512_castsi512_ps, _mm512_castps_si512,
         shorts: _mm512_packs_epi32, alternate32,
-        others: transpose16, store_samples16, sum16,
+        others: transpose16, store_samples16, sum16, _mm512_shuffle_ps,
     }
 }
 

@@ -114,7 +114,7 @@ pub(crate) const SUBPEL_FILTERS: [[[i16; 8]; 16]; 6] = [
 ];
 
 /// Filters for warped blocks: 64 positions for each of the samples 2, 3 and 4, and one more.
-pub(crate) const WARP_FILTERS: [[i8; 8]; 193] = [
+pub(crate) const WARP_FILTERS: [[i16; 8]; 193] = [
     [0, 0, 127, 1, 0, 0, 0, 0],
     [0, -1, 127, 2, 0, 0, 0, 0],
     [1, -3, 127, 4, -1, 0, 0, 0],

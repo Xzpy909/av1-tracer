@@ -282,6 +282,17 @@ impl<const L: usize> Ints for Vector<i32, L> {
     }
 
     #[inline(always)]
+    fn add_neighbors(self, other: Self) -> Self {
+        let mut result = [0i32; L];
+        for i in 0..L {
+            let numbers = if i % 4 < 2 { &self.0 } else { &other.0 };
+            let first = i / 4 * 4 + i % 2 * 2;
+            result[i] = numbers[first].wrapping_add(numbers[first + 1]);
+        }
+        Vector(result)
+    }
+
+    #[inline(always)]
     fn store_samples(self, output: &mut [u16]) {
         let output: &mut [u16; L] = first_mut(output);
         for (output, value) in output.iter_mut().zip(self.0) {

@@ -85,9 +85,6 @@ pub(crate) trait Rounding: Copy {
     /// Limits the results after that.
     fn limit<V: Shorts>(self, values: V) -> V;
 
-    /// Does all of this.
-    fn store(self, sum: i32) -> Self::Sample;
-
     /// The same for samples that did not go through a filter. `shift` gives them the right scale.
     fn copy(self, samples: &[u16], output: &mut [Self::Sample], shift: u32);
 }
@@ -123,11 +120,6 @@ impl Rounding for ToSamples {
     }
 
     #[inline(always)]
-    fn store(self, sum: i32) -> u16 {
-        to_i16((sum + (1 << self.shift >> 1)) >> self.shift).clamp(0, self.max) as u16
-    }
-
-    #[inline(always)]
     fn copy(self, samples: &[u16], output: &mut [u16], _shift: u32) {
         output.copy_from_slice(samples);
     }
@@ -144,11 +136,6 @@ impl Rounding for ToPrediction {
     #[inline(always)]
     fn limit<V: Shorts>(self, values: V) -> V {
         values
-    }
-
-    #[inline(always)]
-    fn store(self, sum: i32) -> i16 {
-        to_i16((sum + 64 - (BIAS << 7)) >> 7)
     }
 
     #[inline(always)]

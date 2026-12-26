@@ -3,6 +3,7 @@
 use super::inter::{first_shift, Rounding, Source};
 use crate::block::Mv;
 use crate::header::WARP_PRECISION;
+use crate::simd::{dispatch, Aligned, Ints, Rows, RowsMut, Short, Shorts, Simd};
 use crate::tables::interpolation::WARP_FILTERS;
 
 const ONE: i32 = 1 << WARP_PRECISION;
@@ -160,42 +161,100 @@ impl Warp {
         let from_y = (params[4] * x + params[5] * y + params[1]) >> shift_y;
         let whole = |position: i64| (position >> WARP_PRECISION) as isize;
         let part = |position: i64| (position & i64::from(ONE - 1)) as i32;
-        let find_filter = |position: i32| &WARP_FILTERS[(((position + 512) >> 10) + 64) as usize];
-
         let mut buffer = [0; 15 * 15];
         let (rows, columns) = ((whole(from_y) - 7, 15), (whole(from_x) - 7, 15));
-        let (input, input_stride) = source.fetch(rows, columns, &mut buffer);
-        let shift = first_shift(bit_depth);
-        let mut filtered = [[0i32; 8]; 15];
-        for (i, (filtered, input)) in
-            filtered.iter_mut().zip(input.chunks(input_stride)).enumerate()
-        {
-            let start = part(from_x) + self.beta * (i as i32 - 7);
-            for (j, value) in filtered.iter_mut().enumerate() {
-                let taps = find_filter(start + self.alpha * (j as i32 - 4));
-                let samples = &input[j..j + 8];
-                let sum: i32 =
-                    samples.iter().zip(taps).map(|(&s, &t)| i32::from(s) * i32::from(t)).sum();
-                *value = (sum + (1 << shift >> 1)) >> shift;
+        let input = source.fetch(rows, columns, &mut buffer);
+        let (part_x, part_y) = (part(from_x), part(from_y));
+        let starts = (
+            [part_x - 7 * self.beta - 4 * self.alpha, self.beta, self.alpha],
+            [part_y - 4 * self.delta - 4 * self.gamma, self.delta, self.gamma],
+        );
+        shear(input, starts, first_shift(bit_depth), rounding, output, stride);
+    }
+}
+
+/// Where the filter of a sample is in the table: the value for the first one, and what each row
+/// and each column adds.
+type Shear = [i32; 3];
+
+dispatch! {
+    /// Filters 15x15 samples in both directions, so 8x8 are left. `shift` is the number of bits
+    /// that are removed in between.
+    fn shear[R: Rounding](
+        input: (&[u16], usize),
+        shears: (Shear, Shear),
+        shift: u32,
+        rounding: R,
+        output: &mut [R::Sample],
+        stride: usize,
+    ) = shear_twice;
+}
+
+#[inline(always)]
+fn shear_twice<S: Simd, R: Rounding>(
+    simd: S,
+    input: (&[u16], usize),
+    (across, down): (Shear, Shear),
+    shift: u32,
+    rounding: R,
+    output: &mut [R::Sample],
+    stride: usize,
+) {
+    let simd = simd.four();
+    let input = Rows::<_, 15>::new(input, 15);
+    // Each row has the results for a column.
+    let mut columns = Aligned([[0i16; 16]; 8]);
+    for (x, column) in columns.iter_mut().enumerate() {
+        let [start, for_row, for_column] = across;
+        let start = start + x as i32 * for_column;
+        for first in [0, 7] {
+            let mut sums = [simd.ints(0); 8];
+            for (i, sums) in sums.iter_mut().enumerate() {
+                let y = first + i;
+                *sums = multiply(simd, &input.row(y)[x..], start + y as i32 * for_row);
             }
-        }
-        for (i, output) in output.chunks_mut(stride).take(8).enumerate() {
-            let start = part(from_y) + self.delta * (i as i32 - 4);
-            for (j, value) in output[..8].iter_mut().enumerate() {
-                let taps = find_filter(start + self.gamma * (j as i32 - 4));
-                let sum = (0..8).map(|k| filtered[i + k][j] * i32::from(taps[k])).sum();
-                *value = rounding.store(sum);
-            }
+            let results = add_up(sums, (1 << shift >> 1, shift));
+            results.store::<_, 8>(&mut column[first..]);
         }
     }
+    let mut output = RowsMut::<_, 8>::new((output, stride), 8);
+    for y in 0..8 {
+        let [start, for_row, for_column] = down;
+        let start = start + y as i32 * for_row;
+        let mut sums = [simd.ints(0); 8];
+        for (x, sums) in sums.iter_mut().enumerate() {
+            *sums = multiply(simd, &columns[x][y..], start + x as i32 * for_column);
+        }
+        rounding.limit(add_up(sums, rounding.steps())).store::<_, 8>(output.row(y));
+    }
+}
+
+/// Multiplies the first 8 numbers with the factors of a filter. The sum of the results is the
+/// filtered sample.
+#[inline(always)]
+fn multiply<S: Simd, T: Short>(simd: S, samples: &[T], position: i32) -> S::Ints {
+    let taps = &WARP_FILTERS[(((position + 512) >> 10) + 64) as usize];
+    simd.load_shorts::<_, 8>(samples).multiply_pairs(simd.load_shorts::<_, 8>(taps))
+}
+
+/// Adds up the numbers of each vector. `steps` says what is added to the sums, and by how many bits
+/// the results are shifted.
+#[inline(always)]
+fn add_up<V: Ints>(sums: [V; 8], (offset, shift): (i32, u32)) -> V::Shorts {
+    let [a, b, c, d, e, f, g, h] = sums;
+    let first = a.add_neighbors(b).add_neighbors(c.add_neighbors(d));
+    let last = e.add_neighbors(f).add_neighbors(g.add_neighbors(h));
+    first.offset(offset).shift_right(shift).pack(last.offset(offset).shift_right(shift))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encode::tests::Random;
     use crate::frame::tests::picture;
     use crate::grid::Grid;
-    use crate::predict::inter::ToSamples;
+    use crate::predict::inter::{to_i16, ToPrediction, ToSamples};
+    use crate::simd::{with_all_vectors, Portable};
 
     #[test]
     fn divisors() {
@@ -235,6 +294,74 @@ mod tests {
         warp.predict(&source, (8, 8), (16, 8), (0, 0), 10, ToSamples::new(10), &mut output, 16);
         for (i, output) in output.chunks(16).enumerate() {
             assert_eq!(output, samples.row(8 + i, 8..24));
+        }
+    }
+    /// Filters one sample after the other, like the specification.
+    fn slow_shear<R: Rounding>(
+        input: &[u16],
+        stride: usize,
+        (across, down): (Shear, Shear),
+        shift: u32,
+        rounding: R,
+    ) -> Vec<R::Sample> {
+        let taps = |[start, for_row, for_column]: Shear, y: usize, x: usize| {
+            let position = start + y as i32 * for_row + x as i32 * for_column;
+            WARP_FILTERS[(((position + 512) >> 10) + 64) as usize].map(i32::from)
+        };
+        let filtered = |y: usize, x: usize| {
+            let samples = input[y * stride + x..].iter().map(|&sample| i32::from(sample));
+            let sum: i32 = samples.zip(taps(across, y, x)).map(|(a, b)| a * b).sum();
+            (sum + (1 << shift >> 1)) >> shift
+        };
+        let (offset, last_shift) = rounding.steps();
+        let mut output = vec![R::Sample::default(); 64];
+        for (i, output) in output.chunks_mut(8).enumerate() {
+            for (x, output) in output.iter_mut().enumerate() {
+                let sum: i32 = (0..8).map(|k| filtered(i + k, x) * taps(down, i, x)[k]).sum();
+                *output = R::Sample::from_i16(to_i16((sum + offset) >> last_shift));
+            }
+            rounding.limit(Portable::<4>.load_shorts::<_, 8>(output)).store::<_, 8>(output);
+        }
+        output
+    }
+
+    #[test]
+    fn matches_formula() {
+        fn check<S: Simd, R: Rounding>(
+            simd: S,
+            input: &[u16],
+            shears: (Shear, Shear),
+            shift: u32,
+            rounding: R,
+        ) {
+            let mut output = [R::Sample::default(); 8 * 11];
+            shear_twice(simd, (input, 17), shears, shift, rounding, &mut output, 11);
+            let expected = slow_shear(input, 17, shears, shift, rounding);
+            for (output, expected) in output.chunks(11).zip(expected.chunks(8)) {
+                assert!(output[..8].iter().zip(expected).all(|(a, b)| a.to_i16() == b.to_i16()));
+                assert!(output[8..].iter().all(|value| value.to_i16() == 0));
+            }
+        }
+
+        let mut random = Random::new(1);
+        for i in 0..200 {
+            let bit_depth = [8, 10, 12][i % 3];
+            let max = (1 << bit_depth) - 1;
+            // Mostly extreme values
+            let mut sample = || [0, 0, max, max, random.below(max + 1)][random.below(5)] as u16;
+            let input: Vec<_> = (0..15 * 17).map(|_| sample()).collect();
+            let mut shear = |rows: i32, row: i32| {
+                // Rows and columns are counted from the center.
+                let mut step = |limit: i32| (random.below(2 * limit as usize) as i32 - limit) * 64;
+                let (for_row, for_column) = (step(60), step(120));
+                let start = random.below(1 << 16) as i32 - row * for_row - 4 * for_column;
+                assert!(rows * 60 * 64 + 4 * 120 * 64 < ONE);
+                [start, for_row, for_column]
+            };
+            let shears = (shear(7, 7), shear(4, 4));
+            let shift = first_shift(bit_depth as u8);
+            with_all_vectors!(check(&input, shears, shift, ToSamples::new(bit_depth as u8)));
+            with_all_vectors!(check(&input, shears, shift, ToPrediction));
         }
     }
 }

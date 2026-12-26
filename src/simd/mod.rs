@@ -119,6 +119,9 @@ pub(crate) trait Ints:
     fn transpose(rows: &mut [Self]);
     /// Adds up all numbers.
     fn sum(self) -> i32;
+    /// Adds neighbors. Each part with 128 bits gets two sums from this vector, and then two from
+    /// the other one.
+    fn add_neighbors(self, other: Self) -> Self;
     /// Stores numbers from 0 to 65535.
     fn store_samples(self, output: &mut [u16]);
 

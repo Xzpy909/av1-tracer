@@ -263,6 +263,11 @@ impl<T: Ints> Ints for Twice<T> {
     }
 
     #[inline(always)]
+    fn add_neighbors(self, other: Self) -> Self {
+        Twice(self.0.add_neighbors(other.0), self.1.add_neighbors(other.1))
+    }
+
+    #[inline(always)]
     fn store_samples(self, output: &mut [u16]) {
         self.0.store_samples(output);
         self.1.store_samples(&mut output[4..]);
