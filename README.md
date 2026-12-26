@@ -157,6 +157,21 @@ The encoder works on several frames of a video at the same time, and on several 
 each of them. So it can make use of many cores. With many threads, up to 64 frames are in work at
 once, which needs more memory.
 
+### Build settings
+
+Link-time optimization makes the decoder and the encoder 1 to 4 % faster. The examples have it
+already. Cargo takes such settings only from the program that it builds, so if you use the library,
+add them to your own `Cargo.toml`:
+
+```toml
+[profile.release]
+codegen-units = 1
+lto = "fat"
+```
+
+Optimizing with a profile of test runs (PGO) brings only another 1 to 3 %. `target-cpu=native` does
+not help, because the library chooses between vector instructions by itself.
+
 ### Examples
 
 The first one writes the frames of a video as raw samples, one plane after the other. The second
@@ -235,13 +250,13 @@ thread, and make files with this size at the same quality:
 | Speed | Photos and drawings | | Screenshots | | Videos | |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 0 | 4.1 times | -2.5 % | 1.4 times | -0.4 % | 4.6 times | -3.9 % |
-| 1 | 2.0 times | -1.4 % | 1.1 times | -0.9 % | 2.1 times | -2.3 % |
+| 1 | 2.0 times | -1.4 % | 1.2 times | -0.9 % | 2.1 times | -2.3 % |
 | 2 | 1 | | 1 | | 1 | |
-| 3 | 0.60 times | +1.7 % | 0.80 times | +0.5 % | 0.65 times | +2.0 % |
-| 4 | 0.46 times | +2.1 % | 0.62 times | +2.3 % | 0.44 times | +5.0 % |
-| 5 | 0.32 times | +4.5 % | 0.50 times | +4.5 % | 0.35 times | +7.5 % |
-| 6 | 0.25 times | +7.8 % | 0.34 times | +10.9 % | 0.28 times | +9.6 % |
-| 7 | 0.23 times | +10.5 % | 0.28 times | +13.7 % | 0.22 times | +13.7 % |
+| 3 | 0.63 times | +1.7 % | 0.79 times | +0.5 % | 0.65 times | +2.0 % |
+| 4 | 0.45 times | +2.1 % | 0.58 times | +2.3 % | 0.44 times | +5.0 % |
+| 5 | 0.31 times | +4.5 % | 0.44 times | +4.5 % | 0.35 times | +7.5 % |
+| 6 | 0.23 times | +7.8 % | 0.31 times | +10.9 % | 0.28 times | +9.6 % |
+| 7 | 0.20 times | +10.5 % | 0.25 times | +13.7 % | 0.22 times | +13.7 % |
 
 The sizes are averages for the three scores from above. The photos, drawings and clips are the same,
 and there are 4 other screenshots. For those, the first three levels are so close together that the
