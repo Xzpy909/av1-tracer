@@ -28,6 +28,24 @@ pub(super) fn keep_best(candidates: &mut Vec<Candidate>, rule: Rule, samples: us
     candidates.truncate(count.unwrap_or(candidates.len()));
 }
 
+/// Adds modes whose directions are close to that of a mode, going to where the estimates are lower.
+pub(super) fn add_close_directions(
+    candidates: &mut Vec<Candidate>,
+    mut best: Candidate,
+    mut estimate: impl FnMut(IntraMode) -> Candidate,
+) {
+    for step in [2, 1] {
+        let center = best.mode;
+        for angle_delta in [center.angle_delta - step, center.angle_delta + step] {
+            let candidate = estimate(IntraMode { angle_delta, ..center });
+            candidates.push(candidate);
+            if candidate.estimate < best.estimate {
+                best = candidate;
+            }
+        }
+    }
+}
+
 /// The modes without a direction.
 const PLAIN_MODES: [u8; 5] = [mode::DC, mode::SMOOTH, mode::SMOOTH_V, mode::SMOOTH_H, mode::PAETH];
 
@@ -166,17 +184,10 @@ impl Search<'_> {
         if has_angles(block.size) {
             candidates[first_direction..].sort_by(|a, b| a.estimate.total_cmp(&b.estimate));
             for i in 0..2 {
-                let mut best = candidates[first_direction + i];
-                for step in [2, 1] {
-                    let center = best.mode;
-                    for angle_delta in [center.angle_delta - step, center.angle_delta + step] {
-                        add(self, candidates, IntraMode { angle_delta, ..center });
-                        let last = candidates[candidates.len() - 1];
-                        if last.estimate < best.estimate {
-                            best = last;
-                        }
-                    }
-                }
+                let best = candidates[first_direction + i];
+                add_close_directions(candidates, best, |mode| {
+                    self.estimate_luma_mode(block, mode, &around)
+                });
             }
         }
     }
@@ -217,5 +228,28 @@ impl Search<'_> {
         let samples = (source.tail(row * 4, column * 4), source.stride());
         let predicted = (&self.prediction[..], width);
         estimate(samples, predicted, (width, height), self.frame.sequence.info.bit_depth)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_directions_lead_to_the_best_one() {
+        for best in -3..=3i8 {
+            let estimate = |mode: IntraMode| {
+                let estimate = f32::from(mode.angle_delta.abs_diff(best));
+                Candidate { mode, bits: 0.0, estimate }
+            };
+            let first = estimate(IntraMode { mode: mode::D67, ..IntraMode::default() });
+            let mut candidates = vec![first];
+            add_close_directions(&mut candidates, first, estimate);
+            assert_eq!(candidates.len(), 5);
+            let found = candidates.iter().find(|candidate| candidate.estimate == 0.0);
+            assert_eq!(found.expect("one is the best").mode.mode, mode::D67);
+            // Other values than these do not exist.
+            assert!(candidates.iter().all(|candidate| candidate.mode.angle_delta.abs() <= 3));
+        }
     }
 }

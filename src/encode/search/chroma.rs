@@ -1,13 +1,16 @@
 //! Choosing how to predict the color samples of a block.
 
-use super::luma::keep_best;
+use super::luma::{add_close_directions, keep_best};
 use super::palette::PaletteChoice;
 use super::{Around, Candidate, Comparison, Search, CHROMA};
 use crate::block::mode;
 use crate::encode::palette::Palette;
 use crate::encode::plan::PlannedBlock;
-use crate::encode::writer::allows_cfl;
+use crate::encode::writer::{allows_cfl, has_angles};
 use crate::predict::intra::IntraMode;
+
+/// How strongly the color planes can follow luma at most, in units of 1/8.
+const MAX_ALPHA: i8 = 16;
 
 impl Search<'_> {
     /// Finds the best mode and levels for the color samples of a block. The luma samples must
@@ -20,10 +23,12 @@ impl Search<'_> {
         let mut comparison = self.compare(self.block_area(block, 1..3), CHROMA, limit);
         if allows_cfl(block.size) {
             if let Some(cfl_alpha) = self.find_cfl_alphas(block) {
-                let chroma = IntraMode { mode: mode::CFL, ..IntraMode::default() };
-                let block = PlannedBlock { chroma, cfl_alpha, ..*block };
-                let bits = self.count_bits(|writer| writer.chroma_mode(&block));
-                self.try_chroma(&mut comparison, block, bits, None);
+                self.try_cfl(&mut comparison, block, cfl_alpha);
+                for _ in 0..self.effort.color_rounds {
+                    if !self.try_close_alphas(&mut comparison) {
+                        break;
+                    }
+                }
             }
         }
         let samples = block.uv_size.width() * block.uv_size.height();
@@ -39,6 +44,34 @@ impl Search<'_> {
         self.candidates = candidates;
         *block = comparison.best.unwrap_or(*block);
         self.settle(&comparison)
+    }
+
+    /// Encodes the color samples of a block with a prediction from luma.
+    fn try_cfl(
+        &mut self,
+        comparison: &mut Comparison<PlannedBlock>,
+        block: &PlannedBlock,
+        cfl_alpha: [i8; 2],
+    ) {
+        let chroma = IntraMode { mode: mode::CFL, ..IntraMode::default() };
+        let block = PlannedBlock { chroma, cfl_alpha, ..*block };
+        let bits = self.count_bits(|writer| writer.chroma_mode(&block));
+        self.try_chroma(comparison, block, bits, None);
+    }
+
+    /// Lets the color planes follow luma a bit less or more than in the best way so far. Returns
+    /// whether this is better.
+    fn try_close_alphas(&mut self, comparison: &mut Comparison<PlannedBlock>) -> bool {
+        let before = comparison.cost;
+        for (plane, step) in [(0, -1), (0, 1), (1, -1), (1, 1)] {
+            let Some(best) = comparison.best else { return false };
+            let mut alphas = best.cfl_alpha;
+            alphas[plane] += step;
+            if alphas != [0; 2] && alphas[plane].abs() <= MAX_ALPHA {
+                self.try_cfl(comparison, &best, alphas);
+            }
+        }
+        comparison.cost < before
     }
 
     /// Encodes the color samples of a block. `bits` is what the mode costs, with everything about
@@ -68,7 +101,16 @@ impl Search<'_> {
             let mode = IntraMode { mode, ..IntraMode::default() };
             candidates.push(self.estimate_chroma_mode(block, mode, &around));
         }
-        if block.luma.angle_delta != 0 {
+        if self.effort.color_rounds > 0 && has_angles(block.size) {
+            let directions = &candidates[usize::from(mode::V)..=usize::from(mode::D67)];
+            let best = directions.iter().min_by(|a, b| a.estimate.total_cmp(&b.estimate));
+            let best = *best.expect("there are 8 of them");
+            add_close_directions(candidates, best, |mode| {
+                self.estimate_chroma_mode(block, mode, &around)
+            });
+        }
+        let is_new = candidates.iter().all(|candidate| candidate.mode != block.luma);
+        if block.luma.angle_delta != 0 && is_new {
             candidates.push(self.estimate_chroma_mode(block, block.luma, &around));
         }
         candidates.sort_by(|a, b| a.estimate.total_cmp(&b.estimate));
@@ -117,7 +159,7 @@ impl Search<'_> {
                 products += changes.iter().zip(samples).map(product).sum::<i64>();
             }
             let alpha = 64.0 * products as f64 / squares as f64;
-            alpha.round().clamp(-16.0, 16.0) as i8
+            alpha.round().clamp(-f64::from(MAX_ALPHA), f64::from(MAX_ALPHA)) as i8
         });
         (alphas != [0; 2]).then_some(alphas)
     }

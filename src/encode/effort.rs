@@ -69,6 +69,9 @@ pub(super) struct Effort {
     /// Which color modes are tried after looking at the estimates, besides the prediction from
     /// luma.
     pub color_modes: Rule,
+    /// How often to improve how strongly color follows luma. If this is not zero, more directions
+    /// are looked at too.
+    pub color_rounds: usize,
     /// The number of palettes that are tried.
     pub tried_palettes: usize,
 
@@ -250,6 +253,7 @@ impl Effort {
             other_sizes: rule(0.5, 0.5, 0.8, 16.0, 6),
             sizes: [rule(9.5, 1.2, 0.0, 1.0, 1), rule(7.0, 1.0, 0.0, 1.0, 1)],
             color_modes: rule(3.4, 0.2, 0.9, 20.0, 6),
+            color_rounds: [2, 1, 0, 0, 0, 0, 0, 0][speed],
             tried_palettes: [8, 5, 3, 3, 3, 3, 1, 1][speed],
             tried_types: match is_inter {
                 true => rule(7.3, 0.6, 1.0, 16.0, 4),
