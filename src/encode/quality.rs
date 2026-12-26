@@ -2,6 +2,7 @@
 
 use super::differences::{weighted_error, Samples};
 use super::estimate::estimate;
+use super::grain::Noise;
 use super::matrix::Matrices;
 use super::quantizer::Quantizer;
 use crate::grid::Grid;
@@ -27,6 +28,8 @@ pub(super) struct FrameQuality {
     /// How much the squared error counts in each 8x8 luma samples. A weight of 1 goes with the
     /// steps of the quantizer in the header.
     pub weights: Grid<f32>,
+    /// The noise of a key frame that decoders should add again, as far as it gets lost.
+    pub noise: Option<Noise>,
 }
 
 impl FrameQuality {
@@ -36,7 +39,7 @@ impl FrameQuality {
         let base = nearest_quantizer(step / geometric_average(&weights).sqrt(), bit_depth);
         let factor = (step_size(base, bit_depth) / step).powi(2);
         weights.data_mut().iter_mut().for_each(|weight| *weight *= factor);
-        FrameQuality { base, weights }
+        FrameQuality { base, weights, noise: None }
     }
 
     /// How much errors in some luma samples count on average. The position and the size are in

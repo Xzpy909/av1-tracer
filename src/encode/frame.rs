@@ -17,8 +17,8 @@ use crate::cdf::Cdfs;
 use crate::frame::{Frame, Picture, Reference};
 use crate::grid::Grid;
 use crate::header::{
-    FrameHeader, FrameSize, Segmentation, SequenceHeader, StreamInfo, ALTREF_FRAME, BWDREF_FRAME,
-    LAST_FRAME,
+    FilmGrain, FrameHeader, FrameSize, Segmentation, SequenceHeader, StreamInfo, ALTREF_FRAME,
+    BWDREF_FRAME, LAST_FRAME,
 };
 use crate::motion::{project_motion, save_motion, SavedMotion};
 use crate::obu::ObuKind;
@@ -297,6 +297,12 @@ pub(super) fn encode_frame(
     }
     cdfs.reset_counters();
 
+    if let Some(noise) = &quality.noise {
+        header.film_grain = FilmGrain {
+            seed: header.film_grain.seed,
+            ..noise.missing_in(&planes, &original.picture)
+        };
+    }
     let segmentation = primary.map(|frame| &frame.reference.header.segmentation);
     let content = join_tiles(sequence, &mut header, segmentation, &tiles);
     let mut data = Vec::new();

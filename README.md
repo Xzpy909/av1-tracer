@@ -147,6 +147,11 @@ frames. The encoder checks each frame for text and other sharp shapes, so there 
 This makes them 1 to 21 % smaller at the same quality. If the check is ever wrong, set
 `settings.screen_content`.
 
+Noise needs a lot of data, so most of it gets lost. With `settings.film_grain`, the encoder measures
+it, and decoders add new noise that looks alike. This brings back the look of dark scenes and old
+films for about 1 KB in 12 seconds. The number is how much comes back, in percent, and 0 by default.
+Measures like SSIMULACRA2 compare single samples, so they get worse with it.
+
 ### Speed
 
 `EncoderSettings::speed` and `avif::EncodeOptions::speed` are numbers from 0 to 7. With 0, files get
