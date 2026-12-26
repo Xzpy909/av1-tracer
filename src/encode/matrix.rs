@@ -21,6 +21,9 @@ pub(super) struct Matrix {
     pub all_ways: Vec<f32>,
     /// How much squared errors count that are the same for all coefficients.
     average: f32,
+    /// What makes up for the different averages of the sizes. With it, the choice of a size does not
+    /// depend on them.
+    pub weight: f32,
 }
 
 impl Matrices {
@@ -33,7 +36,11 @@ impl Matrices {
         // Large transforms have only the lower half of the frequencies. There are no transforms with
         // 4x32 samples, so what comes out for them does not matter.
         let sizes = (2..6).flat_map(|width| (2..6).map(move |height| (width, height)));
-        Matrices(sizes.map(|(width, height)| Matrix::new(level, plane, width, height)).collect())
+        let all = sizes.map(|(width, height)| Matrix::new(level, plane, width, height)).collect();
+        let mut matrices = Matrices(all);
+        let average = matrices.average();
+        matrices.0.iter_mut().for_each(|matrix| matrix.weight = average / matrix.average);
+        matrices
     }
 
     /// The matrix for a transform. Some types do not have one.
@@ -41,10 +48,10 @@ impl Matrices {
         self.for_size(size).filter(|_| (kind as u8) < TxType::Identity as u8)
     }
 
-    /// How much squared errors count that are the same for all coefficients. Without matrices, all
-    /// errors count the same.
-    pub fn average(&self, size: TxSize) -> f32 {
-        self.for_size(size).map_or(1.0, |matrix| matrix.average)
+    /// How much squared errors count that are the same for all coefficients, for transforms of any
+    /// size. Without matrices, all errors count the same.
+    pub fn average(&self) -> f32 {
+        self.for_size(TxSize::T16x16).map_or(1.0, |matrix| matrix.average)
     }
 
     /// The matrix for the transforms of a size, for those types that have one.
@@ -68,7 +75,7 @@ impl Matrix {
                 all_ways.resize(all_ways.len() + column.len(), 1.0);
             }
         }
-        Matrix { factors, inverse, all_ways, average }
+        Matrix { factors, inverse, all_ways, average, weight: 1.0 }
     }
 
     /// The factor for the step of a coefficient, in units of 1/32.
@@ -98,7 +105,7 @@ impl Matrix {
         // Large transforms do not store the highest frequencies.
         let lost = (error - all.iter().sum::<f32>() / SCALE).max(0.0);
         let last = self.inverse[self.inverse.len() - 1];
-        visible.iter().sum::<f32>() / SCALE + lost * last * last
+        (visible.iter().sum::<f32>() / SCALE + lost * last * last) * self.weight
     }
 }
 
@@ -111,7 +118,7 @@ mod tests {
     fn fine_texture_is_less_visible() {
         let size = TxSize::T16x16;
         let matrices = Matrices::new(6, 0);
-        let average = matrices.average(size);
+        let average = matrices.average();
         assert!(average > 0.1 && average < 0.7);
         let matrix = matrices.get(size, TxType::DctDct).expect("this type has one");
         assert!(matrices.get(size, TxType::Identity).is_none());
@@ -131,6 +138,6 @@ mod tests {
         assert!((mixed - (1.0 + fine) / 2.0).abs() < 0.01, "{mixed}");
 
         assert!(Matrices::new(15, 0).get(size, TxType::DctDct).is_none());
-        assert_eq!(Matrices::new(15, 0).average(size), 1.0);
+        assert_eq!(Matrices::new(15, 0).average(), 1.0);
     }
 }

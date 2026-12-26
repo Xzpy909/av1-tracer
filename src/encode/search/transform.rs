@@ -246,7 +246,7 @@ impl Search<'_> {
         let matrices = self.quality.matrices(plane);
         let empty = self.costs.for_transform(size, plane, 0).all_zero(zero_context, true);
         let error = coder.energy;
-        let average = matrices.average(size);
+        let average = matrices.average();
         let mut share = average;
         let has_matrix = |ranked: &RankedType| matrices.get(size, ranked.kind).is_some();
         if let Some(matrix) = matrices.get(size, TxType::DctDct) {
@@ -271,7 +271,7 @@ impl Search<'_> {
             let class = usize::from(order.class != Class::Both);
             let costs = self.costs.for_transform(size, plane, class);
             let (visible, share) = match matrices.get(size, kind) {
-                Some(matrix) => (matrix.visible_error(error, coefficients), 1.0),
+                Some(matrix) => (matrix.visible_error(error, coefficients), matrix.weight),
                 None => (error * share, share),
             };
             let choice = coder.chooser.choose(
