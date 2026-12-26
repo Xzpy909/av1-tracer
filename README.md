@@ -38,9 +38,9 @@ Not supported:
 
 The encoder makes AVIF images and videos with 8, 10 and 12 bits, in all chroma layouts. dav1d and
 libaom decode its videos to exactly the frames that it expects, and libavif reads its images with
-everything in them. If all encoders get the same time, videos with the same SSIMULACRA2 score are 3
-to 8 % smaller than those from SVT-AV1 and libaom, and photos are 3 % smaller than those from libaom
-with `tune=iq`. Videos with the same PSNR are larger, see [Speed and size](#speed-and-size).
+everything in them. If all encoders get about the same time, videos with the same SSIMULACRA2 score
+are 2 to 8 % smaller than those from SVT-AV1 and libaom, and photos are 3 % smaller than those from
+libaom with `tune=iq`. Videos with the same PSNR are larger, see [Speed and size](#speed-and-size).
 
 ## Use
 
@@ -193,9 +193,9 @@ RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release
 
 On one thread, encoding takes about 2 seconds per megapixel for photos and videos, and 6 for
 screenshots. The table shows how long this is compared with other encoders, and how much smaller the
-files are if they should look equally good. It is for 14 photos and drawings, 4 screenshots and 9
-clips that were not used while the encoder was developed. The clips have 65 frames with about
-640x270 pixels, and all encoders store them with 10 bits per sample. Images have 8.
+files are with the same score. It is for 14 photos and drawings, 4 screenshots and 9 clips that were
+not used while the encoder was developed. The clips have 65 frames with about 640x270 pixels, and all
+encoders store them with 10 bits per sample. Images have 8.
 
 | Compared with | Time | Same SSIMULACRA2 | Same Butteraugli | Same PSNR |
 | --- | ---: | ---: | ---: | ---: |
@@ -206,10 +206,10 @@ clips that were not used while the encoder was developed. The clips have 65 fram
 | Photos and drawings (4:2:0): libaom, speed 5 | 0.89 times | -3.4 % | -8.2 % | -6.2 % |
 | Screenshots (4:4:4): libaom, speed 6 | 8.8 times | -26.1 % | -26.5 % | -25.6 % |
 | Screenshots (4:4:4): libaom, speed 3 | 1.1 times | -8.5 % | -10.4 % | -8.2 % |
-| Videos: libaom, speed 4 | 1.9 times | -10.6 % | -11.1 % | +7.6 % |
-| Videos: libaom, speed 3 | 1.2 times | -8.2 % | -9.8 % | +11.4 % |
-| Videos: SVT-AV1, preset 2 | 4.4 times | -10.8 % | -16.6 % | +8.0 % |
-| Videos: SVT-AV1, preset 0 | 0.82 times | -3.0 % | -9.3 % | +17.3 % |
+| Videos: libaom, speed 4 | 1.9 times | -10.1 % | -9.8 % | +7.6 % |
+| Videos: libaom, speed 3 | 1.2 times | -7.8 % | -8.5 % | +11.4 % |
+| Videos: SVT-AV1, preset 2 | 4.4 times | -10.0 % | -14.5 % | +8.0 % |
+| Videos: SVT-AV1, preset 0 | 0.82 times | -2.1 % | -7.2 % | +17.3 % |
 
 These are libaom 3.15.3 and SVT-AV1 4.3.0. For images, libaom has the options `--allintra` and
 `--tune=iq`, which make it much better there. With `--tune=ssimulacra2`, its photos are another 3 %
