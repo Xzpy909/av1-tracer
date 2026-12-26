@@ -101,6 +101,13 @@ impl ForwardTransform {
         results
     }
 
+    /// Estimates what it costs to encode differences with a DCT for each square of 8x8 samples, like
+    /// `Quantizer::estimate`. They are given row after row, and the width and the height are
+    /// multiples of 8. The factors are those of `dct_factors`.
+    pub fn estimate_dcts(&mut self, differences: &[i16], width: usize, factors: &[f32; 64]) -> i32 {
+        estimate_dcts(differences, width, factors, &mut self.between[..])
+    }
+
     /// The results with a certain number.
     pub fn results(&self, number: usize) -> &[f32] {
         let length = self.coded_length();
@@ -147,6 +154,14 @@ impl ForwardTransform {
     }
 }
 
+/// What to multiply the coefficients of a DCT with 8x8 samples by, for estimates with `logarithms`.
+/// They come column after column. `factor` is that of the quantizer, and `matrix` has what to multiply
+/// the coefficients by before that.
+pub(super) fn dct_factors(factor: f32, matrix: Option<&[f32]>) -> [f32; 64] {
+    let factor = factor * SCALES[2];
+    std::array::from_fn(|i| factor * matrix.map_or(1.0, |matrix| matrix[i]))
+}
+
 /// Takes the columns for one of the `KERNELS`.
 fn take_columns<const HEIGHT: usize>(all: &[f32], output: &mut [f32]) {
     for (output, column) in output.chunks_exact_mut(HEIGHT).zip(all.chunks(4 * HEIGHT)) {
@@ -178,6 +193,33 @@ dispatch! {
         output: &mut [[f32; ALL_COLUMNS]],
         estimates: &mut ForPairs<i32>,
     ) = rows_all_ways;
+
+    /// Transforms squares of 8x8 samples, and adds up estimates.
+    fn estimate_dcts(
+        input: &[i16], width: usize, factors: &[f32; 64], between: &mut [f32],
+    ) -> i32 = estimate_dcts_with;
+}
+
+#[inline(always)]
+fn estimate_dcts_with<S: Simd>(
+    simd: S,
+    input: &[i16],
+    width: usize,
+    factors: &[f32; 64],
+    between: &mut [f32],
+) -> i32 {
+    let simd = simd.eight();
+    let mut sum = simd.ints(0);
+    for rows in input.chunks_exact(8 * width) {
+        columns::<_, 8, 1>(simd, 1 << Kernel::Dct as u8, rows, width, between);
+        for square in between[..8 * width].chunks_exact(64) {
+            let columns = transform_part::<_, 8>(simd, Kernel::Dct, square, 8);
+            for (values, factors) in columns.into_iter().zip(factors.chunks_exact(8)) {
+                sum = sum + logarithms(simd, values * simd.load_floats(factors));
+            }
+        }
+    }
+    sum.sum()
 }
 
 #[inline(always)]
@@ -690,6 +732,42 @@ mod tests {
                 assert_eq!(estimates[columns][rows], estimate, "{size:?} {kind:?}");
             }
         }
+    }
+
+    #[test]
+    fn dcts_match_single_ones() {
+        let mut random = Random::new(3);
+        let matrix: Vec<f32> = (0..64).map(|i| 1.0 / (1 + i % 7) as f32).collect();
+        for (width, height) in [(8, 8), (16, 8), (8, 32), (64, 64)] {
+            let differences: Vec<i16> =
+                (0..width * height).map(|_| random.below(2000) as i16 - 1000).collect();
+            for matrix in [None, Some(&matrix[..])] {
+                with_all_vectors!(check_dcts(width, &differences, matrix));
+            }
+        }
+    }
+
+    fn check_dcts<S: Simd>(simd: S, width: usize, differences: &[i16], matrix: Option<&[f32]>) {
+        let mut forward = ForwardTransform::default();
+        forward.start(TxSize::T8x8);
+        let mut expected = 0;
+        for rows in differences.chunks_exact(8 * width) {
+            for x in (0..width).step_by(8) {
+                let rows = rows.chunks_exact(width).map(|row| &row[x..x + 8]);
+                let square: Vec<i16> = rows.flatten().copied().collect();
+                let results = forward.run(TxType::DctDct, &square, 0);
+                if let Some(matrix) = matrix {
+                    results.iter_mut().zip(matrix).for_each(|(value, factor)| *value *= factor);
+                }
+                expected += add_up_logarithms(results, 0.01);
+            }
+        }
+        let factors = dct_factors(0.01, matrix);
+        let estimate =
+            estimate_dcts_with(simd, differences, width, &factors, &mut forward.between[..]);
+        // The factors are not multiplied in the same order.
+        let limit = differences.len() as i32 / 16;
+        assert!((estimate - expected).abs() < limit, "{width}: {estimate}, {expected}");
     }
 
     /// Without a quantizer, the decoder gets the same samples back.

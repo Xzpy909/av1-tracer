@@ -1,8 +1,10 @@
 //! How well the parts of a frame should look, and what bits may cost for that.
 
 use super::differences::{weighted_error, Samples};
-use super::matrix::Matrices;
+use super::matrix::{Matrices, Matrix};
 use super::quantizer::Quantizer;
+use super::transform::dct_factors;
+use crate::block::TxSize;
 use crate::grid::Grid;
 use crate::header::{
     ChromaLayout, FrameHeader, Quantization, Segmentation, SequenceHeader, MAX_SEGMENTS,
@@ -106,6 +108,9 @@ pub(super) struct Quality {
     pub weights: [f32; 3],
     /// How much each unit of `estimate` counts, which is about how much a prediction is off.
     pub estimate_prices: [f32; 3],
+    /// The factors for `ForwardTransform::estimate_dcts`. There are some for each plane, for each
+    /// segment.
+    dct_factors: Vec<Vec<[f32; 64]>>,
 }
 
 impl Quality {
@@ -121,13 +126,22 @@ impl Quality {
         let step = |segment: usize| quantizers[segment][0].step();
         let limit = |i: usize| 1.0 / (step(i) * step(i + 1) * usual_weights[0]);
         let limits = (0..quantizers.len() - 1).map(limit).collect();
+        let matrices = [0, 1].map(|plane| {
+            Matrices::new(quantization.matrix_levels.map_or(15, |levels| levels[plane]), plane)
+        });
+        let dct_factors = quantizers.iter().map(|quantizers| {
+            let factors = quantizers.iter().enumerate().map(|(plane, quantizer)| {
+                let matrix = matrices[plane.min(1)].for_size(TxSize::T8x8);
+                dct_factors(quantizer.estimate_factor(), matrix.map(Matrix::inverse))
+            });
+            factors.collect()
+        });
         let mut quality = Quality {
+            dct_factors: dct_factors.collect(),
             quantizers,
             limits,
             segment: 0,
-            matrices: [0, 1].map(|plane| {
-                Matrices::new(quantization.matrix_levels.map_or(15, |levels| levels[plane]), plane)
-            }),
+            matrices,
             usual_weights,
             weights: [0.0; 3],
             estimate_prices: [0.0; 3],
@@ -163,6 +177,11 @@ impl Quality {
     /// The quantizers of the current block, one for each plane.
     pub fn quantizers(&self) -> &[Quantizer] {
         &self.quantizers[usize::from(self.segment)]
+    }
+
+    /// The factors for `ForwardTransform::estimate_dcts` for a plane of the current block.
+    pub fn dct_factors(&self, plane: usize) -> &[f32; 64] {
+        &self.dct_factors[usize::from(self.segment)][plane]
     }
 }
 

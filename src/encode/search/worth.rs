@@ -54,26 +54,27 @@ const INTER: Weights<8> = Weights {
 /// 7. How much errors in it count
 /// 8. What the draft says about the cost, compared with that of the quarters
 /// 9. The same for the quarters, compared with their quarters
-const INTRA: Weights<9> = Weights {
+/// 10. What the draft says about the cost, compared with the real one
+const INTRA: Weights<10> = Weights {
     quarters: [
-        [-6.91, 1.14, 0.06, 0.32, 0.36, -0.73, 0.18, 2.21, 0.0],
-        [-5.13, 0.78, 0.06, 0.44, 0.32, -0.48, 0.4, 1.51, 2.83],
-        [-2.43, 0.83, -0.02, 0.21, 0.42, -0.49, 0.6, 0.45, 1.06],
+        [-10.16, 2.42, -0.159, 0.37, 0.31, -0.63, -0.2, 3.69, 0.0, -1.9],
+        [-5.22, 1.1, -0.111, -0.61, 0.27, -0.45, -0.23, 2.67, 2.48, -1.32],
+        [-1.81, 0.86, -0.081, 0.23, 0.29, 0.02, 0.12, -0.09, 0.97, -1.43],
     ],
     others: [
-        [-9.1, 2.06, -0.01, 0.51, 0.31, -0.47, 0.27, 0.0, 0.0],
-        [-4.37, 1.97, -0.3, -0.08, 0.16, -0.17, -0.14, 0.42, 0.0],
-        [-1.06, 0.89, -0.3, 0.04, 0.11, 0.18, -0.15, 0.36, -1.79],
-        [-0.75, -0.08, -0.69, -1.31, -0.24, -0.26, -0.44, 2.47, -3.65],
+        [-13.8, 5.25, -0.495, 0.89, 0.22, -0.63, -0.34, 0.0, 0.0, -0.58],
+        [-3.07, 1.48, -0.255, 0.23, 0.14, -0.47, -0.38, 1.26, 0.0, -0.64],
+        [-0.99, 0.38, -0.266, 0.48, 0.06, 0.03, -0.57, 1.3, 0.97, -0.99],
+        [-0.6, -0.27, -0.425, 0.41, -0.39, 0.28, -0.97, 2.06, 0.24, -1.34],
     ],
 };
 
 /// How much it is worth to try squares with 16, 32 and 64 samples on each side as a single block,
-/// with the same signs. Instead of the cost, they have the guess from the draft.
+/// with the same signs up to the ninth. Instead of the cost, they have the guess from the draft.
 const WHOLE: [[f32; 9]; 3] = [
-    [3.51, 0.11, -0.14, -0.39, -0.23, 0.6, -0.21, 0.53, 0.0],
-    [2.74, -0.17, -0.11, -0.53, -0.4, 0.89, -0.55, 0.24, 1.74],
-    [1.81, -0.34, -0.1, 0.3, -0.21, 1.15, -0.34, -1.56, 3.18],
+    [3.13, -0.55, -0.061, -0.48, -0.15, 1.07, -0.46, 0.26, 0.0],
+    [3.84, -0.67, -0.077, 0.41, -0.35, 1.2, -0.55, 0.45, -1.25],
+    [1.73, -0.41, -0.241, 0.5, -0.25, 1.03, -1.03, -1.09, 1.77],
 ];
 
 /// The same for frames with reference frames, where the signs are:
@@ -116,33 +117,32 @@ impl<const N: usize> Weights<N> {
     }
 }
 
-/// What is known about a square of a frame without reference frames before it is encoded. The
-/// numbers are the signs from the fourth on.
+/// What is known about a square of a frame without reference frames before it is encoded.
 #[derive(Clone, Copy)]
 pub(super) struct Signs {
+    /// The signs from the fourth to the ninth
     others: [f32; 6],
     /// What the draft says about the cost
     cost: f32,
 }
 
 impl Signs {
-    fn with_cost(&self, cost: f32) -> [f32; 9] {
+    fn with_cost(&self, cost: f32) -> [f32; 10] {
         let [a, b, c, d, e, f] = self.others;
-        [1.0, cost, cost * cost, a, b, c, d, e, f]
+        [1.0, cost, cost * cost, a, b, c, d, e, f, self.cost - cost]
     }
 }
 
 impl Search<'_> {
     /// Finds out what tells how to split a square of a frame without reference frames. This must
     /// happen before the square is encoded.
-    pub(super) fn find_signs(&mut self, square: Square) -> Signs {
+    pub(super) fn find_signs(&self, square: Square) -> Signs {
         let length = square.length4();
         let weight =
             self.frame.quality.average_weight((square.row, square.column), (length, length));
-        self.quality.start_block(weight);
-        let price = self.quality.estimate_prices[0] / (length * length * 16) as f32;
+        let samples = (length * length * 16) as f32;
         let [whole, quarters, smaller] =
-            [0, 1, 2].map(|splits| logarithm(self.draft.parts(square, splits) * price));
+            [0, 1, 2].map(|splits| logarithm(self.draft.parts(square, splits) / samples));
         let others = [
             self.quantizer_sign(),
             self.contrast_range(square),
@@ -281,15 +281,15 @@ mod tests {
     fn tells_what_is_worth_trying_in_other_frames() {
         let guess = |signs, limit| [3, 4, 5, 6].map(|log2| INTRA.judge(log2, &signs, [limit; 2]));
         // Nearly free
-        assert_eq!(guess([1.0, -2.0, 4.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0], 0.0), [NOTHING; 4]);
+        assert_eq!(guess([1.0, -2.0, 4.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0], 0.0), [NOTHING; 4]);
         // Expensive, next to small blocks, and with less contrast in some quarters
-        let signs = [1.0, 4.0, 16.0, 0.0, 4.0, -1.0, 0.0, 0.0, 0.0];
+        let signs = [1.0, 4.0, 16.0, 0.0, 4.0, -1.0, 0.0, 0.5, 0.0, 0.0];
         let [small, large] = [ONLY_OTHERS, ONLY_QUARTERS];
-        assert_eq!(guess(signs, 0.0), [small, large, large, large]);
+        assert_eq!(guess(signs, 0.0), [small, EVERYTHING, large, large]);
         // The same if there is more time
         assert_eq!(guess(signs, -3.0), [small, EVERYTHING, EVERYTHING, large]);
         // Far more expensive than anything that the weights know
-        let signs = [1.0, 10.0, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let signs = [1.0, 10.0, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         assert_eq!(guess(signs, 0.0), [small, EVERYTHING, EVERYTHING, EVERYTHING]);
     }
 

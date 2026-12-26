@@ -95,8 +95,8 @@ impl Search<'_> {
             writer.inter_mode(&block, &mode);
         });
         self.predict_inter_apart(&block);
-        let difference = self.estimate_apart(&block);
-        let estimate = bits + difference * self.quality.estimate_prices[0];
-        Way { mode, bits, difference, estimate }
+        let size = (block.size.width(), block.size.height());
+        let difference = self.estimate_rest(0, (block.row, block.column), size);
+        Way { mode, bits, difference, estimate: bits + difference }
     }
 }

@@ -174,14 +174,14 @@ const fn prices(usual: f32, quarters: f32, others: f32, whole: f32) -> Prices {
 
 /// The prices for each kind of frame. The first ones are for the lowest speed.
 const IMAGES: [Prices; 8] = [
-    prices(-4.0, -3.0, -3.0, -4.0),
-    prices(-1.3, -2.2, -1.8, -2.0),
-    prices(-0.7, -1.9, -0.7, -0.6),
-    prices(-0.7, -1.8, 0.2, -0.2),
-    prices(-0.5, -1.5, 1.5, 0.0),
-    prices(0.8, -0.9, 1.8, 0.2),
-    prices(1.9, -0.3, 2.0, 0.2),
-    prices(3.1, 0.2, 2.4, 0.2),
+    prices(-4.0, -2.4, -1.9, -2.6),
+    prices(-2.2, -1.9, -0.8, -1.7),
+    prices(-0.7, -1.8, -0.4, -1.4),
+    prices(0.2, -1.6, 0.0, -1.1),
+    prices(0.2, -1.3, 0.5, -0.7),
+    prices(0.9, -0.9, 1.6, -0.3),
+    prices(1.9, -0.6, 2.4, -0.2),
+    prices(3.1, -0.4, 3.4, -0.1),
 ];
 const SCREENSHOTS: [Prices; 8] = [
     prices(-4.0, -8.0, -8.0, -13.0),

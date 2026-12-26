@@ -46,6 +46,10 @@ pub(super) fn add_close_directions(
     }
 }
 
+/// If the estimate for the flat prediction is at most so many times as high as the best one, it is
+/// tried with the transforms of a JPEG.
+const FLAT_FACTOR: f32 = 1.15;
+
 /// The modes without a direction.
 const PLAIN_MODES: [u8; 5] = [mode::DC, mode::SMOOTH, mode::SMOOTH_V, mode::SMOOTH_H, mode::PAETH];
 
@@ -54,6 +58,9 @@ impl Search<'_> {
     /// `rank_luma_modes`. Returns the cost, or infinity if it is more than the limit.
     pub(super) fn search_luma(&mut self, block: &mut PlannedBlock, limit: f32) -> f32 {
         let mut candidates = std::mem::take(&mut self.candidates);
+        let flat = candidates.iter().find(|candidate| candidate.mode == IntraMode::default());
+        let flat_limit = FLAT_FACTOR * candidates[0].estimate;
+        let flat = flat.copied().filter(|flat| flat.estimate <= flat_limit);
         // Looks closer at the best ones.
         let samples = block.size.width() * block.size.height();
         keep_best(&mut candidates, self.effort.measured_modes, samples);
@@ -86,6 +93,9 @@ impl Search<'_> {
                 self.try_luma(&mut comparison, block, candidate.bits, None);
             }
         }
+        if let Some(flat) = flat.filter(|flat| flat.mode != candidates[0].mode) {
+            self.try_like_jpeg(&mut comparison, block, &flat);
+        }
         for PaletteChoice { palette, bits } in palettes {
             let block = block.with_palette(0, &palette);
             self.try_transform_sizes(&mut comparison, &block, bits, Some(&palette));
@@ -116,6 +126,23 @@ impl Search<'_> {
             }
             let block = PlannedBlock { tx_size, ..*block };
             self.try_luma(comparison, block, mode_bits, palette);
+        }
+    }
+
+    /// Encodes the luma samples of a block with transforms of 8x8 samples if it can have them. In an
+    /// image that was a JPEG before, this can be the best way for a mode that is bad with large
+    /// transforms.
+    fn try_like_jpeg(
+        &mut self,
+        comparison: &mut Comparison<PlannedBlock>,
+        block: &PlannedBlock,
+        candidate: &Candidate,
+    ) {
+        let largest = block.size.max_tx_size();
+        let mut sizes = [largest, largest.split(), largest.split().split()].into_iter();
+        if self.frame.inter.is_none() && sizes.any(|size| size == TxSize::T8x8) {
+            let block = PlannedBlock { luma: candidate.mode, tx_size: TxSize::T8x8, ..*block };
+            self.try_luma(comparison, block, candidate.bits, None);
         }
     }
 
@@ -201,8 +228,8 @@ impl Search<'_> {
             writer.luma_palette(&PlannedBlock { luma: mode, ..*block }, None);
             writer.filter_intra(block, mode);
         });
-        let sum = self.estimate_prediction(0, (block.row, block.column), mode, around);
-        Candidate { mode, bits, estimate: bits + sum * self.quality.estimate_prices[0] }
+        let estimate = self.estimate_prediction(0, (block.row, block.column), mode, around);
+        Candidate { mode, bits, estimate: bits + estimate }
     }
 
     /// Predicts an area into `self.prediction`.
@@ -211,21 +238,40 @@ impl Search<'_> {
         predictor.run(mode, || *filter, &mut self.prediction[..], width);
     }
 
-    /// Predicts an area of a plane, and estimates how many coefficients the rest needs. The
-    /// position is in units of 4 samples of the plane.
+    /// Predicts an area of a plane, and estimates what the rest costs. The position is in units of
+    /// 4 samples of the plane.
     pub(super) fn estimate_prediction(
         &mut self,
         plane: usize,
-        (row, column): (usize, usize),
+        place: (usize, usize),
         mode: IntraMode,
         around: &Around,
     ) -> f32 {
         self.predict_apart(mode, around);
-        let (width, height) = (1 << around.0.width_log2, 1 << around.0.height_log2);
+        self.estimate_rest(plane, place, (1 << around.0.width_log2, 1 << around.0.height_log2))
+    }
+
+    /// Estimates what it costs to encode the differences between an area of a plane and the samples
+    /// in `self.prediction`. The position is in units of 4 samples of the plane.
+    pub(super) fn estimate_rest(
+        &mut self,
+        plane: usize,
+        (row, column): (usize, usize),
+        (width, height): (usize, usize),
+    ) -> f32 {
         let source = &self.frame.source[plane];
         let samples = (source.tail(row * 4, column * 4), source.stride());
         let predicted = (&self.prediction[..], width);
-        estimate(samples, predicted, (width, height), self.frame.sequence.info.bit_depth)
+        // Most images were a JPEG before, and only this transform shows how little is left in its
+        // squares. All others get estimates that can be compared with those for predictions from
+        // other frames.
+        if self.frame.inter.is_none() && width.min(height) >= 8 {
+            let factors = self.quality.dct_factors(plane);
+            return self.coder.estimate_dcts(samples, predicted, (width, height), factors);
+        }
+        let bit_depth = self.frame.sequence.info.bit_depth;
+        let sum = estimate(samples, predicted, (width, height), bit_depth);
+        sum * self.quality.estimate_prices[plane]
     }
 }
 

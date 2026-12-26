@@ -83,6 +83,11 @@ impl Matrix {
         u32::from(self.factors[index])
     }
 
+    /// What to multiply the coefficients by, so that they all have steps of the same size.
+    pub fn inverse(&self) -> &[f32] {
+        &self.inverse
+    }
+
     /// Divides coefficients by their factors, so that they all have steps of the same size.
     pub fn scale(&self, coefficients: &mut [f32]) {
         for (value, inverse) in coefficients.iter_mut().zip(&self.inverse) {

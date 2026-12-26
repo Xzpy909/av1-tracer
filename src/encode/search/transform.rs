@@ -441,6 +441,22 @@ impl TransformCoder {
         self.transformed = Transformed::No;
     }
 
+    /// Estimates what it costs to encode the differences between an area and its prediction with a
+    /// DCT for each square of 8x8 samples. The width and the height are multiples of 8.
+    pub(super) fn estimate_dcts(
+        &mut self,
+        samples: (&[u16], usize),
+        predicted: (&[u16], usize),
+        size: (usize, usize),
+        factors: &[f32; 64],
+    ) -> f32 {
+        subtract(samples, predicted, size, &mut self.differences[..]);
+        self.transformed = Transformed::No;
+        let differences = &self.differences[..size.0 * size.1];
+        let estimate = self.forward.estimate_dcts(differences, size.0, factors);
+        estimate as f32 * (BIT_PRICE / (1 << DIGITS) as f32)
+    }
+
     /// Transforms the differences with all types that could be good, and finds the best ones with
     /// estimates of their costs.
     fn rank_types(

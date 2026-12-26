@@ -129,11 +129,9 @@ impl Search<'_> {
         });
         let (shift_x, shift_y) = self.frame.shifts(1);
         let place = (block.row >> shift_y, block.column >> shift_x);
-        let sum = self.estimate_prediction(1, place, mode, &around[0])
-            * self.quality.estimate_prices[1]
-            + self.estimate_prediction(2, place, mode, &around[1])
-                * self.quality.estimate_prices[2];
-        Candidate { mode, bits, estimate: bits + sum }
+        let estimates =
+            [1, 2].map(|plane| self.estimate_prediction(plane, place, mode, &around[plane - 1]));
+        Candidate { mode, bits, estimate: bits + estimates[0] + estimates[1] }
     }
 
     /// Finds out how strongly the color planes follow luma, in units of 1/8. Returns nothing if

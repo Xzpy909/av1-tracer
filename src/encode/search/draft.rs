@@ -5,14 +5,13 @@
 
 use super::{Search, Square, SUPERBLOCK, SUPERBLOCK_LOG2};
 use crate::block::mode;
-use crate::encode::estimate::estimate;
 use crate::predict::intra::{IntraMode, IntraPredictor};
 
 /// The base 2 logarithm of the size of the smallest squares, in samples.
 const SMALLEST_LOG2: usize = 3;
 
-/// How much the luma samples of the squares are off if they are predicted from the source samples
-/// around them, for squares of all sizes.
+/// What the luma samples of the squares cost if they are predicted from the source samples around
+/// them, for squares of all sizes.
 pub(super) struct Draft([[f32; 64]; SUPERBLOCK_LOG2 - SMALLEST_LOG2 + 1]);
 
 impl Default for Draft {
@@ -63,6 +62,9 @@ impl Search<'_> {
     /// Predicts a square from the source samples around it in all usual ways, and gives the lowest
     /// estimate.
     fn draw_square(&mut self, square: Square) -> f32 {
+        let place = (square.row, square.column);
+        let size = (square.length4(), square.length4());
+        self.quality.start_block(self.frame.quality.average_weight(place, size));
         let bit_depth = self.frame.sequence.info.bit_depth;
         let source = &self.frame.source[0];
         let (y, x) = (square.row * 4, square.column * 4);
@@ -73,13 +75,11 @@ impl Search<'_> {
         let above = if have_above { source.columns().end - x } else { 0 };
         let left = if have_left { source.rows().end - y } else { 0 };
         predictor.load_edges(source, (y, x), above, left);
-        let samples = (source.tail(y, x), source.stride());
         let mut lowest = f32::INFINITY;
         for mode in mode::DC..=mode::PAETH {
             let mode = IntraMode { mode, ..IntraMode::default() };
             predictor.run(mode, || None, &mut self.prediction[..], length);
-            let predicted = (&self.prediction[..], length);
-            lowest = lowest.min(estimate(samples, predicted, (length, length), bit_depth));
+            lowest = lowest.min(self.estimate_rest(0, place, (length, length)));
         }
         lowest
     }
