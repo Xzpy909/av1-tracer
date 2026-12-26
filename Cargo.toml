@@ -31,3 +31,8 @@ opt-level = 2
 
 [profile.test]
 opt-level = 2
+
+# This makes the examples a bit faster. Programs that use the library have their own settings.
+[profile.release]
+codegen-units = 1
+lto = "fat"
