@@ -17,12 +17,12 @@ mod prediction;
 mod transform;
 mod worth;
 
-use super::costs::{BitCounter, LevelCosts, Rehearsal};
+use super::costs::{BitCounter, LevelCosts, Rehearsal, VectorCosts, PART_PRICE};
 use super::differences::Samples;
 use super::edges::{Edge, Edges};
 use super::frame::FrameContext;
 use super::plan::{Mark, Plan, PlannedBlock, Square};
-use super::quality::{Quality, BIT_PRICE};
+use super::quality::Quality;
 use super::writer::BlockWriter;
 use crate::block::{BlockInfo, BlockSize};
 use crate::cdf::Cdfs;
@@ -92,6 +92,7 @@ pub(super) struct Search<'a> {
     /// How well the superblock should look.
     quality: Quality,
     costs: LevelCosts,
+    vector_costs: VectorCosts,
     plan: Plan,
     /// The blocks that are decided, if there are reference frames. The rows above are there too.
     blocks: Grid<BlockInfo>,
@@ -206,6 +207,7 @@ impl<'a> Search<'a> {
             cdfs: Box::new(frame.cdfs.clone()),
             quality: Quality::new(frame.sequence, frame.header),
             costs: LevelCosts::default(),
+            vector_costs: VectorCosts::default(),
             plan: Plan::default(),
             blocks,
             coder: TransformCoder::default(),
@@ -331,6 +333,9 @@ impl<'a> Search<'a> {
         self.known.start((square.row, square.column), SUPERBLOCK, tile_end);
         self.inter.clear();
         self.costs.update(&self.cdfs);
+        if self.frame.inter.is_some() {
+            self.vector_costs.update(&self.cdfs.modes.mv[0], self.frame.header);
+        }
         self.search_square(square, f32::INFINITY);
 
         // Lets the probabilities adapt to what has been decided.
@@ -609,7 +614,12 @@ impl<'a> Search<'a> {
 
     /// Counts the bits for a part of a block, and gives their cost.
     fn count_bits(&mut self, write: impl FnOnce(&mut BlockWriter<BitCounter>)) -> f32 {
-        let mut counter = BitCounter::default();
+        self.count_parts(write) as f32 * PART_PRICE
+    }
+
+    /// The same in units of 1/1024 bits, which can be added up without rounding.
+    fn count_parts(&mut self, write: impl FnOnce(&mut BlockWriter<BitCounter>)) -> u32 {
+        let mut counter = BitCounter::new(&self.vector_costs);
         write(&mut BlockWriter {
             frame: self.frame,
             symbols: &mut counter,
@@ -619,7 +629,7 @@ impl<'a> Search<'a> {
             levels: &mut self.levels,
             cdef: None,
         });
-        counter.bits() * BIT_PRICE
+        counter.parts()
     }
 
     fn square_area(&self, square: Square) -> Area {

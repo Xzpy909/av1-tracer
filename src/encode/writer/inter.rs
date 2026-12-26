@@ -2,7 +2,7 @@
 
 use super::BlockWriter;
 use crate::block::{mode, BlockSize, Mv};
-use crate::cdf::MvComponentCdfs;
+use crate::cdf::{MvCdfs, MvComponentCdfs};
 use crate::encode::plan::{InterMode, PlannedBlock};
 use crate::encode::symbol::SymbolSink;
 use crate::header::{
@@ -164,15 +164,11 @@ impl<S: SymbolSink> BlockWriter<'_, S> {
     fn vector_difference(&mut self, mv: Mv, predicted: Mv, kind: usize) {
         let row = i32::from(mv.row) - i32::from(predicted.row);
         let col = i32::from(mv.col) - i32::from(predicted.col);
-        let cdfs = &mut self.cdfs.modes.mv[kind];
-        let joint = usize::from(row != 0) * 2 + usize::from(col != 0);
-        self.symbols.symbol(joint, &mut cdfs.joint);
-        let header = self.frame.header;
-        for (difference, cdfs) in [row, col].into_iter().zip(&mut cdfs.components) {
-            if difference != 0 {
-                write_component(self.symbols, cdfs, header, difference);
-            }
+        if kind == 0 && self.symbols.vector([row, col]) {
+            return;
         }
+        let cdfs = &mut self.cdfs.modes.mv[kind];
+        write_difference(self.symbols, cdfs, self.frame.header, [row, col]);
     }
 
     /// Writes the interpolation filters.
@@ -184,6 +180,22 @@ impl<S: SymbolSink> BlockWriter<'_, S> {
             let context = neighbors.filter_context(inter.references, direction);
             let cdf = &mut self.cdfs.modes.interp_filter[context];
             self.symbols.symbol(usize::from(inter.filters[direction]), cdf);
+        }
+    }
+}
+
+/// Writes a difference between two vectors, which has a vertical and a horizontal part.
+fn write_difference(
+    symbols: &mut impl SymbolSink,
+    cdfs: &mut MvCdfs,
+    header: &FrameHeader,
+    difference: [i32; 2],
+) {
+    let joint = usize::from(difference[0] != 0) * 2 + usize::from(difference[1] != 0);
+    symbols.symbol(joint, &mut cdfs.joint);
+    for (difference, cdfs) in difference.into_iter().zip(&mut cdfs.components) {
+        if difference != 0 {
+            write_component(symbols, cdfs, header, difference);
         }
     }
 }
@@ -215,5 +227,41 @@ fn write_component(
     }
     if header.high_precision_mv {
         symbols.symbol(high_precision, high_precision_cdf);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cdf::Cdfs;
+    use crate::encode::costs::{BitCounter, VectorCosts};
+    use crate::encode::tests::Random;
+    use crate::encode::{key_frame_header, sequence_header};
+    use crate::header::{ChromaLayout, ColorInfo, FrameSize};
+
+    /// The cost of a vector is the sum of the costs of its symbols.
+    #[test]
+    fn vectors_cost_the_same() {
+        let mut random = Random::new(1);
+        let mut cdfs = Cdfs::new(0).modes.mv[0].clone();
+        let size = FrameSize::new(64, 64);
+        let sequence = sequence_header(&size, 8, ChromaLayout::Yuv420, ColorInfo::default());
+        let mut header = key_frame_header(&sequence, size, 100);
+        for (integer_mv, high_precision_mv) in [(false, false), (false, true), (true, false)] {
+            (header.integer_mv, header.high_precision_mv) = (integer_mv, high_precision_mv);
+            let mut costs = VectorCosts::default();
+            costs.update(&cdfs, &header);
+            for i in 0..400 {
+                let limit = [9, 40, 1024][i % 3];
+                let mut part = || random.below(2 * limit + 1) as i32 - limit as i32;
+                let difference = [part(), part()];
+                let mut counter = BitCounter::default();
+                write_difference(&mut counter, &mut cdfs, &header, difference);
+                let mut known = BitCounter::new(&costs);
+                assert!(known.vector(difference));
+                assert_eq!(known.parts(), counter.parts(), "{difference:?}");
+            }
+            assert!(!BitCounter::new(&costs).vector([1025, 0]));
+        }
     }
 }

@@ -3,7 +3,8 @@
 use super::quality::BIT_PRICE;
 use super::symbol::SymbolSink;
 use crate::block::TxSize;
-use crate::cdf::{Cdfs, CoeffCdfs};
+use crate::cdf::{Cdfs, CoeffCdfs, MvCdfs, MvComponentCdfs};
+use crate::header::FrameHeader;
 use crate::symbol::adapt;
 
 /// Bits are counted in units of 1 / `PARTS`.
@@ -52,17 +53,27 @@ fn size(value: usize, cdf: &[u16]) -> u32 {
 
 /// Counts how many bits symbols take. The probabilities do not adapt to them.
 #[derive(Default)]
-pub(super) struct BitCounter {
+pub(super) struct BitCounter<'a> {
     total: u32,
+    vectors: Option<&'a VectorCosts>,
 }
 
-impl BitCounter {
+impl<'a> BitCounter<'a> {
+    pub fn new(vectors: &'a VectorCosts) -> Self {
+        BitCounter { total: 0, vectors: Some(vectors) }
+    }
+
     pub fn bits(&self) -> f32 {
         self.total as f32 * (1.0 / PARTS as f32)
     }
+
+    /// The same in units of 1 / `PARTS` bits.
+    pub fn parts(&self) -> u32 {
+        self.total
+    }
 }
 
-impl SymbolSink for BitCounter {
+impl SymbolSink for BitCounter<'_> {
     #[inline(always)]
     fn symbol_of(&mut self, _: usize, value: usize, cdf: &mut [u16]) {
         self.total += size(value, cdf);
@@ -72,6 +83,15 @@ impl SymbolSink for BitCounter {
     fn flag_with(&mut self, value: bool, part: u32) {
         let part = part.min(32768 - 64) as usize / 64;
         self.total += u32::from(SIZES[if value { part } else { 512 - part }]);
+    }
+
+    #[inline(always)]
+    fn vector(&mut self, difference: [i32; 2]) -> bool {
+        let Some(parts) = self.vectors.and_then(|costs| costs.find(difference)) else {
+            return false;
+        };
+        self.total += parts;
+        true
     }
 }
 
@@ -86,6 +106,92 @@ impl SymbolSink for Rehearsal {
 
     #[inline(always)]
     fn flag_with(&mut self, _: bool, _: u32) {}
+}
+
+/// Costs of vectors are in tables if both parts are at most so many samples long.
+const MAX_VECTOR: usize = 128;
+
+/// What the difference between a vector to another frame and its candidate costs, in units of
+/// 1 / `PARTS` bits.
+#[derive(Default)]
+pub(super) struct VectorCosts {
+    /// Which parts are not zero: 2 is for the vertical one, and 1 for the horizontal one.
+    joints: [u32; 4],
+    parts: [VectorPartCosts; 2],
+}
+
+/// The costs for the vertical or the horizontal part of a vector.
+struct VectorPartCosts {
+    signs: [u32; 2],
+    /// The number of whole samples below the length.
+    whole: [u32; MAX_VECTOR],
+    /// The rest in units of 1/8 sample if that number is 0, 1, or higher.
+    rest: [[u32; 8]; 3],
+}
+
+impl Default for VectorPartCosts {
+    fn default() -> Self {
+        VectorPartCosts { signs: [0; 2], whole: [0; MAX_VECTOR], rest: [[0; 8]; 3] }
+    }
+}
+
+impl VectorCosts {
+    /// Works out the costs.
+    pub fn update(&mut self, cdfs: &MvCdfs, header: &FrameHeader) {
+        for (value, cost) in self.joints.iter_mut().enumerate() {
+            *cost = size(value, &cdfs.joint);
+        }
+        for (costs, cdfs) in self.parts.iter_mut().zip(&cdfs.components) {
+            costs.update(cdfs, header);
+        }
+    }
+
+    /// The cost of a difference with a vertical and a horizontal part, if it is known.
+    #[inline(always)]
+    fn find(&self, difference: [i32; 2]) -> Option<u32> {
+        let [row, column] = difference;
+        let joint = usize::from(row != 0) * 2 + usize::from(column != 0);
+        let mut sum = self.joints[joint];
+        for (difference, costs) in difference.into_iter().zip(&self.parts) {
+            if difference != 0 {
+                let length = difference.unsigned_abs() as usize - 1;
+                let whole = length >> 3;
+                sum += costs.signs[usize::from(difference < 0)]
+                    + costs.whole.get(whole)?
+                    + costs.rest[whole.min(2)][length & 7];
+            }
+        }
+        Some(sum)
+    }
+}
+
+impl VectorPartCosts {
+    fn update(&mut self, cdfs: &MvComponentCdfs, header: &FrameHeader) {
+        self.signs = [0, 1].map(|sign| size(sign, &cdfs.sign));
+        for (whole, cost) in self.whole.iter_mut().enumerate() {
+            let class = whole.max(1).ilog2() as usize;
+            *cost = size(class, &cdfs.class);
+            if class == 0 {
+                *cost += size(whole, &cdfs.class0_bit);
+            } else {
+                let bits = cdfs.bits[..class].iter().enumerate();
+                *cost += bits.map(|(i, cdf)| size(whole >> i & 1, cdf)).sum::<u32>();
+            }
+        }
+        let [zero, one] = &cdfs.class0_fr;
+        let rows = [(zero, &cdfs.class0_hp), (one, &cdfs.class0_hp), (&cdfs.fr, &cdfs.hp)];
+        for (costs, (fraction, high_precision)) in self.rest.iter_mut().zip(rows) {
+            for (rest, cost) in costs.iter_mut().enumerate() {
+                *cost = 0;
+                if !header.integer_mv {
+                    *cost += size(rest >> 1, fraction);
+                }
+                if header.high_precision_mv {
+                    *cost += size(rest & 1, high_precision);
+                }
+            }
+        }
+    }
 }
 
 /// What each part of the coefficients costs, in units of 1 / `PARTS` bits.
