@@ -4,10 +4,12 @@ use super::frame::Original;
 use super::quality::WEIGHT_SIZE;
 use crate::grid::Grid;
 
-/// How strongly texture hides errors, as a power of its variance.
-pub(super) const USUAL: f32 = 0.3;
+/// How strongly texture hides errors in videos, as a power of its variance.
+pub(super) const VIDEO: f32 = 0.33;
 /// The same for photos and drawings.
-pub(super) const STRONG: f32 = 0.35;
+pub(super) const PHOTO: f32 = 0.35;
+/// The same for images with letters and symbols.
+pub(super) const TEXT: f32 = 0.3;
 
 /// How much errors matter in each 8x8 luma samples, compared with those in blocks with a usual
 /// amount of texture.
@@ -63,7 +65,7 @@ mod tests {
                 _ => 100,
             };
         }
-        let weights = weights(&part(&picture, 0, 0, 60), USUAL);
+        let weights = weights(&part(&picture, 0, 0, 60), VIDEO);
         assert_eq!((weights.rows(), weights.columns()), (0..8, 0..8));
         let row: Vec<f32> = weights.row(1, 0..8).to_vec();
         assert!(row[0] > 1.5 && row[0] == row[2] && row[0] == row[4] && row[0] == row[7]);

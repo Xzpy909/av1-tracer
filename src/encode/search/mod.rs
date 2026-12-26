@@ -527,7 +527,7 @@ impl<'a> Search<'a> {
         let weight =
             self.frame.quality.average_weight((row, column), (size.width4(), size.height4()));
         self.quality.start_block(weight);
-        let block = PlannedBlock {
+        let mut block = PlannedBlock {
             row,
             column,
             size,
@@ -544,6 +544,10 @@ impl<'a> Search<'a> {
             inter: None,
             tx_splits: 0,
         };
+        // Images have so many levels that the bits for the segments do not matter
+        if !self.frame.sequence.info.still_picture {
+            self.choose_segment(&mut block);
+        }
         if !self.frame.has_vectors() {
             self.rank_luma_modes(&block, f32::INFINITY);
             return self.encode_intra(block, limit);
@@ -557,6 +561,23 @@ impl<'a> Search<'a> {
             self.fill_blocks(start);
         }
         cost
+    }
+
+    /// Chooses the segment of a block. The one with the best steps can have a number that needs many
+    /// bits, and then another one is better.
+    fn choose_segment(&mut self, block: &mut PlannedBlock) {
+        let count = 16 * block.size.width4() * block.size.height4();
+        let mut best = (f32::INFINITY, 0);
+        for segment in 0..=self.frame.header.segmentation.last_active_segment {
+            block.segment = segment;
+            let cost = self.quality.mismatch(segment, count)
+                + self.count_bits(|writer| writer.segment(block));
+            if cost < best.0 {
+                best = (cost, segment);
+            }
+        }
+        block.segment = best.1;
+        self.quality.segment = best.1;
     }
 
     /// What the errors in an area of a plane cost. The position and the size are in units of 4
