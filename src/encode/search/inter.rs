@@ -2,6 +2,8 @@
 
 use super::memory::{self, Memory};
 use super::prediction::{Predictor, Room};
+use super::results::Entry;
+use super::transform::Task;
 use super::{Search, Square, SUPERBLOCK_LOG2, WHOLE};
 use crate::block::{mode, BlockInfo, BlockSize, Mv, TxSize};
 use crate::encode::costs::PART_PRICE;
@@ -265,9 +267,7 @@ impl Search<'_> {
             }
             let block = PlannedBlock { inter: Some(way.mode), ..*block };
             self.predict_inter_apart(&block);
-            let size = block.size.max_tx_size();
-            let place = (block.row, block.column);
-            way.estimate = way.bits + self.measure_transform(&block, 0, place, size);
+            way.estimate = way.bits + self.measure_transform(&block);
         }
         ways.sort_by(|a, b| a.estimate.total_cmp(&b.estimate));
         estimate
@@ -826,37 +826,35 @@ impl Search<'_> {
         let (source, predicted) = (&self.frame.source[plane], &self.planes[plane]);
         let samples = (source.tail(y, x), source.stride());
         self.coder.subtract(samples, (predicted.tail(y, x), predicted.stride()), size);
-        let coded = self.choose_levels(block, plane, place, size, color_type, Effort::MAX_TYPES);
-        self.add_levels(plane, place, size, &coded);
-        let count = coded.count;
-        let area = (size.width4(), size.height4());
-        let first_error = self.error_cost(plane, place, area) * coded.visibility[0];
-        let error = match count {
-            0 => first_error,
-            _ => {
-                self.error_with_levels(plane, place, size, coded.kind, count) * coded.visibility[1]
-            }
-        };
-        (Outcome { bits: coded.bits, first_error, error }, count)
+        let task = self.task(block, plane, place, size, color_type);
+        let number = self.choose_levels(&task, Effort::MAX_TYPES);
+        self.add_levels(&task, number);
+        let Entry { best: coded, errors, .. } = *self.results.entry(number);
+        let [first_error, error] = errors.unwrap_or_else(|| {
+            let area = (size.width4(), size.height4());
+            let first_error = self.error_cost(plane, place, area) * coded.visibility[0];
+            let error = match coded.count {
+                0 => first_error,
+                _ => self.error_with_levels(&task, number) * coded.visibility[1],
+            };
+            self.results.entry(number).errors = Some([first_error, error]);
+            [first_error, error]
+        });
+        (Outcome { bits: coded.bits, first_error, error }, coded.count)
     }
 
-    /// What the errors in the area of a transform cost after its levels are added, which are the
-    /// last ones in the plan. This does not change the samples yet.
-    fn error_with_levels(
-        &mut self,
-        plane: usize,
-        place: (usize, usize),
-        size: TxSize,
-        kind: TxType,
-        count: usize,
-    ) -> f32 {
+    /// What the errors in the area of a transform cost with its best levels. This does not change
+    /// the samples yet. `number` is that of the result.
+    fn error_with_levels(&mut self, task: &Task, number: usize) -> f32 {
+        let &Task { plane, place, size, .. } = task;
         let width = size.width();
         let samples = &self.planes[plane];
         let rows = samples.tail(place.0 * 4, place.1 * 4).chunks(samples.stride());
         for (output, row) in self.prediction.chunks_exact_mut(width).zip(rows).take(size.height()) {
             output.copy_from_slice(&row[..width]);
         }
-        let levels = &self.plan.levels[self.plan.levels.len() - count..];
+        let kind = self.results.entry(number).best.kind;
+        let levels = self.results.levels(number);
         let quantizer = &self.quality.quantizers()[plane];
         let matrix = self.quality.matrices(plane).get(size, kind);
         let output = &mut self.prediction[..];

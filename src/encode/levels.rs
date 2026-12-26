@@ -180,13 +180,18 @@ impl LevelChooser {
         self.results.swap(0, 1);
     }
 
-    /// Adds the first levels to a list, in the order of the scan. They are for these coefficients,
-    /// and were the last ones that the chooser had to remember.
-    pub fn read(&self, count: usize, order: Order, coefficients: &[f32], output: &mut Vec<i32>) {
+    /// Gives the first levels in the order of the scan. They are for these coefficients, and were
+    /// the last ones that the chooser had to remember.
+    pub fn read(&self, order: Order, coefficients: &[f32], output: &mut [i32]) {
         let levels = &self.results[1];
         match order.class {
-            Class::Both => output.extend(order.read_diagonals(&levels[..], coefficients, count)),
-            Class::Rows | Class::Columns => output.extend_from_slice(&levels[..count]),
+            Class::Both => {
+                let levels = order.read_diagonals(&levels[..], coefficients, output.len());
+                for (output, level) in output.iter_mut().zip(levels) {
+                    *output = level;
+                }
+            }
+            Class::Rows | Class::Columns => output.copy_from_slice(&levels[..output.len()]),
         }
     }
 

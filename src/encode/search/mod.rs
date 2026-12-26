@@ -10,11 +10,13 @@ mod chroma;
 mod copy;
 mod draft;
 mod inter;
+mod keys;
 mod luma;
 mod memory;
 mod motion;
 mod palette;
 mod prediction;
+mod results;
 mod transform;
 mod worth;
 
@@ -39,6 +41,7 @@ use crate::tile::Partition;
 use draft::Draft;
 use inter::InterSearch;
 use luma::Candidate;
+use results::Results;
 use std::ops::Range;
 use std::sync::Mutex;
 use transform::TransformCoder;
@@ -91,6 +94,8 @@ pub(super) struct Search<'a> {
     blocks: Grid<BlockInfo>,
 
     coder: TransformCoder,
+    /// What is known about transforms.
+    results: Results,
     levels: Box<Levels>,
     /// Room for predicting color from luma.
     luma_changes: LumaChanges,
@@ -189,6 +194,7 @@ impl<'a> Search<'a> {
             plan: Plan::default(),
             blocks,
             coder: TransformCoder::default(),
+            results: Results::default(),
             levels: Default::default(),
             luma_changes: LumaChanges::default(),
             part_errors: Default::default(),

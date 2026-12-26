@@ -1,6 +1,7 @@
 //! Predicting blocks from other frames.
 
-use super::memory::{self, mix};
+use super::keys::mix;
+use super::memory;
 use crate::block::{BlockInfo, BlockSize, Mv};
 use crate::encode::frame::FrameContext;
 use crate::encode::plan::PlannedBlock;

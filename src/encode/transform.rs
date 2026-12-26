@@ -21,9 +21,12 @@ pub(super) struct ForwardTransform {
     between: Box<Aligned<[f32; 2 * 32 * 32]>>,
     /// The coefficients with each of the `KERNELS` for the rows. They have the same order.
     all: Box<Aligned<[[f32; ALL_COLUMNS]; 4]>>,
-    /// The coefficients of two types, one after the other.
-    results: Box<Aligned<[f32; 2 * 32 * 32]>>,
+    /// The coefficients of some types, one after the other.
+    results: Box<Aligned<[f32; RESULTS * 32 * 32]>>,
 }
+
+/// The largest number of types that there can be results for.
+const RESULTS: usize = 5;
 
 /// What types of transforms consist of. Wherever there is something for each of these kernels, it
 /// has this order.
@@ -72,7 +75,7 @@ impl Default for ForwardTransform {
             size: TxSize::T4x4,
             between: Box::new(Aligned([0.0; 2 * 32 * 32])),
             all: Box::new(Aligned([[0.0; ALL_COLUMNS]; 4])),
-            results: Box::new(Aligned([0.0; 2 * 32 * 32])),
+            results: Box::new(Aligned([0.0; RESULTS * 32 * 32])),
         }
     }
 }
@@ -84,10 +87,10 @@ impl ForwardTransform {
     }
 
     /// Transforms the differences of the block, which are given row after row, in a certain way.
-    /// `number` is the place for the results, 0 or 1. These are the coefficients. They come column
-    /// after column, without those for high frequencies that AV1 does not store. The columns are as
-    /// high as the block, but at most 32. The numbers are 8 times as large as those of a transform
-    /// that keeps the sum of the squares.
+    /// `number` is the place for the results, below `RESULTS`. These are the coefficients. They
+    /// come column after column, without those for high frequencies that AV1 does not store. The
+    /// columns are as high as the block, but at most 32. The numbers are 8 times as large as those
+    /// of a transform that keeps the sum of the squares.
     pub fn run(&mut self, kind: TxType, differences: &[i16], number: usize) -> &mut [f32] {
         let size = (self.size.width(), self.size.height());
         let (columns, rows) = kind.kernels();
