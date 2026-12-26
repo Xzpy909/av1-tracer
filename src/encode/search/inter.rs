@@ -3,7 +3,7 @@
 use super::memory::{self, Memory};
 use super::prediction::{Predictor, Room};
 use super::{Search, Square, SUPERBLOCK_LOG2, WHOLE};
-use crate::block::{mode, BlockInfo, Mv, TxSize};
+use crate::block::{mode, BlockInfo, BlockSize, Mv, TxSize};
 use crate::encode::costs::PART_PRICE;
 use crate::encode::estimate::{estimate, estimate_squares};
 use crate::encode::motion::{refine, Offset};
@@ -446,28 +446,50 @@ impl Search<'_> {
     /// Estimates how much the luma samples are off if a block is predicted in a certain way. The
     /// motion mode must be simple.
     pub(super) fn difference(&mut self, block: &PlannedBlock, mode: &InterMode) -> f32 {
-        let block = PlannedBlock { inter: Some(*mode), ..*block };
         if block.size.width().min(block.size.height()) < 8 {
+            let block = PlannedBlock { inter: Some(*mode), ..*block };
             self.predict_inter_apart(&block);
             return self.estimate_apart(&block);
         }
         let motion = (mode.references, mode.mv, mode.filters);
-        let (places, size) = memory::parts((block.row, block.column), block.size);
-        let parts = places.map(|(row, column)| {
-            let known = self.inter.memory.find((row, column), size, motion);
-            known.unwrap_or_else(|| {
-                let part = PlannedBlock { row, column, size, ..block };
-                self.predict_inter_apart(&part);
-                let mut squares = [0.0; 16];
-                let squares = &mut squares[..size.width() * size.height() / 64];
-                let bit_depth = self.frame.sequence.info.bit_depth;
-                let [samples, predicted] = self.samples_apart(&part);
-                estimate_squares(samples, predicted, size.width(), bit_depth, squares);
-                self.inter.memory.add((row, column), size, motion, squares);
-                squares.iter().sum()
-            })
-        });
-        parts.sum()
+        let ((rows, columns), size) = memory::parts(block.size);
+        let mut sum = 0.0;
+        for row in 0..rows {
+            for column in 0..columns {
+                let row = block.row + row * size.height4();
+                let column = block.column + column * size.width4();
+                sum += self.difference_of_part((row, column), size, motion);
+            }
+        }
+        sum
+    }
+
+    /// The same for a part of a block, which comes from the memory if this has been tried before.
+    fn difference_of_part(
+        &mut self,
+        place: (usize, usize),
+        size: BlockSize,
+        motion: memory::Motion,
+    ) -> f32 {
+        let number = self.inter.memory.find(place, motion);
+        if let Some(known) = self.inter.memory.sum(number, place, size) {
+            return known;
+        }
+        let mut predictor = Predictor {
+            frame: self.frame,
+            surroundings: self.frame.surroundings(&self.tile_rows, &self.columns, &self.blocks),
+            room: &mut self.inter.room,
+        };
+        predictor.predict_luma(motion, place, size, &mut self.prediction[..]);
+        let mut squares = [0.0; 16];
+        let squares = &mut squares[..size.width() * size.height() / 64];
+        let bit_depth = self.frame.sequence.info.bit_depth;
+        let source = &self.frame.source[0];
+        let samples = (source.tail(place.0 * 4, place.1 * 4), source.stride());
+        let predicted = (&self.prediction[..], size.width());
+        estimate_squares(samples, predicted, size.width(), bit_depth, squares);
+        self.inter.memory.add(number, place, size, squares);
+        squares.iter().sum()
     }
 
     /// Estimates how much the luma samples in `self.prediction` are off.

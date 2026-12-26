@@ -1,6 +1,6 @@
 //! Predicting blocks from other frames.
 
-use super::memory::mix;
+use super::memory::{self, mix};
 use crate::block::{BlockInfo, BlockSize, Mv};
 use crate::encode::frame::FrameContext;
 use crate::encode::plan::PlannedBlock;
@@ -147,6 +147,21 @@ impl Predictor<'_> {
                 }
             }
         }
+    }
+
+    /// Predicts the luma samples of a block that only moves. The rows of the output follow each
+    /// other.
+    pub fn predict_luma(
+        &mut self,
+        (references, mv, filters): memory::Motion,
+        (row, column): (usize, usize),
+        size: BlockSize,
+        output: &mut [u16],
+    ) {
+        let info = BlockInfo { references, mv, filters, ..BlockInfo::default() };
+        let (width, height) = (size.width(), size.height());
+        let area = Area { plane: 0, row: row * 4, column: column * 4, width, height };
+        self.predict_area(&info, None, area, output, width);
     }
 
     /// Copies an area from another place in the same frame.
