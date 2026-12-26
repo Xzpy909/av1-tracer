@@ -3,6 +3,7 @@
 use super::palette::PaletteChoice;
 use super::{Around, Comparison, Search, LUMA};
 use crate::block::{mode, TxSize};
+use crate::encode::effort::Rule;
 use crate::encode::estimate::estimate;
 use crate::encode::palette::Palette;
 use crate::encode::plan::PlannedBlock;
@@ -18,6 +19,15 @@ pub(super) struct Candidate {
     pub estimate: f32,
 }
 
+/// Leaves out the modes that are not worth a closer look. The best one comes first.
+pub(super) fn keep_best(candidates: &mut Vec<Candidate>, rule: Rule, samples: usize) {
+    let is_worth = |rank: usize| {
+        candidates[rank].estimate <= rule.limit(rank, candidates[0].estimate, samples)
+    };
+    let count = (1..candidates.len()).find(|&rank| !is_worth(rank));
+    candidates.truncate(count.unwrap_or(candidates.len()));
+}
+
 /// The modes without a direction.
 const PLAIN_MODES: [u8; 5] = [mode::DC, mode::SMOOTH, mode::SMOOTH_V, mode::SMOOTH_H, mode::PAETH];
 
@@ -27,26 +37,38 @@ impl Search<'_> {
     pub(super) fn search_luma(&mut self, block: &mut PlannedBlock, limit: f32) -> f32 {
         let mut candidates = std::mem::take(&mut self.candidates);
         // Looks closer at the best ones.
-        candidates.truncate(self.effort.measured_modes);
+        let samples = block.size.width() * block.size.height();
+        keep_best(&mut candidates, self.effort.measured_modes, samples);
         let size = block.size.max_tx_size();
         let place = (block.row, block.column);
-        let around = self.predictor(block, 0, place, size);
-        for candidate in candidates.iter_mut() {
-            let block = PlannedBlock { luma: candidate.mode, ..*block };
-            self.predict_apart(candidate.mode, &around);
-            candidate.estimate = candidate.bits + self.measure_transform(&block, 0, place, size);
+        if candidates.len() > 1 {
+            let around = self.predictor(block, 0, place, size);
+            for candidate in candidates.iter_mut() {
+                let block = PlannedBlock { luma: candidate.mode, ..*block };
+                self.predict_apart(candidate.mode, &around);
+                candidate.estimate =
+                    candidate.bits + self.measure_transform(&block, 0, place, size);
+            }
+            candidates.sort_by(|a, b| a.estimate.total_cmp(&b.estimate));
         }
-        candidates.sort_by(|a, b| a.estimate.total_cmp(&b.estimate));
 
         let palettes = self.find_palettes(block, 0, candidates[0].estimate);
         let mut comparison = self.compare(self.block_area(block, 0..1), LUMA, limit);
         let first = PlannedBlock { luma: candidates[0].mode, ..*block };
         self.try_transform_sizes(&mut comparison, &first, candidates[0].bits, None);
-        for candidate in &candidates[1..self.effort.tried_modes] {
+        let lowest = candidates[0].estimate;
+        for (rank, candidate) in candidates.iter().enumerate().skip(1) {
             // The best size of the transforms is most often the same for all modes.
             let Some(best) = comparison.best else { break };
+            if candidate.estimate > self.effort.tried_modes.limit(rank, lowest, samples) {
+                break;
+            }
             let block = PlannedBlock { luma: candidate.mode, ..best };
-            self.try_luma(&mut comparison, block, candidate.bits, None);
+            if candidate.estimate <= self.effort.other_sizes.limit(rank, lowest, samples) {
+                self.try_transform_sizes(&mut comparison, &block, candidate.bits, None);
+            } else {
+                self.try_luma(&mut comparison, block, candidate.bits, None);
+            }
         }
         for PaletteChoice { palette, bits } in palettes {
             let block = block.with_palette(0, &palette);
@@ -67,9 +89,11 @@ impl Search<'_> {
         palette: Option<&Palette>,
     ) {
         let mut tx_size = block.size.max_tx_size();
+        let samples = block.size.width() * block.size.height();
         for i in 0..3 {
             if i > 0 {
-                if tx_size == TxSize::T4x4 {
+                let is_worth = self.effort.sizes[i - 1].allows(comparison.cost, samples);
+                if tx_size == TxSize::T4x4 || !is_worth {
                     break;
                 }
                 tx_size = tx_size.split();

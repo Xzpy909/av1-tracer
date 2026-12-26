@@ -107,6 +107,7 @@ pub(crate) fn finish_band(
     }
     if filters.has_cdef {
         let rows = picture.band_rows(band, 0);
+        cdef::mark_outside(&drawing.coded(), rows.clone(), deblocked);
         cdef::filter_directions(&drawing.coded(), rows, deblocked, &mut outputs);
     }
     let outputs = outputs.into_iter().zip(deblocked).enumerate();

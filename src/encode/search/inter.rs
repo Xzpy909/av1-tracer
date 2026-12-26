@@ -5,6 +5,7 @@ use super::prediction::{Predictor, Room};
 use super::{Search, Square, SUPERBLOCK_LOG2, WHOLE};
 use crate::block::{mode, BlockInfo, BlockSize, Mv, TxSize};
 use crate::encode::costs::PART_PRICE;
+use crate::encode::effort::{Effort, Rule};
 use crate::encode::estimate::{estimate, estimate_squares};
 use crate::encode::motion::{refine, Offset};
 use crate::encode::plan::{parts, InterMode, Mark, ModeContexts, PlannedBlock};
@@ -14,21 +15,6 @@ use crate::predict::warp::Warp;
 use crate::tile::candidates::{Candidates, Located, Surroundings};
 use crate::tile::MotionMode;
 use crate::transform::TxType;
-
-/// So many ways to predict a block are measured with a transform.
-const MEASURED_WAYS: usize = 4;
-/// So many of them are used to encode it, to see which one is the best.
-const TRIED_WAYS: usize = 2;
-/// So many of the best reference frames for a square are also likely for its parts.
-const LIKELY_REFERENCES: usize = 2;
-/// Two reference frames are only combined if both are among so many best ones for a block.
-const COMBINED_REFERENCES: usize = 3;
-/// Blocks are only predicted from the samples around them if the estimate for this is at most so
-/// many times as high as the one for other frames. The second number is for frames that no others
-/// refer to.
-const INTRA_FACTORS: [f32; 2] = [1.3, 1.0];
-/// The number of transform types to try for each block.
-const TRIED_TYPES: usize = 2;
 
 /// A way to predict a block, and an estimate of what it costs.
 #[derive(Clone, Copy)]
@@ -45,6 +31,7 @@ pub(super) struct Way {
 pub(super) struct InterSearch {
     room: Room,
     ways: Vec<Way>,
+    singles: Vec<Single>,
     /// The motion that was found last for each reference frame and each 8x8 luma samples of the
     /// superblock.
     pub found: Box<[[Option<Offset>; 64]; 8]>,
@@ -53,6 +40,18 @@ pub(super) struct InterSearch {
     likely: [Names; SUPERBLOCK_LOG2 + 1],
     /// What is known about predictions for the superblock.
     pub memory: Memory,
+}
+
+/// What is known about the predictions of a block from one reference frame.
+struct Single {
+    candidates: Candidates,
+    common: CommonParts,
+    /// The way that needs no more bits.
+    known: InterMode,
+    /// The number of the way with a new vector.
+    new: usize,
+    /// The lowest estimate of all ways.
+    estimate: f32,
 }
 
 /// Some reference frames, with one bit for each name.
@@ -79,6 +78,7 @@ impl Default for InterSearch {
         InterSearch {
             room: Room::default(),
             ways: Vec::new(),
+            singles: Vec::new(),
             found: Box::new([[None; 64]; 8]),
             likely: Default::default(),
             memory: Memory::default(),
@@ -130,15 +130,25 @@ impl Search<'_> {
     /// cost, or infinity if it is more than the limit.
     pub(super) fn search_all_modes(&mut self, block: PlannedBlock, limit: f32) -> f32 {
         let mut ways = std::mem::take(&mut self.inter.ways);
-        let estimate = self.rank_ways(&block, &mut ways);
-        let intra_factor = INTRA_FACTORS[usize::from(self.frame.header.refresh == 0)];
-        let is_intra_likely = self.rank_luma_modes(&block, intra_factor * estimate).is_finite();
+        let samples = block.size.width() * block.size.height();
+        let highest = self.effort.blocks.limit(0, limit, samples);
+        let estimate = self.rank_ways(&block, &mut ways, highest);
+        if ways[0].estimate > highest {
+            self.inter.ways = ways;
+            return f32::INFINITY;
+        }
+        let intra_limit = self.effort.intra.limit(0, estimate, samples);
+        let is_intra_likely = self.rank_luma_modes(&block, intra_limit).is_finite();
         let area = self.block_area(&block, 0..self.planes.len());
         let mut comparison = self.compare(area, WHOLE, limit);
         if self.frame.allows_skip_mode(block.size) {
             self.attempt(&mut comparison, (), |s, limit| s.encode_without_details(block, limit));
         }
-        for way in ways.iter().take(TRIED_WAYS) {
+        for (rank, way) in ways.iter().enumerate() {
+            let limit = self.effort.tried_ways.limit(rank, ways[0].estimate, samples);
+            if rank > 0 && way.estimate > limit {
+                break;
+            }
             let block = PlannedBlock { inter: Some(way.mode), ..block };
             self.attempt(&mut comparison, (), |s, limit| s.encode_inter(block, way.bits, limit));
         }
@@ -150,43 +160,48 @@ impl Search<'_> {
     }
 
     /// Finds ways to predict a block, with the best ones first. Returns the lowest estimate of the
-    /// costs before looking closer.
-    fn rank_ways(&mut self, block: &PlannedBlock, ways: &mut Vec<Way>) -> f32 {
+    /// costs before looking closer. This does not happen if it is far higher than `highest`.
+    fn rank_ways(&mut self, block: &PlannedBlock, ways: &mut Vec<Way>, highest: f32) -> f32 {
         ways.clear();
-        let inter = self.frame.inter.expect("there are reference frames");
+        let samples = block.size.width() * block.size.height();
         let mut vectors = [Mv::ZERO; 8];
-        // The lowest estimate for each reference frame
-        let mut ranking: Vec<(f32, i8)> = Vec::new();
-        let likely = self.likely_references(block);
-        for &name in inter.names.iter().filter(|&&name| likely >> name & 1 == 1) {
-            let first = ways.len();
-            let references = [name, NONE];
-            let candidates = self.find_candidates(block, references);
-            let motion_modes = self.count_motion_modes(block, name);
-            let known = InterMode { motion_modes, ..InterMode::nearest(references, &candidates) };
-            let common = self.count_common_parts(block, &known);
-            self.add_way(block, common, known, ways);
-            for index in (1..4).filter(|&i| i == 1 || candidates.count > i) {
-                let mv = candidates.vectors(index);
-                let way = InterMode { mode: mode::NEAR_MV, mv, index: index as u8, ..known };
-                self.add_way(block, common, way, ways);
+        let mut found = std::mem::take(&mut self.inter.singles);
+        self.find_whole_motion(block, ways, &mut found);
+        found.sort_by(|a, b| a.estimate.total_cmp(&b.estimate));
+        // Then between the samples, where this is worth it
+        let mut lowest = found[0].estimate;
+        for (rank, single) in found.iter_mut().enumerate() {
+            let name = single.known.references[0];
+            let whole = ways[single.new].mode.mv;
+            vectors[name as usize] = whole[0];
+            if single.estimate > self.effort.motion.limit(rank, lowest, samples) {
+                continue;
             }
-            let way = InterMode { mode: mode::GLOBAL_MV, mv: candidates.global, ..known };
-            self.add_way(block, common, way, ways);
-            let mv = self.find_motion(block, name, &candidates);
+            let mv = self.refine_motion(block, name, &single.candidates, whole[0]);
             vectors[name as usize] = mv;
-            let way = InterMode { mv: [mv, Mv::ZERO], ..known };
-            self.add_new_way(block, common, &candidates, way, ways);
-            let estimates = ways[first..].iter().map(|way| way.estimate);
-            ranking.push((estimates.fold(f32::INFINITY, f32::min), name));
+            if mv != whole[0] {
+                let way = InterMode { mv: [mv, Mv::ZERO], ..single.known };
+                let way = self.new_way(block, single.common, &single.candidates, way, ways);
+                ways[single.new] = way;
+                single.estimate = single.estimate.min(way.estimate);
+                lowest = lowest.min(way.estimate);
+            }
         }
+        // The lowest estimate for each reference frame
+        let mut ranking: Vec<(f32, i8)> =
+            found.iter().map(|single| (single.estimate, single.known.references[0])).collect();
+        self.inter.singles = found;
         ranking.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let best = |count: usize| {
-            ranking.iter().take(count).fold(0, |all, &(_, name)| all | names([name, NONE]))
+        let effort = self.effort;
+        let best = |rule: Rule| {
+            let limit = |rank: usize| rule.limit(rank, ranking[0].0, samples);
+            let good = ranking.iter().enumerate().take_while(|(rank, way)| way.0 <= limit(*rank));
+            good.fold(0, |all, (_, &(_, name))| all | names([name, NONE]))
         };
-        let combined = best(COMBINED_REFERENCES);
+        let combined = best(effort.combined_references);
         let is_small = block.size.width().min(block.size.height()) < 8;
         let is_likely = |pair: &&[i8; 2]| !is_small && names(**pair) & !combined == 0;
+        let inter = self.frame.inter.expect("there are reference frames");
         for &references in inter.pairs.iter().filter(is_likely) {
             let candidates = self.find_candidates(block, references);
             let known = InterMode::nearest(references, &candidates);
@@ -198,7 +213,8 @@ impl Search<'_> {
                 self.add_way(block, common, way, ways);
             }
             let mv = references.map(|name| vectors[name as usize]);
-            self.add_new_way(block, common, &candidates, InterMode { mv, ..known }, ways);
+            let way = InterMode { mv, ..known };
+            ways.push(self.new_way(block, common, &candidates, way, ways));
             for (mode, new) in [(mode::NEAREST_NEW_MV, 1), (mode::NEW_NEAREST_MV, 0)] {
                 let predicted = candidates.vectors(0);
                 let mut mixed = predicted;
@@ -217,20 +233,36 @@ impl Search<'_> {
         ways.sort_by(|a, b| a.estimate.total_cmp(&b.estimate));
         if block.size.width() == block.size.height() {
             self.inter.likely[block.size.width_log2()] =
-                best(LIKELY_REFERENCES) | names(ways[0].mode.references);
+                best(effort.likely_references) | names(ways[0].mode.references);
         }
-        let is_pair = |way: &&Way| way.mode.references[1] != NONE;
-        if let Some(&pair) = ways.iter().take(MEASURED_WAYS).find(is_pair) {
-            self.refine_pair(block, pair, ways);
-            ways.sort_by(|a, b| a.estimate.total_cmp(&b.estimate));
+        let pair = ways.iter().position(|way| way.mode.references[1] != NONE);
+        if let Some(rank) = pair {
+            let limit = self.effort.pair_motion.limit(rank, ways[0].estimate, samples);
+            if ways[rank].estimate <= limit {
+                self.refine_pair(block, ways[rank], ways);
+                ways.sort_by(|a, b| a.estimate.total_cmp(&b.estimate));
+            }
         }
 
         // Looks closer at the best ones.
         let estimate = ways[0].estimate;
-        ways.truncate(MEASURED_WAYS);
-        for way in ways.iter_mut() {
-            self.choose_filters(block, way);
-            self.choose_motion_mode(block, way);
+        if estimate > 1.5 * highest {
+            return estimate;
+        }
+        let is_worth = |rule: Rule, rank: usize, way: &Way| {
+            way.estimate <= rule.limit(rank, estimate, samples)
+        };
+        let count = (1..ways.len()).find(|&i| !is_worth(effort.measured_ways, i, &ways[i]));
+        ways.truncate(count.unwrap_or(ways.len()));
+        for (rank, way) in ways.iter_mut().enumerate() {
+            let choices =
+                [effort.filters, effort.motion_modes].map(|rule| is_worth(rule, rank, way));
+            if choices[0] {
+                self.choose_filters(block, way);
+            }
+            if choices[1] {
+                self.choose_motion_mode(block, way);
+            }
             let block = PlannedBlock { inter: Some(way.mode), ..*block };
             self.predict_inter_apart(&block);
             let size = block.size.max_tx_size();
@@ -239,6 +271,43 @@ impl Search<'_> {
         }
         ways.sort_by(|a, b| a.estimate.total_cmp(&b.estimate));
         estimate
+    }
+
+    /// Finds ways to predict a block from each of the likely reference frames, with motion by whole
+    /// samples if it is new.
+    fn find_whole_motion(
+        &mut self,
+        block: &PlannedBlock,
+        ways: &mut Vec<Way>,
+        found: &mut Vec<Single>,
+    ) {
+        found.clear();
+        let inter = self.frame.inter.expect("there are reference frames");
+        let likely = self.likely_references(block);
+        for &name in inter.names.iter().filter(|&&name| likely >> name & 1 == 1) {
+            let first = ways.len();
+            let references = [name, NONE];
+            let candidates = self.find_candidates(block, references);
+            let motion_modes = self.count_motion_modes(block, name);
+            let known = InterMode { motion_modes, ..InterMode::nearest(references, &candidates) };
+            let common = self.count_common_parts(block, &known);
+            self.add_way(block, common, known, ways);
+            for index in (1..4).filter(|&i| i == 1 || candidates.count > i) {
+                let mv = candidates.vectors(index);
+                let way = InterMode { mode: mode::NEAR_MV, mv, index: index as u8, ..known };
+                self.add_way(block, common, way, ways);
+            }
+            let way = InterMode { mode: mode::GLOBAL_MV, mv: candidates.global, ..known };
+            self.add_way(block, common, way, ways);
+            let mv = self.find_motion(block, name, &candidates);
+            let way = InterMode { mv: [mv, Mv::ZERO], ..known };
+            let way = self.new_way(block, common, &candidates, way, ways);
+            let new = ways.len();
+            ways.push(way);
+            let estimates = ways[first..].iter().map(|way| way.estimate);
+            let estimate = estimates.fold(f32::INFINITY, f32::min);
+            found.push(Single { candidates, common, known, new, estimate });
+        }
     }
 
     /// The reference frames to compare for a block: the best ones for the square around it, and
@@ -262,6 +331,12 @@ impl Search<'_> {
         self.inter.likely[square.log2] = Names::MAX;
     }
 
+    /// The same for a square that will not be tried as a single block. The reference frames that
+    /// are likely are those for the larger square around it.
+    pub(super) fn expect_references_from_above(&mut self, square: Square) {
+        self.inter.likely[square.log2] = self.inter.likely[square.log2 + 1];
+    }
+
     /// Lets halves of a square use the same reference frames as its quarters.
     pub(super) fn expect_references_of_quarters(&mut self, square: Square) {
         let length = square.length4();
@@ -278,7 +353,8 @@ impl Search<'_> {
         let candidates = self.find_candidates(block, way.mode.references);
         let mut mode = InterMode { filters: [0; 2], ..way.mode };
         let predicted = candidates.vectors(0);
-        for list in 0..2 {
+        for round in 0..2 * self.effort.pair_rounds {
+            let list = round % 2;
             let start = mode.mv[list];
             mode.mv[list] = refine(start, self.frame.vector_step(), |mv| {
                 mode.mv[list] = mv;
@@ -288,7 +364,7 @@ impl Search<'_> {
         }
         if mode.mv != way.mode.mv {
             let common = self.count_common_parts(block, &mode);
-            self.add_new_way(block, common, &candidates, mode, ways);
+            ways.push(self.new_way(block, common, &candidates, mode, ways));
         }
     }
 
@@ -405,15 +481,16 @@ impl Search<'_> {
         CommonParts { references, filters }
     }
 
-    /// Adds a way with new vectors. The candidate for which they need the fewest bits is chosen.
-    fn add_new_way(
+    /// A way with new vectors. The candidate for which they need the fewest bits is chosen. `ways`
+    /// are those that are known already.
+    fn new_way(
         &mut self,
         block: &PlannedBlock,
         common: CommonParts,
         candidates: &Candidates,
         way: InterMode,
-        ways: &mut Vec<Way>,
-    ) {
+        ways: &[Way],
+    ) -> Way {
         let mode = if way.references[1] == NONE { mode::NEW_MV } else { mode::NEW_NEW_MV };
         let choices = (0..3).filter(|&i| i == 0 || candidates.count > i).map(|i| {
             let predicted = candidates.vectors(i);
@@ -422,10 +499,10 @@ impl Search<'_> {
         });
         let best = choices.min_by_key(|&(parts, _)| parts);
         let (_, best) = best.expect("there is at least one candidate");
-        self.add_way(block, common, best, ways);
+        self.estimate_way(block, common, best, ways)
     }
 
-    /// Adds a way to predict a block, with an estimate of its cost.
+    /// Adds a way to predict a block.
     fn add_way(
         &mut self,
         block: &PlannedBlock,
@@ -433,6 +510,18 @@ impl Search<'_> {
         mode: InterMode,
         ways: &mut Vec<Way>,
     ) {
+        ways.push(self.estimate_way(block, common, mode, ways));
+    }
+
+    /// Estimates what it costs to predict a block in a certain way. `ways` are those that are
+    /// known already.
+    fn estimate_way(
+        &mut self,
+        block: &PlannedBlock,
+        common: CommonParts,
+        mode: InterMode,
+        ways: &[Way],
+    ) -> Way {
         let filters = if mode.has_filters(block.size) { common.filters } else { 0 };
         let motion = self.count_parts(|writer| writer.motion(&mode));
         let bits = (common.references + motion + filters) as f32 * PART_PRICE;
@@ -440,7 +529,7 @@ impl Search<'_> {
         let known = ways.iter().find(is_same).map(|way| way.difference);
         let difference = known.unwrap_or_else(|| self.difference(block, &mode));
         let estimate = bits + difference * self.quality.estimate_prices[0];
-        ways.push(Way { mode, bits, difference, estimate });
+        Way { mode, bits, difference, estimate }
     }
 
     /// Estimates how much the luma samples are off if a block is predicted in a certain way. The
@@ -537,23 +626,30 @@ impl Search<'_> {
         self.predict_inter(&block);
         let (place, size) = ((block.row, block.column), block.size.max_tx_size());
         let mut outcome = self.encode_tree(&mut block, place, size, 0);
+        let costs = |outcome: &Outcome| {
+            [outcome.cost() + skip_bits[0], outcome.first_error + skip_bits[1]]
+                .map(|cost| mode_bits + cost)
+        };
         for plane in 1..planes {
+            // The color planes only add to the costs.
+            if costs(&outcome).iter().all(|&cost| cost >= limit) {
+                return f32::INFINITY;
+            }
             outcome.add(self.encode_color(&block, plane, start));
         }
-        let costs = [outcome.cost() + skip_bits[0], outcome.first_error + skip_bits[1]];
-        if costs[0] < costs[1] {
+        let [cost, skip_cost] = costs(&outcome);
+        if cost.min(skip_cost) >= limit {
+            return f32::INFINITY;
+        }
+        if cost < skip_cost {
             self.rebuild(&block, start);
         } else {
             self.plan.truncate(start);
             self.edges = edges;
             (block.skip, block.tx_splits) = (true, 0);
         }
-        let cost = mode_bits + costs[0].min(costs[1]);
-        if cost >= limit {
-            return f32::INFINITY;
-        }
         self.finish_inter(block);
-        cost
+        cost.min(skip_cost)
     }
 
     /// Encodes a block as the average of the two closest frames, without any further details.
@@ -641,7 +737,10 @@ impl Search<'_> {
         whole.bits += self.count_bits(|writer| writer.tx_split(block, place, size, depth, false));
         // Large transforms have only the lower half of the frequencies.
         let is_cut = size.longer() == 4;
-        if size == TxSize::T4x4 || count == 0 && !is_cut {
+        let samples = size.width() * size.height();
+        let can_split =
+            size != TxSize::T4x4 && self.effort.splits[depth].allows(whole.cost(), samples);
+        if !can_split || count == 0 && !is_cut {
             return whole;
         }
 
@@ -654,6 +753,9 @@ impl Search<'_> {
                 0 => self.encode_tree(block, place, part, i + 1),
                 _ => self.encode_part(block, place, part),
             });
+            if split.cost() >= whole.cost() {
+                break;
+            }
         }
         if split.cost() < whole.cost() {
             block.tx_splits |= 1 << number;
@@ -724,7 +826,7 @@ impl Search<'_> {
         let (source, predicted) = (&self.frame.source[plane], &self.planes[plane]);
         let samples = (source.tail(y, x), source.stride());
         self.coder.subtract(samples, (predicted.tail(y, x), predicted.stride()), size);
-        let coded = self.choose_levels(block, plane, place, size, color_type, TRIED_TYPES);
+        let coded = self.choose_levels(block, plane, place, size, color_type, Effort::MAX_TYPES);
         self.add_levels(plane, place, size, &coded);
         let count = coded.count;
         let area = (size.width4(), size.height4());

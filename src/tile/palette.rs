@@ -181,9 +181,9 @@ impl Tile<'_> {
             let last = (diagonal + 1).saturating_sub(visible_height);
             for x in (last..=first).rev() {
                 let y = diagonal - x;
-                let (order, context) = color_order(&map[..], 64, x, y);
-                let symbol = self.symbols.symbol_of(colors, &mut cdfs[context]);
-                map[y * 64 + x] = order[symbol];
+                let near = NearColors::new(&map[..], 64, x, y);
+                let place = self.symbols.symbol_of(colors, &mut cdfs[near.context]);
+                map[y * 64 + x] = near.color_at(place);
             }
         }
         // Samples behind the edge of the frame repeat the last ones.
@@ -216,42 +216,69 @@ pub(crate) fn merge_colors(above: &[u16], left: &[u16]) -> ([u16; 16], usize) {
     (all, count)
 }
 
-/// Sorts the colors so that those of the samples around come first. The second result depends on
-/// how many of these samples have the same color. `map` has the index of each sample in rows of
-/// `stride`.
-pub(crate) fn color_order(map: &[u8], stride: usize, x: usize, y: usize) -> ([u8; 8], usize) {
-    // Up to three colors with their weights, in the order of their numbers
-    let mut scores = [0u8; 8];
-    let at = y * stride + x;
-    if x > 0 {
-        scores[usize::from(map[at - 1])] += 2;
-    }
-    if x > 0 && y > 0 {
-        scores[usize::from(map[at - stride - 1])] += 1;
-    }
-    if y > 0 {
-        scores[usize::from(map[at - stride])] += 2;
-    }
-    let mut order = [0, 1, 2, 3, 4, 5, 6, 7];
-    for i in 0..3 {
-        // Move the first color with the highest weight here. The others keep their order.
-        let mut best = i;
-        for j in i + 1..8 {
-            if scores[j] > scores[best] {
-                best = j;
-            }
+/// The colors of the samples around one, by their numbers.
+///
+/// The color of a sample is stored as its place in a list of all colors. This list starts with the
+/// ones here, and the others follow in the order of their numbers.
+#[derive(Clone, Copy)]
+pub(crate) struct NearColors {
+    /// Up to three different colors, with the most likely ones first.
+    colors: [u8; 3],
+    count: usize,
+    /// This depends on how many of the samples have the same color.
+    pub context: usize,
+}
+
+impl NearColors {
+    /// Looks at the samples to the left, above, and between them. At least one of these must exist.
+    /// `map` has the colors of all samples in rows of `stride`.
+    #[inline(always)]
+    pub fn new(map: &[u8], stride: usize, x: usize, y: usize) -> Self {
+        let at = y * stride + x;
+        if x == 0 || y == 0 {
+            let only = map[if x == 0 { at - stride } else { at - 1 }];
+            return NearColors { colors: [only; 3], count: 1, context: 0 };
         }
-        scores[i..=best].rotate_right(1);
-        order[i..=best].rotate_right(1);
+        let (corner, above, left) = (map[at - stride - 1], map[at - stride], map[at - 1]);
+        // The one in the corner says less than the others.
+        let (colors, count, context) = if left == above {
+            match corner == left {
+                true => ([left; 3], 1, 4),
+                false => ([left, corner, corner], 2, 3),
+            }
+        } else if corner == left {
+            ([left, above, above], 2, 2)
+        } else if corner == above {
+            ([above, left, left], 2, 2)
+        } else {
+            ([left.min(above), left.max(above), corner], 3, 1)
+        };
+        NearColors { colors, count, context }
     }
-    let context = match (scores[0], scores[1]) {
-        (2, 0) => 0,
-        (2, _) => 1,
-        (3, _) => 2,
-        (4, _) => 3,
-        _ => 4,
-    };
-    (order, context)
+
+    /// The place of a color in the list.
+    #[inline(always)]
+    pub fn place_of(&self, color: u8) -> usize {
+        let near = &self.colors[..self.count];
+        if let Some(place) = near.iter().position(|&near| near == color) {
+            return place;
+        }
+        // Every larger number that comes first moves it back.
+        usize::from(color) + near.iter().filter(|&&near| near > color).count()
+    }
+
+    /// The color at a place in the list.
+    #[inline(always)]
+    pub fn color_at(&self, place: usize) -> u8 {
+        let mut near = self.colors;
+        let near = &mut near[..self.count];
+        if place < near.len() {
+            return near[place];
+        }
+        near.sort_unstable();
+        let first = (place - near.len()) as u8;
+        near.iter().fold(first, |color, &near| color + u8::from(near <= color))
+    }
 }
 
 /// How many bits are needed for numbers below `value`.
@@ -259,5 +286,54 @@ pub(crate) fn ceil_log2(value: u32) -> u32 {
     match value {
         0 | 1 => 0,
         _ => 32 - (value - 1).leading_zeros(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// All colors in their order, like in the specification: the colors around get points, and
+    /// those with the most points come first.
+    fn sort_colors(map: &[u8; 4], x: usize, y: usize) -> ([u8; 8], usize) {
+        let mut points = [0; 8];
+        let mut add = |i: usize, value: usize| points[usize::from(map[i])] += value;
+        if x > 0 {
+            add(y * 2, 2);
+        }
+        if y > 0 {
+            add(x, 2);
+        }
+        if x > 0 && y > 0 {
+            add(0, 1);
+        }
+        let mut order = [0, 1, 2, 3, 4, 5, 6, 7];
+        order.sort_by_key(|&color| std::cmp::Reverse(points[usize::from(color)]));
+        points.sort_unstable();
+        let context = match points[5..] {
+            [0, 0, 2] => 0,
+            [1, 2, 2] => 1,
+            [0, 2, 3] => 2,
+            [0, 1, 4] => 3,
+            [0, 0, 5] => 4,
+            _ => unreachable!("there are no other sums"),
+        };
+        (order, context)
+    }
+
+    #[test]
+    fn near_colors_come_first() {
+        for i in 0..512 {
+            let map = [i % 8, i / 8 % 8, i / 64, 0].map(|color| color as u8);
+            for (x, y) in [(1, 0), (0, 1), (1, 1)] {
+                let (order, context) = sort_colors(&map, x, y);
+                let near = NearColors::new(&map, 2, x, y);
+                assert_eq!(near.context, context, "{map:?} {x} {y}");
+                assert_eq!([0, 1, 2, 3, 4, 5, 6, 7].map(|i| near.color_at(i)), order);
+                for (place, color) in order.into_iter().enumerate() {
+                    assert_eq!(near.place_of(color), place, "{map:?} {x} {y} {color}");
+                }
+            }
+        }
     }
 }

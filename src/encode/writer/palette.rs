@@ -5,7 +5,7 @@ use crate::block::{mode, BlockSize};
 use crate::encode::palette::Palette;
 use crate::encode::plan::PlannedBlock;
 use crate::encode::symbol::SymbolSink;
-use crate::tile::palette::{ceil_log2, color_order};
+use crate::tile::palette::{ceil_log2, NearColors};
 
 /// Selects probabilities by the number of samples in a block.
 fn size_context(size: BlockSize) -> usize {
@@ -122,11 +122,9 @@ impl<S: SymbolSink> BlockWriter<'_, S> {
             let last = (diagonal + 1).saturating_sub(height);
             for x in (last..=first).rev() {
                 let y = diagonal - x;
-                let (order, context) = color_order(&palette.indices, palette.width, x, y);
-                let index = palette.indices[y * palette.width + x];
-                let symbol = order.iter().position(|&other| other == index);
-                let symbol = symbol.expect("the order has all colors");
-                self.symbols.symbol_of(count, symbol, &mut cdfs[context]);
+                let near = NearColors::new(&palette.indices, palette.width, x, y);
+                let place = near.place_of(palette.indices[y * palette.width + x]);
+                self.symbols.symbol_of(count, place, &mut cdfs[near.context]);
             }
         }
     }

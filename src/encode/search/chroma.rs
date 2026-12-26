@@ -1,5 +1,6 @@
 //! Choosing how to predict the color samples of a block.
 
+use super::luma::keep_best;
 use super::palette::PaletteChoice;
 use super::{Around, Candidate, Comparison, Search, CHROMA};
 use crate::block::mode;
@@ -7,9 +8,6 @@ use crate::encode::palette::Palette;
 use crate::encode::plan::PlannedBlock;
 use crate::encode::writer::allows_cfl;
 use crate::predict::intra::IntraMode;
-
-/// So many modes are tried after looking at the estimates, besides the prediction from luma.
-const TRIED_MODES: usize = 3;
 
 impl Search<'_> {
     /// Finds the best mode and levels for the color samples of a block. The luma samples must
@@ -28,7 +26,9 @@ impl Search<'_> {
                 self.try_chroma(&mut comparison, block, bits, None);
             }
         }
-        for candidate in candidates.iter().take(TRIED_MODES) {
+        let samples = block.uv_size.width() * block.uv_size.height();
+        keep_best(&mut candidates, self.effort.color_modes, samples);
+        for candidate in &candidates {
             let block = PlannedBlock { chroma: candidate.mode, ..*block };
             self.try_chroma(&mut comparison, block, candidate.bits, None);
         }

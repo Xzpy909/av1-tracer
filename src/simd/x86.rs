@@ -629,6 +629,16 @@ macro_rules! instructions {
             fn load_rows<T: Short, const W: usize>(self, rows: Rows<T, W>, y: usize) -> $shorts {
                 $load_rows(rows, y)
             }
+
+            #[inline(always)]
+            fn find_closest(
+                self,
+                block: Rows<u8, 8>,
+                others: Rows<u8, 16>,
+                prices: &[u16; 8],
+            ) -> (u16, usize) {
+                find_closest(block, others, prices)
+            }
         }
     )*};
 }
@@ -1135,6 +1145,23 @@ fn alternate16(first: __m256i, second: __m256i) -> __m256i {
 #[inline(always)]
 fn alternate32(first: __m512i, second: __m512i) -> __m512i {
     run!(_mm512_mask_blend_epi16(0xAAAA_AAAA, first, second))
+}
+
+/// See [`Simd::find_closest`].
+#[inline(always)]
+fn find_closest(block: Rows<u8, 8>, others: Rows<u8, 16>, prices: &[u16; 8]) -> (u16, usize) {
+    run! {
+        let mut sums = _mm_loadu_si128(prices.as_ptr().cast());
+        for y in 0..8 {
+            let row = _mm_loadl_epi64(block.row(y).as_ptr().cast());
+            let others = _mm_loadu_si128(others.row(y).as_ptr().cast());
+            // The left half of the row, and then the right one
+            sums = _mm_adds_epu16(sums, _mm_mpsadbw_epu8::<0b000>(others, row));
+            sums = _mm_adds_epu16(sums, _mm_mpsadbw_epu8::<0b101>(others, row));
+        }
+        let best = _mm_cvtsi128_si32(_mm_minpos_epu16(sums)) as u32;
+        (best as u16, (best >> 16) as usize)
+    }
 }
 
 /// Adds up the absolute differences between two blocks whose rows have `W` bytes: 4, 8, or a

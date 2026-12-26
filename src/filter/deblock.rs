@@ -81,20 +81,20 @@ impl Deblock {
         }
     }
 
-    /// Smooths all edges of one plane in some rows, which must be all of the frame or a part that
-    /// starts where no edge is smoothed.
+    /// Smooths the vertical edges in some rows of one plane, and then the horizontal edges at the
+    /// top of others.
     pub fn smooth_plane(
         &self,
         frame: &CodedFrame,
         plane: usize,
         samples: &mut Grid<u16>,
-        rows: Range<usize>,
+        [vertical, horizontal]: [Range<usize>; 2],
     ) {
         for filter in self.filters(frame, Pass::Vertical).filter(|filter| filter.plane == plane) {
-            filter.filter_vertical_edges(samples, rows.clone());
+            filter.filter_vertical_edges(samples, vertical.clone());
         }
         for filter in self.filters(frame, Pass::Horizontal).filter(|filter| filter.plane == plane) {
-            filter.filter_horizontal_edges(samples, rows.clone());
+            filter.filter_horizontal_edges(samples, horizontal.clone());
         }
     }
 }

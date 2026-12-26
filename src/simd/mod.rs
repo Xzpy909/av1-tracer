@@ -70,6 +70,16 @@ pub(crate) trait Simd: Copy {
     /// Loads as many rows as the vector has room for, one after the other. `y` is the first one, and
     /// `W` is 4 or 8.
     fn load_rows<T: Short, const W: usize>(self, rows: Rows<T, W>, y: usize) -> Self::Shorts;
+
+    /// Compares a block of 8x8 bytes with 8 others, which start next to each other. Returns the
+    /// lowest sum of a price and the absolute differences, and the first place that has it. Sums do
+    /// not get larger than `u16::MAX`.
+    fn find_closest(
+        self,
+        block: Rows<u8, 8>,
+        others: Rows<u8, 16>,
+        prices: &[u16; 8],
+    ) -> (u16, usize);
 }
 
 /// `Simd::LANES` floating point numbers.

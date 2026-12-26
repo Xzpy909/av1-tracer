@@ -4,6 +4,7 @@
 use super::pyramid::{difference, Pyramid, SmallPlane};
 use crate::block::Mv;
 use crate::grid::Grid;
+use crate::simd::{dispatch, Rows, Simd};
 
 /// How far something moves down and to the right, in whole samples.
 pub(super) type Offset = (i32, i32);
@@ -32,8 +33,18 @@ pub(super) fn guess_motion(current: &Pyramid, reference: &Pyramid) -> Guesses {
     guesses
 }
 
-/// Finds the motion in a copy, starting with what is known from the one with half of the size.
-fn compare_copies(
+dispatch! {
+    /// Finds the motion in a copy, starting with what is known from the one with half of the size.
+    fn compare_copies(
+        current: &SmallPlane,
+        reference: &SmallPlane,
+        smaller: Option<&Guesses>,
+    ) -> Guesses = compare_copies_with;
+}
+
+#[inline(always)]
+fn compare_copies_with(
+    simd: impl Simd,
     current: &SmallPlane,
     reference: &SmallPlane,
     smaller: Option<&Guesses>,
@@ -42,10 +53,10 @@ fn compare_copies(
     let mut found = Grid::new(0..rows, 0..columns, (0, 0));
     for row in 0..rows {
         for column in 0..columns {
-            let mut block = Block::new(current, reference, row, column);
+            let mut block = Block::new(simd, current, reference, row, column);
             match smaller {
-                Some(smaller) => block.start_with(smaller, &found),
-                None => block.look_everywhere(),
+                Some(smaller) => block.start_with(simd, smaller, &found),
+                None => block.look_everywhere(simd),
             }
             found[(row, column)] = block.offset;
         }
@@ -177,48 +188,64 @@ impl<F: FnMut(Mv) -> f32> Refinement<F> {
 struct Block<'a> {
     row: usize,
     column: usize,
-    current: &'a SmallPlane,
+    samples: Rows<'a, u8, SIZE>,
     reference: &'a SmallPlane,
     offset: Offset,
-    cost: u32,
+    cost: u16,
 }
 
 impl<'a> Block<'a> {
-    fn new(current: &'a SmallPlane, reference: &'a SmallPlane, row: usize, column: usize) -> Self {
-        let mut block = Block { row, column, current, reference, offset: (0, 0), cost: u32::MAX };
-        block.attempt((0, 0));
+    #[inline(always)]
+    fn new(
+        simd: impl Simd,
+        current: &'a SmallPlane,
+        reference: &'a SmallPlane,
+        row: usize,
+        column: usize,
+    ) -> Self {
+        let samples = current.tail((row * SIZE) as isize, (column * SIZE) as isize);
+        let samples = Rows::new((samples, current.stride), SIZE);
+        let mut block = Block { row, column, samples, reference, offset: (0, 0), cost: u16::MAX };
+        block.attempt::<1>(simd, (0, 0));
         block
     }
 
-    /// Looks at another place, and keeps it if it is better.
-    fn attempt(&mut self, offset: Offset) {
-        let (y, x) = ((self.row * SIZE) as isize, (self.column * SIZE) as isize);
-        let place = (y + offset.0 as isize, x + offset.1 as isize);
+    /// Looks at up to 8 places next to each other, and keeps the best one if it is better. The
+    /// offset is that of the first one.
+    #[inline(always)]
+    fn attempt<const COUNT: usize>(&mut self, simd: impl Simd, (y, x): Offset) {
+        let row = (self.row * SIZE) as isize + y as isize;
+        let column = (self.column * SIZE) as isize + x as isize;
         // The motion of other blocks can lead too far away.
-        if !self.reference.has_block(place, (SIZE, SIZE), 0) {
+        if !self.reference.has_block((row, column), (2 * SIZE, SIZE), 0) {
             return;
         }
-        let samples = (self.current.tail(y, x), self.current.stride);
-        let other = (self.reference.tail(place.0, place.1), self.reference.stride);
-        let cost = difference(samples, other, (SIZE, SIZE))
+        let mut prices = [u16::MAX; 8];
+        for i in 0..COUNT {
             // Without a clear difference, things do not move.
-            + (offset.0.unsigned_abs() + offset.1.unsigned_abs()).min(16);
+            prices[i] = (y.abs() + (x + i as i32).abs()).min(16) as u16;
+        }
+        let others = Rows::new((self.reference.tail(row, column), self.reference.stride), SIZE);
+        let (cost, i) = simd.find_closest(self.samples, others, &prices);
         if cost < self.cost {
-            (self.offset, self.cost) = (offset, cost);
+            (self.offset, self.cost) = ((y, x + i as i32), cost);
         }
     }
 
-    fn look_everywhere(&mut self) {
+    #[inline(always)]
+    fn look_everywhere(&mut self, simd: impl Simd) {
         for y in -RANGE..=RANGE {
-            for x in -RANGE..=RANGE {
-                self.attempt((y, x));
+            for x in (-RANGE..RANGE).step_by(8) {
+                self.attempt::<8>(simd, (y, x));
             }
+            self.attempt::<1>(simd, (y, RANGE));
         }
     }
 
     /// Looks around the best place for the blocks nearby: those in the copy with half of the size,
     /// and those that come before in this one.
-    fn start_with(&mut self, smaller: &Guesses, found: &Guesses) {
+    #[inline(always)]
+    fn start_with(&mut self, simd: impl Simd, smaller: &Guesses, found: &Guesses) {
         let (last_row, last_column) = (smaller.rows().end - 1, smaller.columns().end - 1);
         // The block with the same samples, and the one that is next to it on the same side
         let both = |i: usize, last: usize| {
@@ -227,19 +254,19 @@ impl<'a> Block<'a> {
         for row in both(self.row, last_row) {
             for column in both(self.column, last_column) {
                 let (y, x) = smaller[(row, column)];
-                self.attempt((2 * y, 2 * x));
+                self.attempt::<1>(simd, (2 * y, 2 * x));
             }
         }
         if self.row > 0 {
-            self.attempt(found[(self.row - 1, self.column)]);
+            self.attempt::<1>(simd, found[(self.row - 1, self.column)]);
         }
         if self.column > 0 {
-            self.attempt(found[(self.row, self.column - 1)]);
+            self.attempt::<1>(simd, found[(self.row, self.column - 1)]);
         }
         for _ in 0..2 {
             let (y, x) = self.offset;
-            for i in (0..9).filter(|&i| i != 4) {
-                self.attempt((y + i / 3 - 1, x + i % 3 - 1));
+            for y in y - 1..=y + 1 {
+                self.attempt::<3>(simd, (y, x - 1));
             }
             if self.offset == (y, x) {
                 break;

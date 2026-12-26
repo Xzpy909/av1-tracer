@@ -125,6 +125,25 @@ fn prediction_between_frames() {
     assert!(3 * with < 2 * without, "{with} bytes instead of {without}");
 }
 
+/// Higher speeds need more data, although they also lose a bit more.
+#[test]
+fn speeds() {
+    let frames = &decode(video("inter.ivf")).unwrap();
+    let results: Vec<(usize, f64)> = [0, 2, 4, 7]
+        .into_iter()
+        .map(|speed| {
+            let mut settings = settings(60);
+            (settings.speed, settings.bit_depth) = (speed, Some(frames[0].bit_depth()));
+            let packets = encode_video(frames, settings);
+            let errors = packets.iter().zip(frames).map(|(p, frame)| error(frame, &p.frame));
+            let size = packets.iter().map(|packet| packet.data.len()).sum();
+            (size, errors.sum::<f64>() / frames.len() as f64)
+        })
+        .collect();
+    assert!(results.windows(2).all(|pair| pair[0].0 < pair[1].0), "{results:?}");
+    assert!(results.iter().all(|result| result.1 < 1.2 * results[0].1), "{results:?}");
+}
+
 #[test]
 fn any_number_of_threads() {
     let frames = &decode(video("inter.ivf")).unwrap();
@@ -188,6 +207,9 @@ fn wrong_input() {
     let mut with_9_bits = settings(100);
     with_9_bits.bit_depth = Some(9);
     assert!(matches!(Encoder::new(with_9_bits), Err(EncodeError::Invalid(_))));
+    let mut too_fast = settings(100);
+    too_fast.speed = 8;
+    assert!(matches!(Encoder::new(too_fast), Err(EncodeError::Invalid(_))));
 
     let mut encoder = Encoder::new(settings(100)).unwrap();
     encoder.encode(&new(3, 1, 8, gray, &[&[0, 9, 255]]).unwrap()).unwrap();

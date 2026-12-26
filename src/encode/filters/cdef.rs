@@ -86,9 +86,16 @@ impl Filters<'_> {
         &self,
         frame: &CodedFrame,
         planes: &[Grid<u16>],
-        blocks: &mut [Block],
+        blocks: &mut Vec<Block>,
         errors: &mut Errors,
     ) {
+        // A part of the blocks is enough. If there are all of them, this moves the pattern a bit
+        // from row to row.
+        let (count, step) = (blocks.len(), self.effort.direction_blocks);
+        let mut number = 0..;
+        let mut is_measured = |i: usize| (i + i / 8 * (step / 2)) % step == 0;
+        blocks.retain(|_| number.next().is_some_and(&mut is_measured));
+        let share = count as f32 / blocks.len() as f32;
         for block in blocks.iter_mut() {
             block.find_direction(&planes[0], frame.sequence.info.bit_depth);
         }
@@ -126,7 +133,7 @@ impl Filters<'_> {
                         0 => texture_error(results.source, *result, frame.sequence.info.bit_depth),
                         _ => result.error as f32,
                     };
-                    *sum += error * weight * self.weights[plane];
+                    *sum += error * weight * self.weights[plane] * share;
                 }
             }
         }

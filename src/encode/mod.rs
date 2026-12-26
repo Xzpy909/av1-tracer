@@ -7,6 +7,7 @@ mod copies;
 mod costs;
 mod differences;
 mod edges;
+mod effort;
 mod estimate;
 mod filters;
 mod frame;
@@ -42,6 +43,8 @@ use crate::header::{
 use crate::obu::ObuKind;
 use crate::threads::Threads;
 use bits::write_obu;
+pub(crate) use effort::DEFAULT_SPEED;
+use effort::FASTEST;
 use frame::{encode_frame, Original, Sources};
 use group::{Slots, GROUP_SIZE};
 use palette::has_few_colors;
@@ -64,6 +67,9 @@ pub struct EncoderSettings {
     /// the frames, but at least 10. This makes videos about 5 % smaller at the same quality than
     /// with 8, because less is lost by rounding.
     pub bit_depth: Option<u8>,
+    /// How fast to encode, from 0 to 7. With 0, files get as small as possible, and each step needs
+    /// less time and a bit more data for the same quality. The default is 2.
+    pub speed: u8,
     /// The largest number of frames from one key frame to the next. Players can only start at key
     /// frames, but they need much more data than others. The default is 240.
     pub key_distance: usize,
@@ -77,6 +83,7 @@ impl Default for EncoderSettings {
         EncoderSettings {
             quantizer: 100,
             bit_depth: None,
+            speed: DEFAULT_SPEED,
             key_distance: 240,
             threads: default_threads(),
         }
@@ -144,6 +151,7 @@ impl Encoder {
             return Err(EncodeError::Unsupported("encoding without any loss"));
         }
         settings.bit_depth.map_or(Ok(()), check_bit_depth)?;
+        check_speed(settings.speed)?;
         let threads = Threads::for_jobs(settings.threads);
         Ok(Encoder {
             settings,
@@ -280,6 +288,7 @@ fn order_hint(sequence: &SequenceHeader, number: usize) -> u32 {
 pub(crate) fn encode_image(
     frame: &Frame,
     quantizer: u8,
+    speed: u8,
     threads: usize,
 ) -> Result<(StreamInfo, Vec<u8>), EncodeError> {
     let size = FrameSize::new(frame.width(), frame.height());
@@ -320,8 +329,16 @@ pub(crate) fn encode_image(
     header.intrabc = repeats.is_some();
     header.screen_content = repeats.is_some() || has_few_colors(&original);
     let sources = repeats.map_or(Sources::Nowhere, Sources::SameFrame);
-    encode_frame(&original, &sequence, header, sources, &quality, threads, &mut data);
+    let (frame, _) = encode_frame(&original, &sequence, header, sources, &quality, speed, threads);
+    data.extend(frame);
     Ok((sequence.info, data))
+}
+
+pub(crate) fn check_speed(speed: u8) -> Result<(), EncodeError> {
+    if speed > FASTEST {
+        return Err(EncodeError::Invalid("the speed must be from 0 to 7"));
+    }
+    Ok(())
 }
 
 /// Some colors go only with planes of the same size and with the full range.
@@ -545,13 +562,14 @@ pub(crate) mod tests {
         let first = &frames[0];
         let settings = EncoderSettings { bit_depth: Some(first.bit_depth()), ..settings };
         let name = format!(
-            "{} of {}x{} {:?} with {} bits, quantizer {}",
+            "{} of {}x{} {:?} with {} bits, quantizer {}, speed {}",
             frames.len(),
             first.width(),
             first.height(),
             first.layout(),
             first.bit_depth(),
-            settings.quantizer
+            settings.quantizer,
+            settings.speed
         );
         let mut encoder = Encoder::new(settings).unwrap();
         let mut packets = Vec::new();
@@ -589,12 +607,15 @@ pub(crate) mod tests {
             (100, 75),
             (130, 200),
         ];
+        let mut random = Random::new(1);
         for (width, height) in sizes {
             for bit_depth in [8, 10, 12] {
                 for layout in ALL_LAYOUTS {
                     let frame = test_frame(width, height, bit_depth, layout);
                     for quantizer in [1, 60, 130, 255] {
-                        check(std::slice::from_ref(&frame), settings(quantizer));
+                        let speed = random.below(8) as u8;
+                        let settings = EncoderSettings { speed, ..settings(quantizer) };
+                        check(std::slice::from_ref(&frame), settings);
                     }
                 }
             }
@@ -666,10 +687,12 @@ pub(crate) mod tests {
 
     /// Encodes a frame as an image. Makes sure that the decoder gets the same samples as the
     /// encoder, and returns the size.
-    fn check_image(frame: &Frame, quantizer: u8, tools: Tools) -> usize {
+    fn check_image(frame: &Frame, quantizer: u8, speed: u8, tools: Tools) -> usize {
         let (width, height, layout) = (frame.width(), frame.height(), frame.layout());
         let bit_depth = frame.bit_depth();
-        let name = format!("{width}x{height} {layout:?}, {bit_depth} bits, {quantizer}, {tools:?}");
+        let name = format!(
+            "{width}x{height} {layout:?}, {bit_depth} bits, {quantizer}, {speed}, {tools:?}"
+        );
         let size = FrameSize::new(width, height);
         let sequence = sequence_header(&size, bit_depth, layout, frame.color());
         let sequence = SequenceHeader { screen_content: Choice::PerFrame, ..sequence };
@@ -689,8 +712,9 @@ pub(crate) mod tests {
         };
         let mut data = Vec::new();
         write_obu(ObuKind::SequenceHeader, &headers::write_sequence(&sequence), &mut data);
-        let expected =
-            encode_frame(&original, &sequence, header, sources, &quality, threads, &mut data);
+        let (encoded, expected) =
+            encode_frame(&original, &sequence, header, sources, &quality, speed, threads);
+        data.extend(encoded);
         let decoded = Decoder::new().decode(&data).unwrap();
         assert_same(&Frame { picture: expected.picture }, &decoded[0], &name);
         data.len()
@@ -698,12 +722,13 @@ pub(crate) mod tests {
 
     #[test]
     fn decoder_gets_the_same_text() {
+        let mut random = Random::new(1);
         for size in [(16, 16), (9, 30), (68, 90), (250, 170)] {
             for bit_depth in [8, 10, 12] {
                 for layout in ALL_LAYOUTS {
                     let frame = text_frame(size, bit_depth, layout);
                     for quantizer in [1, 90, 200] {
-                        check_image(&frame, quantizer, Tools::Palettes);
+                        check_image(&frame, quantizer, random.below(8) as u8, Tools::Palettes);
                     }
                 }
             }
@@ -714,9 +739,11 @@ pub(crate) mod tests {
     fn palettes_make_text_small() {
         for layout in ALL_LAYOUTS {
             let frame = text_frame((250, 170), 8, layout);
-            let [with, without] =
-                [Tools::Palettes, Tools::Usual].map(|tools| check_image(&frame, 60, tools));
-            assert!(with * 2 < without, "{layout:?}: {with} of {without}");
+            for speed in [0, 7] {
+                let [with, without] = [Tools::Palettes, Tools::Usual]
+                    .map(|tools| check_image(&frame, 60, speed, tools));
+                assert!(with * 2 < without, "{layout:?}, {speed}: {with} of {without}");
+            }
         }
     }
 
@@ -724,12 +751,14 @@ pub(crate) mod tests {
     /// above if it is narrow.
     #[test]
     fn decoder_gets_the_same_copies() {
+        let mut random = Random::new(1);
         let mut quantizers = [1, 90, 200, 40, 140].into_iter().cycle();
         for size in [(705, 60), (60, 700), (130, 301), (250, 210)] {
             for bit_depth in [8, 10, 12] {
                 for layout in ALL_LAYOUTS {
                     let frame = page_frame(size, bit_depth, layout);
-                    check_image(&frame, quantizers.next().unwrap(), Tools::Copies);
+                    let (quantizer, speed) = (quantizers.next().unwrap(), random.below(8) as u8);
+                    check_image(&frame, quantizer, speed, Tools::Copies);
                 }
             }
         }
@@ -739,9 +768,11 @@ pub(crate) mod tests {
     fn copies_make_pages_small() {
         for layout in ALL_LAYOUTS {
             let frame = page_frame((400, 300), 8, layout);
-            let [with, without] =
-                [Tools::Copies, Tools::Palettes].map(|tools| check_image(&frame, 60, tools));
-            assert!(with * 4 < without * 3, "{layout:?}: {with} of {without}");
+            for speed in [0, 7] {
+                let [with, without] = [Tools::Copies, Tools::Palettes]
+                    .map(|tools| check_image(&frame, 60, speed, tools));
+                assert!(with * 4 < without * 3, "{layout:?}, {speed}: {with} of {without}");
+            }
         }
     }
 
@@ -767,8 +798,10 @@ pub(crate) mod tests {
             write_obu(ObuKind::SequenceHeader, &headers::write_sequence(&sequence), &mut data);
             let original = Original::new(&frame);
             let (sources, threads) = (Sources::Nowhere, &Threads::new(2));
-            let expected =
-                encode_frame(&original, &sequence, header, sources, &quality, threads, &mut data);
+            let speed = DEFAULT_SPEED;
+            let (encoded, expected) =
+                encode_frame(&original, &sequence, header, sources, &quality, speed, threads);
+            data.extend(encoded);
             let decoded = Decoder::new().decode(&data).unwrap();
             let name = format!("{layout:?} with matrices of level {level}");
             assert_same(&Frame { picture: expected.picture }, &decoded[0], &name);
@@ -823,14 +856,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn slow_speeds_save_data() {
+        let frames = test_video((192, 128), 8, ChromaLayout::Yuv420, 9);
+        let sizes = [0, 7].map(|speed| {
+            let packets = check(&frames, EncoderSettings { speed, ..settings(100) });
+            packets.iter().map(|packet| packet.data.len()).sum::<usize>()
+        });
+        assert!(sizes[0] < sizes[1], "{sizes:?} for a video");
+        let frame = test_frame(300, 200, 8, ChromaLayout::Yuv444);
+        let sizes = [0, 7].map(|speed| encode_image(&frame, 100, speed, 2).unwrap().1.len());
+        assert!(sizes[0] < sizes[1], "{sizes:?} for an image");
+    }
+
+    #[test]
     fn decoder_gets_the_same_video() {
+        let mut random = Random::new(1);
         for (size, count) in [((1, 1), 3), ((9, 70), 5), ((64, 64), 2), ((130, 70), 20)] {
             let quantizers = [[1, 130], [60, 255], [40, 200], [20, 90]];
             let formats = [8, 10, 12, 8].into_iter().zip(ALL_LAYOUTS).zip(quantizers);
             for ((bit_depth, layout), quantizers) in formats {
                 let frames = test_video(size, bit_depth, layout, count);
                 for quantizer in quantizers {
-                    let settings = EncoderSettings { key_distance: 18, ..settings(quantizer) };
+                    let speed = random.below(8) as u8;
+                    let settings =
+                        EncoderSettings { key_distance: 18, speed, ..settings(quantizer) };
                     check(&frames, settings);
                 }
             }

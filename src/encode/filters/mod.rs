@@ -6,6 +6,7 @@ mod restoration;
 
 pub(super) use restoration::UnitFilters;
 
+use super::effort::Effort;
 use super::plan::Plan;
 use super::quality::FrameQuality;
 use crate::block::{BlockInfo, TxSize};
@@ -75,8 +76,12 @@ pub(super) struct Filters<'a> {
     /// How much squared errors count in each plane, compared with bits.
     pub weights: [f32; 3],
     pub quality: &'a FrameQuality,
+    pub effort: &'a Effort,
     pub threads: &'a Threads,
 }
+
+/// The number of rows that a thread filters at once, in units of 4 luma samples.
+const BAND: usize = 16;
 
 impl Filters<'_> {
     /// Chooses the filters, puts their settings into the header, and runs them.
@@ -86,13 +91,69 @@ impl Filters<'_> {
         cdfs: &Cdfs,
         planes: &mut [Grid<u16>],
     ) -> ChosenFilters {
-        self.smooth_edges(header, planes);
-        let mut inputs: Vec<Grid<u16>> = planes.iter().map(with_border).collect();
-        let cdef = self.choose_directions(header, &mut inputs);
-        let rows = 0..header.size.mi_rows * 4;
-        filter_directions(&self.frame(header, &cdef), rows, &mut inputs, planes);
-        let restoration = self.restore(header, cdfs, &inputs, planes);
+        self.choose_levels(header, planes);
+        let mut deblocked: Vec<Grid<u16>> = planes.iter().map(with_border).collect();
+        self.smooth_edges(header, planes, &mut deblocked);
+        let cdef = self.choose_directions(header, &mut deblocked);
+        self.filter_directions(header, &cdef, &deblocked, planes);
+        let restoration = self.restore(header, cdfs, &deblocked, planes);
         ChosenFilters { cdef, restoration }
+    }
+
+    /// Runs the directional filter.
+    fn filter_directions(
+        &self,
+        header: &FrameHeader,
+        cdef: &Grid<i8>,
+        inputs: &[Grid<u16>],
+        outputs: &mut [Grid<u16>],
+    ) {
+        let frame = self.frame(header, cdef);
+        self.fill_in_bands(outputs, |rows| {
+            let copy = |(plane, input): (usize, &Grid<u16>)| self.copy_rows(plane, input, &rows);
+            let mut samples: Vec<Grid<u16>> = inputs.iter().enumerate().map(copy).collect();
+            let rows = rows.start * 4..rows.end.min(header.size.mi_rows) * 4;
+            filter_directions(&frame, rows, inputs, &mut samples);
+            samples
+        });
+    }
+
+    /// Fills all planes with new samples, which several threads make at once. `work` gets the rows
+    /// of a band in units of 4 luma samples. It returns at least these rows of each plane.
+    fn fill_in_bands(
+        &self,
+        outputs: &mut [Grid<u16>],
+        work: impl Fn(Range<usize>) -> Vec<Grid<u16>> + Sync,
+    ) {
+        let count = self.grids.blocks.rows().end.div_ceil(BAND);
+        let mut bands: Vec<(usize, Vec<_>)> = (0..count).map(|i| (i, Vec::new())).collect();
+        for (plane, output) in outputs.iter_mut().enumerate() {
+            let height = (BAND * 4) >> self.sequence.shifts(plane).1;
+            let stride = output.stride();
+            let parts = output.tail_mut(0, 0).chunks_mut(height * stride);
+            for ((_, band), part) in bands.iter_mut().zip(parts) {
+                band.push((part, stride, height));
+            }
+        }
+        self.threads.in_parallel(bands, |(i, outputs)| {
+            let results = work(i * BAND..(i + 1) * BAND);
+            for (samples, (output, stride, height)) in results.into_iter().zip(outputs) {
+                for (y, line) in output.chunks_mut(stride).take(height).enumerate() {
+                    let samples = samples.row(i * height + y, samples.columns());
+                    line[..samples.len()].copy_from_slice(samples);
+                }
+            }
+        });
+    }
+
+    /// Copies some rows of a plane, given in units of 4 luma samples.
+    fn copy_rows(&self, plane: usize, samples: &Grid<u16>, rows: &Range<usize>) -> Grid<u16> {
+        let (shift_x, shift_y) = self.sequence.shifts(plane);
+        let rows = (rows.start * 4) >> shift_y..(rows.end * 4) >> shift_y;
+        let columns = 0..(self.grids.blocks.columns().end * 4) >> shift_x;
+        let mut data = Vec::with_capacity(rows.len() * columns.len());
+        rows.clone().for_each(|row| data.extend_from_slice(samples.row(row, columns.clone())));
+        Grid::from_data(rows, columns, data)
     }
 
     fn frame<'a>(&'a self, header: &'a FrameHeader, cdef: &'a Grid<i8>) -> CodedFrame<'a> {
@@ -100,15 +161,8 @@ impl Filters<'_> {
         CodedFrame { sequence: self.sequence, header, blocks, tx_sizes, cdef }
     }
 
-    /// The sum of the squared differences between a plane and the source, in the visible part.
-    /// Each one counts as much as its weight says.
-    fn error(&self, size: &FrameSize, plane: usize, samples: &Grid<u16>) -> f32 {
-        let (shift_x, shift_y) = self.sequence.shifts(plane);
-        let (width, height) = size.plane_size(shift_x, shift_y);
-        self.area_error(plane, 0..height, 0..width, samples)
-    }
-
-    /// The same for an area. It starts at a multiple of 8 luma samples.
+    /// The sum of the squared differences between an area of a plane and the source. Each one counts
+    /// as much as its weight says. The area starts at a multiple of 8 luma samples.
     fn area_error(
         &self,
         plane: usize,

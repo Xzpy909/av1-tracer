@@ -228,8 +228,16 @@ impl Section {
             ..key_frame_header(sequence, original.picture.size, quality.base)
         };
         let sources = Sources::Nowhere;
-        let reference =
-            encode_frame(original, sequence, header, sources, &quality, threads, &mut data);
+        let (frame, reference) = encode_frame(
+            original,
+            sequence,
+            header,
+            sources,
+            &quality,
+            self.settings.speed,
+            threads,
+        );
+        data.extend(frame);
         let frame = Frame { picture: reference.picture.clone() };
         planned.store(reference);
         (data, frame)
@@ -279,9 +287,15 @@ impl Section {
             ..key_frame_header(sequence, original.picture.size, quality.base)
         };
         let sources = Sources::OtherFrames(&references);
-        let mut data = Vec::new();
-        let reference =
-            encode_frame(original, sequence, header, sources, &quality, threads, &mut data);
+        let (data, reference) = encode_frame(
+            original,
+            sequence,
+            header,
+            sources,
+            &quality,
+            self.settings.speed,
+            threads,
+        );
         let output = Frame { picture: reference.picture.clone() };
         if frame.refresh > 0 {
             frame.planned.store(reference);

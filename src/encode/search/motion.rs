@@ -10,7 +10,7 @@ use crate::tile::candidates::Candidates;
 use crate::tile::MotionMode;
 
 impl Search<'_> {
-    /// Finds the best motion vector for a block and a reference frame.
+    /// Finds the best motion by whole samples for a block and a reference frame.
     pub(super) fn find_motion(
         &mut self,
         block: &PlannedBlock,
@@ -58,11 +58,11 @@ impl Search<'_> {
             let first = cell((row, columns.start));
             found[first..first + columns.len().div_ceil(2)].fill(Some(offset));
         }
-        self.refine_motion(block, name, candidates, Mv::new(offset.0 * 8, offset.1 * 8))
+        Mv::new(offset.0 * 8, offset.1 * 8)
     }
 
     /// Looks for a better vector between the samples.
-    fn refine_motion(
+    pub(super) fn refine_motion(
         &mut self,
         block: &PlannedBlock,
         name: i8,
@@ -81,8 +81,10 @@ impl Search<'_> {
             warp: None,
             contexts: ModeContexts::default(),
         };
-        refine(start, self.frame.vector_step(), |mv| {
-            self.price_vector(block, InterMode { mv: [mv, Mv::ZERO], ..way })
+        (0..self.effort.motion_rounds).fold(start, |start, _| {
+            refine(start, self.frame.vector_step(), |mv| {
+                self.price_vector(block, InterMode { mv: [mv, Mv::ZERO], ..way })
+            })
         })
     }
 
