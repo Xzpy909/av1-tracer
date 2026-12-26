@@ -38,6 +38,8 @@ pub(super) struct Original {
     pub luma: Pyramid,
     /// Whether this frame shows something else than the one before.
     pub starts_scene: bool,
+    /// For an image that was a JPEG file before, see `find_squares`.
+    pub jpeg_share: Option<f32>,
 }
 
 impl Original {
@@ -71,7 +73,7 @@ impl Original {
 
     fn from_picture(picture: Picture, threads: &Threads) -> Self {
         let luma = Pyramid::new(&picture.band(0)[0], &picture.size, picture.bit_depth, threads);
-        Original { picture, luma, starts_scene: false }
+        Original { picture, luma, starts_scene: false, jpeg_share: None }
     }
 
     pub fn planes(&self) -> &[Grid<u16>] {
@@ -94,6 +96,8 @@ pub(super) struct FrameContext<'a> {
     pub inter: Option<&'a InterContext<'a>>,
     /// What is known about repeated patterns, if blocks can be copied from other places.
     pub copies: Option<&'a Copies>,
+    /// See `Original::jpeg_share`.
+    pub jpeg_share: Option<f32>,
     pub effort: &'a Effort,
 }
 
@@ -272,6 +276,7 @@ pub(super) fn encode_frame(
         quality,
         inter: inter.as_ref(),
         copies: copies.as_ref(),
+        jpeg_share: original.jpeg_share,
         effort,
     };
     let SearchedFrame { mut planes, grids, tiles } = search_frame(&context, threads);

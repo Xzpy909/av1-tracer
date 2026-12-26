@@ -259,10 +259,13 @@ those from SVT-AV1 at preset 2, if they have the same SSIMULACRA2 score. This ta
 quarters of the time. With the same PSNR, they are 13 and 16 % larger. Smaller versions of three of
 these clips were used while the encoder was developed.
 
-Most photos were a JPEG file before. 14 photos and drawings that had been saved as a JPEG with
-quality 75 and 85 are 4 to 6 % smaller at the default speed than those from libaom at speed 5, if
-they have the same SSIMULACRA2 score, and take less time. But with a very high quality, where the
-score is 90, they are 2 to 3 % larger. The same photos were used while the encoder was developed.
+Most photos were a JPEG file before. The encoder recognizes this, because most coefficients are zero
+in their squares of 8x8 samples, and it keeps as many of these zeros as possible. 9 photos that had
+been saved as a JPEG with quality 75 to 92 are smaller than those from libaom at speed 5, and take
+0.29 times as long at the default speed. They need 3 % less with the same SSIMULACRA2 score, 6 % with
+the same Butteraugli score and 4 % with the same PSNR. At speed 5, it is 5, 9 and 5 % less than from
+libaom at speed 6, in half the time. The qualities were from 60 to 98, and the photos were not used
+while the encoder was developed.
 
 Compared with the default speed, the other levels need this much time on one thread, and make files
 with this size at the same quality:

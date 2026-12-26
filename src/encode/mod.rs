@@ -14,6 +14,7 @@ mod frame;
 mod group;
 mod headers;
 mod importance;
+mod jpeg;
 mod levels;
 mod matrix;
 mod motion;
@@ -49,8 +50,10 @@ pub(crate) use effort::DEFAULT_SPEED;
 use effort::FASTEST;
 use frame::{encode_frame, Original, Sources};
 use group::{Slots, GROUP_SIZE};
+use jpeg::find_squares;
 use palette::has_few_colors;
 use quality::{image_quantization, quantization, segmentation, step_size, FrameQuality};
+use quantizer::Quantizer;
 use repeats::Repeats;
 use scenes::is_new_scene;
 use search::SUPERBLOCK_LOG2;
@@ -307,7 +310,7 @@ pub(crate) fn encode_image(
     };
     let mut data = Vec::new();
     write_obu(ObuKind::SequenceHeader, &headers::write_sequence(&sequence), &mut data);
-    let original = Original::new(frame, threads);
+    let mut original = Original::new(frame, threads);
     let bit_depth = frame.bit_depth();
     let mut step = step_size(quantizer, bit_depth);
     let repeats = Repeats::find(&original, threads);
@@ -328,7 +331,14 @@ pub(crate) fn encode_image(
     // This keeps more detail at the edges between blocks.
     header.loop_filter.sharpness = 7;
     header.intrabc = repeats.is_some();
-    header.screen_content = repeats.is_some() || has_few_colors(&original, threads);
+    if repeats.is_none() {
+        let quantizer = Quantizer::new(&header.quantization, 0, bit_depth);
+        original.jpeg_share = find_squares(&original.planes()[0], &quantizer);
+    }
+    // In former JPEG files, squares with only a few coefficients can also have few colors. But
+    // palettes are of no use there.
+    header.screen_content =
+        repeats.is_some() || original.jpeg_share.is_none() && has_few_colors(&original, threads);
     let sources = repeats.map_or(Sources::Nowhere, Sources::SameFrame);
     let (frame, _) = encode_frame(&original, &sequence, header, sources, &quality, speed, threads);
     data.extend(frame);
@@ -679,12 +689,50 @@ pub(crate) mod tests {
         })
     }
 
-    /// The most that blocks of images can be made of, apart from the usual predictions.
+    /// Something like a former JPEG file: lines and noise, where the coefficients of each square of
+    /// 8x8 luma samples have been rounded.
+    pub(super) fn jpeg_frame(size: (usize, usize), bit_depth: u8, layout: ChromaLayout) -> Frame {
+        use std::array::from_fn;
+        type Square = [[f32; 8]; 8];
+        let mut random = Random::new((size.0 + size.1) as u64);
+        let max = (1 << bit_depth) - 1;
+        // The waves of the transform
+        let waves: Square = from_fn(|i| {
+            let size = if i == 0 { 0.125f32.sqrt() } else { 0.5 };
+            from_fn(|x| size * (((2 * x + 1) * i) as f32 * std::f32::consts::PI / 16.0).cos())
+        });
+        let back: Square = from_fn(|x| from_fn(|i| waves[i][x]));
+        // Does this for the rows, and turns them into columns.
+        let transform = |square: &Square, waves: &Square| -> Square {
+            from_fn(|i| from_fn(|y| (0..8).map(|x| square[y][x] * waves[i][x]).sum()))
+        };
+        let (columns, rows) = (size.0.div_ceil(8), size.1.div_ceil(8));
+        let square = |i: usize| {
+            let square: Square = from_fn(|y| {
+                from_fn(|x| {
+                    let (x, y) = ((i % columns * 8 + x) as f32, (i / columns * 8 + y) as f32);
+                    let line = ((x + 0.4 * y) / 7.0).sin() * (y / 50.0).cos();
+                    0.5 + 0.25 * line + random.below(100) as f32 / 1000.0
+                })
+            });
+            let coefficients = transform(&transform(&square, &waves), &waves);
+            let rounded = coefficients.map(|row| row.map(|value| (value * 10.0).round() / 10.0));
+            transform(&transform(&rounded, &back), &back)
+        };
+        let squares: Vec<Square> = (0..rows * columns).map(square).collect();
+        draw(size, bit_depth, layout, |plane, x, y| match plane {
+            0 => (squares[y / 8 * columns + x / 8][y % 8][x % 8] * max as f32).round() as usize,
+            _ => max / 4 + (x + plane * y) * max / 2000,
+        })
+    }
+
+    /// What helps to make images small, apart from the usual ways to encode them.
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Tools {
         Usual,
         Palettes,
         Copies,
+        JpegSquares,
     }
 
     /// Encodes a frame as an image. Makes sure that the decoder gets the same samples as the
@@ -699,11 +747,12 @@ pub(crate) mod tests {
         let sequence = sequence_header(&size, bit_depth, layout, frame.color());
         let sequence = SequenceHeader { screen_content: Choice::PerFrame, ..sequence };
         let threads = &Threads::new(2);
-        let original = Original::new(frame, threads);
+        let mut original = Original::new(frame, threads);
+        original.jpeg_share = (tools == Tools::JpegSquares).then_some(0.5);
         let weights = visibility::weights(&original, visibility::TEXT, threads);
         let quality = FrameQuality::new(step_size(quantizer, bit_depth), weights, bit_depth);
         let header = FrameHeader {
-            screen_content: tools != Tools::Usual,
+            screen_content: matches!(tools, Tools::Palettes | Tools::Copies),
             intrabc: tools == Tools::Copies,
             ..key_frame_header(&sequence, size, quality.base)
         };
@@ -775,6 +824,49 @@ pub(crate) mod tests {
                 assert!(with * 4 < without * 3, "{layout:?}, {speed}: {with} of {without}");
             }
         }
+    }
+
+    /// Blocks at the edges can have transforms that are not in the frame.
+    #[test]
+    fn decoder_gets_the_same_squares() {
+        let mut random = Random::new(1);
+        for size in [(8, 8), (9, 30), (68, 90), (130, 75), (200, 130)] {
+            for bit_depth in [8, 10, 12] {
+                for layout in ALL_LAYOUTS {
+                    let frame = jpeg_frame(size, bit_depth, layout);
+                    for quantizer in [1, 60, 130] {
+                        let speed = random.below(8) as u8;
+                        check_image(&frame, quantizer, speed, Tools::JpegSquares);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn squares_make_former_jpeg_files_small() {
+        for layout in ALL_LAYOUTS {
+            let frame = jpeg_frame((250, 170), 8, layout);
+            for speed in [0, 7] {
+                let [with, without] = [Tools::JpegSquares, Tools::Usual]
+                    .map(|tools| check_image(&frame, 30, speed, tools));
+                assert!(with * 10 < without * 9, "{layout:?}, {speed}: {with} of {without}");
+            }
+        }
+    }
+
+    /// If the edges of the image have been cut off, the squares are in the wrong places.
+    #[test]
+    fn finds_squares_only_in_the_right_places() {
+        let threads = &Threads::new(2);
+        let frame = jpeg_frame((264, 264), 8, ChromaLayout::Monochrome);
+        let original = Original::new(&frame, threads);
+        let [aligned, shifted] = [0, 4].map(|start| {
+            let part = part(&original.planes()[0], start, start, 256);
+            let frame = Frame { picture: Arc::new(part.picture) };
+            encode_image(&frame, 30, 7, threads).unwrap().1.len()
+        });
+        assert!(aligned * 10 < shifted * 9, "{aligned} of {shifted}");
     }
 
     /// Blocks can have any segments, and all sizes of transforms have quantizer matrices.

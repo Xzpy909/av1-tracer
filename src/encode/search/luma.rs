@@ -2,7 +2,7 @@
 
 use super::palette::PaletteChoice;
 use super::{Around, Comparison, Search, LUMA};
-use crate::block::{mode, TxSize};
+use crate::block::{mode, BlockSize, TxSize};
 use crate::encode::effort::Rule;
 use crate::encode::estimate::estimate;
 use crate::encode::palette::Palette;
@@ -20,12 +20,29 @@ pub(super) struct Candidate {
 }
 
 /// Leaves out the modes that are not worth a closer look. The best one comes first.
-pub(super) fn keep_best(candidates: &mut Vec<Candidate>, rule: Rule, samples: usize) {
+///
+/// `was_jpeg` tells whether the image was a JPEG file before. Then the average of the samples
+/// around a block is most often the best prediction, so this mode always stays.
+pub(super) fn keep_best(
+    candidates: &mut Vec<Candidate>,
+    rule: Rule,
+    samples: usize,
+    was_jpeg: bool,
+) {
     let is_worth = |rank: usize| {
         candidates[rank].estimate <= rule.limit(rank, candidates[0].estimate, samples)
     };
-    let count = (1..candidates.len()).find(|&rank| !is_worth(rank));
-    candidates.truncate(count.unwrap_or(candidates.len()));
+    let count = (1..candidates.len()).find(|&rank| !is_worth(rank)).unwrap_or(candidates.len());
+    let is_average = |candidate: &&Candidate| candidate.mode == IntraMode::default();
+    let average = candidates[count..].iter().find(is_average).filter(|_| was_jpeg).copied();
+    candidates.truncate(count);
+    candidates.extend(average);
+}
+
+/// Whether a mode changes only a few of the coefficients: the first one, or those in the first row
+/// or column. Where the others were zero before, they still are.
+fn keeps_zeros(IntraMode { mode, angle_delta, filter }: IntraMode) -> bool {
+    matches!(mode, mode::DC | mode::V | mode::H) && angle_delta == 0 && filter.is_none()
 }
 
 /// Adds modes whose directions are close to that of a mode, going to where the estimates are lower.
@@ -46,6 +63,14 @@ pub(super) fn add_close_directions(
     }
 }
 
+/// The sizes of luma transforms for a block of an image that was a JPEG file before. The first one
+/// is that of JPEG, or the closest one that is possible.
+pub(super) fn jpeg_sizes(block: BlockSize) -> impl Iterator<Item = TxSize> {
+    let largest = block.max_tx_size();
+    let splits = if largest.shorter() > 0 { (largest.longer() - 1).min(2) } else { 0 };
+    (0..=splits).rev().map(move |splits| (0..splits).fold(largest, |size, _| size.split()))
+}
+
 /// The modes without a direction.
 const PLAIN_MODES: [u8; 5] = [mode::DC, mode::SMOOTH, mode::SMOOTH_V, mode::SMOOTH_H, mode::PAETH];
 
@@ -56,14 +81,15 @@ impl Search<'_> {
         let mut candidates = std::mem::take(&mut self.candidates);
         // Looks closer at the best ones.
         let samples = block.size.width() * block.size.height();
-        keep_best(&mut candidates, self.effort.measured_modes, samples);
+        let was_jpeg = self.frame.jpeg_share.is_some();
+        keep_best(&mut candidates, self.effort.measured_modes, samples, was_jpeg);
         if candidates.len() > 1 {
             let place = (block.row, block.column);
             let around = self.predictor(block, 0, place, block.size.max_tx_size());
             for candidate in candidates.iter_mut() {
                 let block = PlannedBlock { luma: candidate.mode, ..*block };
                 self.predict_apart(candidate.mode, &around);
-                candidate.estimate = candidate.bits + self.measure_transform(&block);
+                candidate.estimate = candidate.bits + self.measure_transforms(&block);
             }
             candidates.sort_by(|a, b| a.estimate.total_cmp(&b.estimate));
         }
@@ -104,6 +130,18 @@ impl Search<'_> {
         mode_bits: f32,
         palette: Option<&Palette>,
     ) {
+        if self.frame.jpeg_share.is_some() {
+            // Larger transforms than those of JPEG only help where the image is smooth.
+            for tx_size in jpeg_sizes(block.size) {
+                let lowest = comparison.cost;
+                let block = PlannedBlock { tx_size, ..*block };
+                self.try_luma(comparison, block, mode_bits, palette);
+                if comparison.cost == lowest {
+                    break;
+                }
+            }
+            return;
+        }
         let mut tx_size = block.size.max_tx_size();
         let samples = block.size.width() * block.size.height();
         for i in 0..3 {
@@ -202,7 +240,14 @@ impl Search<'_> {
             writer.filter_intra(block, mode);
         });
         let sum = self.estimate_prediction(0, (block.row, block.column), mode, around);
-        Candidate { mode, bits, estimate: bits + sum * self.quality.estimate_prices[0] }
+        let price = self.quality.estimate_prices[0] * self.share_of_mode(mode);
+        Candidate { mode, bits, estimate: bits + sum * price }
+    }
+
+    /// How much of the estimate for a mode is really needed. This is less than all of it if the
+    /// image was a JPEG file before.
+    pub(super) fn share_of_mode(&self, mode: IntraMode) -> f32 {
+        self.frame.jpeg_share.filter(|_| keeps_zeros(mode)).unwrap_or(1.0)
     }
 
     /// Predicts an area into `self.prediction`.
@@ -232,6 +277,18 @@ impl Search<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sizes_of_jpeg_come_first() {
+        use BlockSize::*;
+        let sizes = |block| jpeg_sizes(block).collect::<Vec<_>>();
+        assert_eq!(sizes(B8x8), [TxSize::T8x8]);
+        assert_eq!(sizes(B8x16), [TxSize::T8x8, TxSize::T8x16]);
+        assert_eq!(sizes(B32x32), [TxSize::T8x8, TxSize::T16x16, TxSize::T32x32]);
+        // Transforms can only be split twice.
+        assert_eq!(sizes(B64x64), [TxSize::T16x16, TxSize::T32x32, TxSize::T64x64]);
+        assert_eq!(sizes(B4x16), [TxSize::T4x16]);
+    }
 
     #[test]
     fn close_directions_lead_to_the_best_one() {

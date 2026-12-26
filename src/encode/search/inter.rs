@@ -267,7 +267,7 @@ impl Search<'_> {
             }
             let block = PlannedBlock { inter: Some(way.mode), ..*block };
             self.predict_inter_apart(&block);
-            way.estimate = way.bits + self.measure_transform(&block);
+            way.estimate = way.bits + self.measure_transforms(&block);
         }
         ways.sort_by(|a, b| a.estimate.total_cmp(&b.estimate));
         estimate

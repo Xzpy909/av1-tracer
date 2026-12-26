@@ -181,6 +181,11 @@ impl Search<'_> {
 
     /// Whether it is worth trying a square as a single block.
     pub(super) fn is_whole_worth(&self, square: Square, signs: &Signs) -> bool {
+        // In most JPEG files, the color planes have only half as many rows and columns. A transform
+        // there belongs to this many luma samples.
+        if square.log2 == 4 && self.frame.jpeg_share.is_some() {
+            return true;
+        }
         let signs = signs.with_cost(signs.cost);
         let sum: f32 = WHOLE[square.log2 - 4].iter().zip(signs).map(|(a, b)| a * b).sum();
         sum > self.effort.whole

@@ -32,7 +32,8 @@ impl Search<'_> {
             }
         }
         let samples = block.uv_size.width() * block.uv_size.height();
-        keep_best(&mut candidates, self.effort.color_modes, samples);
+        let was_jpeg = self.frame.jpeg_share.is_some();
+        keep_best(&mut candidates, self.effort.color_modes, samples, was_jpeg);
         for candidate in &candidates {
             let block = PlannedBlock { chroma: candidate.mode, ..*block };
             self.try_chroma(&mut comparison, block, candidate.bits, None);
@@ -133,7 +134,7 @@ impl Search<'_> {
             * self.quality.estimate_prices[1]
             + self.estimate_prediction(2, place, mode, &around[1])
                 * self.quality.estimate_prices[2];
-        Candidate { mode, bits, estimate: bits + sum }
+        Candidate { mode, bits, estimate: bits + sum * self.share_of_mode(mode) }
     }
 
     /// Finds out how strongly the color planes follow luma, in units of 1/8. Returns nothing if

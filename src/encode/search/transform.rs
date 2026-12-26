@@ -1,5 +1,6 @@
 //! Encoding a transform: from the prediction to the samples that the decoder will get.
 
+use super::luma::jpeg_sizes;
 use super::{Around, Search};
 use crate::block::{mode, TxSize};
 use crate::encode::coefficients::{summary, TypeContext};
@@ -221,16 +222,27 @@ impl Search<'_> {
         self.edges.set_coefficients(task.plane, task.place, task.size, end, summary(levels));
     }
 
-    /// Finds out what the luma transform of a block costs that has the largest size. The prediction
-    /// is in `self.prediction`. This changes nothing else.
-    pub(super) fn measure_transform(&mut self, block: &PlannedBlock) -> f32 {
-        let (place, size) = ((block.row, block.column), block.size.max_tx_size());
-        let source = &self.frame.source[0];
-        let source = (source.tail(place.0 * 4, place.1 * 4), source.stride());
-        self.coder.subtract(source, (&self.prediction[..], size.width()), size);
-        let task = self.task(block, 0, place, size, TxType::DctDct);
-        let number = self.choose_levels(&task, self.effort.measured_types, f32::INFINITY);
-        self.results.entry(number).measured
+    /// Finds out what the luma transforms of a block cost if they have the first size that will be
+    /// tried. The prediction for all of them is in `self.prediction`. This changes nothing else.
+    pub(super) fn measure_transforms(&mut self, block: &PlannedBlock) -> f32 {
+        let largest = block.size.max_tx_size();
+        let width = largest.width();
+        let tx_size = match self.frame.jpeg_share {
+            Some(_) => jpeg_sizes(block.size).next().unwrap_or(largest),
+            None => largest,
+        };
+        let block = PlannedBlock { tx_size, ..*block };
+        let mut sum = 0.0;
+        for (place, size) in block.transforms(0, (0, 0), &self.frame.header.size) {
+            let source = &self.frame.source[0];
+            let source = (source.tail(place.0 * 4, place.1 * 4), source.stride());
+            let start = ((place.0 - block.row) * width + place.1 - block.column) * 4;
+            self.coder.subtract(source, (&self.prediction[start..], width), size);
+            let task = self.task(&block, 0, place, size, TxType::DctDct);
+            let number = self.choose_levels(&task, self.effort.measured_types, f32::INFINITY);
+            sum += self.results.entry(number).measured;
+        }
+        sum
     }
 
     /// Prepares to find the best type and levels for a transform. The color planes have a certain
