@@ -214,19 +214,26 @@ const INTER_FRAMES: [Prices; 8] = [
     prices(3.5, 1.1, 2.5, -0.6),
 ];
 
-/// Photos with finer steps than this, in samples with 8 bits, have other prices.
-const FINE_STEP: f32 = 14.0;
+/// The logarithm of what a sample of a usual photo costs, see `FrameQuality::usual_cost`. This is for
+/// a rather low quality. With a very high one, it is about 4 more.
+const USUAL_COST: f32 = -2.0;
 
 impl Prices {
-    /// The prices for a photo or a drawing whose steps have a certain size, in samples with 8 bits.
+    /// The prices for a photo or a drawing whose samples have a certain cost on average.
     ///
-    /// With fine steps, all blocks cost much more, and so there seems to be a lot to save
-    /// everywhere. But compared with the size of the file it is less than with larger steps,
-    /// because most of the bits are for noise, and noise costs about the same in blocks of all
-    /// shapes.
-    fn for_step(self, step: f32) -> Self {
-        let fineness = logarithm(FINE_STEP / step).max(0.0);
-        Prices { quarters: self.quarters + 0.3 * fineness, others: self.others + fineness, ..self }
+    /// If all blocks cost much, because the quality is high or because there is a lot of texture,
+    /// then there seems to be a lot to save everywhere. But what matters is how much this is
+    /// compared with the size of the whole file. Other shapes of blocks save the least then, because
+    /// most of the bits are for noise, and noise costs about the same in all of them.
+    fn for_cost(self, cost: f32) -> Self {
+        // Images with only one color cost nothing.
+        let change = (logarithm(cost.max(1e-3)) - USUAL_COST).clamp(-4.0, 6.0);
+        Prices {
+            usual: self.usual + 0.5 * change,
+            quarters: self.quarters + 0.4 * change,
+            others: self.others + change.max(0.0),
+            ..self
+        }
     }
 }
 
@@ -234,8 +241,8 @@ impl Effort {
     /// The largest number of types of transforms that can be tried.
     pub const MAX_TYPES: usize = 4;
 
-    /// `step` is the usual size of the steps between two levels, in samples with 8 bits.
-    pub fn new(speed: u8, kind: Kind, step: f32) -> Self {
+    /// `cost` is what each sample will probably cost on average, see `FrameQuality::usual_cost`.
+    pub fn new(speed: u8, kind: Kind, cost: f32) -> Self {
         let speed = usize::from(speed);
         let levels = match kind {
             Kind::Image => IMAGES,
@@ -244,8 +251,8 @@ impl Effort {
             Kind::InterFrame => INTER_FRAMES,
         };
         let prices = match kind {
-            // Letters and symbols need small blocks with fine steps too.
-            Kind::Image => levels[speed].for_step(step),
+            // Letters and symbols need small blocks with a high quality too.
+            Kind::Image => levels[speed].for_cost(cost),
             _ => levels[speed],
         };
         let rule = |base, growth, rank, distance, count| {
@@ -324,24 +331,28 @@ mod tests {
         assert_eq!(limits, [2048.0, 1536.0, 1024.0, f32::NEG_INFINITY]);
     }
 
-    /// Fine steps make it less attractive to split the squares of photos, and change nothing else.
+    /// If all of a photo costs much, less is worth its time. Nothing changes for other frames.
     #[test]
-    fn fine_steps_have_other_prices() {
+    fn prices_rise_with_the_cost() {
         for kind in KINDS {
-            let [coarse, usual, fine] = [40.0, FINE_STEP, 1.0].map(|s| Effort::new(2, kind, s));
-            assert_eq!(coarse, usual);
-            assert_eq!(fine.others > usual.others, kind == Kind::Image);
-            let Effort { quarters, others, .. } = usual;
-            assert_eq!(Effort { quarters, others, ..fine }, usual);
+            let [low, usual, high] = [0.0, 0.25, 4.0].map(|cost| Effort::new(2, kind, cost));
+            if kind == Kind::Image {
+                assert!(low.quarters < usual.quarters && usual.quarters < high.quarters);
+                assert!(low.others == usual.others && usual.others < high.others);
+                assert!(low.tried_modes.lowest < usual.tried_modes.lowest);
+                assert!(low.quarters.is_finite());
+            } else {
+                assert!(low == usual && usual == high);
+            }
         }
     }
 
     /// Each speed tries at most as much as the one before.
     #[test]
     fn higher_speeds_do_less() {
-        for (kind, step) in KINDS.into_iter().flat_map(|kind| [(kind, 1.0), (kind, 20.0)]) {
+        for (kind, cost) in KINDS.into_iter().flat_map(|kind| [(kind, 0.1), (kind, 4.0)]) {
             let efforts: Vec<Effort> =
-                (0..=FASTEST).map(|speed| Effort::new(speed, kind, step)).collect();
+                (0..=FASTEST).map(|speed| Effort::new(speed, kind, cost)).collect();
             for pair in efforts.windows(2) {
                 let [slow, fast] = [pair[0], pair[1]].map(|effort| {
                     let rules = [effort.blocks, effort.tried_modes, effort.tried_types];

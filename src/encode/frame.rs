@@ -8,7 +8,7 @@ use super::group::References;
 use super::headers;
 use super::motion::{guess_motion, Guesses};
 use super::pyramid::Pyramid;
-use super::quality::{step_size, usual_weights, FrameQuality};
+use super::quality::{usual_weights, FrameQuality};
 use super::repeats::Repeats;
 use super::search::SUPERBLOCK_LOG2;
 use super::tile::{search_frame, SearchedFrame};
@@ -238,8 +238,15 @@ pub(super) fn encode_frame(
         _ if sequence.info.still_picture => Kind::Image,
         _ => Kind::KeyFrame,
     };
-    let step = step_size(header.quantization.base_index, sequence.info.bit_depth);
-    let effort = &Effort::new(speed, kind, step);
+    let cost = match kind {
+        Kind::Image => {
+            let weight = usual_weights(sequence, &header)[0];
+            quality.usual_cost(&source[0], weight, sequence.info.bit_depth)
+        }
+        // The effort for other frames does not depend on this.
+        _ => 0.0,
+    };
+    let effort = &Effort::new(speed, kind, cost);
     let (references, repeats) = match sources {
         Sources::Nowhere => (None, None),
         Sources::OtherFrames(references) => (Some(references), None),

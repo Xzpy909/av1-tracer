@@ -1,6 +1,7 @@
 //! How well the parts of a frame should look, and what bits may cost for that.
 
 use super::differences::{weighted_error, Samples};
+use super::estimate::estimate;
 use super::matrix::Matrices;
 use super::quantizer::Quantizer;
 use crate::grid::Grid;
@@ -73,6 +74,27 @@ impl FrameQuality {
         let size = (width.min(columns - column), height.min(rows - row));
         let weights = self.weights.tail(row / part_size.1, column / part_size.0);
         weighted_error(source, samples, size, (weights, self.weights.stride()), part_size)
+    }
+
+    /// Estimates what each luma sample costs on average if nothing helps to predict it but the
+    /// average of the samples around it. `usual_weight` says how much squared errors count where the
+    /// weight is 1.
+    pub fn usual_cost(&self, luma: &Grid<u16>, usual_weight: f32, bit_depth: u8) -> f32 {
+        const SIZE: usize = WEIGHT_SIZE;
+        let row_cost = |row: usize| -> f32 {
+            let weights = self.weights.row(row, self.weights.columns());
+            let squares = weights.iter().enumerate().map(|(column, weight)| {
+                let samples = (luma.tail(row * SIZE, column * SIZE), luma.stride());
+                let rows = samples.0.chunks(samples.1).take(SIZE);
+                let sum: u32 = rows.flat_map(|row| &row[..SIZE]).map(|&v| u32::from(v)).sum();
+                let average = [(sum / (SIZE * SIZE) as u32) as u16; SIZE * SIZE];
+                estimate(samples, (&average, SIZE), (SIZE, SIZE), bit_depth) * weight.sqrt()
+            });
+            squares.sum()
+        };
+        let sum: f32 = self.weights.rows().map(row_cost).sum();
+        let count = self.weights.data().len() * SIZE * SIZE;
+        sum * ESTIMATE_PRICE * usual_weight.sqrt() / count as f32
     }
 }
 
@@ -316,6 +338,22 @@ mod tests {
             let more = quality.weights.data().iter().map(|weight| weight * 4.0).collect();
             let more = FrameQuality::new(10.0, Grid::from_data(0..3, 0..5, more), bit_depth);
             assert!((step_size(more.base, bit_depth) - 5.0).abs() < 0.5);
+        }
+    }
+
+    /// Texture and finer steps cost more, and a single color costs nothing.
+    #[test]
+    fn costs_depend_on_texture() {
+        for bit_depth in [8, 10, 12] {
+            let quality = frame_quality(bit_depth);
+            let cost = |strength: usize, weight| {
+                let sample = |i: usize| ((100 + i * 13 % 7 * strength) << (bit_depth - 8)) as u16;
+                let luma = Grid::from_data(0..64, 0..64, (0..64 * 64).map(sample).collect());
+                quality.usual_cost(&luma, weight, bit_depth)
+            };
+            assert_eq!(cost(0, 1.0), 0.0);
+            assert!((cost(4, 1.0) / cost(2, 1.0) - 2.0).abs() < 0.1);
+            assert!((cost(4, 4.0) / cost(4, 1.0) - 2.0).abs() < 0.01);
         }
     }
 
