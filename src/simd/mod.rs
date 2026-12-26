@@ -45,8 +45,6 @@ pub(crate) trait Simd: Copy {
     /// Repeats a number.
     fn floats(self, value: f32) -> Self::Floats;
     fn load_floats(self, values: &[f32]) -> Self::Floats;
-    /// Loads 4 numbers. All others are zero.
-    fn load_four_floats(self, values: &[f32]) -> Self::Floats;
     /// Loads numbers and repeats each of them `GROUP` times, which is 2 or 4.
     fn repeat_floats<const GROUP: usize>(self, values: &[f32]) -> Self::Floats;
     fn floats_from_ints(self, values: Self::Ints) -> Self::Floats;
@@ -99,9 +97,6 @@ pub(crate) trait Floats:
     fn round(self) -> Self::Ints;
     fn abs(self) -> Self;
     fn min(self, other: Self) -> Self;
-    /// Takes groups of numbers from both vectors in turns, without moving them. The first group
-    /// is from this vector. The size of a group is a power of two.
-    fn take_turns<const GROUP: usize>(self, other: Self) -> Self;
     /// Compares each number: which ones are larger than the others?
     fn is_above(self, other: Self) -> <Self::Ints as Ints>::Mask;
     /// Turns the numbers where the mask is not set into zeros.
@@ -119,11 +114,8 @@ pub(crate) trait Ints:
     type Mask: Mask;
 
     fn store(self, output: &mut [i32]);
-    /// Multiplies by a power of two.
-    fn shift_left(self, bits: u32) -> Self;
     /// Divides by a power of two, and rounds down.
     fn shift_right(self, bits: u32) -> Self;
-    fn min(self, other: Self) -> Self;
     fn max(self, other: Self) -> Self;
     fn clamp(self, lowest: i32, highest: i32) -> Self;
     /// Adds a number to all others.
@@ -138,15 +130,10 @@ pub(crate) trait Ints:
     /// Stores numbers from 0 to 65535.
     fn store_samples(self, output: &mut [u16]);
 
-    /// Compares each number: which ones are equal, or larger than the others?
-    fn is(self, other: Self) -> Self::Mask;
+    /// Compares each number: which ones are larger than the others?
     fn is_above(self, other: Self) -> Self::Mask;
     /// Takes the numbers from the other vector where the mask is set.
     fn replace(self, mask: Self::Mask, other: Self) -> Self;
-    /// Finds the entry for each number, which must be from 0 to 7.
-    fn look_up(self, table: &[i32; 8]) -> Self;
-    /// Leaves out the first `N` numbers, and adds as many from the next vector at the end.
-    fn move_on<const N: usize>(self, next: Self) -> Self;
 
     /// Turns two vectors into one, whose parts with 128 bits have 4 numbers from each. Those that
     /// need more than 16 bits become the closest number that does not.

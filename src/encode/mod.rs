@@ -18,6 +18,7 @@ mod levels;
 mod matrix;
 mod motion;
 mod palette;
+mod places;
 mod plan;
 mod pyramid;
 mod quality;

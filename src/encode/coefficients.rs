@@ -7,25 +7,14 @@ use crate::block::TxSize;
 use crate::cdf::Cdfs;
 use crate::tile::coefficients::{mode_for_type, scan_for, type_set, Class, Levels, BORDER};
 use crate::transform::TxType;
-use std::cmp::Ordering;
 
 /// The order of the coefficients of a transform.
 #[derive(Clone, Copy)]
 pub(super) struct Order {
     pub class: Class,
     scan: &'static [u16],
-    /// The width compared to the height. Half of the coefficients of 64x32 samples are not written,
-    /// so this can be different for the numbers below.
-    pub shape: Ordering,
     width_log2: usize,
     height_log2: usize,
-}
-
-impl Place {
-    /// A place of a transform of both rows and columns, without the context for the level up to 3.
-    pub fn new(x: usize, y: usize) -> Self {
-        Place { x, y, base: 0, range: if x < 2 && y < 2 { 7 } else { 14 } }
-    }
 }
 
 /// Where a coefficient is.
@@ -44,7 +33,6 @@ impl Order {
         Order {
             class: Class::new(kind),
             scan: scan_for(size),
-            shape: size.width().cmp(&size.height()),
             width_log2: size.width_log2().min(5),
             height_log2: size.height_log2().min(5),
         }
@@ -107,33 +95,6 @@ impl Order {
     #[inline(always)]
     pub fn level_index(&self, place: Place) -> usize {
         place.x * self.stride() + place.y
-    }
-
-    /// The number of columns and rows.
-    pub fn size(&self) -> (usize, usize) {
-        (1 << self.width_log2, 1 << self.height_log2)
-    }
-
-    /// Takes the first levels from a list that has 32 places for each diagonal, and gives them the
-    /// signs of the coefficients.
-    pub fn read_diagonals<'a>(
-        &self,
-        levels: &'a [i32],
-        coefficients: &'a [f32],
-        count: usize,
-    ) -> impl Iterator<Item = i32> + 'a {
-        let is_tall = self.shape.is_lt();
-        let height_log2 = self.height_log2;
-        self.scan[..count].iter().map(move |&entry| {
-            let index = usize::from(entry) & 1023;
-            let (x, y) = (index >> height_log2, index & ((1 << height_log2) - 1));
-            let level = levels[(x + y) * 32 + if is_tall { x } else { y }];
-            if coefficients[index] < 0.0 {
-                -level
-            } else {
-                level
-            }
-        })
     }
 
     fn stride(&self) -> usize {

@@ -115,7 +115,7 @@ pub(crate) fn mode_for_type(mode: u8, filter_intra: Option<usize>) -> u8 {
 /// - Bit 15 is not set in the first two rows and columns.
 ///
 /// `shape` is the width minus the height of the block, of which only the sign is used.
-const fn scan<const N: usize>(width: usize, height: usize, shape: i32) -> [u16; N] {
+pub(crate) const fn scan<const N: usize>(width: usize, height: usize, shape: i32) -> [u16; N] {
     let mut order = [0; N];
     let mut next = 0;
     let mut diagonal = 0;

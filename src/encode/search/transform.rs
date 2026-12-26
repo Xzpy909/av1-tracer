@@ -266,11 +266,11 @@ impl Search<'_> {
         if ranks.start == 0 {
             entry.ranking = coder.rank_types(task, quantizer, matrices, &self.costs);
         }
-        let empty = self.costs.for_transform(size, plane, 0).all_zero(zero_context, true);
+        let empty = self.costs.all_zero(size, zero_context, true);
         let error = coder.energy;
         let price = BIT_PRICE / (1 << DIGITS) as f32;
         let lowest = entry.ranking.cost(0) as f32 * price;
-        // What types without a matrix share, and the scan and the coefficients of the best type
+        // What types without a matrix share, and the class and the coefficients of the best type
         let (mut share_without, mut best) = (None, None);
         entry.tried = ranks.end;
         for rank in ranks {
@@ -294,19 +294,17 @@ impl Search<'_> {
                     (error * *share, *share)
                 }
             };
-            let order = Order::new(size, kind);
-            let class = usize::from(order.class != Class::Both);
-            let costs = self.costs.for_transform(size, plane, class);
+            let class = Class::new(kind);
             let choice = coder.chooser.choose(
                 coder.forward.results(result),
-                order,
+                (size, class),
                 quantizer,
                 weight * share,
-                &costs,
+                &self.costs.for_transform(size, plane, class),
                 sign_context,
             );
             let visibility = visible / error.max(1.0);
-            let mut zero_bits = costs.all_zero(zero_context, false);
+            let mut zero_bits = self.costs.all_zero(size, zero_context, false);
             if task.types().len() > 1 {
                 let costs = self.costs.for_types(size, task.type_context);
                 zero_bits += costs.costs[columns][rows] as f32 * price;
@@ -331,16 +329,16 @@ impl Search<'_> {
             };
             if coded.cost() < entry.best.cost() {
                 entry.best = coded;
-                best = Some((order, result));
+                best = Some((class, result));
                 coder.chooser.keep();
             }
             if rank < self.effort.measured_types {
                 entry.measured = entry.best.cost();
             }
         }
-        if let Some((order, result)) = best {
+        if let Some((class, result)) = best {
             let levels = self.results.new_levels(number);
-            coder.chooser.read(order, coder.forward.results(result), levels);
+            coder.chooser.read(coder.forward.results(result), (size, class), levels);
         }
     }
 

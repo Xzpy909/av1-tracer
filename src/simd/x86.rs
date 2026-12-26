@@ -135,8 +135,8 @@ factors! {
 macro_rules! numbers {
     ($($floats:ident, $ints:ident, $shorts:ident, $mask:ident {
         floats: $xor:ident, $and_not:ident, $min_float:ident, $round:ident, $set_float:ident,
-        parts: $take_turns:ident, $only:ident, $look_up:ident, $move_on:ident,
-        compare: $above_float:ident, $above:ident, $equal:ident, $replace:ident,
+        only: $only:ident,
+        compare: $above_float:ident, $above:ident, $replace:ident,
         store: $store_floats:ident, $store_ints:ident,
         shift: $shift:ident, $shift_left:ident,
         limits: $max:ident, $min:ident, $add:ident, $subtract:ident, $set:ident,
@@ -184,11 +184,6 @@ macro_rules! numbers {
             }
 
             #[inline(always)]
-            fn take_turns<const GROUP: usize>(self, other: Self) -> Self {
-                $take_turns::<GROUP>(self, other)
-            }
-
-            #[inline(always)]
             fn is_above(self, other: Self) -> $mask {
                 $above_float(self, other)
             }
@@ -221,28 +216,13 @@ macro_rules! numbers {
             }
 
             #[inline(always)]
-            fn shift_left(self, bits: u32) -> Self {
-                run!($ints($shift_left(self.0, _mm_cvtsi32_si128(bits as i32))))
-            }
-
-            #[inline(always)]
             fn shift_right(self, bits: u32) -> Self {
                 run!($ints($shift(self.0, _mm_cvtsi32_si128(bits as i32))))
             }
 
             #[inline(always)]
-            fn min(self, other: Self) -> Self {
-                run!($ints($min(self.0, other.0)))
-            }
-
-            #[inline(always)]
             fn max(self, other: Self) -> Self {
                 run!($ints($max(self.0, other.0)))
-            }
-
-            #[inline(always)]
-            fn is(self, other: Self) -> $mask {
-                run!($mask($equal(self.0, other.0)))
             }
 
             #[inline(always)]
@@ -253,16 +233,6 @@ macro_rules! numbers {
             #[inline(always)]
             fn replace(self, mask: $mask, other: Self) -> Self {
                 $replace(self, mask, other)
-            }
-
-            #[inline(always)]
-            fn look_up(self, table: &[i32; 8]) -> Self {
-                $look_up(self, table)
-            }
-
-            #[inline(always)]
-            fn move_on<const N: usize>(self, next: Self) -> Self {
-                $move_on::<N>(self, next)
             }
 
             #[inline(always)]
@@ -327,8 +297,8 @@ macro_rules! numbers {
 numbers! {
     Floats4, Ints4, Shorts8, Mask4 {
         floats: _mm_xor_ps, _mm_andnot_ps, _mm_min_ps, _mm_cvtps_epi32, _mm_set1_ps,
-        parts: take_turns4, only4, look_up4, move_on4,
-        compare: is_above4, _mm_cmpgt_epi32, _mm_cmpeq_epi32, replace4,
+        only: only4,
+        compare: is_above4, _mm_cmpgt_epi32, replace4,
         store: _mm_storeu_ps, _mm_storeu_si128,
         shift: _mm_sra_epi32, _mm_sll_epi32,
         limits: _mm_max_epi32, _mm_min_epi32, _mm_add_epi32, _mm_sub_epi32, _mm_set1_epi32,
@@ -338,8 +308,8 @@ numbers! {
     }
     Floats8, Ints8, Shorts16, Mask8 {
         floats: _mm256_xor_ps, _mm256_andnot_ps, _mm256_min_ps, _mm256_cvtps_epi32, _mm256_set1_ps,
-        parts: take_turns8, only8, look_up8, move_on8,
-        compare: is_above8, _mm256_cmpgt_epi32, _mm256_cmpeq_epi32, replace8,
+        only: only8,
+        compare: is_above8, _mm256_cmpgt_epi32, replace8,
         store: _mm256_storeu_ps, _mm256_storeu_si256,
         shift: _mm256_sra_epi32, _mm256_sll_epi32,
         limits: _mm256_max_epi32, _mm256_min_epi32, _mm256_add_epi32, _mm256_sub_epi32, _mm256_set1_epi32,
@@ -349,8 +319,8 @@ numbers! {
     }
     Floats16, Ints16, Shorts32, Mask16 {
         floats: _mm512_xor_ps, _mm512_andnot_ps, _mm512_min_ps, _mm512_cvtps_epi32, _mm512_set1_ps,
-        parts: take_turns16, only16, look_up16, move_on16,
-        compare: is_above16, _mm512_cmpgt_epi32_mask, _mm512_cmpeq_epi32_mask, replace16,
+        only: only16,
+        compare: is_above16, _mm512_cmpgt_epi32_mask, replace16,
         store: _mm512_storeu_ps, _mm512_storeu_si512,
         shift: _mm512_sra_epi32, _mm512_sll_epi32,
         limits: _mm512_max_epi32, _mm512_min_epi32, _mm512_add_epi32, _mm512_sub_epi32, _mm512_set1_epi32,
@@ -540,7 +510,7 @@ shorts! {
 macro_rules! instructions {
     ($($simd:ident($lanes:literal): $floats:ident, $ints:ident, $shorts:ident, $mask:ident {
         eight: $eight:ty = $make_eight:expr,
-        four_floats: $load_four_floats:ident, $repeat_floats:ident,
+        repeat: $repeat_floats:ident,
         set: $set_float:ident, $set_int:ident,
         load: $load_floats:ident, $load_ints:ident,
         half: $load_half:ident, $from_signed:ident, $from_unsigned:ident, $to_floats:ident,
@@ -574,11 +544,6 @@ macro_rules! instructions {
             fn load_floats(self, values: &[f32]) -> $floats {
                 let values: &[f32; $lanes] = first(values);
                 run!($floats($load_floats(values.as_ptr())))
-            }
-
-            #[inline(always)]
-            fn load_four_floats(self, values: &[f32]) -> $floats {
-                $load_four_floats(first(values))
             }
 
             #[inline(always)]
@@ -645,7 +610,7 @@ macro_rules! instructions {
 instructions! {
     Xmm(4): Floats4, Ints4, Shorts8, Mask4 {
         eight: Twice<Xmm> = Twice(Xmm(()), Xmm(())),
-        four_floats: load_four_floats4, repeat_floats4,
+        repeat: repeat_floats4,
         set: _mm_set1_ps, _mm_set1_epi32,
         load: _mm_loadu_ps, _mm_loadu_si128,
         half: _mm_loadl_epi64, _mm_cvtepi16_epi32, _mm_cvtepu16_epi32, _mm_cvtepi32_ps,
@@ -653,7 +618,7 @@ instructions! {
     }
     Ymm(8): Floats8, Ints8, Shorts16, Mask8 {
         eight: Ymm = Ymm(()),
-        four_floats: load_four_floats8, repeat_floats8,
+        repeat: repeat_floats8,
         set: _mm256_set1_ps, _mm256_set1_epi32,
         load: _mm256_loadu_ps, _mm256_loadu_si256,
         half: _mm_loadu_si128, _mm256_cvtepi16_epi32, _mm256_cvtepu16_epi32, _mm256_cvtepi32_ps,
@@ -661,7 +626,7 @@ instructions! {
     }
     Zmm(16): Floats16, Ints16, Shorts32, Mask16 {
         eight: Ymm = Ymm(()),
-        four_floats: load_four_floats16, repeat_floats16,
+        repeat: repeat_floats16,
         set: _mm512_set1_ps, _mm512_set1_epi32,
         load: _mm512_loadu_ps, _mm512_loadu_si512,
         half: _mm256_loadu_si256, _mm512_cvtepi16_epi32, _mm512_cvtepu16_epi32, _mm512_cvtepi32_ps,
@@ -927,21 +892,6 @@ fn store_shorts32<T: Short, const N: usize>(values: Shorts32, output: &mut [T; N
 }
 
 #[inline(always)]
-fn load_four_floats4(values: &[f32; 4]) -> Floats4 {
-    run!(Floats4(_mm_loadu_ps(values.as_ptr())))
-}
-
-#[inline(always)]
-fn load_four_floats8(values: &[f32; 4]) -> Floats8 {
-    run!(Floats8(_mm256_zextps128_ps256(_mm_loadu_ps(values.as_ptr()))))
-}
-
-#[inline(always)]
-fn load_four_floats16(values: &[f32; 4]) -> Floats16 {
-    run!(Floats16(_mm512_zextps128_ps512(_mm_loadu_ps(values.as_ptr()))))
-}
-
-#[inline(always)]
 fn repeat_floats4<const GROUP: usize>(values: &[f32]) -> Floats4 {
     run!(Floats4(match GROUP {
         2 => {
@@ -986,37 +936,6 @@ fn repeat_floats16<const GROUP: usize>(values: &[f32]) -> Floats16 {
         }
         _ => unreachable!("the size of a group is 2 or 4"),
     }))
-}
-
-#[inline(always)]
-fn take_turns4<const GROUP: usize>(a: Floats4, b: Floats4) -> Floats4 {
-    run!(Floats4(match GROUP {
-        1 => _mm_blend_ps::<0xA>(a.0, b.0),
-        2 => _mm_blend_ps::<0xC>(a.0, b.0),
-        _ => panic!("there are no such groups"),
-    }))
-}
-
-#[inline(always)]
-fn take_turns8<const GROUP: usize>(a: Floats8, b: Floats8) -> Floats8 {
-    run!(Floats8(match GROUP {
-        1 => _mm256_blend_ps::<0xAA>(a.0, b.0),
-        2 => _mm256_blend_ps::<0xCC>(a.0, b.0),
-        4 => _mm256_blend_ps::<0xF0>(a.0, b.0),
-        _ => panic!("there are no such groups"),
-    }))
-}
-
-#[inline(always)]
-fn take_turns16<const GROUP: usize>(a: Floats16, b: Floats16) -> Floats16 {
-    let mask = match GROUP {
-        1 => 0xAAAA,
-        2 => 0xCCCC,
-        4 => 0xF0F0,
-        8 => 0xFF00,
-        _ => panic!("there are no such groups"),
-    };
-    run!(Floats16(_mm512_mask_blend_ps(mask, a.0, b.0)))
 }
 
 #[inline(always)]
@@ -1068,66 +987,6 @@ fn replace8(values: Ints8, mask: Mask8, others: Ints8) -> Ints8 {
 #[inline(always)]
 fn replace16(values: Ints16, mask: Mask16, others: Ints16) -> Ints16 {
     run!(Ints16(_mm512_mask_blend_epi32(mask.0, values.0, others.0)))
-}
-
-#[inline(always)]
-fn look_up4(indices: Ints4, table: &[i32; 8]) -> Ints4 {
-    run! {
-        let first = _mm_loadu_si128(table.as_ptr().cast());
-        let last = _mm_loadu_si128(table[4..].as_ptr().cast());
-        // The places of the bytes in both halves of the table
-        let lowest = _mm_setr_epi32(0, 0x0404_0404, 0x0808_0808, 0x0C0C_0C0C);
-        let bytes = _mm_shuffle_epi8(indices.0, lowest);
-        let bytes = _mm_add_epi8(_mm_slli_epi16::<2>(bytes), _mm_set1_epi32(0x0302_0100));
-        let is_last = _mm_cmpgt_epi32(indices.0, _mm_set1_epi32(3));
-        let (first, last) = (_mm_shuffle_epi8(first, bytes), _mm_shuffle_epi8(last, bytes));
-        Ints4(_mm_blendv_epi8(first, last, is_last))
-    }
-}
-
-#[inline(always)]
-fn look_up8(indices: Ints8, table: &[i32; 8]) -> Ints8 {
-    run!(Ints8(_mm256_permutevar8x32_epi32(_mm256_loadu_si256(table.as_ptr().cast()), indices.0)))
-}
-
-#[inline(always)]
-fn look_up16(indices: Ints16, table: &[i32; 8]) -> Ints16 {
-    run! {
-        // The second half is not used.
-        let table = _mm512_castsi256_si512(_mm256_loadu_si256(table.as_ptr().cast()));
-        Ints16(_mm512_permutexvar_epi32(indices.0, table))
-    }
-}
-
-#[inline(always)]
-fn move_on4<const N: usize>(values: Ints4, next: Ints4) -> Ints4 {
-    run!(Ints4(match N {
-        1 => _mm_alignr_epi8::<4>(next.0, values.0),
-        2 => _mm_alignr_epi8::<8>(next.0, values.0),
-        _ => panic!("this is not possible"),
-    }))
-}
-
-#[inline(always)]
-fn move_on8<const N: usize>(values: Ints8, next: Ints8) -> Ints8 {
-    run! {
-        // The last half of the values, and the first half of the next ones
-        let middle = _mm256_permute2x128_si256::<0x21>(values.0, next.0);
-        Ints8(match N {
-            1 => _mm256_alignr_epi8::<4>(middle, values.0),
-            2 => _mm256_alignr_epi8::<8>(middle, values.0),
-            _ => panic!("this is not possible"),
-        })
-    }
-}
-
-#[inline(always)]
-fn move_on16<const N: usize>(values: Ints16, next: Ints16) -> Ints16 {
-    run!(Ints16(match N {
-        1 => _mm512_alignr_epi32::<1>(next.0, values.0),
-        2 => _mm512_alignr_epi32::<2>(next.0, values.0),
-        _ => panic!("this is not possible"),
-    }))
 }
 
 /// Takes the lower halves of numbers with 32 bits from the first vector, and the upper ones from

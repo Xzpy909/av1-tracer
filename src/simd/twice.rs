@@ -37,11 +37,6 @@ impl<S: Simd> Simd for Twice<S> {
     }
 
     #[inline(always)]
-    fn load_four_floats(self, values: &[f32]) -> Self::Floats {
-        Twice(self.0.load_floats(values), self.1.floats(0.0))
-    }
-
-    #[inline(always)]
     fn repeat_floats<const GROUP: usize>(self, values: &[f32]) -> Self::Floats {
         let (first, second) = values.split_at(S::LANES / GROUP);
         Twice(self.0.repeat_floats::<GROUP>(first), self.1.repeat_floats::<GROUP>(second))
@@ -173,14 +168,6 @@ impl<T: Floats> Floats for Twice<T> {
     }
 
     #[inline(always)]
-    fn take_turns<const GROUP: usize>(self, other: Self) -> Self {
-        if GROUP == 4 {
-            return Twice(self.0, other.1);
-        }
-        Twice(self.0.take_turns::<GROUP>(other.0), self.1.take_turns::<GROUP>(other.1))
-    }
-
-    #[inline(always)]
     fn is_above(self, other: Self) -> Twice<<T::Ints as Ints>::Mask> {
         Twice(self.0.is_above(other.0), self.1.is_above(other.1))
     }
@@ -213,28 +200,13 @@ impl<T: Ints> Ints for Twice<T> {
     }
 
     #[inline(always)]
-    fn shift_left(self, bits: u32) -> Self {
-        Twice(self.0.shift_left(bits), self.1.shift_left(bits))
-    }
-
-    #[inline(always)]
     fn shift_right(self, bits: u32) -> Self {
         Twice(self.0.shift_right(bits), self.1.shift_right(bits))
     }
 
     #[inline(always)]
-    fn min(self, other: Self) -> Self {
-        Twice(self.0.min(other.0), self.1.min(other.1))
-    }
-
-    #[inline(always)]
     fn max(self, other: Self) -> Self {
         Twice(self.0.max(other.0), self.1.max(other.1))
-    }
-
-    #[inline(always)]
-    fn is(self, other: Self) -> Self::Mask {
-        Twice(self.0.is(other.0), self.1.is(other.1))
     }
 
     #[inline(always)]
@@ -245,16 +217,6 @@ impl<T: Ints> Ints for Twice<T> {
     #[inline(always)]
     fn replace(self, mask: Self::Mask, other: Self) -> Self {
         Twice(self.0.replace(mask.0, other.0), self.1.replace(mask.1, other.1))
-    }
-
-    #[inline(always)]
-    fn look_up(self, table: &[i32; 8]) -> Self {
-        Twice(self.0.look_up(table), self.1.look_up(table))
-    }
-
-    #[inline(always)]
-    fn move_on<const N: usize>(self, next: Self) -> Self {
-        Twice(self.0.move_on::<N>(self.1), self.1.move_on::<N>(next.0))
     }
 
     #[inline(always)]
