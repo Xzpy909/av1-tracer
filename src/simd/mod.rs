@@ -67,6 +67,9 @@ pub(crate) trait Simd: Copy {
     /// Loads `N` numbers. If the vector has 128 bits, this can also be 2 or 4 instead of 8, and then
     /// the others are zero.
     fn load_shorts<T: Short, const N: usize>(self, values: &[T]) -> Self::Shorts;
+    /// Loads as many rows as the vector has room for, one after the other. `y` is the first one, and
+    /// `W` is 4 or 8.
+    fn load_rows<T: Short, const W: usize>(self, rows: Rows<T, W>, y: usize) -> Self::Shorts;
 }
 
 /// `Simd::LANES` floating point numbers.
@@ -157,6 +160,8 @@ pub(crate) trait Shorts: Copy + Add<Output = Self> + Sub<Output = Self> {
 
     /// Stores the first `N` numbers, see [`Simd::load_shorts`].
     fn store<T: Short, const N: usize>(self, output: &mut [T]);
+    /// Stores several rows, see [`Simd::load_rows`].
+    fn store_rows<T: Short, const W: usize>(self, rows: &mut RowsMut<T, W>, y: usize);
     fn clamp(self, lowest: i16, highest: i16) -> Self;
     /// Divides by a power of two, and rounds down.
     fn shift_right(self, bits: u32) -> Self;
@@ -165,6 +170,14 @@ pub(crate) trait Shorts: Copy + Add<Output = Self> + Sub<Output = Self> {
     fn abs(self) -> Self;
     fn min(self, other: Self) -> Self;
     fn max(self, other: Self) -> Self;
+    /// The same for numbers from 0 to 65535.
+    fn min_unsigned(self, other: Self) -> Self;
+    /// Subtracts numbers from 0 to 65535. The result is zero if it would be below.
+    fn reduce(self, other: Self) -> Self;
+    /// Negates the numbers where the others are negative. They must be zero where those are.
+    fn negate_with(self, other: Self) -> Self;
+    /// Multiplies the numbers of both vectors. The upper bits of the products are lost.
+    fn multiply(self, other: Self) -> Self;
     /// Compares each number: sets all bits of those that are larger than the others, and none of
     /// the rest. The result can be used as a mask.
     fn is_above(self, other: Self) -> Self;

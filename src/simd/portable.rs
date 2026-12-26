@@ -1,6 +1,6 @@
 //! Vectors for all processors. The compiler finds the right instructions for the loops.
 
-use super::{first, first_mut, Floats, Ints, Mask, Short, Shorts, Simd};
+use super::{first, first_mut, Floats, Ints, Mask, Rows, RowsMut, Short, Shorts, Simd};
 use std::ops::{Add, Mul, Neg, Sub};
 
 /// Vectors with `L` numbers of 32 bits.
@@ -102,6 +102,17 @@ impl<const L: usize> Simd for Portable<L> {
         let mut result = [[0; 2]; L];
         for (pair, values) in result.iter_mut().zip(values.chunks_exact(2)) {
             *pair = [values[0].to_i16(), values[1].to_i16()];
+        }
+        Vector(result)
+    }
+
+    #[inline(always)]
+    fn load_rows<T: Short, const W: usize>(self, rows: Rows<T, W>, y: usize) -> Self::Shorts {
+        let mut result = [[0; 2]; L];
+        for (i, numbers) in result.as_flattened_mut().chunks_exact_mut(W).enumerate() {
+            for (number, value) in numbers.iter_mut().zip(rows.row(y + i)) {
+                *number = value.to_i16();
+            }
         }
         Vector(result)
     }
@@ -391,6 +402,15 @@ impl<const L: usize> Shorts for Vector<[i16; 2], L> {
     }
 
     #[inline(always)]
+    fn store_rows<T: Short, const W: usize>(self, rows: &mut RowsMut<T, W>, y: usize) {
+        for (i, numbers) in self.0.as_flattened().chunks_exact(W).enumerate() {
+            for (value, &number) in rows.row(y + i).iter_mut().zip(numbers) {
+                *value = T::from_i16(number);
+            }
+        }
+    }
+
+    #[inline(always)]
     fn clamp(self, lowest: i16, highest: i16) -> Self {
         let mut result = self.0;
         for value in result.as_flattened_mut() {
@@ -426,6 +446,44 @@ impl<const L: usize> Shorts for Vector<[i16; 2], L> {
     #[inline(always)]
     fn max(self, other: Self) -> Self {
         vector!(|i| [self.0[i][0].max(other.0[i][0]), self.0[i][1].max(other.0[i][1])])
+    }
+
+    #[inline(always)]
+    fn min_unsigned(self, other: Self) -> Self {
+        let mut result = self.0;
+        for (a, &b) in result.as_flattened_mut().iter_mut().zip(other.0.as_flattened()) {
+            *a = (*a as u16).min(b as u16) as i16;
+        }
+        Vector(result)
+    }
+
+    #[inline(always)]
+    fn reduce(self, other: Self) -> Self {
+        let mut result = self.0;
+        for (a, &b) in result.as_flattened_mut().iter_mut().zip(other.0.as_flattened()) {
+            *a = (*a as u16).saturating_sub(b as u16) as i16;
+        }
+        Vector(result)
+    }
+
+    #[inline(always)]
+    fn negate_with(self, other: Self) -> Self {
+        let mut result = self.0;
+        for (a, &b) in result.as_flattened_mut().iter_mut().zip(other.0.as_flattened()) {
+            // This is -1 for negative numbers. Then all bits change, which is one less.
+            let sign = b >> 15;
+            *a = (*a ^ sign).wrapping_sub(sign);
+        }
+        Vector(result)
+    }
+
+    #[inline(always)]
+    fn multiply(self, other: Self) -> Self {
+        let mut result = self.0;
+        for (a, &b) in result.as_flattened_mut().iter_mut().zip(other.0.as_flattened()) {
+            *a = a.wrapping_mul(b);
+        }
+        Vector(result)
     }
 
     #[inline(always)]

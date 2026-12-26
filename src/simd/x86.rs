@@ -1,7 +1,7 @@
 //! Vectors for x86 processors.
 #![allow(unsafe_code)]
 
-use super::{first, first_mut, Floats, Ints, Mask, Short, Shorts, Simd, Twice};
+use super::{first, first_mut, Floats, Ints, Mask, Rows, RowsMut, Short, Shorts, Simd, Twice};
 use std::arch::x86_64::*;
 use std::ops::{Add, Mul, Neg, Sub};
 use std::sync::OnceLock;
@@ -398,12 +398,13 @@ impl Mask for Mask16 {
 
 macro_rules! shorts {
     ($($shorts:ident, $ints:ident {
-        store: $store:ident,
+        store: $store:ident, $store_rows:ident,
         limits: $max:ident, $min:ident, $set:ident,
-        others: $shift:ident, $shift_unsigned:ident, $abs:ident,
+        unsigned: $min_unsigned:ident, $reduce:ident,
+        others: $shift:ident, $shift_unsigned:ident, $abs:ident, $negate_with:ident,
         masks: $above:ident, $and:ident, $replace:ident, $is_zero:ident,
         interleave: $low:ident, $high:ident,
-        multiply: $multiply:ident, $multiply_high:ident,
+        multiply: $multiply:ident, $multiply_high:ident, $multiply_low:ident,
     })*) => {$(
         impl Shorts for $shorts {
             type Ints = $ints;
@@ -412,6 +413,11 @@ macro_rules! shorts {
             fn store<T: Short, const N: usize>(self, output: &mut [T]) {
                 let output: &mut [T; N] = first_mut(output);
                 $store(self, output);
+            }
+
+            #[inline(always)]
+            fn store_rows<T: Short, const W: usize>(self, rows: &mut RowsMut<T, W>, y: usize) {
+                $store_rows(self, rows, y);
             }
 
             #[inline(always)]
@@ -442,6 +448,26 @@ macro_rules! shorts {
             #[inline(always)]
             fn max(self, other: Self) -> Self {
                 run!($shorts($max(self.0, other.0)))
+            }
+
+            #[inline(always)]
+            fn min_unsigned(self, other: Self) -> Self {
+                run!($shorts($min_unsigned(self.0, other.0)))
+            }
+
+            #[inline(always)]
+            fn reduce(self, other: Self) -> Self {
+                run!($shorts($reduce(self.0, other.0)))
+            }
+
+            #[inline(always)]
+            fn negate_with(self, other: Self) -> Self {
+                $negate_with(self, other)
+            }
+
+            #[inline(always)]
+            fn multiply(self, other: Self) -> Self {
+                run!($shorts($multiply_low(self.0, other.0)))
             }
 
             #[inline(always)]
@@ -483,28 +509,31 @@ macro_rules! shorts {
 }
 shorts! {
     Shorts8, Ints4 {
-        store: store_shorts8,
+        store: store_shorts8, store_rows8,
         limits: _mm_max_epi16, _mm_min_epi16, _mm_set1_epi16,
-        others: _mm_sra_epi16, _mm_srl_epi16, _mm_abs_epi16,
+        unsigned: _mm_min_epu16, _mm_subs_epu16,
+        others: _mm_sra_epi16, _mm_srl_epi16, _mm_abs_epi16, negate_with8,
         masks: is_short_above8, _mm_and_si128, replace_shorts8, is_zero8,
         interleave: _mm_unpacklo_epi16, _mm_unpackhi_epi16,
-        multiply: _mm_madd_epi16, _mm_mulhrs_epi16,
+        multiply: _mm_madd_epi16, _mm_mulhrs_epi16, _mm_mullo_epi16,
     }
     Shorts16, Ints8 {
-        store: store_shorts16,
+        store: store_shorts16, store_rows16,
         limits: _mm256_max_epi16, _mm256_min_epi16, _mm256_set1_epi16,
-        others: _mm256_sra_epi16, _mm256_srl_epi16, _mm256_abs_epi16,
+        unsigned: _mm256_min_epu16, _mm256_subs_epu16,
+        others: _mm256_sra_epi16, _mm256_srl_epi16, _mm256_abs_epi16, negate_with16,
         masks: is_short_above16, _mm256_and_si256, replace_shorts16, is_zero16,
         interleave: _mm256_unpacklo_epi16, _mm256_unpackhi_epi16,
-        multiply: _mm256_madd_epi16, _mm256_mulhrs_epi16,
+        multiply: _mm256_madd_epi16, _mm256_mulhrs_epi16, _mm256_mullo_epi16,
     }
     Shorts32, Ints16 {
-        store: store_shorts32,
+        store: store_shorts32, store_rows32,
         limits: _mm512_max_epi16, _mm512_min_epi16, _mm512_set1_epi16,
-        others: _mm512_sra_epi16, _mm512_srl_epi16, _mm512_abs_epi16,
+        unsigned: _mm512_min_epu16, _mm512_subs_epu16,
+        others: _mm512_sra_epi16, _mm512_srl_epi16, _mm512_abs_epi16, negate_with32,
         masks: is_short_above32, _mm512_and_si512, replace_shorts32, is_zero32,
         interleave: _mm512_unpacklo_epi16, _mm512_unpackhi_epi16,
-        multiply: _mm512_madd_epi16, _mm512_mulhrs_epi16,
+        multiply: _mm512_madd_epi16, _mm512_mulhrs_epi16, _mm512_mullo_epi16,
     }
 }
 
@@ -515,7 +544,7 @@ macro_rules! instructions {
         set: $set_float:ident, $set_int:ident,
         load: $load_floats:ident, $load_ints:ident,
         half: $load_half:ident, $from_signed:ident, $from_unsigned:ident, $to_floats:ident,
-        shorts: $load_shorts:ident,
+        shorts: $load_shorts:ident, $load_rows:ident,
     })*) => {$(
         impl Simd for $simd {
             const LANES: usize = $lanes;
@@ -595,6 +624,11 @@ macro_rules! instructions {
                 let values: &[T; N] = first(values);
                 $load_shorts(values)
             }
+
+            #[inline(always)]
+            fn load_rows<T: Short, const W: usize>(self, rows: Rows<T, W>, y: usize) -> $shorts {
+                $load_rows(rows, y)
+            }
         }
     )*};
 }
@@ -605,7 +639,7 @@ instructions! {
         set: _mm_set1_ps, _mm_set1_epi32,
         load: _mm_loadu_ps, _mm_loadu_si128,
         half: _mm_loadl_epi64, _mm_cvtepi16_epi32, _mm_cvtepu16_epi32, _mm_cvtepi32_ps,
-        shorts: load_shorts8,
+        shorts: load_shorts8, load_rows8,
     }
     Ymm(8): Floats8, Ints8, Shorts16, Mask8 {
         eight: Ymm = Ymm(()),
@@ -613,7 +647,7 @@ instructions! {
         set: _mm256_set1_ps, _mm256_set1_epi32,
         load: _mm256_loadu_ps, _mm256_loadu_si256,
         half: _mm_loadu_si128, _mm256_cvtepi16_epi32, _mm256_cvtepu16_epi32, _mm256_cvtepi32_ps,
-        shorts: load_shorts16,
+        shorts: load_shorts16, load_rows16,
     }
     Zmm(16): Floats16, Ints16, Shorts32, Mask16 {
         eight: Ymm = Ymm(()),
@@ -621,7 +655,7 @@ instructions! {
         set: _mm512_set1_ps, _mm512_set1_epi32,
         load: _mm512_loadu_ps, _mm512_loadu_si512,
         half: _mm256_loadu_si256, _mm512_cvtepi16_epi32, _mm512_cvtepu16_epi32, _mm512_cvtepi32_ps,
-        shorts: load_shorts32,
+        shorts: load_shorts32, load_rows32,
     }
 }
 
@@ -797,6 +831,66 @@ fn load_shorts16<T: Short, const N: usize>(values: &[T; N]) -> Shorts16 {
 fn load_shorts32<T: Short, const N: usize>(values: &[T; N]) -> Shorts32 {
     assert!(N == 32);
     run!(Shorts32(_mm512_loadu_si512(values.as_ptr().cast())))
+}
+
+#[inline(always)]
+fn load_rows8<T: Short, const W: usize>(rows: Rows<T, W>, y: usize) -> Shorts8 {
+    if W == 8 {
+        return load_shorts8(rows.row(y));
+    }
+    let (first, second) = (load_shorts8(rows.row(y)), load_shorts8(rows.row(y + 1)));
+    run!(Shorts8(_mm_unpacklo_epi64(first.0, second.0)))
+}
+
+#[inline(always)]
+fn load_rows16<T: Short, const W: usize>(rows: Rows<T, W>, y: usize) -> Shorts16 {
+    let (first, second) = (load_rows8(rows, y), load_rows8(rows, y + 8 / W));
+    run!(Shorts16(_mm256_inserti128_si256::<1>(_mm256_castsi128_si256(first.0), second.0)))
+}
+
+#[inline(always)]
+fn load_rows32<T: Short, const W: usize>(rows: Rows<T, W>, y: usize) -> Shorts32 {
+    let (first, second) = (load_rows16(rows, y), load_rows16(rows, y + 16 / W));
+    run!(Shorts32(_mm512_inserti64x4::<1>(_mm512_castsi256_si512(first.0), second.0)))
+}
+
+#[inline(always)]
+fn store_rows8<T: Short, const W: usize>(values: Shorts8, rows: &mut RowsMut<T, W>, y: usize) {
+    store_shorts8(values, rows.row(y));
+    if W == 4 {
+        let second = run!(Shorts8(_mm_unpackhi_epi64(values.0, values.0)));
+        store_shorts8(second, rows.row(y + 1));
+    }
+}
+
+#[inline(always)]
+fn store_rows16<T: Short, const W: usize>(values: Shorts16, rows: &mut RowsMut<T, W>, y: usize) {
+    store_rows8(run!(Shorts8(_mm256_castsi256_si128(values.0))), rows, y);
+    store_rows8(run!(Shorts8(_mm256_extracti128_si256::<1>(values.0))), rows, y + 8 / W);
+}
+
+#[inline(always)]
+fn store_rows32<T: Short, const W: usize>(values: Shorts32, rows: &mut RowsMut<T, W>, y: usize) {
+    store_rows16(run!(Shorts16(_mm512_castsi512_si256(values.0))), rows, y);
+    store_rows16(run!(Shorts16(_mm512_extracti64x4_epi64::<1>(values.0))), rows, y + 16 / W);
+}
+
+#[inline(always)]
+fn negate_with8(values: Shorts8, others: Shorts8) -> Shorts8 {
+    run!(Shorts8(_mm_sign_epi16(values.0, others.0)))
+}
+
+#[inline(always)]
+fn negate_with16(values: Shorts16, others: Shorts16) -> Shorts16 {
+    run!(Shorts16(_mm256_sign_epi16(values.0, others.0)))
+}
+
+#[inline(always)]
+fn negate_with32(values: Shorts32, others: Shorts32) -> Shorts32 {
+    run! {
+        let mask = _mm512_movepi16_mask(others.0);
+        Shorts32(_mm512_mask_sub_epi16(values.0, mask, _mm512_setzero_si512(), values.0))
+    }
 }
 
 #[inline(always)]

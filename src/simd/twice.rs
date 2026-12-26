@@ -1,6 +1,6 @@
 //! Two vectors that stand for a larger one, for processors without instructions for 256 bits.
 
-use super::{first_mut, Floats, Ints, Mask, Short, Shorts, Simd};
+use super::{first_mut, Floats, Ints, Mask, Rows, RowsMut, Short, Shorts, Simd};
 use std::ops::{Add, Mul, Neg, Sub};
 
 /// Two vectors with 128 bits, or the instructions for them.
@@ -83,6 +83,11 @@ impl<S: Simd> Simd for Twice<S> {
     fn load_shorts<T: Short, const N: usize>(self, values: &[T]) -> Self::Shorts {
         assert!(N == 16);
         Twice(self.0.load_shorts::<T, 8>(values), self.1.load_shorts::<T, 8>(&values[8..]))
+    }
+
+    #[inline(always)]
+    fn load_rows<T: Short, const W: usize>(self, rows: Rows<T, W>, y: usize) -> Self::Shorts {
+        Twice(self.0.load_rows(rows, y), self.1.load_rows(rows, y + 2 * S::LANES / W))
     }
 }
 
@@ -308,6 +313,12 @@ impl<T: Shorts> Shorts for Twice<T> {
     }
 
     #[inline(always)]
+    fn store_rows<S: Short, const W: usize>(self, rows: &mut RowsMut<S, W>, y: usize) {
+        self.0.store_rows(rows, y);
+        self.1.store_rows(rows, y + 8 / W);
+    }
+
+    #[inline(always)]
     fn clamp(self, lowest: i16, highest: i16) -> Self {
         Twice(self.0.clamp(lowest, highest), self.1.clamp(lowest, highest))
     }
@@ -335,6 +346,26 @@ impl<T: Shorts> Shorts for Twice<T> {
     #[inline(always)]
     fn max(self, other: Self) -> Self {
         Twice(self.0.max(other.0), self.1.max(other.1))
+    }
+
+    #[inline(always)]
+    fn min_unsigned(self, other: Self) -> Self {
+        Twice(self.0.min_unsigned(other.0), self.1.min_unsigned(other.1))
+    }
+
+    #[inline(always)]
+    fn reduce(self, other: Self) -> Self {
+        Twice(self.0.reduce(other.0), self.1.reduce(other.1))
+    }
+
+    #[inline(always)]
+    fn negate_with(self, other: Self) -> Self {
+        Twice(self.0.negate_with(other.0), self.1.negate_with(other.1))
+    }
+
+    #[inline(always)]
+    fn multiply(self, other: Self) -> Self {
+        Twice(self.0.multiply(other.0), self.1.multiply(other.1))
     }
 
     #[inline(always)]
