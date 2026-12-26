@@ -137,9 +137,9 @@ impl Section {
     }
 
     /// The rank of the work on a frame. Those that many others wait for go first, even if they
-    /// belong to the next section.
+    /// belong to one of the next sections.
     fn rank(&self, level: usize) -> usize {
-        2 * self.index + level
+        self.index + level
     }
 
     /// Starts to find out how much the frames of a group matter for others, and also the one before

@@ -214,11 +214,11 @@ impl Encoder {
         let Some(sequence) = self.sequence.as_ref().filter(|_| threads > 1) else { return 0 };
         let count = |length: u32| (length as usize).div_ceil(1 << SUPERBLOCK_LOG2);
         let (columns, rows) = (count(sequence.info.max_width), count(sequence.info.max_height));
-        // In a frame, each row of superblocks stays two of them behind the one above. So only this
-        // many threads can work on it at the same time, times two because on average about two
-        // frames of a group can be encoded at once.
-        let busy = (2 * columns * rows / (columns + 2 * rows)).max(1);
-        ((threads + busy / 2) / busy).clamp(1, 4) * GROUP_SIZE
+        // In a frame, each row of superblocks stays two of them behind the one above. So only
+        // `columns * rows / (columns + 2 * rows)` threads can work on it at the same time. On
+        // average, one and a half frames of each group are ready to be encoded.
+        let busy = (3 * columns * rows / (2 * (columns + 2 * rows))).max(1);
+        threads.div_ceil(busy).min(8) * GROUP_SIZE
     }
 
     /// Starts to encode the next key frame or the next group.
