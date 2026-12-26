@@ -1,5 +1,5 @@
-//! An AV1 video and AVIF image decoder and encoder in pure Rust, with no dependencies and very little
-//! unsafe code.
+//! An AV1 video and AVIF image decoder and encoder in pure Rust, with no dependencies. Unsafe code is
+//! only used for vector instructions and in one place for threads.
 //!
 //! For images and animations, see [`avif`]. It can also encode images.
 //!
