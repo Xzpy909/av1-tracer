@@ -14,7 +14,6 @@ mod frame;
 mod group;
 mod headers;
 mod importance;
-mod jpeg;
 mod levels;
 mod matrix;
 mod motion;
@@ -29,6 +28,7 @@ mod restoration;
 mod scenes;
 mod search;
 mod section;
+mod squares;
 mod symbol;
 mod tile;
 mod transform;
@@ -50,14 +50,16 @@ pub(crate) use effort::DEFAULT_SPEED;
 use effort::FASTEST;
 use frame::{encode_frame, Original, Sources};
 use group::{Slots, GROUP_SIZE};
-use jpeg::find_squares;
 use palette::has_few_colors;
-use quality::{image_quantization, quantization, segmentation, step_size, FrameQuality};
+use quality::{
+    image_quantization, matrix_change, quantization, segmentation, step_size, FrameQuality,
+};
 use quantizer::Quantizer;
 use repeats::Repeats;
 use scenes::is_new_scene;
 use search::SUPERBLOCK_LOG2;
 use section::{Section, Work};
+use squares::{fine_texture, jpeg_share};
 use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock};
 
@@ -328,23 +330,28 @@ pub(crate) fn encode_image(
     // Repeated parts are most often letters and symbols, and texture hides less there.
     let masking = if repeats.is_some() { visibility::TEXT } else { visibility::PHOTO };
     let mut weights = visibility::weights(&original, masking, threads);
+    let mut change = None;
     if let Some(repeats) = &repeats {
         repeats.raise_weights(&original, &mut weights, threads);
     } else {
+        let own = matrix_change(fine_texture(&original.planes()[0], &weights, bit_depth));
         // Strong matrices make most of the steps larger. This makes up for it, so that a quantizer
-        // means about the same quality for all images.
+        // means about the same quality for all images. There is not much to make up for in those
+        // with a weak matrix, because they have few high frequencies.
         step = step.min(10.0 * (step / 10.0).powf(0.92));
+        step *= (own * if own < 0.0 { 0.05 } else { 0.015 }).exp();
+        change = Some(own);
     }
     let quality = FrameQuality::new(step, weights, bit_depth);
     let mut header = key_frame_header(&sequence, size, quality.base);
     header.segmentation = segmentation(quality.base, quality.base, bit_depth);
-    header.quantization = image_quantization(&sequence, quality.base, repeats.is_some());
+    header.quantization = image_quantization(&sequence, quality.base, change);
     // This keeps more detail at the edges between blocks.
     header.loop_filter.sharpness = 7;
     header.intrabc = repeats.is_some();
     if repeats.is_none() {
         let quantizer = Quantizer::new(&header.quantization, 0, bit_depth);
-        original.jpeg_share = find_squares(&original.planes()[0], &quantizer);
+        original.jpeg_share = jpeg_share(&original.planes()[0], &quantizer);
     }
     // In former JPEG files, squares with only a few coefficients can also have few colors. But
     // palettes are of no use there.

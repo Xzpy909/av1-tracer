@@ -9,6 +9,7 @@ use crate::header::{
     ChromaLayout, FrameHeader, Quantization, Segmentation, SequenceHeader, MAX_SEGMENTS,
 };
 use crate::tables::quantizer::AC;
+use std::cell::OnceCell;
 
 /// By how much the squared error has to go down for each bit, if the steps between two levels have
 /// the size 1.
@@ -117,11 +118,14 @@ pub(super) fn squared_error(a: &[u16], b: &[u16]) -> u32 {
 pub(super) struct Quality {
     /// One for each plane, for each segment.
     quantizers: Vec<Vec<Quantizer>>,
+    /// The matrices that go with them. Most images use only some of the segments, so they are not
+    /// made before that.
+    matrices: Vec<[OnceCell<Matrices>; 3]>,
+    /// The level of the matrices for each plane.
+    matrix_levels: [u8; 3],
     /// The segment of a block is the number of these that are above its weight.
     limits: Vec<f32>,
     pub segment: u8,
-    /// The matrices for luma and color.
-    matrices: [Matrices; 2],
     /// How much a squared error counts in each plane, if the weight is 1.
     pub usual_weights: [f32; 3],
     /// The same for the current block. The price of a bit is always `BIT_PRICE`.
@@ -144,12 +148,11 @@ impl Quality {
         let limit = |i: usize| 1.0 / (step(i) * step(i + 1) * usual_weights[0]);
         let limits = (0..quantizers.len() - 1).map(limit).collect();
         let mut quality = Quality {
+            matrices: quantizers.iter().map(|_| Default::default()).collect(),
+            matrix_levels: quantization.matrix_levels.unwrap_or([15; 3]),
             quantizers,
             limits,
             segment: 0,
-            matrices: [0, 1].map(|plane| {
-                Matrices::new(quantization.matrix_levels.map_or(15, |levels| levels[plane]), plane)
-            }),
             usual_weights,
             weights: [0.0; 3],
             estimate_prices: [0.0; 3],
@@ -178,8 +181,11 @@ impl Quality {
         ERROR * count as f32 * (ratio - 1.0 - ratio.ln())
     }
 
+    /// The matrices for a plane of the current block.
     pub fn matrices(&self, plane: usize) -> &Matrices {
-        &self.matrices[plane.min(1)]
+        let steps = self.quantizers()[plane].steps;
+        self.matrices[usize::from(self.segment)][plane]
+            .get_or_init(|| Matrices::new(self.matrix_levels[plane], plane, steps))
     }
 
     /// The quantizers of the current block, one for each plane.
@@ -260,22 +266,32 @@ fn with_color_steps(sequence: &SequenceHeader, base_index: u8, ratios: [f32; 2])
     Quantization { base_index, dc_delta: deltas, ac_delta: deltas, matrix_levels: None }
 }
 
+/// By how much the level of the luma matrix is higher than usual in an image. This depends on the
+/// strength of its `fine_texture`.
+///
+/// Lower levels have larger steps for high frequencies. That saves a lot of bits if there is much
+/// texture, which hides the errors. In smooth images only the edges have high frequencies, and it is
+/// easy to see if something is wrong with them.
+pub(super) fn matrix_change(fine_texture: f32) -> f32 {
+    (-3.0 * (fine_texture / 1.4).log2()).clamp(-3.0, 3.0)
+}
+
 /// Chooses the steps for color and the quantizer matrices of an image. Matrices would do harm in
-/// frames that others are predicted from. `has_repeats` tells whether parts of the image come again
-/// in other places.
+/// frames that others are predicted from. `matrix_change` is nothing if parts of the image come
+/// again in other places.
 pub(super) fn image_quantization(
     sequence: &SequenceHeader,
     base_index: u8,
-    has_repeats: bool,
+    matrix_change: Option<f32>,
 ) -> Quantization {
-    if has_repeats {
-        // These are most often letters and symbols, and their color has hard edges.
+    let Some(matrix_change) = matrix_change else {
+        // These parts are most often letters and symbols, and their color has hard edges.
         let usual = quantization(sequence, base_index);
         return Quantization { matrix_levels: Some([10, 15, 15]), ..usual };
-    }
+    };
     // The larger the steps are, the more it matters that at least the coarse structures are right.
     let luma = 16.0 - 2.0 * step_size(base_index, sequence.info.bit_depth).log2();
-    let luma = luma.round().clamp(1.0, 15.0) as u8;
+    let luma = (luma + matrix_change).round().clamp(1.0, 15.0) as u8;
     // People see less detail in color, above all between blue and yellow.
     let (ratios, color) = match sequence.info.layout {
         _ if is_rgb(sequence) => (RGB_RATIOS, luma),
@@ -385,17 +401,26 @@ mod tests {
 
     #[test]
     fn images_have_matrices() {
-        let choose = |matrix, quantizer, has_repeats| {
+        let choose = |matrix, quantizer, change| {
             let color = ColorInfo { matrix, ..ColorInfo::default() };
             let size = FrameSize::new(64, 64);
             let sequence = sequence_header(&size, 8, ChromaLayout::Yuv444, color);
-            image_quantization(&sequence, quantizer, has_repeats)
+            image_quantization(&sequence, quantizer, change)
         };
-        let levels = |quantizer| choose(1, quantizer, false).matrix_levels.expect("some")[0];
+        let level = |quantizer, texture| {
+            let change = Some(matrix_change(texture));
+            choose(1, quantizer, change).matrix_levels.expect("there are some")[0]
+        };
         // The steps for fine structures grow faster than those for coarse ones.
-        assert_eq!([1, 30, 60, 120, 190, 255].map(levels), [15, 12, 10, 8, 4, 1]);
-        let [photo, letters, rgb] = [(1, false), (1, true), (0, false)]
-            .map(|(matrix, has_repeats)| choose(matrix, 100, has_repeats).ac_delta);
+        let levels = [1, 30, 60, 120, 190, 255].map(|quantizer| level(quantizer, 1.4));
+        assert_eq!(levels, [15, 12, 10, 8, 4, 1]);
+        // More so if there are many of them.
+        assert_eq!(
+            [0.0, 0.1, 1.2, 2.2, 100.0].map(|texture| level(60, texture)),
+            [13, 13, 11, 8, 7]
+        );
+        let [photo, letters, rgb] = [(1, Some(0.0)), (1, None), (0, Some(0.0))]
+            .map(|(matrix, change)| choose(matrix, 100, change).ac_delta);
         // Color needs the smallest steps in letters. In RGB, green matters by far the most.
         assert!(photo[1] > photo[2] && photo[2] > letters[2] && letters[2] == letters[1]);
         assert!(rgb[1] > rgb[2] && rgb[2] > photo[2]);

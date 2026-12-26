@@ -38,7 +38,7 @@ pub(super) struct Original {
     pub luma: Pyramid,
     /// Whether this frame shows something else than the one before.
     pub starts_scene: bool,
-    /// For an image that was a JPEG file before, see `find_squares`.
+    /// For an image that was a JPEG file before, see `squares::jpeg_share`.
     pub jpeg_share: Option<f32>,
 }
 

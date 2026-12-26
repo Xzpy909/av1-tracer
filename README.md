@@ -267,8 +267,8 @@ these clips were used while the encoder was developed.
 Most photos were a JPEG file before. The encoder recognizes this, because most coefficients are zero
 in their squares of 8x8 samples, and it keeps as many of these zeros as possible. 9 photos that had
 been saved as a JPEG with quality 75 to 92 are smaller than those from libaom at speed 5, and take
-0.29 times as long at the default speed. They need 3 % less with the same SSIMULACRA2 score, 6 % with
-the same Butteraugli score and 4 % with the same PSNR. At speed 5, it is 5, 9 and 5 % less than from
+0.29 times as long at the default speed. They need 4 % less with the same SSIMULACRA2 score, 6 % with
+the same Butteraugli score and 5 % with the same PSNR. At speed 5, it is 6, 10 and 5 % less than from
 libaom at speed 6, in half the time. The qualities were from 60 to 98, and the photos were not used
 while the encoder was developed.
 
@@ -290,8 +290,8 @@ The sizes are averages for the three scores from above. Screenshots and videos a
 For screenshots, the first three levels are so close together that the order between them is partly
 chance. The numbers for photos are from 9 others with 0.25 to 0.4 megapixels, at qualities from 60
 to 90, and newer than those in the first table. Since then, photos with a quality of 80 or more
-need less time, for example 0.36 times as much at 100 with the default speed. The files have changed
-by less than 1 % on average at the same quality.
+need less time, for example 0.36 times as much at 100 with the default speed. The files have become
+about 1 % smaller on average at the same quality, and 2 % if it is above 92.
 
 The higher the quality is, the more there is to encode. For the same 9 photos, one thread of a server
 needs this many seconds per megapixel:

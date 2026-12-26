@@ -54,6 +54,12 @@ impl Quantizer {
     }
 }
 
+/// The step of the decoder for a coefficient with a factor from a matrix, which is in units of 1/32.
+#[inline(always)]
+pub(super) fn step_with_factor(step: u32, factor: u32) -> u32 {
+    (step * factor + 16) >> 5
+}
+
 /// Turns the levels of a transform into coefficients again.
 pub(super) struct InverseQuantizer {
     steps: [u32; 2],
@@ -65,7 +71,7 @@ impl InverseQuantizer {
     /// The coefficient for a level. `factor` comes from a matrix and is in units of 1/32.
     #[inline(always)]
     pub fn run(&self, level: i32, is_first: bool, factor: u32) -> i32 {
-        let step = (self.steps[usize::from(!is_first)] * factor + 16) >> 5;
+        let step = step_with_factor(self.steps[usize::from(!is_first)], factor);
         let value = (level.unsigned_abs().wrapping_mul(step) & 0xFF_FFFF) >> self.shift;
         // Changes the sign without a branch, because it is hard to guess.
         let sign = level >> 31;

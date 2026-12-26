@@ -1,7 +1,7 @@
 //! Quantizer matrices, which make the steps larger for high frequencies. People do not see errors
 //! there as well as in low ones.
 
-use super::quantizer::SCALE;
+use super::quantizer::{step_with_factor, SCALE};
 use crate::block::TxSize;
 use crate::simd::{dispatch, Floats, Simd};
 use crate::tile::coefficients::QuantizerMatrix;
@@ -15,10 +15,11 @@ pub(super) struct Matrices(Vec<Matrix>);
 pub(super) struct Matrix {
     /// How much larger the step of each coefficient is, in units of 1/32.
     factors: Vec<u8>,
-    /// The inverse of each factor. It says how well errors are seen.
+    /// The inverse of how much larger it really is, because decoders round the steps to whole
+    /// numbers. It says how well errors are seen.
     inverse: Vec<f32>,
-    /// The square of each factor, which is what turns the squares of scaled coefficients into those
-    /// of the original ones.
+    /// The squares of what `inverse` is the inverse of. They turn the squares of scaled coefficients
+    /// into those of the original ones.
     squares: Vec<f32>,
     /// The same as `inverse` for `ForwardTransform::finish_all`, if it takes this size. Each column
     /// comes for all kernels. The last one is `Kernel::Identity`, which does not go with a matrix.
@@ -31,17 +32,17 @@ pub(super) struct Matrix {
 }
 
 impl Matrices {
-    /// The matrices with a certain level. Those with lower levels differ more between low and high
-    /// frequencies, and there are none for the level 15.
-    pub fn new(level: u8, plane: usize) -> Self {
+    /// The matrices with a certain level, for a plane with these steps. Those with lower levels
+    /// differ more between low and high frequencies, and there are none for the level 15.
+    pub fn new(level: u8, plane: usize, steps: [u32; 2]) -> Self {
         if level > 14 {
             return Matrices::default();
         }
         // Large transforms have only the lower half of the frequencies. There are no transforms with
         // 4x32 samples, so what comes out for them does not matter.
         let sizes = (2..6).flat_map(|width| (2..6).map(move |height| (width, height)));
-        let all = sizes.map(|(width, height)| Matrix::new(level, plane, width, height)).collect();
-        let mut matrices = Matrices(all);
+        let new = |(width, height)| Matrix::new((level, plane), (width, height), steps);
+        let mut matrices = Matrices(sizes.map(new).collect());
         let average = matrices.average();
         matrices.0.iter_mut().for_each(|matrix| matrix.weight = average / matrix.average);
         matrices
@@ -66,12 +67,20 @@ impl Matrices {
 }
 
 impl Matrix {
-    fn new(level: u8, plane: usize, width_log2: usize, height_log2: usize) -> Self {
+    fn new(
+        (level, plane): (u8, usize),
+        (width_log2, height_log2): (usize, usize),
+        steps: [u32; 2],
+    ) -> Self {
         let matrix = QuantizerMatrix::new(level, plane.min(1), width_log2, height_log2);
         let places = (0..1 << width_log2).flat_map(|x| (0..1 << height_log2).map(move |y| (x, y)));
         let factors: Vec<u8> = places.map(|(x, y)| matrix.get(x, y) as u8).collect();
-        let inverse: Vec<f32> = factors.iter().map(|&factor| 32.0 / f32::from(factor)).collect();
-        let squares = factors.iter().map(|&factor| (f32::from(factor) / 32.0).powi(2)).collect();
+        let inverse = |(index, &factor): (usize, &u8)| {
+            let step = steps[usize::from(index > 0)];
+            step as f32 / step_with_factor(step, u32::from(factor)) as f32
+        };
+        let inverse: Vec<f32> = factors.iter().enumerate().map(inverse).collect();
+        let squares = inverse.iter().map(|&inverse| inverse.powi(-2)).collect();
         let average = inverse.iter().map(|v| v * v).sum::<f32>() / inverse.len() as f32;
         let mut all_ways = Vec::new();
         if width_log2.max(height_log2) <= 4 {
@@ -140,6 +149,7 @@ fn add_up_squares_of_eight<S: Simd>(simd: S, values: &[f32], weights: &[f32]) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encode::quantizer::Quantizer;
     use crate::encode::tests::Random;
     use crate::encode::transform::ForwardTransform;
     use crate::simd::with_all_vectors;
@@ -166,10 +176,28 @@ mod tests {
         assert_eq!(add_up_squares_with(simd, values, weights), expected);
     }
 
+    /// Decoders round the steps to whole numbers, which makes a difference if these are small.
+    #[test]
+    fn matrices_know_the_steps_of_the_decoder() {
+        let size = TxSize::T8x8;
+        for steps in [[4, 4], [15, 17], [60, 73]] {
+            let matrices = Matrices::new(11, 0, steps);
+            let matrix = matrices.for_size(size).expect("all sizes have one");
+            let quantizer = Quantizer { steps, bit_depth: 8 }.inverse(size);
+            let decoded = |index| quantizer.run(50, index == 0, matrix.factor(index)) as f32;
+            let mut coefficients: Vec<f32> = (0..64).map(decoded).collect();
+            matrix.scale(&mut coefficients);
+            for (index, coefficient) in coefficients.into_iter().enumerate() {
+                let levels = coefficient / steps[usize::from(index > 0)] as f32;
+                assert!((levels - 50.0).abs() < 1e-3, "{levels} for {steps:?} at {index}");
+            }
+        }
+    }
+
     #[test]
     fn fine_texture_is_less_visible() {
         let size = TxSize::T16x16;
-        let matrices = Matrices::new(6, 0);
+        let matrices = Matrices::new(6, 0, [1000; 2]);
         let average = matrices.average();
         assert!(average > 0.1 && average < 0.7);
         let matrix = matrices.get(size, TxType::DctDct).expect("this type has one");
@@ -189,7 +217,7 @@ mod tests {
         let mixed = share(|i| ((i + i / 16) % 2) as i16 * 100);
         assert!((mixed - (1.0 + fine) / 2.0).abs() < 0.01, "{mixed}");
 
-        assert!(Matrices::new(15, 0).get(size, TxType::DctDct).is_none());
-        assert_eq!(Matrices::new(15, 0).average(), 1.0);
+        assert!(Matrices::new(15, 0, [1000; 2]).get(size, TxType::DctDct).is_none());
+        assert_eq!(Matrices::new(15, 0, [1000; 2]).average(), 1.0);
     }
 }
