@@ -40,18 +40,32 @@ impl Quantizer {
         sum as f32 * (1.0 / (1 << DIGITS) as f32)
     }
 
-    /// The coefficient that the decoder gets for a level. `factor` comes from a matrix and is in
-    /// units of 1/32.
-    pub fn dequantize(&self, level: i32, is_first: bool, size: TxSize, factor: u32) -> i32 {
+    /// Finds out what the decoder gets for the levels of a transform.
+    pub fn inverse(&self, size: TxSize) -> InverseQuantizer {
         let shift = match size.width_log2() + size.height_log2() {
             0..=8 => 0,
             9 | 10 => 1,
             _ => 2,
         };
+        InverseQuantizer { steps: self.steps, shift, limit: 1 << (7 + self.bit_depth) }
+    }
+}
+
+/// Turns the levels of a transform into coefficients again.
+pub(super) struct InverseQuantizer {
+    steps: [u32; 2],
+    shift: u32,
+    limit: i32,
+}
+
+impl InverseQuantizer {
+    /// The coefficient for a level. `factor` comes from a matrix and is in units of 1/32.
+    #[inline(always)]
+    pub fn run(&self, level: i32, is_first: bool, factor: u32) -> i32 {
         let step = (self.steps[usize::from(!is_first)] * factor + 16) >> 5;
-        let value = ((level.unsigned_abs().wrapping_mul(step) & 0xFF_FFFF) >> shift) as i32;
-        let limit = 1 << (7 + self.bit_depth);
-        (value * level.signum()).clamp(-limit, limit - 1)
+        let value = (level.unsigned_abs().wrapping_mul(step) & 0xFF_FFFF) >> self.shift;
+        let value = if level < 0 { -(value as i32) } else { value as i32 };
+        value.clamp(-self.limit, self.limit - 1)
     }
 }
 

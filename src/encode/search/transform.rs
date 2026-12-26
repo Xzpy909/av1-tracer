@@ -2,7 +2,7 @@
 
 use super::{Around, Search};
 use crate::block::{mode, TxSize};
-use crate::encode::coefficients::{summary, write_tx_type, Order, TypeContext};
+use crate::encode::coefficients::{summary, tx_type_cdf, Order, TypeContext};
 use crate::encode::costs::BitCounter;
 use crate::encode::differences::subtract;
 use crate::encode::levels::{Choice, LevelChooser};
@@ -10,6 +10,7 @@ use crate::encode::matrix::Matrix;
 use crate::encode::plan::{PlannedBlock, PlannedTransform};
 use crate::encode::quality::BIT_PRICE;
 use crate::encode::quantizer::Quantizer;
+use crate::encode::symbol::SymbolSink;
 use crate::encode::transform::ForwardTransform;
 use crate::predict::cfl::{luma_end, LumaChanges};
 use crate::predict::intra::{EdgeFilter, IntraPredictor};
@@ -27,10 +28,20 @@ pub(super) struct TransformCoder {
     energy: f32,
     forward: ForwardTransform,
     chooser: LevelChooser,
-    /// For each type of transform: an estimate of its cost, the cost of the type itself, and its
-    /// index.
-    ranking: Vec<(f32, f32, usize)>,
+    /// The best types of transforms, with the lowest estimate first.
+    ranking: Vec<RankedType>,
     coefficients: Coefficients,
+}
+
+/// A type of transform that is worth trying.
+#[derive(Clone, Copy)]
+struct RankedType {
+    /// The index in the list of types.
+    index: usize,
+    /// What all bits cost, about.
+    estimate: f32,
+    /// What it costs to write the type.
+    type_bits: f32,
 }
 
 /// A transform with its levels, which the chooser remembers.
@@ -236,9 +247,9 @@ impl Search<'_> {
         let empty = self.costs.for_transform(size, plane, 0).all_zero(zero_context, true);
         let error = coder.energy;
         let mut best = Coded::default();
-        for &(_, type_bits, i) in coder.ranking.iter().take(tried_types) {
-            let kind = types[i];
-            let coefficients = coder.forward.results(i);
+        for &RankedType { index, type_bits, .. } in coder.ranking.iter().take(tried_types) {
+            let kind = types[index];
+            let coefficients = coder.forward.results(index);
             let order = Order::new(size, kind);
             let class = usize::from(order.class != Class::Both);
             let costs = self.costs.for_transform(size, plane, class);
@@ -262,7 +273,7 @@ impl Search<'_> {
                 Some(Choice { bits, gain, count }) => Coded {
                     kind,
                     count,
-                    result: i,
+                    result: index,
                     bits: bits + zero_bits,
                     error: visible * weight - gain,
                     // What is left is about the same for all frequencies.
@@ -271,7 +282,7 @@ impl Search<'_> {
                 None => Coded {
                     kind: TxType::DctDct,
                     count: 0,
-                    result: i,
+                    result: index,
                     bits: empty,
                     error: visible * weight,
                     visibility: [visibility; 2],
@@ -293,8 +304,8 @@ impl Search<'_> {
         self.frame.quality.average_weight(place, size) * self.quality.usual_weights[plane]
     }
 
-    /// Transforms the differences with all types that could be good, and sorts these by an estimate
-    /// of their costs.
+    /// Transforms the differences with all types that could be good, and finds the best ones with
+    /// estimates of their costs.
     fn rank_types(&mut self, plane: usize, size: TxSize, types: &[TxType], context: TypeContext) {
         let coder = &mut self.coder;
         let quantizer = &self.quality.quantizers()[plane];
@@ -302,21 +313,28 @@ impl Search<'_> {
         let differences = &coder.differences[..size.width() * size.height()];
         coder.forward.start(size);
         let has_choice = plane == 0 && types.len() > 1;
-        coder.ranking.clear();
-        let mut rank = |i: usize| {
-            let coefficients = coder.forward.run(types[i], differences, i);
-            if let Some(matrix) = matrices.get(size, types[i]) {
+        let mut cdf = tx_type_cdf(&mut self.cdfs, size, context).filter(|_| has_choice);
+        let ranking = &mut coder.ranking;
+        ranking.clear();
+        let mut rank = |index: usize| {
+            let coefficients = coder.forward.run(types[index], differences, index);
+            if let Some(matrix) = matrices.get(size, types[index]) {
                 matrix.scale(coefficients);
             }
-            let (mut estimate, mut type_bits) = (0.0, 0.0);
-            if has_choice {
+            let mut ranked = RankedType { index, estimate: 0.0, type_bits: 0.0 };
+            if let Some(cdf) = &mut cdf {
                 let mut counter = BitCounter::default();
-                write_tx_type(&mut counter, &mut self.cdfs, size, types[i], context);
-                type_bits = counter.bits() * BIT_PRICE;
-                estimate = quantizer.estimate(coefficients) * BIT_PRICE + type_bits;
+                counter.symbol(index, cdf);
+                ranked.type_bits = counter.bits() * BIT_PRICE;
+                ranked.estimate = quantizer.estimate(coefficients) * BIT_PRICE + ranked.type_bits;
             }
-            coder.ranking.push((estimate, type_bits, i));
-            estimate
+            let is_worse = |other: &&RankedType| other.estimate <= ranked.estimate;
+            let place = ranking.iter().take_while(is_worse).count();
+            if place < TRIED_TYPES {
+                ranking.truncate(TRIED_TYPES - 1);
+                ranking.insert(place, ranked);
+            }
+            ranked.estimate
         };
         let kernels = |i: usize| types[i].kernels();
         if types.len() < 12 {
@@ -341,7 +359,6 @@ impl Search<'_> {
                 rank(i);
             }
         }
-        coder.ranking.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     }
 }
 
@@ -371,17 +388,18 @@ impl TransformCoder {
             return;
         }
         let order = Order::new(size, kind);
+        let bit_depth = quantizer.bit_depth;
+        let quantizer = quantizer.inverse(size);
         let (mut columns, mut rows) = (0, 0);
         for (i, &level) in levels.iter().enumerate() {
             if level != 0 {
-                let place = order.place(i);
-                (columns, rows) = (columns.max(place.x + 1), rows.max(place.y + 1));
-                let index = order.index(place);
+                let index = order.index_of(i);
+                let (x, y) = order.position(index);
+                (columns, rows) = (columns.max(x + 1), rows.max(y + 1));
                 let factor = matrix.map_or(32, |matrix| matrix.factor(index));
-                self.coefficients.values[index] = quantizer.dequantize(level, i == 0, size, factor);
+                self.coefficients.values[index] = quantizer.run(level, i == 0, factor);
             }
         }
-        let bit_depth = quantizer.bit_depth;
         let transform = Transform { size, kind, lossless: false, columns, rows, bit_depth };
         transform.add(&mut self.coefficients, output, stride);
     }

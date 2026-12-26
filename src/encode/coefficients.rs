@@ -93,6 +93,12 @@ impl Order {
         (place.x << self.height_log2) + place.y
     }
 
+    /// The column and row of an index.
+    #[inline(always)]
+    pub fn position(&self, index: usize) -> (usize, usize) {
+        (index >> self.height_log2, index & ((1 << self.height_log2) - 1))
+    }
+
     /// The same for a number in the order of the scan.
     #[inline(always)]
     pub fn index_of(&self, i: usize) -> usize {
@@ -315,26 +321,36 @@ impl<S: SymbolSink> CoefficientWriter<'_, S> {
 }
 
 /// Writes which transform a luma block uses, if there is a choice.
-pub(super) fn write_tx_type(
+fn write_tx_type(
     symbols: &mut impl SymbolSink,
     cdfs: &mut Cdfs,
     size: TxSize,
     kind: TxType,
     context: TypeContext,
 ) {
-    let set = context.types(size);
+    if let Some(cdf) = tx_type_cdf(cdfs, size, context) {
+        let types = context.types(size);
+        let number = types.iter().position(|&other| other == kind).unwrap_or(0);
+        symbols.symbol(number, cdf);
+    }
+}
+
+/// The probabilities of all types of luma transforms with a certain size, if there is a choice.
+pub(super) fn tx_type_cdf(
+    cdfs: &mut Cdfs,
+    size: TxSize,
+    context: TypeContext,
+) -> Option<&mut [u16]> {
     let square = size.shorter();
     let modes = &mut cdfs.modes;
-    let cdf: &mut [u16] = match (context, set.len()) {
-        (_, 1) => return,
+    Some(match (context, context.types(size).len()) {
+        (_, 1) => return None,
         (TypeContext::Intra(mode), 7) => &mut modes.intra_tx_type_1[square][usize::from(mode)],
         (TypeContext::Intra(mode), _) => &mut modes.intra_tx_type_2[square][usize::from(mode)],
         (TypeContext::Inter, 16) => &mut modes.inter_tx_type_1[square],
         (TypeContext::Inter, 12) => &mut modes.inter_tx_type_2,
         (TypeContext::Inter, _) => &mut modes.inter_tx_type_3[square],
-    };
-    let number = set.iter().position(|&other| other == kind).unwrap_or(0);
-    symbols.symbol(number, cdf);
+    })
 }
 
 /// What a transform with some levels leaves behind for the next ones: the sum of the levels in
