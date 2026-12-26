@@ -17,21 +17,31 @@ impl Filters<'_> {
         // Good levels depend mostly on the quantizer.
         let guess = header.quantization.base_index / 12;
         header.loop_filter.levels = [guess; 4];
-        self.improve_levels(header, &planes[0], 0, &[0, 1], 4);
-        // Vertical and horizontal edges can have different levels.
-        self.improve_levels(header, &planes[0], 0, &[0], 2);
-        self.improve_levels(header, &planes[0], 0, &[1], 2);
-        if header.loop_filter.levels[..2] == [0, 0] {
-            // This switches the filter off for color too.
-            return;
-        }
-        for (plane, samples) in planes.iter().enumerate().skip(1) {
-            self.improve_levels(header, samples, plane, &[plane + 1], 4);
+        let planes = planes.iter().enumerate().collect();
+        let choices = self.threads.in_parallel(planes, |(plane, samples)| {
+            let mut header = header.clone();
+            let levels = &mut header.loop_filter.levels;
+            if plane > 0 {
+                // Without a level for luma, the filter would be off for color too.
+                levels[0] = MAX_LEVEL;
+                self.improve_levels(&mut header, samples, plane, &[plane + 1], 4, None);
+            } else {
+                let error = self.improve_levels(&mut header, samples, 0, &[0, 1], 4, None);
+                // Vertical and horizontal edges can have different levels.
+                let error = self.improve_levels(&mut header, samples, 0, &[0], 2, error);
+                self.improve_levels(&mut header, samples, 0, &[1], 2, error);
+            }
+            header.loop_filter.levels
+        });
+        for (plane, levels) in choices.iter().enumerate() {
+            let own = if plane > 0 { plane + 1..plane + 2 } else { 0..2 };
+            header.loop_filter.levels[own.clone()].copy_from_slice(&levels[own]);
         }
     }
 
     /// Looks for a better value for some of the levels, which all have the same one. The steps
-    /// become smaller when neither a higher nor a lower level is better.
+    /// become smaller when neither a higher nor a lower level is better. `error` is the one with
+    /// the current levels, if it is known. Returns that with the new ones.
     fn improve_levels(
         &self,
         header: &mut FrameHeader,
@@ -39,20 +49,23 @@ impl Filters<'_> {
         plane: usize,
         indexes: &[usize],
         first_step: u8,
-    ) {
+        error: Option<f32>,
+    ) -> Option<f32> {
         let start = header.loop_filter.levels[indexes[0]];
-        let best_of = |levels: &[u8]| {
-            let errors = self.compare_levels(header, samples, plane, indexes, levels);
-            let results = errors.into_iter().zip(levels.iter().copied());
-            results.fold((f32::INFINITY, 0), |a, b| if b < a { b } else { a })
-        };
-        let mut best = best_of(&[start]);
+        let mut best = (error.unwrap_or(f32::INFINITY), start);
+        let mut tried: Vec<u8> = error.map(|_| start).into_iter().collect();
         let mut step = first_step;
         while step > 0 && usize::from(step) >= self.effort.level_step {
-            let center = best.1;
-            let mut levels = vec![center.saturating_sub(step), (center + step).min(MAX_LEVEL)];
-            levels.retain(|&level| level != center);
-            let other = best_of(&levels);
+            let (known, level) = (tried.len(), best.1);
+            for level in [level, level.saturating_sub(step), (level + step).min(MAX_LEVEL)] {
+                if !tried.contains(&level) {
+                    tried.push(level);
+                }
+            }
+            let levels = &tried[known..];
+            let errors = self.compare_levels(header, samples, plane, indexes, levels);
+            let others = errors.into_iter().zip(levels.iter().copied());
+            let other = others.fold((f32::INFINITY, 0), |a, b| if b < a { b } else { a });
             if other < best {
                 best = other;
             } else {
@@ -60,6 +73,7 @@ impl Filters<'_> {
             }
         }
         indexes.iter().for_each(|&i| header.loop_filter.levels[i] = best.1);
+        best.0.is_finite().then_some(best.0)
     }
 
     /// The errors of a plane with several values for some of the levels.
