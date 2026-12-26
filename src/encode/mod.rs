@@ -28,6 +28,7 @@ mod scenes;
 mod search;
 mod section;
 mod symbol;
+mod tile;
 mod transform;
 mod visibility;
 mod writer;

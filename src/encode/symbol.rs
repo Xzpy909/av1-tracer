@@ -1,6 +1,7 @@
 //! The arithmetic encoder, which writes everything inside tiles.
 
 use crate::symbol::adapt;
+use std::hint::select_unpredictable;
 
 /// Something that takes the symbols of a tile one after the other.
 pub(super) trait SymbolSink {
@@ -28,6 +29,10 @@ pub(super) trait SymbolSink {
     fn vector(&mut self, _difference: [i32; 2]) -> bool {
         false
     }
+
+    /// Takes the place where the directional filter of a superblock belongs, which is not known yet.
+    #[inline(always)]
+    fn directional_filter(&mut self) {}
 
     /// Takes a bit whose two values are equally likely.
     #[inline]
@@ -132,6 +137,78 @@ impl SymbolEncoder {
     }
 }
 
+/// Symbols that will be written when everything between them is known. The probabilities have
+/// already adapted to them, so that there is little left to do.
+#[derive(Default)]
+pub(super) struct SymbolList {
+    /// The parts of the range from the last value to this one and to the one before in units of
+    /// 1 / 512 with 9 bits each, the number of values after this one with 4 bits, and a bit that
+    /// tells whether it is the first one. There can also be a `Gap`.
+    entries: Vec<u32>,
+}
+
+/// Something that is missing in a list of symbols.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Gap {
+    /// What belongs to the start of a superblock.
+    Superblock = 1 << 30,
+    /// The directional filter of a superblock.
+    DirectionalFilter,
+}
+
+impl SymbolList {
+    pub fn leave_gap(&mut self, gap: Gap) {
+        self.entries.push(gap as u32);
+    }
+
+    #[inline(always)]
+    fn add(&mut self, low: u32, high: Option<u32>, rest: usize) {
+        debug_assert!(low < 512 && high.is_none_or(|high| high < 512) && rest < 16);
+        let high = high.map_or(1 << 22, |high| high << 9);
+        self.entries.push(low | high | (rest as u32) << 18);
+    }
+}
+
+impl SymbolSink for SymbolList {
+    #[inline(always)]
+    fn symbol_of(&mut self, count: usize, value: usize, cdf: &mut [u16]) {
+        debug_assert!(value < count, "{value} of {count}");
+        let part = |value: usize| u32::from(cdf[value]) >> 6;
+        self.add(part(value), value.checked_sub(1).map(part), count - 1 - value);
+        adapt(cdf, count, value);
+    }
+
+    #[inline]
+    fn flag_with(&mut self, value: bool, part: u32) {
+        if value {
+            self.add(0, Some(part >> 6), 0);
+        } else {
+            self.add(part >> 6, None, 1);
+        }
+    }
+
+    fn directional_filter(&mut self) {
+        self.leave_gap(Gap::DirectionalFilter);
+    }
+}
+
+impl SymbolEncoder {
+    /// Writes all symbols of a list. `fill` writes what belongs to the gaps.
+    pub fn list(&mut self, list: &SymbolList, mut fill: impl FnMut(&mut Self, Gap)) {
+        for &entry in &list.entries {
+            if entry >= Gap::Superblock as u32 {
+                let is_start = entry == Gap::Superblock as u32;
+                fill(self, if is_start { Gap::Superblock } else { Gap::DirectionalFilter });
+                continue;
+            }
+            let part = |shift: u32| ((self.range >> 8) * (entry >> shift & 511)) >> 1;
+            let rest = 4 * (entry >> 18 & 15);
+            let high = select_unpredictable(entry >> 22 == 1, self.range, part(9) + rest + 4);
+            self.narrow(part(0) + rest, high);
+        }
+    }
+}
+
 impl SymbolSink for SymbolEncoder {
     #[inline(always)]
     fn symbol_of(&mut self, count: usize, value: usize, cdf: &mut [u16]) {
@@ -171,19 +248,32 @@ mod tests {
         Golomb(u32),
     }
 
+    fn write(steps: &[Step], mut row: [u16; 6], symbols: &mut impl SymbolSink) {
+        for step in steps {
+            match *step {
+                Step::Symbol(value) => symbols.symbol(value, &mut row),
+                Step::FlagWith(value, part) => symbols.flag_with(value, part),
+                Step::Bits(value, count) => symbols.bits(value, count),
+                Step::Golomb(value) => symbols.golomb(value),
+            }
+        }
+    }
+
     /// Writes symbols and reads them again.
     fn check(steps: &[Step], cdf: [u16; 6]) -> Vec<u8> {
         let mut encoder = SymbolEncoder::new();
-        let mut row = cdf;
-        for step in steps {
-            match *step {
-                Step::Symbol(value) => encoder.symbol(value, &mut row),
-                Step::FlagWith(value, part) => encoder.flag_with(value, part),
-                Step::Bits(value, count) => encoder.bits(value, count),
-                Step::Golomb(value) => encoder.golomb(value),
-            }
-        }
+        write(steps, cdf, &mut encoder);
         let bytes = encoder.finish();
+
+        let mut list = SymbolList::default();
+        write(steps, cdf, &mut list);
+        let mut encoder = SymbolEncoder::new();
+        encoder.list(&list, |_, gap| panic!("there is no {gap:?}"));
+        assert!(
+            encoder.finish() == bytes,
+            "it makes no difference if the symbols are listed first"
+        );
+
         let mut decoder = SymbolDecoder::new(&bytes, true);
         let mut row = cdf;
         for (i, step) in steps.iter().enumerate() {
@@ -230,6 +320,29 @@ mod tests {
                 check(&steps, [400, 300, 200, 100, 0, 0]);
             }
         }
+    }
+
+    /// The first gap gets a symbol whose probabilities are only known when the list is complete.
+    #[test]
+    fn gaps_in_a_list() {
+        let cdf = [26_000, 19_000, 9000, 700, 0, 0];
+        let mut list = SymbolList::default();
+        list.leave_gap(Gap::Superblock);
+        list.symbol(2, &mut cdf.clone());
+        list.directional_filter();
+        list.symbol(3, &mut cdf.clone());
+
+        let mut encoder = SymbolEncoder::new();
+        encoder.list(&list, |encoder, gap| match gap {
+            Gap::Superblock => encoder.symbol(4, &mut cdf.clone()),
+            Gap::DirectionalFilter => encoder.bits(5, 3),
+        });
+        let bytes = encoder.finish();
+        let mut decoder = SymbolDecoder::new(&bytes, true);
+        assert_eq!(decoder.symbol(&mut cdf.clone()), 4);
+        assert_eq!(decoder.symbol(&mut cdf.clone()), 2);
+        assert_eq!(decoder.bits(3), 5);
+        assert_eq!(decoder.symbol(&mut cdf.clone()), 3);
     }
 
     /// The bit after the last one that the decoder needs is a one, and only zeros follow.

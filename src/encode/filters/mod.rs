@@ -25,14 +25,25 @@ pub(super) struct BlockGrids {
 }
 
 impl BlockGrids {
-    pub fn new(size: &FrameSize) -> Self {
+    /// Makes room for the blocks of a tile.
+    pub fn new(rows: &Range<usize>, columns: &Range<usize>) -> Self {
         // Blocks can reach behind the end of the frame.
-        let (rows, columns) =
-            (size.mi_rows.next_multiple_of(16), size.mi_cols.next_multiple_of(16));
+        let [rows, columns] = [rows, columns].map(|tile| tile.start..tile.end.next_multiple_of(16));
         BlockGrids {
-            blocks: Grid::new(0..rows, 0..columns, BlockInfo::default()),
-            tx_sizes: Grid::new(0..rows, 0..columns, TxSize::T4x4),
+            blocks: Grid::new(rows.clone(), columns.clone(), BlockInfo::default()),
+            tx_sizes: Grid::new(rows, columns, TxSize::T4x4),
         }
+    }
+
+    /// Puts all tiles of a frame together.
+    pub fn join(mut tiles: Vec<Self>, size: &FrameSize, threads: &Threads) -> Self {
+        if tiles.len() == 1 {
+            return tiles.remove(0);
+        }
+        let mut frame = Self::new(&(0..size.mi_rows), &(0..size.mi_cols));
+        fill_from_parts(&mut frame.blocks, tiles.iter().map(|tile| &tile.blocks), threads);
+        fill_from_parts(&mut frame.tx_sizes, tiles.iter().map(|tile| &tile.tx_sizes), threads);
+        frame
     }
 
     /// Adds the blocks of a plan.
@@ -49,6 +60,20 @@ impl BlockGrids {
             }
         }
     }
+}
+
+/// Fills an array from others that have a part of it each.
+fn fill_from_parts<'a, T: Copy + Send + Sync + 'a>(
+    output: &mut Grid<T>,
+    parts: impl Iterator<Item = &'a Grid<T>> + Clone + Sync,
+    threads: &Threads,
+) {
+    let width = output.stride();
+    threads.fill_rows(output.data_mut(), width, BAND, |row, line| {
+        for part in parts.clone().filter(|part| part.rows().contains(&row)) {
+            line[part.columns()].copy_from_slice(part.row(row, part.columns()));
+        }
+    });
 }
 
 /// The filters of a frame that are written with its blocks.

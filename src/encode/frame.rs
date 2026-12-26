@@ -2,23 +2,20 @@
 
 use super::bits::{write_obu, BitWriter};
 use super::copies::{Copies, Finished};
-use super::edges::{Edge, Edges};
 use super::effort::{Effort, Kind};
-use super::filters::{BlockGrids, ChosenFilters, Filters};
+use super::filters::{ChosenFilters, Filters};
 use super::group::References;
 use super::headers;
 use super::motion::{guess_motion, Guesses};
-use super::plan::{Plan, Square};
 use super::pyramid::Pyramid;
 use super::quality::{usual_weights, FrameQuality};
 use super::repeats::Repeats;
-use super::search::{RowEnd, Search, SearchedRow, SUPERBLOCK_LOG2};
-use super::symbol::SymbolEncoder;
-use super::writer::BlockWriter;
+use super::search::SUPERBLOCK_LOG2;
+use super::tile::{search_frame, SearchedFrame};
 use crate::block::{BlockInfo, BlockSize};
 use crate::cdf::Cdfs;
 use crate::frame::{Frame, Picture, Reference};
-use crate::grid::{split_into_bands, Grid};
+use crate::grid::Grid;
 use crate::header::{
     FrameHeader, FrameSize, Segmentation, SequenceHeader, StreamInfo, ALTREF_FRAME, BWDREF_FRAME,
     LAST_FRAME,
@@ -27,9 +24,8 @@ use crate::motion::{project_motion, save_motion, SavedMotion};
 use crate::obu::ObuKind;
 use crate::threads::Threads;
 use crate::tile::candidates::Surroundings;
-use crate::tile::restoration::Previous;
 use std::ops::Range;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// The size of superblocks in luma samples.
 const SUPERBLOCK: usize = 1 << SUPERBLOCK_LOG2;
@@ -270,18 +266,7 @@ pub(super) fn encode_frame(
         copies: copies.as_ref(),
         effort,
     };
-    let mut planes: Vec<Grid<u16>> =
-        source.iter().map(|plane| Grid::new(plane.rows(), plane.columns(), 0)).collect();
-    let mut tiles = Vec::new();
-    let mut grids = BlockGrids::new(&size);
-    for rows in header.tiles.row_starts.windows(2) {
-        for columns in header.tiles.column_starts.windows(2) {
-            let (rows, columns) = (rows[0]..rows[1], columns[0]..columns[1]);
-            let plans = search_tile(&context, &rows, &columns, threads, &mut planes);
-            plans.iter().for_each(|plan| grids.add(plan, &size));
-            tiles.push((rows, columns, plans));
-        }
-    }
+    let SearchedFrame { mut planes, grids, tiles } = search_frame(&context, threads);
     let weights = usual_weights(sequence, &header);
     let filters = Filters { sequence, source, grids, weights, quality, effort, threads };
     let mut filtered_header = header.clone();
@@ -291,10 +276,7 @@ pub(super) fn encode_frame(
     };
     let blocks = filters.grids.blocks;
     let context = FrameContext { header: &filtered_header, ..context };
-    let written: Vec<(Vec<u8>, Box<Cdfs>)> = tiles
-        .iter()
-        .map(|(rows, columns, plans)| write_tile(&context, rows, columns, plans, &chosen, &blocks))
-        .collect();
+    let written = threads.in_parallel(tiles, |tile| tile.write(&context, &chosen));
     header = filtered_header;
     let (tiles, tile_cdfs): (Vec<_>, Vec<_>) = written.into_iter().unzip();
     if !header.disable_frame_end_update_cdf {
@@ -310,86 +292,6 @@ pub(super) fn encode_frame(
     let StreamInfo { bit_depth, layout, color, .. } = sequence.info;
     let picture = Arc::new(Picture::from_planes(size, bit_depth, layout, color, planes));
     (data, Reference { header: Arc::new(header), picture, cdfs, segments: None, motion })
-}
-
-/// Decides how to encode the blocks of a tile, and copies the result to the planes of the frame.
-/// Returns a plan for each row of superblocks.
-fn search_tile(
-    frame: &FrameContext,
-    rows: &Range<usize>,
-    columns: &Range<usize>,
-    threads: &Threads,
-    planes: &mut [Grid<u16>],
-) -> Vec<Plan> {
-    let starts: Vec<usize> = rows.clone().step_by(1 << (SUPERBLOCK_LOG2 - 2)).collect();
-    let ends: Vec<Mutex<RowEnd>> = starts.iter().map(|_| Mutex::default()).collect();
-    let count = columns.len().div_ceil(1 << (SUPERBLOCK_LOG2 - 2));
-    // Each row stays two superblocks behind the one above.
-    let searches = starts.iter().map(|_| (None, None)).collect();
-    let results = threads.in_rows(searches, count, 2, |i, (started, result)| {
-        let mut search = started.take().unwrap_or_else(|| {
-            Box::new(Search::new(frame, starts[i], rows.clone(), columns.clone()))
-        });
-        search.search_next(i.checked_sub(1).map(|above| &ends[above]), &ends[i]);
-        if search.is_finished() {
-            *result = Some(search.finish());
-        } else {
-            *started = Some(search);
-        }
-    });
-    let results = results.into_iter().map(|(_, result)| result.expect("each row gets finished"));
-    let shift = |plane: usize| frame.shifts(plane).1;
-    let bands = split_into_bands(planes, rows.start * 4..rows.end * 4, SUPERBLOCK, shift);
-    let work = starts.iter().zip(results).zip(bands).collect();
-    threads.in_parallel(work, |((&row, result), outputs): ((_, SearchedRow), _)| {
-        for (plane, (samples, output)) in result.planes.iter().zip(outputs).enumerate() {
-            let columns = samples.columns();
-            for (y, line) in ((row * 4) >> shift(plane)..samples.rows().end).zip(output) {
-                line[columns.clone()].copy_from_slice(samples.row(y, columns.clone()));
-            }
-        }
-        result.plan
-    })
-}
-
-/// Writes the blocks of a tile. Gives its bytes, and the probabilities at the end. `blocks` are
-/// all blocks of the frame.
-fn write_tile(
-    frame: &FrameContext,
-    rows: &Range<usize>,
-    columns: &Range<usize>,
-    plans: &[Plan],
-    filters: &ChosenFilters,
-    blocks: &Grid<BlockInfo>,
-) -> (Vec<u8>, Box<Cdfs>) {
-    let size = 1 << (SUPERBLOCK_LOG2 - 2);
-    let mut symbols = SymbolEncoder::new();
-    let mut cdfs = Box::new(frame.cdfs.clone());
-    let mut levels = Default::default();
-    let mut above = vec![Edge::default(); columns.len().div_ceil(size)];
-    let mut previous = [Previous::default(); 3];
-    for (row, plan) in rows.clone().step_by(size).zip(plans) {
-        let mut edges = Edges::default();
-        let mut plan = plan.read();
-        for (column, above) in columns.clone().step_by(size).zip(&mut above) {
-            edges.above = *above;
-            let place = (row, column);
-            let units = &filters.restoration;
-            frame.write_restoration_units(place, units, &mut previous, &mut symbols, &mut cdfs);
-            let mut writer = BlockWriter {
-                frame,
-                symbols: &mut symbols,
-                cdfs: &mut cdfs,
-                edges: &mut edges,
-                surroundings: frame.surroundings(rows, columns, blocks),
-                levels: &mut levels,
-                cdef: u32::try_from(filters.cdef[(row / size, column / size)]).ok(),
-            };
-            writer.square(Square { row, column, log2: SUPERBLOCK_LOG2 }, &mut plan);
-            *above = edges.above;
-        }
-    }
-    (symbols.finish(), cdfs)
 }
 
 /// Puts the header and the tiles of a frame together. `segmentation` is that of the primary
