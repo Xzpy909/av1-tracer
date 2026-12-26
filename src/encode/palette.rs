@@ -11,7 +11,7 @@ pub(super) const MAX_COLORS: usize = 8;
 /// How many contexts `NearColors` has, and some that are not used.
 const CONTEXTS: usize = 8;
 
-/// Blocks with more different colors than this are not a good fit for a palette.
+/// The largest number of different colors that palettes are chosen from.
 const MAX_DIFFERENT: usize = 64;
 
 /// A luma sample and nothing else, or a sample of each color plane.
@@ -28,10 +28,13 @@ pub(super) struct Palette {
     pub width: usize,
 }
 
+/// Colors with the number of their samples.
+type ColorCounts = Vec<(Color, u32)>;
+
 /// The different colors of a block, and where they are.
 pub(super) struct Colors {
-    /// Each color with the number of its samples, sorted along the line that fits them best.
-    list: Vec<(Color, u32)>,
+    /// These are sorted along the line that fits them best.
+    list: ColorCounts,
     /// Both values of each color.
     values: [[i32; MAX_DIFFERENT]; 2],
     /// The place in the list for each sample.
@@ -63,40 +66,13 @@ impl Default for PartErrors {
 }
 
 impl Colors {
-    /// Finds the colors of a block with `count` samples. Returns nothing if there are too many, or
-    /// only one.
-    pub fn new(samples: impl Iterator<Item = Color>, count: usize) -> Option<Self> {
-        // The index of a color in the list, at a place that depends on its value. If two colors
-        // have the same place, the second one takes the next.
-        const EMPTY: u8 = u8::MAX;
-        let mut table = [EMPTY; 256];
-        let mut list: Vec<(Color, u32)> = Vec::with_capacity(MAX_DIFFERENT);
-        let mut places = Vec::with_capacity(count);
-        let mut last = [0; 2];
-        for color in samples {
-            // Most often, a color comes several times in a row.
-            if let Some(&place) = places.last().filter(|_| color == last) {
-                places.push(place);
-                continue;
-            }
-            let mut at = (usize::from(color[0]) * 7 + usize::from(color[1]) * 67) % 256;
-            while table[at] != EMPTY && list[usize::from(table[at])].0 != color {
-                at = (at + 1) % 256;
-            }
-            if table[at] == EMPTY {
-                if list.len() == MAX_DIFFERENT {
-                    return None;
-                }
-                table[at] = list.len() as u8;
-                list.push((color, 0));
-            }
-            places.push(table[at]);
-            last = color;
-        }
+    /// Finds the colors of a block with `count` samples. If there are too many, similar ones count
+    /// as the same. Returns nothing if there is only one.
+    pub fn new(samples: impl Iterator<Item = Color> + Clone, count: usize) -> Option<Self> {
+        let (list, mut places) = (0..).find_map(|bits| collect(samples.clone(), count, bits))?;
         if list.len() < 2 {
             return None;
         }
-        places.iter().for_each(|&place| list[usize::from(place)].1 += 1);
 
         let (x, y) = main_direction(&list);
         let position = |color: Color| f64::from(color[0]) * x + f64::from(color[1]) * y;
@@ -144,6 +120,57 @@ impl Colors {
         let indices = self.places.iter().map(|&place| nearest[usize::from(place)]).collect();
         (Palette { colors, indices, width }, errors)
     }
+}
+
+/// Finds the different colors of a block with `count` samples. Gives each of them with the number of
+/// its samples, and the place in this list for each sample. Colors that are the same without their
+/// last bits become one, which is their average. Returns nothing if there are too many.
+fn collect(
+    samples: impl Iterator<Item = Color> + Clone,
+    count: usize,
+    last_bits: u32,
+) -> Option<(ColorCounts, Vec<u8>)> {
+    // The index of a color in the list, at a place that depends on its value. If two colors have the
+    // same place, the second one takes the next.
+    const EMPTY: u8 = u8::MAX;
+    let mut table = [EMPTY; 256];
+    let mut list: ColorCounts = Vec::with_capacity(MAX_DIFFERENT);
+    let mut places = Vec::with_capacity(count);
+    let mut last = [0; 2];
+    for sample in samples.clone() {
+        // Most often, a color comes several times in a row.
+        if let Some(&place) = places.last().filter(|_| sample == last) {
+            places.push(place);
+            continue;
+        }
+        last = sample;
+        let color = sample.map(|value| value >> last_bits);
+        let mut at = (usize::from(color[0]) * 7 + usize::from(color[1]) * 67) % 256;
+        while table[at] != EMPTY && list[usize::from(table[at])].0 != color {
+            at = (at + 1) % 256;
+        }
+        if table[at] == EMPTY {
+            if list.len() == MAX_DIFFERENT {
+                return None;
+            }
+            table[at] = list.len() as u8;
+            list.push((color, 0));
+        }
+        places.push(table[at]);
+    }
+    places.iter().for_each(|&place| list[usize::from(place)].1 += 1);
+
+    if last_bits > 0 {
+        let mut sums = [[0; 2]; MAX_DIFFERENT];
+        for (&place, sample) in places.iter().zip(samples) {
+            let sums = &mut sums[usize::from(place)];
+            sums.iter_mut().zip(sample).for_each(|(sum, value)| *sum += u32::from(value));
+        }
+        for ((color, count), sums) in list.iter_mut().zip(sums) {
+            *color = sums.map(|sum| ((sum + *count / 2) / *count) as u16);
+        }
+    }
+    Some((list, places))
 }
 
 dispatch! {
@@ -444,12 +471,13 @@ pub(super) fn few_colors(original: &Original, threads: &Threads) -> f32 {
     /// So many colors can be in such a part.
     const COLORS: usize = 12;
     let samples = &original.planes()[0];
-    let min_contrast = 32 << (original.picture.bit_depth - 8);
+    // Colors count as the same if they would be with 8 bits.
+    let last_bits = original.picture.bit_depth - 8;
     let size = &original.picture.size;
     let (rows, columns) = (size.height / SIZE, size.width / SIZE);
     let found = threads.in_parallel((0..rows).collect(), |row| {
         let is_simple = |&column: &usize| {
-            is_simple(samples, (row * SIZE, column * SIZE), SIZE, COLORS, min_contrast)
+            is_simple(samples, (row * SIZE, column * SIZE), SIZE, COLORS, last_bits)
         };
         (0..columns).filter(is_simple).count()
     });
@@ -502,33 +530,38 @@ fn is_shape<const SIZE: usize>(part: &[[u16; SIZE]; SIZE], min_contrast: u16) ->
         && (0..SIZE).all(|x| part.iter().any(|row| row[x] == background))
 }
 
-/// Whether a square has few colors, and a high contrast between them.
+/// Whether a square has few colors, and a high contrast between them. The last bits of the samples
+/// do not count.
 fn is_simple(
     samples: &Grid<u16>,
     (y, x): (usize, usize),
     size: usize,
     max_colors: usize,
-    min_contrast: u16,
+    last_bits: u8,
 ) -> bool {
+    const MIN_CONTRAST: u16 = 32;
     let mut colors: Vec<u16> = Vec::with_capacity(max_colors);
     for y in y..y + size {
         for sample in samples.row(y, x..x + size) {
-            if !colors.contains(sample) {
+            let color = sample >> last_bits;
+            if !colors.contains(&color) {
                 if colors.len() == max_colors {
                     return false;
                 }
-                colors.push(*sample);
+                colors.push(color);
             }
         }
     }
     let (min, max) = (colors.iter().min(), colors.iter().max());
-    max.zip(min).is_some_and(|(max, min)| max - min >= min_contrast)
+    max.zip(min).is_some_and(|(max, min)| max - min >= MIN_CONTRAST)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::encode::tests::{part, Random};
+    use crate::frame::Frame;
+    use crate::header::{ChromaLayout, ColorInfo};
     use crate::simd::with_all_vectors;
     use crate::tile::palette::NearColors;
 
@@ -549,20 +582,28 @@ mod tests {
 
     #[test]
     fn parts_with_few_colors_are_counted() {
-        let share = |parts: usize| {
-            // One step after the other from dark to bright, with a black shape in some places
+        let mut random = Random::new(7);
+        let mut share = |parts: usize, bit_depth: u8| {
+            // One step after the other from dark to bright, with a black shape in some places. The
+            // last bits of samples with more than 8 are noise.
             let sample = |i: usize| {
                 let (x, y) = (i % 160, i / 160);
                 let is_shape = x / 16 + y / 16 * 10 < parts;
-                match is_shape {
+                let sample = match is_shape {
                     true => 200 - 180 * u16::from(x % 16 > y % 16),
                     false => 40 + (x + y / 2) as u16 / 2,
-                }
+                };
+                let count = 1 << (bit_depth - 8);
+                sample * count + random.below(count.into()) as u16
             };
-            let picture = Grid::from_data(0..160, 0..160, (0..160 * 160).map(sample).collect());
-            few_colors(&part(&picture, 0, 0, 160), &Threads::new(1))
+            let samples: Vec<u16> = (0..160 * 160).map(sample).collect();
+            let (layout, color) = (ChromaLayout::Monochrome, ColorInfo::default());
+            let frame = Frame::new(160, 160, bit_depth, layout, color, &[&samples]).unwrap();
+            few_colors(&Original::new(&frame, &Threads::new(1)), &Threads::new(1))
         };
-        assert_eq!([0, 3, 100].map(share), [0.0, 0.03, 1.0]);
+        for bit_depth in [8, 10, 12] {
+            assert_eq!([0, 3, 100].map(|parts| share(parts, bit_depth)), [0.0, 0.03, 1.0]);
+        }
         // Too small to have any parts
         let picture = Grid::new(0..64, 0..64, 100);
         assert_eq!(few_colors(&part(&picture, 0, 0, 9), &Threads::new(1)), 0.0);
@@ -617,9 +658,25 @@ mod tests {
                 assert!(error < 4.0 * 1024.0, "{error}");
             }
         }
-        let noise = (0..1024).map(|_| [random.below(256) as u16, 0]);
-        assert!(Colors::new(noise, 1024).is_none());
-        assert!(Colors::new((0..64).map(|_| [5, 5]), 64).is_none());
+        assert!(Colors::new([[5, 5]; 64].into_iter(), 64).is_none());
+    }
+
+    #[test]
+    fn similar_colors_become_their_average() {
+        let mut random = Random::new(6);
+        let groups = [[100, 800], [900, 200]];
+        let samples: Vec<Color> = (0..32 * 32)
+            .map(|_| groups[random.below(2)].map(|value| value + random.below(41) as u16))
+            .collect();
+        let found = Colors::new(samples.iter().copied(), samples.len()).unwrap();
+        assert!((3..=MAX_DIFFERENT).contains(&found.list.len()));
+        let colors = found.palettes(&mut PartErrors::default()).next().unwrap();
+        for (color, group) in colors.iter().zip(groups) {
+            assert!((0..2).all(|i| color[i].abs_diff(group[i] + 20) <= 3), "{color:?}");
+        }
+        let (palette, _) = found.apply(colors, 32);
+        let is_second = palette.indices.iter().map(|&index| index == 1);
+        assert!(is_second.eq(samples.iter().map(|sample| sample[0] >= 900)));
     }
 
     /// The squared error if each part of a list becomes a single color.
