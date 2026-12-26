@@ -78,6 +78,10 @@ pub struct EncoderSettings {
     /// The largest number of frames from one key frame to the next. Players can only start at key
     /// frames, but they need much more data than others. The default is 240.
     pub key_distance: usize,
+    /// Whether to use tools that are made for screen recordings: palettes, and copies of other parts
+    /// of the same key frame. By default, each frame is checked for text and other sharp shapes on a
+    /// plain background, and uses them if there are enough. Other videos can get larger with them.
+    pub screen_content: Option<bool>,
     /// Largest number of threads to use, by default one per CPU core. The result does not depend
     /// on it.
     pub threads: usize,
@@ -90,6 +94,7 @@ impl Default for EncoderSettings {
             bit_depth: None,
             speed: DEFAULT_SPEED,
             key_distance: 240,
+            screen_content: None,
             threads: default_threads(),
         }
     }
@@ -181,7 +186,13 @@ impl Encoder {
         check_color(frame.layout(), &frame.color())?;
         let bit_depth = self.settings.bit_depth.unwrap_or(frame.bit_depth().max(10));
         let frame = &frame.with_bit_depth(bit_depth)?;
-        let sequence = sequence_header(&size, bit_depth, frame.layout(), frame.color());
+        let sequence = SequenceHeader {
+            screen_content: match self.settings.screen_content {
+                Some(false) => Choice::Off,
+                _ => Choice::PerFrame,
+            },
+            ..sequence_header(&size, bit_depth, frame.layout(), frame.color())
+        };
         if self.sequence.as_ref().is_some_and(|first| *first != sequence) {
             return Err(EncodeError::Invalid("a frame has another size or format than the first"));
         }
@@ -867,6 +878,59 @@ pub(crate) mod tests {
             encode_image(&frame, 30, 7, threads).unwrap().1.len()
         });
         assert!(aligned * 10 < shifted * 9, "{aligned} of {shifted}");
+    }
+
+    /// A page that moves up by some lines in each frame.
+    fn page_video(size: (usize, usize), bit_depth: u8, layout: ChromaLayout) -> Vec<Frame> {
+        const COUNT: usize = 7;
+        let page = page_frame((size.0, size.1 + 6 * COUNT), bit_depth, layout);
+        let planes: Vec<_> = page.planes().collect();
+        let part = |i: usize| {
+            draw(size, bit_depth, layout, |plane, x, y| {
+                let (shift_x, shift_y) = if plane > 0 { layout.shifts() } else { (0, 0) };
+                usize::from(planes[plane].row((y + 6 * i) >> shift_y)[x >> shift_x])
+            })
+        };
+        (0..COUNT).map(part).collect()
+    }
+
+    #[test]
+    fn decoder_gets_the_same_screens() {
+        let mut quantizers = [1, 90, 200, 40, 140].into_iter().cycle();
+        for bit_depth in [8, 10, 12] {
+            for (i, layout) in ALL_LAYOUTS.into_iter().enumerate() {
+                let frames = page_video((210, 130), bit_depth, layout);
+                let settings = EncoderSettings {
+                    speed: [0, 2, 5, 7][i],
+                    bit_depth: Some(bit_depth),
+                    screen_content: Some(true),
+                    ..settings(quantizers.next().unwrap())
+                };
+                check(&frames, settings);
+            }
+        }
+    }
+
+    /// The encoder finds out by itself which videos are screen recordings.
+    #[test]
+    fn screens_are_found() {
+        let size = |frames: &[Frame], screen_content: Option<bool>| {
+            let settings = EncoderSettings { screen_content, ..settings(60) };
+            check(frames, settings).iter().map(|packet| packet.data.len()).sum::<usize>()
+        };
+        for layout in ALL_LAYOUTS {
+            let page = page_video((400, 300), 8, layout);
+            let [usual, with, without] = [None, Some(true), Some(false)].map(|c| size(&page, c));
+            assert_eq!(usual, with, "{layout:?}");
+            assert!(with * 4 < without * 3, "{layout:?}: {with} of {without}");
+            let mut random = Random::new(1);
+            let video = [0, 3, 6].map(|i| {
+                draw((200, 150), 8, layout, |_, x, y| (x + y + i) / 2 + 20 + random.below(4))
+            });
+            let [usual, without] = [None, Some(false)].map(|c| size(&video, c));
+            // Each frame has a flag for these tools.
+            assert!(usual.abs_diff(without) <= 3, "{layout:?}: {usual} instead of {without}");
+        }
     }
 
     /// Blocks can have any segments, and all sizes of transforms have quantizer matrices.
