@@ -128,7 +128,7 @@ fn prediction_between_frames() {
 /// Higher speeds need more data, although they also lose a bit more.
 #[test]
 fn speeds() {
-    let frames = &decode(video("inter.ivf")).unwrap()[..9];
+    let frames = &decode(video("inter.ivf")).unwrap();
     let results: Vec<(usize, f64)> = [0, 2, 4, 7]
         .into_iter()
         .map(|speed| {

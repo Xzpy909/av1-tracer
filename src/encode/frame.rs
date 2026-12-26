@@ -237,10 +237,10 @@ pub(super) fn encode_frame(
     let size = header.size;
     let source = original.planes();
     let kind = match sources {
-        Sources::Nowhere if sequence.info.still_picture => Kind::Image,
-        Sources::Nowhere => Kind::KeyFrame,
         Sources::OtherFrames(_) => Kind::InterFrame,
-        Sources::SameFrame(_) => Kind::Screenshot,
+        _ if header.screen_content => Kind::Screenshot,
+        _ if sequence.info.still_picture => Kind::Image,
+        _ => Kind::KeyFrame,
     };
     let effort = &Effort::new(speed, kind);
     let (references, repeats) = match sources {

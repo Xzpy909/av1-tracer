@@ -16,9 +16,6 @@ use crate::tile::candidates::{Candidates, Located, Surroundings};
 use crate::tile::MotionMode;
 use crate::transform::TxType;
 
-/// So many ways to predict a block are measured with a transform at most.
-const MEASURED_WAYS: usize = 4;
-
 /// A way to predict a block, and an estimate of what it costs.
 #[derive(Clone, Copy)]
 pub(super) struct Way {
@@ -163,7 +160,7 @@ impl Search<'_> {
     }
 
     /// Finds ways to predict a block, with the best ones first. Returns the lowest estimate of the
-    /// costs before looking closer. This does not happen if it is higher than `highest`.
+    /// costs before looking closer. This does not happen if it is far higher than `highest`.
     fn rank_ways(&mut self, block: &PlannedBlock, ways: &mut Vec<Way>, highest: f32) -> f32 {
         ways.clear();
         let samples = block.size.width() * block.size.height();
@@ -238,8 +235,7 @@ impl Search<'_> {
             self.inter.likely[block.size.width_log2()] =
                 best(effort.likely_references) | names(ways[0].mode.references);
         }
-        let is_pair = |way: &&Way| way.mode.references[1] != NONE;
-        let pair = ways.iter().take(MEASURED_WAYS).position(|way| is_pair(&way));
+        let pair = ways.iter().position(|way| way.mode.references[1] != NONE);
         if let Some(rank) = pair {
             let limit = self.effort.pair_motion.limit(rank, ways[0].estimate, samples);
             if ways[rank].estimate <= limit {

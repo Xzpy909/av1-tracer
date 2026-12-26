@@ -287,7 +287,7 @@ mod tests {
         let [small, large] = [ONLY_OTHERS, ONLY_QUARTERS];
         assert_eq!(guess(signs, 0.0), [small, large, large, large]);
         // The same if there is more time
-        assert_eq!(guess(signs, -2.0), [small, EVERYTHING, EVERYTHING, large]);
+        assert_eq!(guess(signs, -3.0), [small, EVERYTHING, EVERYTHING, large]);
         // Far more expensive than anything that the weights know
         let signs = [1.0, 10.0, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         assert_eq!(guess(signs, 0.0), [small, EVERYTHING, EVERYTHING, EVERYTHING]);

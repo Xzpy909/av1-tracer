@@ -11,7 +11,8 @@ pub(crate) const DEFAULT_SPEED: u8 = 2;
 pub(super) enum Kind {
     /// An image that is not part of a video.
     Image,
-    /// An image where blocks can be copied from other places. This is most often text.
+    /// An image where blocks can have a palette, and maybe be copied from other places. This is most
+    /// often text.
     Screenshot,
     /// A frame of a video that can only be predicted from itself.
     KeyFrame,
@@ -168,21 +169,30 @@ const fn prices(usual: f32, quarters: f32, others: f32, whole: f32) -> Prices {
     Prices { usual, quarters, others, whole }
 }
 
-/// The prices for images, for key frames of videos, and for their other frames. The first ones are
-/// for the lowest speed.
+/// The prices for each kind of frame. The first ones are for the lowest speed.
 const IMAGES: [Prices; 8] = [
-    prices(-4.0, -4.4, -4.0, -13.0),
-    prices(-1.5, -2.0, -2.0, -4.0),
-    prices(0.0, -1.0, -1.0, 0.0),
-    prices(0.0, -1.0, -0.5, 0.0),
-    prices(0.0, -1.0, 0.0, 0.0),
-    prices(2.0, -1.0, 0.0, 0.0),
-    prices(3.0, -1.0, 2.0, 0.0),
-    prices(4.0, -1.0, 2.0, 0.0),
+    prices(-4.0, -3.0, -3.0, -4.0),
+    prices(-1.3, -2.2, -1.8, -2.0),
+    prices(-0.7, -1.9, -0.7, -0.6),
+    prices(-0.7, -1.8, 0.2, -0.2),
+    prices(-0.5, -1.5, 1.5, 0.0),
+    prices(0.8, -0.9, 1.8, 0.2),
+    prices(1.9, -0.3, 2.0, 0.2),
+    prices(3.1, 0.2, 2.4, 0.2),
+];
+const SCREENSHOTS: [Prices; 8] = [
+    prices(-4.0, -8.0, -8.0, -13.0),
+    prices(-3.0, -6.0, -6.0, -13.0),
+    prices(-2.0, -5.0, -5.0, -13.0),
+    prices(0.0, -5.0, -5.0, -13.0),
+    prices(1.5, -5.0, -2.0, -13.0),
+    prices(3.0, -5.0, -1.0, -13.0),
+    prices(4.0, -5.0, 0.0, -13.0),
+    prices(4.5, -5.0, 1.0, -10.0),
 ];
 const KEY_FRAMES: [Prices; 8] = [
-    prices(-4.0, -4.4, -4.0, -13.0),
-    prices(-3.5, -3.9, -3.5, -5.0),
+    prices(-4.0, -3.0, -3.0, -4.0),
+    prices(-3.5, -3.0, -3.0, -4.0),
     prices(-2.5, -2.9, -2.5, -2.5),
     prices(-2.1, -2.5, -2.1, -2.1),
     prices(-1.6, -2.0, -1.6, -1.6),
@@ -191,8 +201,8 @@ const KEY_FRAMES: [Prices; 8] = [
     prices(0.3, -1.0, 0.1, 0.0),
 ];
 const INTER_FRAMES: [Prices; 8] = [
-    prices(-4.0, -4.0, -4.0, -13.0),
-    prices(-1.8, -0.8, -1.2, -5.0),
+    prices(-8.0, -2.5, -3.0, -5.0),
+    prices(-2.5, -1.0, -1.5, -4.0),
     prices(0.3, 0.2, -0.5, -3.5),
     prices(1.3, 0.4, 0.2, -3.5),
     prices(1.7, 0.5, 0.8, -1.0),
@@ -207,16 +217,13 @@ impl Effort {
 
     pub fn new(speed: u8, kind: Kind) -> Self {
         let speed = usize::from(speed);
-        let prices = match kind {
-            Kind::Image => IMAGES[speed],
-            // The guesses come from images without copies, so they often misjudge these.
-            Kind::Screenshot => {
-                let prices = IMAGES[speed];
-                Prices { quarters: prices.quarters - 3.0, others: prices.others - 3.0, ..prices }
-            }
-            Kind::KeyFrame => KEY_FRAMES[speed],
-            Kind::InterFrame => INTER_FRAMES[speed],
+        let levels = match kind {
+            Kind::Image => IMAGES,
+            Kind::Screenshot => SCREENSHOTS,
+            Kind::KeyFrame => KEY_FRAMES,
+            Kind::InterFrame => INTER_FRAMES,
         };
+        let prices = levels[speed];
         let rule = |base, growth, rank, distance, count| {
             Rule::new(Gain { base, growth, rank, distance }, prices.usual, count)
         };
@@ -230,12 +237,12 @@ impl Effort {
             likely_references: rule(8.5, 1.0, 1.5, 2.0, 7),
             combined_references: rule(11.0, 1.0, 1.5, 2.0, 7),
             motion: rule(12.0, 1.6, 0.0, 4.0, 7),
-            motion_rounds: 1,
+            motion_rounds: if speed == 0 { 2 } else { 1 },
             pair_motion: rule(13.5, 1.8, 0.0, 16.0, 4),
             pair_rounds: if speed == 0 { 2 } else { 1 },
             filters: rule(8.2, 1.0, 2.2, 12.0, 4),
             motion_modes: rule(11.0, 1.5, 1.2, 4.0, 4),
-            measured_ways: rule(8.5, 1.0, 0.8, 3.0, 4),
+            measured_ways: rule(8.5, 1.0, 0.8, 3.0, if speed == 0 { 8 } else { 4 }),
             tried_ways: rule(4.0, 0.6, 1.7, 10.0, 4),
             intra: rule(8.5, 1.3, 0.0, 8.0, 1),
             measured_modes: rule(5.0, 0.4, 0.5, 20.0, 13),
@@ -243,10 +250,10 @@ impl Effort {
             other_sizes: rule(0.5, 0.5, 0.8, 16.0, 6),
             sizes: [rule(9.5, 1.2, 0.0, 1.0, 1), rule(7.0, 1.0, 0.0, 1.0, 1)],
             color_modes: rule(3.4, 0.2, 0.9, 20.0, 6),
-            tried_palettes: 3,
+            tried_palettes: [8, 5, 3, 3, 3, 3, 1, 1][speed],
             tried_types: match is_inter {
                 true => rule(7.3, 0.6, 1.0, 16.0, 4),
-                false => rule(3.5, 0.35, 1.0, 14.0, 4),
+                false => rule(4.0, 0.35, 1.0, 14.0, 4),
             },
             measured_types: if speed == 0 { 2 } else { 1 },
             splits: [rule(9.5, 1.0, 0.0, 1.0, 1), rule(8.5, 1.0, 0.0, 1.0, 1)],
