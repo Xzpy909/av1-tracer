@@ -11,6 +11,7 @@ mod effort;
 mod estimate;
 mod filters;
 mod frame;
+mod grain;
 mod group;
 mod headers;
 mod importance;
@@ -82,6 +83,11 @@ pub struct EncoderSettings {
     /// of the same key frame. By default, each frame is checked for text and other sharp shapes on a
     /// plain background, and uses them if there are enough. Other videos can get larger with them.
     pub screen_content: Option<bool>,
+    /// How much of the noise that gets lost comes back, in percent. The file only describes it, and
+    /// decoders add new noise that looks alike. This keeps dark walls and old films from looking
+    /// smeared, and hides steps between similar colors, for about 150 bytes per scene and 3 per
+    /// frame. The best scores of measures that compare samples need 0, which is the default.
+    pub film_grain: u8,
     /// Largest number of threads to use, by default one per CPU core. The result does not depend
     /// on it.
     pub threads: usize,
@@ -95,6 +101,7 @@ impl Default for EncoderSettings {
             speed: DEFAULT_SPEED,
             key_distance: 240,
             screen_content: None,
+            film_grain: 0,
             threads: default_threads(),
         }
     }
@@ -161,6 +168,9 @@ impl Encoder {
             return Err(EncodeError::Unsupported("encoding without any loss"));
         }
         settings.bit_depth.map_or(Ok(()), check_bit_depth)?;
+        if settings.film_grain > 100 {
+            return Err(EncodeError::Invalid("the film grain must be from 0 to 100 percent"));
+        }
         check_speed(settings.speed)?;
         let threads = Threads::for_jobs(settings.threads);
         Ok(Encoder {
@@ -186,12 +196,14 @@ impl Encoder {
         check_color(frame.layout(), &frame.color())?;
         let bit_depth = self.settings.bit_depth.unwrap_or(frame.bit_depth().max(10));
         let frame = &frame.with_bit_depth(bit_depth)?;
+        let usual = sequence_header(&size, bit_depth, frame.layout(), frame.color());
         let sequence = SequenceHeader {
+            info: StreamInfo { film_grain: self.settings.film_grain > 0, ..usual.info },
             screen_content: match self.settings.screen_content {
                 Some(false) => Choice::Off,
                 _ => Choice::PerFrame,
             },
-            ..sequence_header(&size, bit_depth, frame.layout(), frame.color())
+            ..usual
         };
         if self.sequence.as_ref().is_some_and(|first| *first != sequence) {
             return Err(EncodeError::Invalid("a frame has another size or format than the first"));
@@ -911,6 +923,37 @@ pub(crate) mod tests {
         }
     }
 
+    /// All frames get grain, also those that are hidden at first.
+    #[test]
+    fn decoder_gets_the_same_grain() {
+        let mut random = Random::new(1);
+        for bit_depth in [8, 10, 12] {
+            for layout in ALL_LAYOUTS {
+                let unit = 1 << (bit_depth - 8);
+                let frames: Vec<Frame> = (0..10)
+                    .map(|i| {
+                        draw((210, 131), bit_depth, layout, |_, x, y| {
+                            (60 + (x + y + i) / 4 + random.below(9)) * unit
+                        })
+                    })
+                    .collect();
+                let encode = |film_grain: u8| {
+                    let settings = EncoderSettings { speed: 6, film_grain, ..settings(150) };
+                    check(&frames, settings)
+                };
+                let (with, without) = (encode(100), encode(0));
+                for (with, without) in with.iter().zip(&without) {
+                    let planes = with.frame.planes().zip(without.frame.planes());
+                    for (a, b) in planes {
+                        assert!(!a.rows().eq(b.rows()), "{layout:?}, {bit_depth} bits");
+                    }
+                }
+                let size = |packets: &[Packet]| packets.iter().map(|p| p.data.len()).sum::<usize>();
+                assert!(size(&with) < size(&without) + 200);
+            }
+        }
+    }
+
     /// The encoder finds out by itself which videos are screen recordings.
     #[test]
     fn screens_are_found() {
@@ -946,7 +989,7 @@ pub(crate) mod tests {
             for weight in weights.data_mut() {
                 *weight = (random.below(200) as f32 / 20.0 - 5.0).exp();
             }
-            let quality = FrameQuality { base: 101, weights };
+            let quality = FrameQuality { base: 101, weights, noise: None };
             let mut header = key_frame_header(&sequence, size, quality.base);
             let changes = [-100, -77, -30, -2, 0, 40, 41, 255];
             header.segmentation = Segmentation::with_quantizers(&changes[usize::from(level) % 3..]);

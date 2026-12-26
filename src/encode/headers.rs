@@ -3,8 +3,8 @@
 use super::bits::BitWriter;
 use crate::header::{
     skip_mode_references, Cdef, Choice, ChromaLayout, ChromaPosition, Feature, FrameHeader,
-    FrameType, LoopFilter, MotionKind, Quantization, Restoration, RestorationKind, Segmentation,
-    SequenceHeader, StreamInfo, TileInfo, TileLimits, TxMode, MAX_SEGMENTS,
+    FrameType, LoopFilter, MotionKind, Quantization, Restoration, RestorationKind, ScalingCurve,
+    Segmentation, SequenceHeader, StreamInfo, TileInfo, TileLimits, TxMode, MAX_SEGMENTS,
 };
 
 /// Primaries, transfer function and matrix of sRGB without a conversion. With these numbers, the
@@ -211,6 +211,59 @@ pub(super) fn write_frame(
             w.flag(false); // is_global
         }
     }
+    if sequence.info.film_grain {
+        write_film_grain(w, header, sequence);
+    }
+}
+
+/// Writes the film grain. Inter frames have the same as their references, with another seed.
+fn write_film_grain(w: &mut BitWriter, header: &FrameHeader, sequence: &SequenceHeader) {
+    let grain = &header.film_grain;
+    w.flag(grain.apply);
+    if !grain.apply {
+        return;
+    }
+    w.bits(u32::from(grain.seed), 16);
+    if header.frame_type == FrameType::Inter {
+        w.flag(false); // update_grain
+        w.bits(u32::from(header.ref_slots[0]), 3);
+        return;
+    }
+    let write_curve = |w: &mut BitWriter, curve: &ScalingCurve| {
+        w.bits(curve.points().len() as u32, 4);
+        for &(brightness, strength) in curve.points() {
+            w.bits(u32::from(brightness), 8);
+            w.bits(u32::from(strength), 8);
+        }
+    };
+    let has_color = sequence.planes() > 1;
+    write_curve(w, &grain.luma_curve);
+    if has_color {
+        w.flag(false); // chroma_scaling_from_luma
+        grain.chroma_curves.iter().for_each(|curve| write_curve(w, curve));
+    }
+    w.bits(u32::from(grain.scaling_shift) - 8, 2);
+    w.bits(grain.lag as u32, 2);
+    let count = 2 * grain.lag * (grain.lag + 1);
+    let mut write_coefficients = |list: &[i8]| {
+        list.iter().for_each(|&value| w.bits((i32::from(value) + 128) as u32, 8));
+    };
+    write_coefficients(&grain.luma_coefficients[..count]);
+    if has_color {
+        // The last one is for the luma noise at the same place.
+        grain.chroma_coefficients.iter().for_each(|list| write_coefficients(&list[..=count]));
+    }
+    w.bits(u32::from(grain.coefficient_shift) - 6, 2);
+    w.bits(u32::from(grain.grain_shift), 2);
+    if has_color {
+        for mix in &grain.chroma_mix {
+            w.bits((mix.chroma + 128) as u32, 8);
+            w.bits((mix.luma + 128) as u32, 8);
+            w.bits((mix.offset + 256) as u32, 9);
+        }
+    }
+    w.flag(grain.overlap);
+    w.flag(grain.limited_range);
 }
 
 /// Writes how blocks can be predicted from other frames.
