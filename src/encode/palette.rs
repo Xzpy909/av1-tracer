@@ -2,6 +2,7 @@
 
 use super::frame::Original;
 use crate::grid::Grid;
+use crate::threads::Threads;
 
 /// The largest number of colors in a palette.
 pub(super) const MAX_COLORS: usize = 8;
@@ -223,7 +224,7 @@ impl Palette {
 
 /// Whether an image has text or other sharp shapes with few colors, so that palettes could be of
 /// use.
-pub(super) fn has_few_colors(original: &Original) -> bool {
+pub(super) fn has_few_colors(original: &Original, threads: &Threads) -> bool {
     /// The size of the parts to look at.
     const SIZE: usize = 16;
     /// So many colors can be in such a part.
@@ -231,14 +232,14 @@ pub(super) fn has_few_colors(original: &Original) -> bool {
     let samples = &original.planes()[0];
     let min_contrast = 32 << (original.picture.bit_depth - 8);
     let size = &original.picture.size;
-    let (mut found, mut total) = (0, 0);
-    for y in (0..size.height.saturating_sub(SIZE - 1)).step_by(SIZE) {
-        for x in (0..size.width.saturating_sub(SIZE - 1)).step_by(SIZE) {
-            total += 1;
-            found += usize::from(is_simple(samples, (y, x), SIZE, COLORS, min_contrast));
-        }
-    }
-    found * 100 > total
+    let (rows, columns) = (size.height / SIZE, size.width / SIZE);
+    let found = threads.in_parallel((0..rows).collect(), |row| {
+        let is_simple = |&column: &usize| {
+            is_simple(samples, (row * SIZE, column * SIZE), SIZE, COLORS, min_contrast)
+        };
+        (0..columns).filter(is_simple).count()
+    });
+    found.into_iter().sum::<usize>() * 100 > rows * columns
 }
 
 /// Whether a square has few colors, and a high contrast between them.

@@ -11,6 +11,7 @@ use crate::frame::Reference;
 use crate::header::{
     ALTREF2_FRAME, ALTREF_FRAME, BWDREF_FRAME, GOLDEN_FRAME, LAST2_FRAME, LAST3_FRAME, LAST_FRAME,
 };
+use crate::threads::Threads;
 use std::cmp::Reverse;
 use std::sync::{Arc, OnceLock};
 
@@ -89,9 +90,9 @@ impl PlannedFrame {
     }
 
     /// Lets others use the frame, after it has been encoded.
-    pub fn store(&self, reference: Reference) {
+    pub fn store(&self, reference: Reference, threads: &Threads) {
         let picture = &reference.picture;
-        let luma = Pyramid::new(&picture.band(0)[0], &picture.size, picture.bit_depth);
+        let luma = Pyramid::new(&picture.band(0)[0], &picture.size, picture.bit_depth, threads);
         let frame = StoredFrame { reference, number: self.number, level: self.level, luma };
         let is_new = self.stored.set(Arc::new(frame)).is_ok();
         debug_assert!(is_new);

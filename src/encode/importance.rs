@@ -222,7 +222,7 @@ mod tests {
                     *sample = random.below(256) as u16;
                 }
             }
-            first.with_planes(planes)
+            first.with_planes(planes, &Threads::new(1))
         };
         let frames: Vec<Original> = (0..9).map(&mut change).collect();
         let frames: Vec<&Original> = frames.iter().collect();

@@ -3,9 +3,13 @@
 use crate::grid::Grid;
 use crate::header::FrameSize;
 use crate::simd::add_up_differences;
+use crate::threads::Threads;
 
 /// How far the samples at the edges are repeated outside of a plane.
 pub(super) const BORDER: usize = 96;
+
+/// Each thread makes so many rows at once.
+const ROWS: usize = 64;
 
 /// A plane with a border around it.
 pub(super) struct SmallPlane {
@@ -22,20 +26,24 @@ pub(super) struct Pyramid {
 
 impl SmallPlane {
     /// Makes a plane. `fill` writes the samples of a row.
-    fn new(width: usize, height: usize, mut fill: impl FnMut(usize, &mut [u8])) -> Self {
+    fn new(
+        (width, height): (usize, usize),
+        threads: &Threads,
+        fill: impl Fn(usize, &mut [u8]) + Sync,
+    ) -> Self {
         let stride = width + 2 * BORDER;
         let mut data = vec![0; stride * (height + 2 * BORDER)];
-        for (y, row) in data.chunks_exact_mut(stride).skip(BORDER).take(height).enumerate() {
+        let (above, inside) = data.split_at_mut(BORDER * stride);
+        let (inside, below) = inside.split_at_mut(height * stride);
+        threads.fill_rows(inside, stride, ROWS, |y, row| {
             fill(y, &mut row[BORDER..BORDER + width]);
             let (first, last) = (row[BORDER], row[BORDER + width - 1]);
             row[..BORDER].fill(first);
             row[BORDER + width..].fill(last);
-        }
-        let last = BORDER + height - 1;
-        for y in 0..BORDER {
-            data.copy_within(BORDER * stride..(BORDER + 1) * stride, y * stride);
-            data.copy_within(last * stride..(last + 1) * stride, (last + 1 + y) * stride);
-        }
+        });
+        let (first, last) = (&inside[..stride], &inside[(height - 1) * stride..]);
+        above.chunks_exact_mut(stride).for_each(|row| row.copy_from_slice(first));
+        below.chunks_exact_mut(stride).for_each(|row| row.copy_from_slice(last));
         SmallPlane { data, stride, width, height }
     }
 
@@ -63,8 +71,9 @@ impl SmallPlane {
     }
 
     /// The same plane in half of the size. Each sample is the average of four.
-    fn half(&self) -> Self {
-        SmallPlane::new(self.width.div_ceil(2), self.height.div_ceil(2), |y, output| {
+    fn half(&self, threads: &Threads) -> Self {
+        let size = (self.width.div_ceil(2), self.height.div_ceil(2));
+        SmallPlane::new(size, threads, |y, output| {
             let above = self.tail(2 * y as isize, 0)[..2 * output.len()].chunks_exact(2);
             let below = self.tail(2 * y as isize + 1, 0)[..2 * output.len()].chunks_exact(2);
             for (output, (above, below)) in output.iter_mut().zip(above.zip(below)) {
@@ -77,16 +86,16 @@ impl SmallPlane {
 
 impl Pyramid {
     /// Takes the luma plane of a frame, which can be larger than the frame itself.
-    pub fn new(luma: &Grid<u16>, size: &FrameSize, bit_depth: u8) -> Self {
+    pub fn new(luma: &Grid<u16>, size: &FrameSize, bit_depth: u8, threads: &Threads) -> Self {
         let shift = bit_depth - 8;
-        let full = SmallPlane::new(size.width, size.height, |y, output| {
+        let full = SmallPlane::new((size.width, size.height), threads, |y, output| {
             for (output, &sample) in output.iter_mut().zip(luma.row(y, 0..size.width)) {
                 *output = (sample >> shift) as u8;
             }
         });
-        let half = full.half();
-        let quarter = half.half();
-        let eighth = quarter.half();
+        let half = full.half(threads);
+        let quarter = half.half(threads);
+        let eighth = quarter.half(threads);
         Pyramid { planes: [full, half, quarter, eighth] }
     }
 }
@@ -120,7 +129,7 @@ mod tests {
                 samples[(y, x)] = 4 * (10 * y + x) as u16;
             }
         }
-        let pyramid = Pyramid::new(&samples, &FrameSize::new(21, 13), 10);
+        let pyramid = Pyramid::new(&samples, &FrameSize::new(21, 13), 10, &Threads::new(1));
         let plane = &pyramid.planes[0];
         assert_eq!((plane.width, plane.height), (21, 13));
         assert_eq!(plane.tail(3, 5)[..2], [35, 36]);

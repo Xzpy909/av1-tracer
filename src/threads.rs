@@ -146,6 +146,23 @@ impl Threads {
         results.into_iter().map(|(_, result)| result.expect("each item is used once")).collect()
     }
 
+    /// Fills an array, whose rows have `width` values each. `work` gets the number of a row, and the
+    /// row itself. Each thread does `count` rows at once.
+    pub fn fill_rows<T: Send>(
+        &self,
+        values: &mut [T],
+        width: usize,
+        count: usize,
+        work: impl Fn(usize, &mut [T]) + Sync,
+    ) {
+        let parts = values.chunks_mut(count * width).enumerate().collect();
+        self.in_parallel(parts, |(part, rows): (usize, &mut [T])| {
+            for (i, row) in rows.chunks_exact_mut(width).enumerate() {
+                work(part * count + i, row);
+            }
+        });
+    }
+
     /// Does the steps of several rows, which all have the same length. `work` gets the number of the
     /// row, and what belongs to it. A step begins only after the row above is `lead` steps ahead, or
     /// at its end. Gives the rows back.

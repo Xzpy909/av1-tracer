@@ -93,19 +93,20 @@ impl Filters<'_> {
         errors.chunks(bands.len()).map(|errors| errors.iter().sum()).collect()
     }
 
-    /// Smooths the edges in all planes.
+    /// Smooths the edges in all planes, if the filter is on.
     pub(super) fn smooth_edges(
         &self,
         header: &FrameHeader,
         inputs: &[Grid<u16>],
         outputs: &mut [Grid<u16>],
     ) {
-        if header.loop_filter.levels[..2] == [0, 0] {
-            return;
-        }
+        let is_on = header.loop_filter.levels[..2] != [0, 0];
         self.fill_in_bands(outputs, |rows| {
-            let planes = inputs.iter().enumerate();
-            planes.map(|(i, plane)| self.smooth_rows(header, i, plane, rows.clone())).collect()
+            let smooth = |(i, plane): (usize, &Grid<u16>)| match is_on {
+                true => self.smooth_rows(header, i, plane, rows.clone()),
+                false => self.copy_rows(i, plane, &rows),
+            };
+            inputs.iter().enumerate().map(smooth).collect()
         });
     }
 

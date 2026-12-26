@@ -181,7 +181,7 @@ impl Encoder {
             return Err(EncodeError::Invalid("a frame has another size or format than the first"));
         }
         self.sequence = Some(sequence);
-        let mut original = Original::new(frame);
+        let mut original = Original::new(frame, &self.threads);
         if let Some(last) = self.waiting.back().or(self.earlier.last()) {
             original.starts_scene = is_new_scene(&last.luma, &original.luma);
         }
@@ -289,7 +289,7 @@ pub(crate) fn encode_image(
     frame: &Frame,
     quantizer: u8,
     speed: u8,
-    threads: usize,
+    threads: &Threads,
 ) -> Result<(StreamInfo, Vec<u8>), EncodeError> {
     let size = FrameSize::new(frame.width(), frame.height());
     check_color(frame.layout(), &frame.color())?;
@@ -305,14 +305,13 @@ pub(crate) fn encode_image(
     };
     let mut data = Vec::new();
     write_obu(ObuKind::SequenceHeader, &headers::write_sequence(&sequence), &mut data);
-    let original = Original::new(frame);
+    let original = Original::new(frame, threads);
     let bit_depth = frame.bit_depth();
     let mut step = step_size(quantizer, bit_depth);
-    let threads = &Threads::new(threads);
     let repeats = Repeats::find(&original, threads);
     // Repeated parts are most often letters and symbols, and texture hides less there.
     let masking = if repeats.is_some() { visibility::TEXT } else { visibility::PHOTO };
-    let mut weights = visibility::weights(&original, masking);
+    let mut weights = visibility::weights(&original, masking, threads);
     if let Some(repeats) = &repeats {
         repeats.raise_weights(&original, &mut weights, threads);
     } else {
@@ -327,7 +326,7 @@ pub(crate) fn encode_image(
     // This keeps more detail at the edges between blocks.
     header.loop_filter.sharpness = 7;
     header.intrabc = repeats.is_some();
-    header.screen_content = repeats.is_some() || has_few_colors(&original);
+    header.screen_content = repeats.is_some() || has_few_colors(&original, threads);
     let sources = repeats.map_or(Sources::Nowhere, Sources::SameFrame);
     let (frame, _) = encode_frame(&original, &sequence, header, sources, &quality, speed, threads);
     data.extend(frame);
@@ -510,7 +509,8 @@ pub(crate) mod tests {
         let rows = (row..row + side).map(|row| picture.row(row, column..column + side));
         let samples: Vec<u16> = rows.flatten().copied().collect();
         let (layout, color) = (ChromaLayout::Monochrome, ColorInfo::default());
-        Original::new(&Frame::new(side, side, 8, layout, color, &[&samples]).unwrap())
+        let frame = Frame::new(side, side, 8, layout, color, &[&samples]).unwrap();
+        Original::new(&frame, &Threads::new(1))
     }
 
     const ALL_LAYOUTS: [ChromaLayout; 4] = [
@@ -696,16 +696,15 @@ pub(crate) mod tests {
         let size = FrameSize::new(width, height);
         let sequence = sequence_header(&size, bit_depth, layout, frame.color());
         let sequence = SequenceHeader { screen_content: Choice::PerFrame, ..sequence };
-        let original = Original::new(frame);
-        let step = step_size(quantizer, bit_depth);
-        let quality =
-            FrameQuality::new(step, visibility::weights(&original, visibility::TEXT), bit_depth);
+        let threads = &Threads::new(2);
+        let original = Original::new(frame, threads);
+        let weights = visibility::weights(&original, visibility::TEXT, threads);
+        let quality = FrameQuality::new(step_size(quantizer, bit_depth), weights, bit_depth);
         let header = FrameHeader {
             screen_content: tools != Tools::Usual,
             intrabc: tools == Tools::Copies,
             ..key_frame_header(&sequence, size, quality.base)
         };
-        let threads = &Threads::new(2);
         let sources = match tools {
             Tools::Copies => Sources::SameFrame(Repeats::find(&original, threads).expect(&name)),
             _ => Sources::Nowhere,
@@ -796,8 +795,8 @@ pub(crate) mod tests {
             header.quantization.matrix_levels = Some([level, 15 - level, 15 - level]);
             let mut data = Vec::new();
             write_obu(ObuKind::SequenceHeader, &headers::write_sequence(&sequence), &mut data);
-            let original = Original::new(&frame);
             let (sources, threads) = (Sources::Nowhere, &Threads::new(2));
+            let original = Original::new(&frame, threads);
             let speed = DEFAULT_SPEED;
             let (encoded, expected) =
                 encode_frame(&original, &sequence, header, sources, &quality, speed, threads);
@@ -864,7 +863,8 @@ pub(crate) mod tests {
         });
         assert!(sizes[0] < sizes[1], "{sizes:?} for a video");
         let frame = test_frame(300, 200, 8, ChromaLayout::Yuv444);
-        let sizes = [0, 7].map(|speed| encode_image(&frame, 100, speed, 2).unwrap().1.len());
+        let sizes =
+            [0, 7].map(|speed| encode_image(&frame, 100, speed, &Threads::new(2)).unwrap().1.len());
         assert!(sizes[0] < sizes[1], "{sizes:?} for an image");
     }
 

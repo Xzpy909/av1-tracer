@@ -18,7 +18,7 @@ use super::writer::BlockWriter;
 use crate::block::{BlockInfo, BlockSize};
 use crate::cdf::Cdfs;
 use crate::frame::{Frame, Picture, Reference};
-use crate::grid::Grid;
+use crate::grid::{split_into_bands, Grid};
 use crate::header::{
     FrameHeader, FrameSize, Segmentation, SequenceHeader, StreamInfo, ALTREF_FRAME, BWDREF_FRAME,
     LAST_FRAME,
@@ -31,6 +31,9 @@ use crate::tile::restoration::Previous;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
+/// The size of superblocks in luma samples.
+const SUPERBLOCK: usize = 1 << SUPERBLOCK_LOG2;
+
 /// A frame to encode.
 pub(super) struct Original {
     /// The samples. The planes are filled up to whole superblocks with those at the edges.
@@ -42,39 +45,36 @@ pub(super) struct Original {
 }
 
 impl Original {
-    pub fn new(frame: &Frame) -> Self {
+    pub fn new(frame: &Frame, threads: &Threads) -> Self {
         let size = FrameSize::new(frame.width(), frame.height());
         let planes = frame.planes().enumerate().map(|(i, plane)| {
             let (shift_x, shift_y) = if i > 0 { frame.layout().shifts() } else { (0, 0) };
             let height = (size.mi_rows * 4).next_multiple_of(64) >> shift_y;
             let width = (size.mi_cols * 4).next_multiple_of(64) >> shift_x;
             let mut output = Grid::new(0..height, 0..width, 0);
-            for y in 0..height {
+            threads.fill_rows(output.data_mut(), width, SUPERBLOCK, |y, row| {
                 let samples = plane.row(y.min(plane.height() - 1));
-                let (inside, outside) = output.row_mut(y, 0..width).split_at_mut(samples.len());
+                let (inside, outside) = row.split_at_mut(samples.len());
                 inside.copy_from_slice(samples);
                 outside.fill(samples[samples.len() - 1]);
-            }
+            });
             output
         });
         let (planes, bit_depth) = (planes.collect(), frame.bit_depth());
-        Self::from_picture(Picture::from_planes(
-            size,
-            bit_depth,
-            frame.layout(),
-            frame.color(),
-            planes,
-        ))
+        Self::from_picture(
+            Picture::from_planes(size, bit_depth, frame.layout(), frame.color(), planes),
+            threads,
+        )
     }
 
     /// The same frame with other samples.
-    pub fn with_planes(&self, planes: Vec<Grid<u16>>) -> Self {
+    pub fn with_planes(&self, planes: Vec<Grid<u16>>, threads: &Threads) -> Self {
         let &Picture { size, bit_depth, layout, color, .. } = &self.picture;
-        Self::from_picture(Picture::from_planes(size, bit_depth, layout, color, planes))
+        Self::from_picture(Picture::from_planes(size, bit_depth, layout, color, planes), threads)
     }
 
-    fn from_picture(picture: Picture) -> Self {
-        let luma = Pyramid::new(&picture.band(0)[0], &picture.size, picture.bit_depth);
+    fn from_picture(picture: Picture, threads: &Threads) -> Self {
+        let luma = Pyramid::new(&picture.band(0)[0], &picture.size, picture.bit_depth, threads);
         Original { picture, luma, starts_scene: false }
     }
 
@@ -270,7 +270,8 @@ pub(super) fn encode_frame(
         copies: copies.as_ref(),
         effort,
     };
-    let mut planes = source.to_vec();
+    let mut planes: Vec<Grid<u16>> =
+        source.iter().map(|plane| Grid::new(plane.rows(), plane.columns(), 0)).collect();
     let mut tiles = Vec::new();
     let mut grids = BlockGrids::new(&size);
     for rows in header.tiles.row_starts.windows(2) {
@@ -337,18 +338,18 @@ fn search_tile(
         }
     });
     let results = results.into_iter().map(|(_, result)| result.expect("each row gets finished"));
-    let copy = |(&row, result): (&usize, SearchedRow)| {
-        for (plane, (output, samples)) in planes.iter_mut().zip(&result.planes).enumerate() {
-            let start = (row * 4) >> frame.shifts(plane).1;
-            for y in start..samples.rows().end {
-                output
-                    .row_mut(y, samples.columns())
-                    .copy_from_slice(samples.row(y, samples.columns()));
+    let shift = |plane: usize| frame.shifts(plane).1;
+    let bands = split_into_bands(planes, rows.start * 4..rows.end * 4, SUPERBLOCK, shift);
+    let work = starts.iter().zip(results).zip(bands).collect();
+    threads.in_parallel(work, |((&row, result), outputs): ((_, SearchedRow), _)| {
+        for (plane, (samples, output)) in result.planes.iter().zip(outputs).enumerate() {
+            let columns = samples.columns();
+            for (y, line) in ((row * 4) >> shift(plane)..samples.rows().end).zip(output) {
+                line[columns.clone()].copy_from_slice(samples.row(y, columns.clone()));
             }
         }
         result.plan
-    };
-    starts.iter().zip(results).map(copy).collect()
+    })
 }
 
 /// Writes the blocks of a tile. Gives its bytes, and the probabilities at the end. `blocks` are
