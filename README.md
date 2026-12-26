@@ -142,6 +142,11 @@ Videos have at least 10 bits per sample. This makes them about 5 % smaller at th
 if the frames have only 8 bits, because less is lost by rounding. If a player needs 8 bits, set
 `settings.bit_depth`. `Frame::with_bit_depth` converts single frames.
 
+Screen recordings use the same tools as screenshots: palettes, and copies of repeated parts in key
+frames. The encoder checks each frame for text and other sharp shapes, so there is nothing to set.
+This makes them 1 to 21 % smaller at the same quality. If the check is ever wrong, set
+`settings.screen_content`.
+
 ### Speed
 
 `EncoderSettings::speed` and `avif::EncodeOptions::speed` are numbers from 0 to 7. With 0, files get

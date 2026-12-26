@@ -9,7 +9,9 @@ use super::frame::{encode_frame, Original, Sources};
 use super::group::{self, PlannedFrame, References, Slots, Step, BASE_LEVEL, GROUP_SIZE};
 use super::headers;
 use super::importance::{self, find_importance, Importance};
+use super::palette::has_sharp_shapes;
 use super::quality::{segmentation, step_size, FrameQuality, WEIGHT_SIZE};
+use super::repeats::Repeats;
 use super::visibility;
 use super::{key_frame_header, order_hint, EncoderSettings, Packet};
 use crate::frame::Frame;
@@ -209,6 +211,13 @@ impl Section {
         Some(clean::clean(original, &others, step, threads))
     }
 
+    /// Whether a frame should use the tools for screen recordings. This looks at the frame as it was
+    /// before noise was removed, because that can add new colors.
+    fn is_screen(&self, index: usize, threads: &Threads) -> bool {
+        let choice = self.settings.screen_content;
+        choice.unwrap_or_else(|| has_sharp_shapes(&self.frames[index], threads))
+    }
+
     /// Encodes the first frame without any others.
     fn encode_key_frame(&self, planned: &PlannedFrame, threads: &Threads) -> Encoded {
         let sequence = &self.sequence;
@@ -217,6 +226,8 @@ impl Section {
         write_obu(ObuKind::SequenceHeader, &headers::write_sequence(sequence), &mut data);
         let cleaned = self.clean(0, quality.base, threads);
         let original = cleaned.as_ref().unwrap_or(&self.frames[0]);
+        let is_screen = self.is_screen(0, threads);
+        let repeats = if is_screen { Repeats::find(original, threads) } else { None };
         let header = FrameHeader {
             disable_frame_end_update_cdf: false,
             order_hint: order_hint(sequence, self.first_number),
@@ -225,9 +236,11 @@ impl Section {
                 quality.base,
                 sequence.info.bit_depth,
             ),
+            screen_content: is_screen,
+            intrabc: repeats.is_some(),
             ..key_frame_header(sequence, original.picture.size, quality.base)
         };
-        let sources = Sources::Nowhere;
+        let sources = repeats.map_or(Sources::Nowhere, Sources::SameFrame);
         let (frame, reference) = encode_frame(
             original,
             sequence,
@@ -284,6 +297,7 @@ impl Section {
             reference_select: true,
             skip_mode: skip_mode_references(sequence, order_hint, &order_hints),
             warped_motion: true,
+            screen_content: self.is_screen(frame.index, threads),
             ..key_frame_header(sequence, original.picture.size, quality.base)
         };
         let sources = Sources::OtherFrames(&references);

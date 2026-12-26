@@ -456,6 +456,51 @@ pub(super) fn has_few_colors(original: &Original, threads: &Threads) -> bool {
     found.into_iter().sum::<usize>() * 100 > rows * columns
 }
 
+/// Whether a frame of a video has text or other sharp shapes in front of plain backgrounds, like
+/// most screen recordings. This is stricter than `has_few_colors`, because the edges of black bars
+/// and smooth drawings have few colors, too, but do not gain from palettes.
+pub(super) fn has_sharp_shapes(original: &Original, threads: &Threads) -> bool {
+    /// The size of the parts to look at.
+    const SIZE: usize = 16;
+    /// The smallest share of parts with shapes, in percent of those that have more than one color.
+    const MIN_SHARE: f32 = 1.2;
+    let samples = &original.planes()[0];
+    let min_contrast = 32 << (original.picture.bit_depth - 8);
+    let size = &original.picture.size;
+    let (rows, columns) = (size.height / SIZE, size.width / SIZE);
+    let found = threads.in_parallel((0..rows).collect(), |row| {
+        let (mut shapes, mut all) = (0, 0);
+        for column in 0..columns {
+            let lines = (row * SIZE..(row + 1) * SIZE)
+                .map(|y| samples.row(y, column * SIZE..(column + 1) * SIZE));
+            let mut part = [[0; SIZE]; SIZE];
+            part.iter_mut().zip(lines).for_each(|(output, line)| output.copy_from_slice(line));
+            all += usize::from(part.as_flattened().iter().any(|&s| s != part[0][0]));
+            shapes += usize::from(is_shape(&part, min_contrast));
+        }
+        (shapes, all)
+    });
+    let sum = |a: (usize, usize), b: (usize, usize)| (a.0 + b.0, a.1 + b.1);
+    let (shapes, all) = found.into_iter().fold((0, 0), sum);
+    shapes as f32 * 100.0 > all as f32 * MIN_SHARE
+}
+
+/// Whether at least half of a square has exactly the same color, there is some of it in each row and
+/// column, and other samples are much brighter or darker.
+fn is_shape<const SIZE: usize>(part: &[[u16; SIZE]; SIZE], min_contrast: u16) -> bool {
+    let samples = part.as_flattened();
+    let (min, max) = samples.iter().fold((u16::MAX, 0), |(a, b), &s| (a.min(s), b.max(s)));
+    if max - min < min_contrast {
+        return false;
+    }
+    // If half of the samples are the same, that is the one in the middle.
+    let mut sorted = samples.to_vec();
+    let background = *sorted.select_nth_unstable(samples.len() / 2).1;
+    samples.iter().filter(|&&s| s == background).count() * 2 >= samples.len()
+        && part.iter().all(|row| row.contains(&background))
+        && (0..SIZE).all(|x| part.iter().any(|row| row[x] == background))
+}
+
 /// Whether a square has few colors, and a high contrast between them.
 fn is_simple(
     samples: &Grid<u16>,
@@ -485,6 +530,21 @@ mod tests {
     use crate::encode::tests::Random;
     use crate::simd::with_all_vectors;
     use crate::tile::palette::NearColors;
+
+    #[test]
+    fn letters_are_shapes_but_edges_are_not() {
+        let part = |sample: fn(usize, usize) -> u16| {
+            is_shape(
+                &std::array::from_fn::<_, 16, _>(|y| std::array::from_fn(|x| sample(x, y))),
+                32,
+            )
+        };
+        assert!(part(|x, y| if x % 5 == 1 && y % 8 < 6 { 20 } else { 230 }));
+        // A low contrast, the edge of a black bar, and a smooth drawing
+        assert!(!part(|x, y| if x % 5 == 1 && y % 8 < 6 { 210 } else { 230 }));
+        assert!(!part(|x, y| if y < 9 { 16 } else { 90 + x as u16 }));
+        assert!(!part(|x, y| 60 + 9 * (x + y) as u16));
+    }
 
     /// Blocks with up to eight colors stay as they are.
     #[test]
