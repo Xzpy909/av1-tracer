@@ -7,14 +7,25 @@ use crate::block::TxSize;
 use crate::cdf::Cdfs;
 use crate::tile::coefficients::{mode_for_type, scan_for, type_set, Class, Levels, BORDER};
 use crate::transform::TxType;
+use std::cmp::Ordering;
 
 /// The order of the coefficients of a transform.
 #[derive(Clone, Copy)]
 pub(super) struct Order {
     pub class: Class,
     scan: &'static [u16],
+    /// The width compared to the height. Half of the coefficients of 64x32 samples are not written,
+    /// so this can be different for the numbers below.
+    pub shape: Ordering,
     width_log2: usize,
     height_log2: usize,
+}
+
+impl Place {
+    /// A place of a transform of both rows and columns, without the context for the level up to 3.
+    pub fn new(x: usize, y: usize) -> Self {
+        Place { x, y, base: 0, range: if x < 2 && y < 2 { 7 } else { 14 } }
+    }
 }
 
 /// Where a coefficient is.
@@ -33,6 +44,7 @@ impl Order {
         Order {
             class: Class::new(kind),
             scan: scan_for(size),
+            shape: size.width().cmp(&size.height()),
             width_log2: size.width_log2().min(5),
             height_log2: size.height_log2().min(5),
         }
@@ -81,6 +93,12 @@ impl Order {
         (place.x << self.height_log2) + place.y
     }
 
+    /// The column and row of an index.
+    #[inline(always)]
+    pub fn position(&self, index: usize) -> (usize, usize) {
+        (index >> self.height_log2, index & ((1 << self.height_log2) - 1))
+    }
+
     /// The same for a number in the order of the scan.
     #[inline(always)]
     pub fn index_of(&self, i: usize) -> usize {
@@ -95,6 +113,33 @@ impl Order {
     #[inline(always)]
     pub fn level_index(&self, place: Place) -> usize {
         place.x * self.stride() + place.y
+    }
+
+    /// The number of columns and rows.
+    pub fn size(&self) -> (usize, usize) {
+        (1 << self.width_log2, 1 << self.height_log2)
+    }
+
+    /// Takes the first levels from a list that has 32 places for each diagonal, and gives them the
+    /// signs of the coefficients.
+    pub fn read_diagonals<'a>(
+        &self,
+        levels: &'a [i32],
+        coefficients: &'a [f32],
+        count: usize,
+    ) -> impl Iterator<Item = i32> + 'a {
+        let is_tall = self.shape.is_lt();
+        let height_log2 = self.height_log2;
+        self.scan[..count].iter().map(move |&entry| {
+            let index = usize::from(entry) & 1023;
+            let (x, y) = (index >> height_log2, index & ((1 << height_log2) - 1));
+            let level = levels[(x + y) * 32 + if is_tall { x } else { y }];
+            if coefficients[index] < 0.0 {
+                -level
+            } else {
+                level
+            }
+        })
     }
 
     fn stride(&self) -> usize {
@@ -116,13 +161,17 @@ impl Order {
     /// The same for the last level. All others count as zero.
     #[inline(always)]
     pub fn last_contexts(&self, i: usize, place: Place) -> (usize, usize) {
-        let area = 1 << self.area_log2();
         match i {
             0 => (0, 0),
-            _ if i <= area / 8 => (1, place.range),
-            _ if i <= area / 4 => (2, place.range),
-            _ => (3, place.range),
+            _ => (self.last_context(i), place.range),
         }
+    }
+
+    /// The context for the part of the last level up to 3. `i` is not 0.
+    #[inline(always)]
+    pub fn last_context(&self, i: usize) -> usize {
+        let area = 1 << self.area_log2();
+        1 + usize::from(i > area / 8) + usize::from(i > area / 4)
     }
 }
 
@@ -135,10 +184,26 @@ pub(super) enum TypeContext {
 }
 
 impl TypeContext {
+    /// How many there are.
+    pub const COUNT: usize = 14;
+
     pub fn new(block: &PlannedBlock) -> Self {
         match block.inter {
             Some(_) => TypeContext::Inter,
             None => TypeContext::Intra(mode_for_type(block.luma.mode, block.luma.filter)),
+        }
+    }
+
+    /// All contexts, one after the other.
+    pub fn all() -> impl Iterator<Item = Self> {
+        (0..13).map(TypeContext::Intra).chain([TypeContext::Inter])
+    }
+
+    /// The position in this list.
+    pub fn index(self) -> usize {
+        match self {
+            TypeContext::Intra(mode) => usize::from(mode),
+            TypeContext::Inter => 13,
         }
     }
 
@@ -272,33 +337,43 @@ impl<S: SymbolSink> CoefficientWriter<'_, S> {
 }
 
 /// Writes which transform a luma block uses, if there is a choice.
-pub(super) fn write_tx_type(
+fn write_tx_type(
     symbols: &mut impl SymbolSink,
     cdfs: &mut Cdfs,
     size: TxSize,
     kind: TxType,
     context: TypeContext,
 ) {
-    let set = context.types(size);
+    if let Some(cdf) = tx_type_cdf(cdfs, size, context) {
+        let types = context.types(size);
+        let number = types.iter().position(|&other| other == kind).unwrap_or(0);
+        symbols.symbol(number, cdf);
+    }
+}
+
+/// The probabilities of all types of luma transforms with a certain size, if there is a choice.
+pub(super) fn tx_type_cdf(
+    cdfs: &mut Cdfs,
+    size: TxSize,
+    context: TypeContext,
+) -> Option<&mut [u16]> {
     let square = size.shorter();
     let modes = &mut cdfs.modes;
-    let cdf: &mut [u16] = match (context, set.len()) {
-        (_, 1) => return,
+    Some(match (context, context.types(size).len()) {
+        (_, 1) => return None,
         (TypeContext::Intra(mode), 7) => &mut modes.intra_tx_type_1[square][usize::from(mode)],
         (TypeContext::Intra(mode), _) => &mut modes.intra_tx_type_2[square][usize::from(mode)],
         (TypeContext::Inter, 16) => &mut modes.inter_tx_type_1[square],
         (TypeContext::Inter, 12) => &mut modes.inter_tx_type_2,
         (TypeContext::Inter, _) => &mut modes.inter_tx_type_3[square],
-    };
-    let number = set.iter().position(|&other| other == kind).unwrap_or(0);
-    symbols.symbol(number, cdf);
+    })
 }
 
 /// What a transform with some levels leaves behind for the next ones: the sum of the levels in
 /// bits 0 to 5 (at most 63). Bits 6 and 7 are 1 if the first level is negative, and 2 if it is
 /// positive.
 pub(super) fn summary(levels: &[i32]) -> u8 {
-    let total = levels.iter().fold(0u32, |sum, level| sum.saturating_add(level.unsigned_abs()));
+    let total = levels.iter().map(|level| level.unsigned_abs().min(63)).sum::<u32>();
     let sign = match levels.first() {
         Some(1..) => 2,
         Some(0) | None => 0,

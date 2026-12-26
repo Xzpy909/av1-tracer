@@ -96,12 +96,13 @@ impl Search<'_> {
 
     /// Finds out how strongly the color planes follow luma, in units of 1/8. Returns nothing if
     /// they do not.
-    fn find_cfl_alphas(&self, block: &PlannedBlock) -> Option<[i8; 2]> {
+    fn find_cfl_alphas(&mut self, block: &PlannedBlock) -> Option<[i8; 2]> {
         let shifts = self.frame.shifts(1);
         let place = (block.row >> shifts.1, block.column >> shifts.0);
         let size = block.uv_size.uv_tx_size();
-        let changes = self.luma_changes(block, place, size);
-        let squares: i64 = changes.values().iter().map(|&v| i64::from(v) * i64::from(v)).sum();
+        self.update_luma_changes(block, place, size);
+        let changes = self.luma_changes.values();
+        let squares: i64 = changes.iter().map(|&v| i64::from(v) * i64::from(v)).sum();
         if squares == 0 {
             return None;
         }
@@ -109,10 +110,10 @@ impl Search<'_> {
             // The changes have an average of zero, so the average of the samples does not matter.
             let source = &self.frame.source[plane];
             let mut products = 0;
-            for (y, changes) in changes.values().chunks_exact(size.width()).enumerate() {
+            for (y, changes) in changes.chunks_exact(size.width()).enumerate() {
                 let columns = place.1 * 4..place.1 * 4 + size.width();
                 let samples = source.row(place.0 * 4 + y, columns);
-                let product = |(&a, &b): (&i32, &u16)| i64::from(a) * i64::from(b);
+                let product = |(&a, &b): (&i16, &u16)| i64::from(a) * i64::from(b);
                 products += changes.iter().zip(samples).map(product).sum::<i64>();
             }
             let alpha = 64.0 * products as f64 / squares as f64;

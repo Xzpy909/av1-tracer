@@ -14,6 +14,8 @@ exclude = [".github", "assets", "CLAUDE.md"]
 # Only for parts where it makes a difference in speed. Each one says why it is right.
 unsafe_code = "deny"
 missing_docs = "warn"
+# Older versions of clippy do not have all of those below.
+unknown_lints = "allow"
 
 [lints.clippy]
 undocumented_unsafe_blocks = "warn"

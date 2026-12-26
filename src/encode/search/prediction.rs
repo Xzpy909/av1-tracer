@@ -1,5 +1,6 @@
 //! Predicting blocks from other frames.
 
+use super::memory::{self, mix};
 use crate::block::{BlockInfo, BlockSize, Mv};
 use crate::encode::frame::FrameContext;
 use crate::encode::plan::PlannedBlock;
@@ -17,25 +18,72 @@ const MAX_AREA: usize = 64 * 64;
 /// Room for predictions that will be combined.
 pub(super) struct Room {
     buffers: Buffers,
-    /// The last predictions for pairs of reference frames. Many pairs have one in common.
-    parts: [Part; 8],
+    parts: Parts,
     /// A prediction that is mixed with another one.
     other: Vec<u16>,
 }
 
-/// A prediction from one of two reference frames, with more precision than samples.
-#[derive(Default)]
-struct Part {
-    /// The reference frame, vector, filters and area.
-    kind: Option<(i8, Mv, [u8; 2], Area)>,
-    samples: Vec<i16>,
-    /// How many others have been used since this one.
-    age: usize,
-}
-
 impl Default for Room {
     fn default() -> Self {
-        Room { buffers: Buffers::default(), parts: Default::default(), other: vec![0; MAX_AREA] }
+        Room { buffers: Buffers::default(), parts: Parts::default(), other: vec![0; MAX_AREA] }
+    }
+}
+
+/// The last predictions from one of two reference frames, with more precision than samples. Many
+/// pairs of frames have one in common, and blocks of different sizes often need the same.
+struct Parts {
+    /// The samples of one after the other. When this is full, it starts again.
+    samples: Vec<i16>,
+    /// Where the next one goes. This is never set back, so it shows which ones are still there.
+    next: usize,
+    /// The place of each one depends on its key. A later one can take the place.
+    entries: Vec<Entry>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Entry {
+    /// What has been predicted, or 0 if there is nothing yet.
+    key: u128,
+    start: usize,
+}
+
+impl Default for Parts {
+    fn default() -> Self {
+        Parts {
+            samples: vec![0; Self::ROOM],
+            next: 0,
+            entries: vec![Entry::default(); Self::PLACES],
+        }
+    }
+}
+
+impl Parts {
+    /// The number of samples there is room for.
+    const ROOM: usize = 16 * MAX_AREA;
+    const PLACES: usize = 256;
+
+    fn entry(&mut self, key: u128) -> &mut Entry {
+        &mut self.entries[mix(key) as usize % Self::PLACES]
+    }
+
+    /// The start of a prediction, if it is still there. Then it also stays while the next one is
+    /// added.
+    fn find(&mut self, key: u128) -> Option<usize> {
+        let first = (self.next + 2 * MAX_AREA).saturating_sub(Self::ROOM);
+        let entry = self.entry(key);
+        (entry.key == key && entry.start >= first).then_some(entry.start % Self::ROOM)
+    }
+
+    /// Makes room for a prediction, and returns where it starts.
+    fn add(&mut self, key: u128, length: usize) -> usize {
+        let mut start = self.next;
+        if start % Self::ROOM + length > Self::ROOM {
+            start = start.next_multiple_of(Self::ROOM);
+        }
+        // Each one starts at a cache line.
+        self.next = start + length.next_multiple_of(32);
+        *self.entry(key) = Entry { key, start };
+        start % Self::ROOM
     }
 }
 
@@ -48,7 +96,7 @@ pub(super) struct Predictor<'a> {
 }
 
 /// A rectangle of samples in one plane.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy)]
 struct Area {
     plane: usize,
     row: usize,
@@ -99,6 +147,21 @@ impl Predictor<'_> {
                 }
             }
         }
+    }
+
+    /// Predicts the luma samples of a block that only moves. The rows of the output follow each
+    /// other.
+    pub fn predict_luma(
+        &mut self,
+        (references, mv, filters): memory::Motion,
+        (row, column): (usize, usize),
+        size: BlockSize,
+        output: &mut [u16],
+    ) {
+        let info = BlockInfo { references, mv, filters, ..BlockInfo::default() };
+        let (width, height) = (size.width(), size.height());
+        let area = Area { plane: 0, row: row * 4, column: column * 4, width, height };
+        self.predict_area(&info, None, area, output, width);
     }
 
     /// Copies an area from another place in the same frame.
@@ -171,33 +234,30 @@ impl Predictor<'_> {
             }
             return;
         }
-        let parts = [0, 1].map(|list| self.predict_part(info, list, area));
-        let parts = parts.map(|i| &self.room.parts[i].samples[..area.width * area.height]);
+        let [first, second] = [0, 1].map(|list| self.predict_part(info, list, area));
+        let length = area.width * area.height;
+        let samples = &self.room.parts.samples;
+        let parts = [&samples[first..][..length], &samples[second..][..length]];
         blend::mix(parts, [8, 8], bit_depth, output, stride, area.width);
     }
 
-    /// Predicts an area from one of the two reference frames of a block. Returns the index of the
-    /// result in `Room::parts`.
+    /// Predicts an area from one of the two reference frames of a block. Returns the start of the
+    /// result in `Parts::samples`.
     fn predict_part(&mut self, info: &BlockInfo, list: usize, area: Area) -> usize {
         let (name, mv) = (info.references[list], info.mv[list]);
-        let kind = Some((name, mv, info.filters, area));
         let Room { buffers, parts, .. } = &mut *self.room;
-        parts.iter_mut().for_each(|part| part.age += 1);
-        let known = parts.iter().position(|part| part.kind == kind);
-        let index = known.unwrap_or_else(|| {
-            let oldest = (0..parts.len()).max_by_key(|&i| parts[i].age).unwrap_or(0);
-            let part = &mut parts[oldest];
-            part.kind = kind;
-            part.samples.resize(MAX_AREA, 0);
-            let source = source(self.frame, name, area.plane);
-            let motion = motion(self.frame, area, mv, info.filters);
-            let bit_depth = self.frame.sequence.info.bit_depth;
-            let samples = &mut part.samples[..];
-            predict(&source, &motion, bit_depth, buffers, ToPrediction, samples, area.width);
-            oldest
-        });
-        parts[index].age = 0;
-        index
+        let key = key(name, mv, info.filters, area);
+        if let Some(start) = parts.find(key) {
+            return start;
+        }
+        let length = area.width * area.height;
+        let start = parts.add(key, length);
+        let source = source(self.frame, name, area.plane);
+        let motion = motion(self.frame, area, mv, info.filters);
+        let bit_depth = self.frame.sequence.info.bit_depth;
+        let samples = &mut parts.samples[start..][..length];
+        predict(&source, &motion, bit_depth, buffers, ToPrediction, samples, area.width);
+        start
     }
 
     /// Mixes the upper or the left edge of a block with predictions that use the vectors of its
@@ -267,6 +327,15 @@ impl Predictor<'_> {
     }
 }
 
+/// A number that stands for a prediction from another frame.
+fn key(name: i8, mv: Mv, filters: [u8; 2], area: Area) -> u128 {
+    let Area { plane, row, column, width, height } = area;
+    let numbers = [mv.row as u16, mv.col as u16, row as u16, column as u16];
+    let bytes = [name as u8, filters[0], filters[1], plane as u8, width as u8, height as u8];
+    let key = bytes.into_iter().fold(0, |key, byte| key << 8 | u128::from(byte));
+    numbers.into_iter().fold(key, |key, number| key << 16 | u128::from(number))
+}
+
 /// A plane of a reference frame.
 fn source<'a>(frame: &FrameContext<'a>, name: i8, plane: usize) -> Source<'a> {
     let references = frame.inter.map(|inter| &inter.references[name as usize]);
@@ -279,4 +348,46 @@ fn motion(frame: &FrameContext, area: Area, mv: Mv, filters: [u8; 2]) -> Motion 
     let (shift_x, shift_y) = frame.shifts(area.plane);
     let Area { row, column, width, height, .. } = area;
     Motion { row, column, width, height, mv, shift_x, shift_y, scale: Scale::NONE, filters }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn predictions_stay_for_a_while() {
+        let mut parts = Parts::default();
+        assert_eq!(parts.find(1), None);
+        let mut starts = Vec::new();
+        for key in 1..200 {
+            let length = [16, 256, 2048, MAX_AREA][key % 4];
+            let start = parts.add(key as u128, length);
+            // The samples of the one before stay in place.
+            if let Some(&(last, last_length)) = starts.last() {
+                assert!(last + last_length <= start || start + length <= last);
+            }
+            assert!(start + length <= Parts::ROOM && start % 32 == 0);
+            assert_eq!(parts.find(key as u128), Some(start));
+            starts.push((start, length));
+        }
+        assert_eq!(parts.find(1), None);
+    }
+
+    #[test]
+    fn keys_differ() {
+        let area = Area { plane: 1, row: 1000, column: 2000, width: 64, height: 32 };
+        let mv = Mv { row: -3, col: 5 };
+        let keys = [
+            key(1, mv, [0, 1], area),
+            key(2, mv, [0, 1], area),
+            key(1, Mv { row: 5, col: -3 }, [0, 1], area),
+            key(1, mv, [1, 0], area),
+            key(1, mv, [0, 1], Area { plane: 2, ..area }),
+            key(1, mv, [0, 1], Area { row: 2000, column: 1000, ..area }),
+            key(1, mv, [0, 1], Area { width: 32, height: 64, ..area }),
+        ];
+        for (i, key) in keys.iter().enumerate() {
+            assert!(*key != 0 && !keys[..i].contains(key));
+        }
+    }
 }

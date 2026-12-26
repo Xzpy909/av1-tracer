@@ -7,8 +7,8 @@
 
 # av1-tracer
 
-An AV1 video and AVIF image decoder and encoder in pure Rust, with no dependencies and very little
-unsafe code.
+An AV1 video and AVIF image decoder and encoder in pure Rust, with no dependencies. Unsafe code is
+only used for vector instructions, in `src/simd`, and in one place for threads.
 
 ## Status
 
@@ -184,12 +184,9 @@ An AVIF photo with 12 megapixels takes about 0.1 seconds. Reading the data of an
 takes one thread, and the others work on the samples. Images that consist of tiles are read with
 several threads.
 
-If your program only has to run on newer processors, let the compiler use their instructions. With
-AVX2, one thread is 12 to 42 % faster:
-
-```
-RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release
-```
+On x86-64, the decoder and the encoder use SSE4.1, AVX2 or AVX-512 for most of their work. They find
+out which of these the processor has while they run, so this needs no special build. On other
+processors, the compiler has to find vector instructions by itself. The results are always the same.
 
 On one thread, encoding takes about 2 seconds per megapixel for photos and videos, and 6 for
 screenshots. The table shows how long this is compared with other encoders, and how much smaller the

@@ -4,13 +4,14 @@
 use super::CodedFrame;
 use crate::grid::Grid;
 use crate::header::{CdefStrength, FrameHeader, FrameSize};
+use crate::simd::{dispatch, Rows, RowsMut, Shorts, Simd};
 use std::ops::Range;
 
 /// How far the filter looks, in samples.
 const REACH: usize = 2;
 /// Stands for samples outside of the frame. It is so different from all others that it has no
-/// influence on them.
-const OUTSIDE: i16 = 0x4000;
+/// influence on them. With a sign it is below all of them, and without one it is above.
+const OUTSIDE: u16 = 0x8000;
 
 /// Whether a frame uses the filter at all.
 pub(super) fn is_used(header: &FrameHeader) -> bool {
@@ -90,10 +91,10 @@ fn mark_outside_plane(
         let row = &mut samples.data_mut()[start - REACH..][..width + 2 * REACH];
         debug_assert!(row.len() <= stride);
         if (rows.start + i).wrapping_sub(REACH) < height {
-            row[..REACH].fill(OUTSIDE as u16);
-            row[REACH + width..].fill(OUTSIDE as u16);
+            row[..REACH].fill(OUTSIDE);
+            row[REACH + width..].fill(OUTSIDE);
         } else {
-            row.fill(OUTSIDE as u16);
+            row.fill(OUTSIDE);
         }
     }
 }
@@ -193,6 +194,35 @@ impl Filter {
 
     /// Filters a block. The output is a copy of its samples.
     pub fn apply(&self, block: &Block, input: &Grid<u16>, output: &mut [u16], stride: usize) {
+        let kernel = self.kernel(block);
+        if kernel.primary.threshold == 0 && kernel.secondary.threshold == 0 {
+            return;
+        }
+        let (y, x) = block.place(self.shifts);
+        let place = input.index(y, x);
+        let input = (input.data(), input.stride());
+        let height = 8 >> self.shifts.1;
+        if self.shifts.0 == 0 {
+            filter_block(
+                kernel,
+                input,
+                place,
+                RowsMut::<_, 8>::new((output, stride), height),
+                height,
+            );
+        } else {
+            filter_block(
+                kernel,
+                input,
+                place,
+                RowsMut::<_, 4>::new((output, stride), height),
+                height,
+            );
+        }
+    }
+
+    /// Finds out how to filter a block.
+    pub fn kernel(&self, block: &Block) -> Kernel {
         let shift = self.bit_depth - 8;
         let mut primary = i32::from(self.strength.primary) << shift;
         let secondary = i32::from(self.strength.secondary) << shift;
@@ -209,31 +239,13 @@ impl Filter {
                 _ => direction,
             };
         }
-        if primary == 0 && secondary == 0 {
-            return;
-        }
-        let taps = if primary >> shift & 1 == 0 { [4, 2] } else { [3, 3] };
-        let damping = u32::from(self.damping + shift);
-        let kernel = Kernel {
-            primary: Constraint::new(primary, damping),
-            secondary: Constraint::new(secondary, damping),
-            primary_taps: taps,
-            direction,
-        };
-        let (y, x) = block.place(self.shifts);
-        let place = input.index(y, x);
-        let height = 8 >> self.shifts.1;
-        if self.shifts.0 == 0 {
-            kernel.filter::<8>(input, place, output, stride, height);
-        } else {
-            kernel.filter::<4>(input, place, output, stride, height);
-        }
+        Kernel::new([primary, secondary], self.damping, self.bit_depth, direction)
     }
 }
 
 /// Limits the influence of samples that are very different.
 #[derive(Clone, Copy)]
-struct Constraint {
+pub(crate) struct Constraint {
     threshold: i16,
     shift: u32,
 }
@@ -244,122 +256,164 @@ impl Constraint {
         Constraint { threshold: threshold as i16, shift: damping.saturating_sub(log2) }
     }
 
+    /// The influence of samples with these differences. `sizes` has their absolute values.
     #[inline(always)]
-    fn apply(self, difference: i16) -> i16 {
-        let size = difference.abs();
-        let limited = (self.threshold - (size >> self.shift)).max(0).min(size);
-        let sign = difference >> 15;
-        (limited ^ sign) - sign
+    pub fn apply<S: Simd>(self, simd: S, difference: S::Shorts, size: S::Shorts) -> S::Shorts {
+        let limit = simd.shorts(self.threshold).reduce(size.shift_right_unsigned(self.shift));
+        limit.min_unsigned(size).negate_with(difference)
     }
 }
 
-struct Kernel {
-    primary: Constraint,
-    secondary: Constraint,
-    primary_taps: [i16; 2],
-    direction: usize,
+/// How to filter a block.
+#[derive(Clone, Copy)]
+pub(crate) struct Kernel {
+    /// For samples along the lines in the block.
+    pub primary: Constraint,
+    /// The factors for the closest samples along the lines, and for the next ones.
+    pub primary_taps: [i16; 2],
+    /// For samples in the two directions between the lines and those across them.
+    pub secondary: Constraint,
+    pub direction: usize,
 }
 
 impl Kernel {
-    /// Filters a block that is `W` samples wide, 8 samples at a time.
-    fn filter<const W: usize>(
-        &self,
-        input: &Grid<u16>,
-        place: usize,
-        output: &mut [u16],
-        stride: usize,
-        height: usize,
-    ) {
-        // If only one of the two is used, the result always stays between the samples that have
-        // an influence, so the others are not needed.
-        match (self.primary.threshold > 0, self.secondary.threshold > 0) {
-            (true, true) => self.filter_with::<W, true, true>(input, place, output, stride, height),
-            (true, false) => {
-                self.filter_with::<W, true, false>(input, place, output, stride, height)
-            }
-            _ => self.filter_with::<W, false, true>(input, place, output, stride, height),
-        }
-    }
-
-    #[inline(never)]
-    fn filter_with<const W: usize, const PRIMARY: bool, const SECONDARY: bool>(
-        &self,
-        input: &Grid<u16>,
-        place: usize,
-        output: &mut [u16],
-        stride: usize,
-        height: usize,
-    ) {
-        let distances =
-            |direction: usize| OFFSETS[direction & 7].map(|(y, x)| y * input.stride() as isize + x);
-        let along = distances(self.direction);
-        let across = [distances(self.direction + 2), distances(self.direction + 6)];
-        let (input, input_stride) = (input.data(), input.stride());
-        let rows = 8 / W;
-        for (y, output) in output.chunks_mut(stride * rows).take(height / rows).enumerate() {
-            let place = place + y * rows * input_stride;
-            // One or two rows
-            let load = |place: usize| -> [i16; 8] {
-                let mut samples = [0; 8];
-                for (row, samples) in samples.chunks_exact_mut(W).enumerate() {
-                    let input: &[u16; W] =
-                        input[place + row * input_stride..][..W].try_into().unwrap();
-                    for (sample, &input) in samples.iter_mut().zip(input) {
-                        *sample = input as i16;
-                    }
-                }
-                samples
-            };
-            let samples = load(place);
-            let mut sum = Sum { samples, sum: [0; 8], min: samples, max: samples };
-            for k in 0..2 {
-                let mut add = |distance: isize, constraint: Constraint, tap: i16| {
-                    sum.add(load(place.wrapping_add_signed(distance)), constraint, tap);
-                    sum.add(load(place.wrapping_add_signed(-distance)), constraint, tap);
-                };
-                if PRIMARY {
-                    add(along[k], self.primary, self.primary_taps[k]);
-                }
-                if SECONDARY {
-                    add(across[0][k], self.secondary, 2 - k as i16);
-                    add(across[1][k], self.secondary, 2 - k as i16);
-                }
-            }
-            let result = sum.finish();
-            for (output, result) in output.chunks_mut(stride).zip(result.chunks_exact(W)) {
-                output[..W].copy_from_slice(result);
-            }
-        }
+    /// The first strength is for samples along the lines, and the second one for all others.
+    pub fn new(strengths: [i32; 2], damping: u8, bit_depth: u8, direction: usize) -> Self {
+        let shift = bit_depth - 8;
+        let [primary, secondary] =
+            strengths.map(|strength| Constraint::new(strength, u32::from(damping + shift)));
+        let primary_taps = if strengths[0] >> shift & 1 == 0 { [4, 2] } else { [3, 3] };
+        Kernel { primary, primary_taps, secondary, direction }
     }
 }
 
-/// The influence of other samples on 8 samples.
-struct Sum {
-    samples: [i16; 8],
-    sum: [i16; 8],
-    /// The range of all samples so far.
-    min: [i16; 8],
-    max: [i16; 8],
+/// An array, and the distance between its rows.
+type Samples<'a> = (&'a [u16], usize);
+
+dispatch! {
+    /// Filters a block.
+    fn filter_block[const W: usize](
+        kernel: Kernel,
+        input: Samples,
+        place: usize,
+        output: RowsMut<u16, W>,
+        height: usize,
+    ) = block_of_any_kind;
 }
 
-impl Sum {
-    #[inline(always)]
-    fn add(&mut self, others: [i16; 8], constraint: Constraint, tap: i16) {
-        for i in 0..8 {
-            let (sample, other) = (self.samples[i], others[i]);
-            self.sum[i] += tap * constraint.apply(other - sample);
-            self.min[i] = self.min[i].min(other);
-            self.max[i] = self.max[i].max(if other == OUTSIDE { sample } else { other });
-        }
+#[inline(always)]
+fn block_of_any_kind<S: Simd, const W: usize>(
+    simd: S,
+    kernel: Kernel,
+    input: Samples,
+    place: usize,
+    output: RowsMut<u16, W>,
+    height: usize,
+) {
+    // If only one of the two is used, the result always stays between the samples that have an
+    // influence, so the others are not needed.
+    let is_used = (kernel.primary.threshold > 0, kernel.secondary.threshold > 0);
+    macro_rules! filter {
+        ($simd:expr) => {
+            match is_used {
+                (true, true) => {
+                    filter::<_, W, true, true>($simd, kernel, input, place, output, height)
+                }
+                (true, false) => {
+                    filter::<_, W, true, false>($simd, kernel, input, place, output, height)
+                }
+                _ => filter::<_, W, false, true>($simd, kernel, input, place, output, height),
+            }
+        };
     }
+    // The smallest blocks have 16 samples.
+    if W == 4 {
+        filter!(simd.eight());
+    } else {
+        filter!(simd);
+    }
+}
 
-    #[inline(always)]
-    fn finish(&self) -> [u16; 8] {
-        std::array::from_fn(|i| {
-            let change = (8 + self.sum[i] + (self.sum[i] >> 15)) >> 4;
-            (self.samples[i] + change).max(self.min[i]).min(self.max[i]) as u16
-        })
+#[inline(always)]
+fn filter<S: Simd, const W: usize, const PRIMARY: bool, const SECONDARY: bool>(
+    simd: S,
+    kernel: Kernel,
+    input: Samples,
+    place: usize,
+    mut output: RowsMut<u16, W>,
+    height: usize,
+) {
+    let samples = Rows::<_, W>::new((&input.0[place..], input.1), height);
+    let along = neighbors::<W>(input, place, height, kernel.direction);
+    let across = [2, 6].map(|turn| neighbors::<W>(input, place, height, kernel.direction + turn));
+    for y in (0..height).step_by(2 * S::LANES / W) {
+        let samples = simd.load_rows(samples, y);
+        let mut sum = simd.shorts(0);
+        // The range of all samples that have an influence
+        let (mut min, mut max) = (samples, samples);
+        if PRIMARY {
+            let mut sums = [simd.shorts(0); 2];
+            for (i, rows) in along.iter().enumerate() {
+                let others = simd.load_rows(*rows, y);
+                (min, max) = (min.min_unsigned(others), max.max(others));
+                let difference = others - samples;
+                let influence = kernel.primary.apply(simd, difference, difference.abs());
+                sums[i / 2] = sums[i / 2] + influence;
+            }
+            sum = add_primary(simd, sums, kernel.primary_taps);
+        }
+        if SECONDARY {
+            let mut sums = [simd.shorts(0); 2];
+            for (i, rows) in across.as_flattened().iter().enumerate() {
+                let others = simd.load_rows(*rows, y);
+                (min, max) = (min.min_unsigned(others), max.max(others));
+                let difference = others - samples;
+                let influence = kernel.secondary.apply(simd, difference, difference.abs());
+                sums[i % 4 / 2] = sums[i % 4 / 2] + influence;
+            }
+            sum = sum + add_secondary(sums);
+        }
+        let mut result = change(simd, samples, sum);
+        if PRIMARY && SECONDARY {
+            result = result.max(min).min(max);
+        }
+        result.store_rows(&mut output, y);
     }
+}
+
+/// Finds the samples around each sample of a block in one direction: the closest ones on both
+/// sides, and the next ones.
+#[inline(always)]
+pub(crate) fn neighbors<const W: usize>(
+    (input, stride): Samples<'_>,
+    place: usize,
+    height: usize,
+    direction: usize,
+) -> [Rows<'_, u16, W>; 4] {
+    let rows = |(y, x): (isize, isize)| {
+        let place = place.wrapping_add_signed(y * stride as isize + x);
+        Rows::new((&input[place..], stride), height)
+    };
+    let [near, far] = OFFSETS[direction % 8];
+    [rows(near), rows((-near.0, -near.1)), rows(far), rows((-far.0, -far.1))]
+}
+
+/// Adds up the influence of the closest samples along the lines, and of the next ones.
+#[inline(always)]
+pub(crate) fn add_primary<S: Simd>(simd: S, sums: [S::Shorts; 2], taps: [i16; 2]) -> S::Shorts {
+    sums[0].multiply(simd.shorts(taps[0])) + sums[1].multiply(simd.shorts(taps[1]))
+}
+
+/// The same for the other directions, where the closest samples count twice.
+#[inline(always)]
+pub(crate) fn add_secondary<V: Shorts>(sums: [V; 2]) -> V {
+    sums[0] + sums[0] + sums[1]
+}
+
+/// Changes samples by the sum of all influences, which is 16 times as large.
+#[inline(always)]
+pub(crate) fn change<S: Simd>(simd: S, samples: S::Shorts, sum: S::Shorts) -> S::Shorts {
+    samples + (simd.shorts(8) + sum + sum.shift_right(15)).shift_right(4)
 }
 
 /// The rows and columns to the two next samples in each direction.
@@ -373,3 +427,96 @@ const OFFSETS: [[(isize, isize); 2]; 8] = [
     [(1, 0), (2, 0)],
     [(1, 0), (2, -1)],
 ];
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::encode::tests::Random;
+    use crate::simd::with_all_vectors;
+
+    /// The distance between rows of the test pictures.
+    pub(crate) const STRIDE: usize = 16;
+    /// Where blocks start in them.
+    pub(crate) const PLACE: usize = 3 * STRIDE + 3;
+
+    /// Samples in and around a block, some of them outside of the frame.
+    pub(crate) fn surroundings(bit_depth: u8, random: &mut Random) -> Vec<u16> {
+        let max = (1 << bit_depth) - 1;
+        // Differences of all sizes are likely.
+        let (start, range) = (random.below(max), [4, 40, max][random.below(3)]);
+        let mut sample = || (start + random.below(range + 1)).min(max) as u16;
+        let mut samples: Vec<u16> = (0..14 * STRIDE).map(|_| sample()).collect();
+        for (row, samples) in samples.chunks_mut(STRIDE).enumerate() {
+            if start % 3 == 0 && row < 3 {
+                samples.fill(OUTSIDE);
+            }
+            if start % 5 == 0 {
+                samples[..3].fill(OUTSIDE);
+            }
+        }
+        samples
+    }
+
+    /// Filters one sample, like the specification.
+    pub(crate) fn slow_filter(kernel: &Kernel, input: &[u16], place: usize) -> u16 {
+        let sample = i32::from(input[place]);
+        let (mut sum, mut min, mut max) = (0, sample, sample);
+        for (k, sign, turn) in (0..12).map(|i| (i % 2, [-1, 1][i / 2 % 2], [0, 2, 6][i / 4])) {
+            let (y, x) = OFFSETS[(kernel.direction + turn) % 8][k];
+            let other = input[place.wrapping_add_signed(sign * (y * STRIDE as isize + x))];
+            if other == OUTSIDE {
+                continue;
+            }
+            let other = i32::from(other);
+            (min, max) = (min.min(other), max.max(other));
+            let (constraint, tap) = match turn {
+                0 => (kernel.primary, kernel.primary_taps[k]),
+                _ => (kernel.secondary, 2 - k as i16),
+            };
+            let size = (other - sample).abs();
+            let limit = (i32::from(constraint.threshold) - (size >> constraint.shift)).max(0);
+            sum += i32::from(tap) * limit.min(size) * (other - sample).signum();
+        }
+        (sample + ((8 + sum - i32::from(sum < 0)) >> 4)).clamp(min, max) as u16
+    }
+
+    #[test]
+    fn matches_formula() {
+        // The last argument is only there to choose the width.
+        fn check<S: Simd, const W: usize>(
+            simd: S,
+            kernel: Kernel,
+            input: &[u16],
+            height: usize,
+            _: [(); W],
+        ) {
+            let mut output = vec![0; 8 * 10];
+            let rows = RowsMut::<_, W>::new((&mut output, 10), height);
+            block_of_any_kind(simd, kernel, (input, STRIDE), PLACE, rows, height);
+            for (y, output) in output.chunks(10).enumerate() {
+                for (x, &sample) in output.iter().enumerate() {
+                    let expected = match x < W && y < height {
+                        true => slow_filter(&kernel, input, PLACE + y * STRIDE + x),
+                        false => 0,
+                    };
+                    assert_eq!(sample, expected, "row {y}, column {x}");
+                }
+            }
+        }
+
+        let mut random = Random::new(1);
+        for i in 0..600 {
+            let bit_depth = [8, 10, 12][i % 3];
+            let mut strength = || (random.below(16) * random.below(2)) as i32;
+            let strengths = [strength(), strength()].map(|strength| strength << (bit_depth - 8));
+            if strengths == [0; 2] {
+                continue;
+            }
+            let damping = 2 + random.below(5) as u8;
+            let kernel = Kernel::new(strengths, damping, bit_depth, random.below(8));
+            let input = surroundings(bit_depth, &mut random);
+            with_all_vectors!(check(kernel, &input, 8, [(); 8]));
+            with_all_vectors!(check(kernel, &input, [4, 8][i % 2], [(); 4]));
+        }
+    }
+}

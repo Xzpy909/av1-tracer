@@ -16,6 +16,9 @@ pub(super) struct Matrix {
     factors: Vec<u8>,
     /// The inverse of each factor. It says how well errors are seen.
     inverse: Vec<f32>,
+    /// The same for `ForwardTransform::finish_all`, if it takes this size. Each column comes for all
+    /// kernels. The last one is `Kernel::Identity`, which does not go with a matrix.
+    pub all_ways: Vec<f32>,
     /// How much squared errors count that are the same for all coefficients.
     average: f32,
 }
@@ -44,7 +47,8 @@ impl Matrices {
         self.for_size(size).map_or(1.0, |matrix| matrix.average)
     }
 
-    fn for_size(&self, size: TxSize) -> Option<&Matrix> {
+    /// The matrix for the transforms of a size, for those types that have one.
+    pub fn for_size(&self, size: TxSize) -> Option<&Matrix> {
         let index = |log2: usize| log2.min(5) - 2;
         self.0.get(index(size.width_log2()) * 4 + index(size.height_log2()))
     }
@@ -57,7 +61,14 @@ impl Matrix {
         let factors: Vec<u8> = places.map(|(x, y)| matrix.get(x, y) as u8).collect();
         let inverse: Vec<f32> = factors.iter().map(|&factor| 32.0 / f32::from(factor)).collect();
         let average = inverse.iter().map(|v| v * v).sum::<f32>() / inverse.len() as f32;
-        Matrix { factors, inverse, average }
+        let mut all_ways = Vec::new();
+        if width_log2.max(height_log2) <= 4 {
+            for column in inverse.chunks_exact(1 << height_log2) {
+                all_ways.extend_from_slice(&column.repeat(3));
+                all_ways.resize(all_ways.len() + column.len(), 1.0);
+            }
+        }
+        Matrix { factors, inverse, all_ways, average }
     }
 
     /// The factor for the step of a coefficient, in units of 1/32.

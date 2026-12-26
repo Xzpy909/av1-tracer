@@ -1,9 +1,10 @@
 //! Inverse transforms: they turn coefficients into differences from the predicted samples.
 //!
-//! Several rows or columns are transformed side by side. `L` is how many, and `N` is how many
-//! values each of them has.
+//! Several rows or columns are transformed side by side, as many as there are numbers in a vector.
+//! `N` is how many values each of them has.
 
 use crate::block::TxSize;
+use crate::simd::{dispatch, Aligned, Ints, Simd};
 
 /// The transform type of a block. The first part of a name is for columns, the second for rows.
 /// `V` and `H` types transform in one direction only.
@@ -69,13 +70,16 @@ impl TxType {
 /// The coefficients of one block, and room for values between the two passes.
 pub(crate) struct Coefficients {
     /// Column after column. Only the first 32 rows and columns can have coefficients.
-    pub values: Box<[i32; 32 * 32]>,
-    between: Box<[i32; 64 * 32]>,
+    pub values: Box<Aligned<[i32; 32 * 32]>>,
+    between: Box<Aligned<[i32; 64 * 32]>>,
 }
 
 impl Default for Coefficients {
     fn default() -> Self {
-        Coefficients { values: Box::new([0; 32 * 32]), between: Box::new([0; 64 * 32]) }
+        Coefficients {
+            values: Box::new(Aligned([0; 32 * 32])),
+            between: Box::new(Aligned([0; 64 * 32])),
+        }
     }
 }
 
@@ -131,16 +135,7 @@ impl Transform {
             rows: self.rows,
             scale: self.size.width_log2().abs_diff(self.size.height_log2()) == 1,
         };
-        match (width, height) {
-            (4, 4) => transform_rows::<4, 4>(&pass, input, column_range, between),
-            (8, 4) => transform_rows::<8, 4>(&pass, input, column_range, between),
-            (16, 4) => transform_rows::<16, 4>(&pass, input, column_range, between),
-            (4, _) => transform_rows::<4, 8>(&pass, input, column_range, between),
-            (8, _) => transform_rows::<8, 8>(&pass, input, column_range, between),
-            (16, _) => transform_rows::<16, 8>(&pass, input, column_range, between),
-            (32, _) => transform_rows::<32, 8>(&pass, input, column_range, between),
-            _ => transform_rows::<64, 8>(&pass, input, column_range, between),
-        }
+        transform_rows(&pass, input, (width, height), column_range, between);
         let pass = Pass {
             kernel: columns,
             shift: if self.lossless { 0 } else { 4 },
@@ -148,16 +143,7 @@ impl Transform {
             bit_depth: self.bit_depth,
         };
         let input = &between[..width * self.rows];
-        match (height, width) {
-            (4, 4) => transform_columns::<4, 4>(&pass, input, width, output, stride),
-            (8, 4) => transform_columns::<8, 4>(&pass, input, width, output, stride),
-            (16, 4) => transform_columns::<16, 4>(&pass, input, width, output, stride),
-            (4, _) => transform_columns::<4, 8>(&pass, input, width, output, stride),
-            (8, _) => transform_columns::<8, 8>(&pass, input, width, output, stride),
-            (16, _) => transform_columns::<16, 8>(&pass, input, width, output, stride),
-            (32, _) => transform_columns::<32, 8>(&pass, input, width, output, stride),
-            _ => transform_columns::<64, 8>(&pass, input, width, output, stride),
-        }
+        transform_columns(&pass, input, (width, height), output, stride);
     }
 
     /// If only the first coefficient is there, all differences are the same.
@@ -209,35 +195,103 @@ struct Input<'a> {
     scale: bool,
 }
 
-fn transform_rows<const N: usize, const L: usize>(
+dispatch! {
+    /// Transforms the rows of a block. The results are stored row after row.
+    fn transform_rows(
+        pass: &Pass, input: Input, size: (usize, usize), result_range: u32, output: &mut [i32],
+    ) = rows_of_any_width;
+
+    /// Transforms the columns of a block, and adds the results to the samples.
+    fn transform_columns(
+        pass: &Pass, input: &[i32], size: (usize, usize), output: &mut [u16], stride: usize,
+    ) = columns_of_any_height;
+}
+
+#[inline(always)]
+fn rows_of_any_width<S: Simd>(
+    simd: S,
+    pass: &Pass,
+    input: Input,
+    (width, height): (usize, usize),
+    result_range: u32,
+    output: &mut [i32],
+) {
+    let (four, eight) = (simd.four(), simd.eight());
+    match (width, height) {
+        (4, _) => rows::<_, 4>(four, pass, input, result_range, output),
+        (8, 4) => rows::<_, 8>(four, pass, input, result_range, output),
+        (16, 4) => rows::<_, 16>(four, pass, input, result_range, output),
+        (8, _) => rows::<_, 8>(eight, pass, input, result_range, output),
+        (16, 8) => rows::<_, 16>(eight, pass, input, result_range, output),
+        (32, 8) => rows::<_, 32>(eight, pass, input, result_range, output),
+        (16, _) => rows::<_, 16>(simd, pass, input, result_range, output),
+        (32, _) => rows::<_, 32>(simd, pass, input, result_range, output),
+        _ => rows::<_, 64>(simd, pass, input, result_range, output),
+    }
+}
+
+#[inline(always)]
+fn columns_of_any_height<S: Simd>(
+    simd: S,
+    pass: &Pass,
+    input: &[i32],
+    (width, height): (usize, usize),
+    output: &mut [u16],
+    stride: usize,
+) {
+    let (four, eight) = (simd.four(), simd.eight());
+    match (height, width) {
+        (4, 4) => columns::<_, 4>(four, pass, input, width, output, stride),
+        (4, _) => columns::<_, 4>(eight, pass, input, width, output, stride),
+        (8, 4) => columns::<_, 8>(four, pass, input, width, output, stride),
+        (16, 4) => columns::<_, 16>(four, pass, input, width, output, stride),
+        (8, 8) => columns::<_, 8>(eight, pass, input, width, output, stride),
+        (16, 8) => columns::<_, 16>(eight, pass, input, width, output, stride),
+        (32, 8) => columns::<_, 32>(eight, pass, input, width, output, stride),
+        (8, _) => columns::<_, 8>(simd, pass, input, width, output, stride),
+        (16, _) => columns::<_, 16>(simd, pass, input, width, output, stride),
+        (32, _) => columns::<_, 32>(simd, pass, input, width, output, stride),
+        _ => columns::<_, 64>(simd, pass, input, width, output, stride),
+    }
+}
+
+/// Transforms all rows that are not zero, as many at a time as there are numbers in a vector.
+#[inline(always)]
+fn rows<S: Simd, const N: usize>(
+    simd: S,
     pass: &Pass,
     input: Input,
     result_range: u32,
     output: &mut [i32],
 ) {
-    for y in (0..input.rows).step_by(L) {
-        let mut values = [[0; L]; N];
+    for y in (0..input.rows).step_by(S::LANES) {
+        let mut values = [simd.ints(0); N];
         for (value, column) in values.iter_mut().zip(input.columns.chunks_exact(input.height)) {
-            value.copy_from_slice(&column[y..y + L]);
+            *value = simd.load_ints(&column[y..]);
             if input.scale {
-                for value in value {
-                    *value = round(value.wrapping_mul(2896), 12);
-                }
+                *value = round_all(*value * 2896, 12);
             }
         }
         pass.kernel.apply(&mut values, pass.range, 2);
-        let rows = &mut output[y * N..(y + L) * N];
-        for (x, values) in values.iter().enumerate() {
+        let mut results = values;
+        for (x, value) in values.into_iter().enumerate() {
             let x = if pass.kernel == Kernel::FlipAdst { N - 1 - x } else { x };
-            for (row, &value) in rows.chunks_exact_mut(N).zip(values) {
-                row[x] = clamp_bits(round(value, pass.shift), result_range);
+            results[x] = clamp_all(round_all(value, pass.shift), result_range);
+        }
+        for (i, columns) in results.chunks_exact_mut(S::LANES).enumerate() {
+            Ints::transpose(columns);
+            for (row, values) in columns.iter().enumerate() {
+                values.store(&mut output[(y + row) * N + i * S::LANES..]);
             }
         }
     }
     input.columns.fill(0);
 }
 
-fn transform_columns<const N: usize, const L: usize>(
+/// Transforms all columns, as many at a time as there are numbers in a vector.
+#[inline(always)]
+fn columns<S: Simd, const N: usize>(
+    simd: S,
     pass: &Pass,
     input: &[i32],
     width: usize,
@@ -245,31 +299,36 @@ fn transform_columns<const N: usize, const L: usize>(
     stride: usize,
 ) {
     let max = (1 << pass.bit_depth) - 1;
-    for x in (0..width).step_by(L) {
-        let mut values = [[0; L]; N];
+    for x in (0..width).step_by(S::LANES) {
+        let mut values = [simd.ints(0); N];
         for (value, row) in values.iter_mut().zip(input.chunks_exact(width)) {
-            value.copy_from_slice(&row[x..x + L]);
+            *value = simd.load_ints(&row[x..]);
         }
         pass.kernel.apply(&mut values, pass.range, 0);
-        for (y, values) in values.iter().enumerate() {
+        for (y, &value) in values.iter().enumerate() {
             let y = if pass.kernel == Kernel::FlipAdst { N - 1 - y } else { y };
-            let samples = &mut output[y * stride + x..][..L];
-            for (sample, &value) in samples.iter_mut().zip(values) {
-                let value = i32::from(*sample).wrapping_add(round(value, pass.shift));
-                *sample = value.clamp(0, max) as u16;
-            }
+            let samples = &mut output[y * stride + x..];
+            let sum = simd.ints_from_samples(samples) + round_all(value, pass.shift);
+            sum.clamp(0, max).store_samples(samples);
         }
     }
 }
 
+/// Divides by a power of two.
+#[inline(always)]
+fn round_all<I: Ints>(values: I, shift: u32) -> I {
+    values.offset((1 << shift) >> 1).shift_right(shift)
+}
+
+/// Keeps values within some bits, sign included.
+#[inline(always)]
+fn clamp_all<I: Ints>(values: I, bits: u32) -> I {
+    values.clamp(-1 << (bits - 1), (1 << (bits - 1)) - 1)
+}
+
 impl Kernel {
     #[inline(always)]
-    fn apply<const N: usize, const L: usize>(
-        self,
-        values: &mut [[i32; L]; N],
-        range: u32,
-        lossless_shift: u32,
-    ) {
+    fn apply<I: Ints, const N: usize>(self, values: &mut [I; N], range: u32, lossless_shift: u32) {
         match self {
             Kernel::Dct => dct(values, range),
             Kernel::Adst | Kernel::FlipAdst if N == 4 => adst4(values),
@@ -299,36 +358,28 @@ fn cos_sin(angle: usize) -> (i32, i32) {
 
 /// Rotates the point (`values[a]`, `values[b]`) by an angle.
 #[inline(always)]
-fn rotate<const L: usize>(values: &mut [[i32; L]], a: usize, b: usize, angle: usize) {
-    let (cos, sin) = cos_sin(angle);
-    let (x, y) = (values[a], values[b]);
-    let (mut rotated_x, mut rotated_y) = ([0; L], [0; L]);
-    for i in 0..L {
-        rotated_x[i] = round(x[i].wrapping_mul(cos).wrapping_sub(y[i].wrapping_mul(sin)), 12);
-        rotated_y[i] = round(x[i].wrapping_mul(sin).wrapping_add(y[i].wrapping_mul(cos)), 12);
-    }
-    values[a] = rotated_x;
-    values[b] = rotated_y;
+fn rotate<I: Ints>(values: &mut [I], a: usize, b: usize, angle: usize) {
+    (values[a], values[b]) = rotated(values[a], values[b], angle);
 }
 
 /// Like `rotate`, but the two results change places.
 #[inline(always)]
-fn rotate_and_swap<const L: usize>(values: &mut [[i32; L]], a: usize, b: usize, angle: usize) {
-    rotate(values, a, b, angle);
-    values.swap(a, b);
+fn rotate_and_swap<I: Ints>(values: &mut [I], a: usize, b: usize, angle: usize) {
+    (values[b], values[a]) = rotated(values[a], values[b], angle);
+}
+
+#[inline(always)]
+fn rotated<I: Ints>(x: I, y: I, angle: usize) -> (I, I) {
+    let (cos, sin) = cos_sin(angle);
+    (round_all(x * cos - y * sin, 12), round_all(x * sin + y * cos, 12))
 }
 
 /// Replaces `values[a]` with the sum and `values[b]` with the difference of both.
 #[inline(always)]
-fn butterfly<const L: usize>(values: &mut [[i32; L]], a: usize, b: usize, range: u32) {
+fn butterfly<I: Ints>(values: &mut [I], a: usize, b: usize, range: u32) {
     let (x, y) = (values[a], values[b]);
-    let (mut sum, mut difference) = ([0; L], [0; L]);
-    for i in 0..L {
-        sum[i] = clamp_bits(x[i].wrapping_add(y[i]), range);
-        difference[i] = clamp_bits(x[i].wrapping_sub(y[i]), range);
-    }
-    values[a] = sum;
-    values[b] = difference;
+    values[a] = clamp_all(x + y, range);
+    values[b] = clamp_all(x - y, range);
 }
 
 /// The angles used by the DCT, for 1, 2, 4, 8 and 16 rotations. The ones for `n` rotations start
@@ -339,77 +390,107 @@ pub(crate) const ANGLES: [u8; 32] = [
 ];
 
 #[inline(always)]
-fn dct<const N: usize, const L: usize>(values: &mut [[i32; L]; N], range: u32) {
+fn dct<I: Ints, const N: usize>(values: &mut [I; N], range: u32) {
+    // The bits of the indices are in reverse order.
     let input = *values;
-    for (i, value) in values.iter_mut().enumerate() {
-        *value = input[i.reverse_bits() >> (usize::BITS - N.ilog2())];
+    for (value, &from) in values.iter_mut().zip(&const { reversed_bits::<N>() }) {
+        *value = input[usize::from(from)];
     }
     // The transform for 4 values
     rotate_and_swap(values, 0, 1, 32);
     rotate(values, 2, 3, 48);
     butterfly(values, 0, 3, range);
     butterfly(values, 1, 2, range);
-    // Each step doubles the size. The first half is the transform of half the size.
-    let mut half = 4;
-    while half < N {
-        dct_second_half(&mut values[half..2 * half], range);
-        for i in 0..half {
-            butterfly(values, i, 2 * half - 1 - i, range);
+    // Each step doubles the size. The sizes are constants, so that the compiler can work out all
+    // indices and angles.
+    if N >= 8 {
+        double_dct::<I, 4>(values, range);
+    }
+    if N >= 16 {
+        double_dct::<I, 8>(values, range);
+    }
+    if N >= 32 {
+        double_dct::<I, 16>(values, range);
+    }
+    if N == 64 {
+        double_dct::<I, 32>(values, range);
+    }
+}
+
+/// The numbers up to `N`, with their bits in reverse order.
+pub(crate) const fn reversed_bits<const N: usize>() -> [u8; N] {
+    let mut numbers = [0; N];
+    let mut i = 0;
+    while i < N {
+        numbers[i] = (i.reverse_bits() >> (usize::BITS - N.ilog2())) as u8;
+        i += 1;
+    }
+    numbers
+}
+
+/// Makes a DCT for twice as many values as `HALF`. The first half is the transform of half the
+/// size.
+#[inline(always)]
+fn double_dct<I: Ints, const HALF: usize>(values: &mut [I], range: u32) {
+    let second = &mut values[HALF..2 * HALF];
+    for i in 0..HALF / 2 {
+        rotate(second, i, HALF - 1 - i, usize::from(ANGLES[HALF / 2 + i]));
+    }
+    mix_groups::<I, HALF, 2>(second, range);
+    if HALF >= 8 {
+        mix_groups::<I, HALF, 4>(second, range);
+    }
+    if HALF >= 16 {
+        mix_groups::<I, HALF, 8>(second, range);
+    }
+    if HALF == 32 {
+        mix_groups::<I, HALF, 16>(second, range);
+    }
+    for i in 0..HALF {
+        butterfly(values, i, 2 * HALF - 1 - i, range);
+    }
+}
+
+/// A step for the second half of a DCT, which consists of `SIZE` values in groups of `GROUP`.
+#[inline(always)]
+fn mix_groups<I: Ints, const SIZE: usize, const GROUP: usize>(values: &mut [I], range: u32) {
+    for group in 0..SIZE / GROUP {
+        let (first, last) = (group * GROUP, (group + 1) * GROUP - 1);
+        for i in 0..GROUP / 2 {
+            if group % 2 == 0 {
+                butterfly(values, first + i, last - i, range);
+            } else {
+                butterfly(values, last - i, first + i, range);
+            }
         }
-        half *= 2;
+    }
+    // In each pair of groups, the values in the middle are rotated. Their partners are at the same
+    // distance from the end.
+    let pairs = SIZE / (4 * GROUP);
+    for i in 0..SIZE / 2 {
+        let position = i % (2 * GROUP);
+        if position < GROUP / 2 || position >= GROUP + GROUP / 2 {
+            continue;
+        }
+        let angle = match pairs {
+            0 => 32,
+            _ if position < GROUP => usize::from(ANGLES[pairs + i / (2 * GROUP)]),
+            _ => usize::from(ANGLES[pairs + i / (2 * GROUP)]) + 64,
+        };
+        rotate_and_swap(values, SIZE - 1 - i, i, angle);
     }
 }
 
 #[inline(always)]
-fn dct_second_half<const L: usize>(values: &mut [[i32; L]], range: u32) {
-    let size = values.len();
-    for i in 0..size / 2 {
-        rotate(values, i, size - 1 - i, usize::from(ANGLES[size / 2 + i]));
-    }
-    let mut group = 2;
-    while group < size {
-        for start in (0..size).step_by(2 * group) {
-            for i in 0..group / 2 {
-                butterfly(values, start + i, start + group - 1 - i, range);
-            }
-        }
-        for start in (group..size).step_by(2 * group) {
-            for i in 0..group / 2 {
-                butterfly(values, start + group - 1 - i, start + i, range);
-            }
-        }
-        // In each pair of groups, the values in the middle are rotated. Their partners are at the
-        // same distance from the end.
-        let pairs = size / (4 * group);
-        for i in 0..size / 2 {
-            let position = i % (2 * group);
-            if position < group / 2 || position >= group + group / 2 {
-                continue;
-            }
-            let angle = match pairs {
-                0 => 32,
-                _ if position < group => usize::from(ANGLES[pairs + i / (2 * group)]),
-                _ => usize::from(ANGLES[pairs + i / (2 * group)]) + 64,
-            };
-            rotate_and_swap(values, size - 1 - i, i, angle);
-        }
-        group *= 2;
-    }
-}
-
-#[inline(always)]
-fn adst4<const N: usize, const L: usize>(values: &mut [[i32; L]; N]) {
-    for i in 0..L {
-        let [a, b, c, d] = [0, 1, 2, 3].map(|j| values[j][i]);
-        let times = |value: i32, factor: i32| value.wrapping_mul(factor);
-        let first = times(a, 1321).wrapping_add(times(c, 3803)).wrapping_add(times(d, 2482));
-        let second = times(a, 2482).wrapping_sub(times(c, 1321)).wrapping_sub(times(d, 3803));
-        let third = times(b, 3344);
-        values[0][i] = round(first.wrapping_add(third), 12);
-        values[1][i] = round(second.wrapping_add(third), 12);
-        values[2][i] = round(times(a.wrapping_sub(c).wrapping_add(d), 3344), 12);
-        values[3][i] = round(first.wrapping_add(second).wrapping_sub(third), 12);
-    }
+fn adst4<I: Ints, const N: usize>(values: &mut [I; N]) {
+    let [a, b, c, d] = [values[0], values[1], values[2], values[3]];
+    let first = a * 1321 + c * 3803 + d * 2482;
+    let second = a * 2482 - c * 1321 - d * 3803;
+    let third = b * 3344;
+    values[0] = round_all(first + third, 12);
+    values[1] = round_all(second + third, 12);
+    values[2] = round_all((a - c + d) * 3344, 12);
+    values[3] = round_all(first + second - third, 12);
 }
 
 /// Where the last step of the ADST for 16 values takes its results from.
@@ -417,7 +498,7 @@ pub(crate) const ADST_ORDER: [usize; 16] = [0, 8, 12, 4, 6, 14, 10, 2, 3, 11, 15
 
 /// The ADST for 8 or 16 values.
 #[inline(always)]
-fn adst<const N: usize, const L: usize>(values: &mut [[i32; L]; N], range: u32) {
+fn adst<I: Ints, const N: usize>(values: &mut [I; N], range: u32) {
     if N != 8 && N != 16 {
         // There is no such transform.
         return;
@@ -454,56 +535,66 @@ fn adst<const N: usize, const L: usize>(values: &mut [[i32; L]; N], range: u32) 
     for (i, (value, from)) in values.iter_mut().zip(ADST_ORDER).enumerate() {
         *value = input[from * N / 16];
         if i % 2 == 1 {
-            value.iter_mut().for_each(|v| *v = -*v);
+            *value = -*value;
         }
     }
 }
 
 /// Only scales the values.
 #[inline(always)]
-fn identity<const N: usize, const L: usize>(values: &mut [[i32; L]; N]) {
-    for value in values.iter_mut().flatten() {
+fn identity<I: Ints, const N: usize>(values: &mut [I; N]) {
+    for value in values {
         let v = *value;
         *value = match N {
-            4 => v.wrapping_add(round(v.wrapping_mul(1697), 12)),
-            8 => v.wrapping_mul(2),
-            16 => v.wrapping_mul(2).wrapping_add(round(v.wrapping_mul(3394), 12)),
-            _ => v.wrapping_mul(4),
+            4 => v + round_all(v * 1697, 12),
+            8 => v * 2,
+            16 => v * 2 + round_all(v * 3394, 12),
+            _ => v * 4,
         };
     }
 }
 
 #[inline(always)]
-fn walsh_hadamard<const N: usize, const L: usize>(values: &mut [[i32; L]; N], shift: u32) {
-    for i in 0..L {
-        let [mut a, mut c, mut d, mut b] = [0, 1, 2, 3].map(|j| values[j][i] >> shift);
-        a = a.wrapping_add(c);
-        d = d.wrapping_sub(b);
-        let e = a.wrapping_sub(d) >> 1;
-        b = e.wrapping_sub(b);
-        c = e.wrapping_sub(c);
-        a = a.wrapping_sub(b);
-        d = d.wrapping_add(c);
-        for (j, value) in [a, b, c, d].into_iter().enumerate() {
-            values[j][i] = value;
-        }
-    }
+fn walsh_hadamard<I: Ints, const N: usize>(values: &mut [I; N], shift: u32) {
+    let mut a = values[0].shift_right(shift);
+    let mut c = values[1].shift_right(shift);
+    let mut d = values[2].shift_right(shift);
+    let mut b = values[3].shift_right(shift);
+    a = a + c;
+    d = d - b;
+    let e = (a - d).shift_right(1);
+    b = e - b;
+    c = e - c;
+    (values[0], values[1], values[2], values[3]) = (a - b, b, c, d + c);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::simd::with_all_vectors;
     use std::f64::consts::PI;
+    use std::marker::PhantomData;
 
     /// Transforms each basis vector and compares the results with the exact ones.
     fn check<const N: usize>(kernel: Kernel, exact: impl Fn(usize, usize) -> f64) {
+        with_all_vectors!(check_with(PhantomData::<[(); N]>, kernel, &exact));
+    }
+
+    fn check_with<S: Simd, const N: usize>(
+        simd: S,
+        _: PhantomData<[(); N]>,
+        kernel: Kernel,
+        exact: &impl Fn(usize, usize) -> f64,
+    ) {
         for k in 0..N {
-            let mut values = [[0; 4]; N];
-            values[k] = [20000, -20000, 1000, 7];
-            let input = values[k];
+            let mut values = [simd.ints(0); N];
+            let input = [20000, -20000, 1000, 7].repeat(4);
+            values[k] = simd.load_ints(&input);
             kernel.apply(&mut values, 18, 0);
             for (i, row) in values.iter().enumerate() {
-                for (result, input) in row.iter().zip(input) {
+                let mut results = vec![0; S::LANES];
+                row.store(&mut results);
+                for (result, &input) in results.iter().zip(&input) {
                     let expected = f64::from(input) * exact(i, k);
                     let error = (f64::from(*result) - expected).abs();
                     assert!(error < 12.0, "{kernel:?} {N}: value {i} of {k}: {result}, {expected}");

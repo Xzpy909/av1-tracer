@@ -105,21 +105,21 @@ impl Filters<'_> {
     fn error(&self, size: &FrameSize, plane: usize, samples: &Grid<u16>) -> f32 {
         let (shift_x, shift_y) = self.sequence.shifts(plane);
         let (width, height) = size.plane_size(shift_x, shift_y);
-        (0..height).map(|y| self.line_error(plane, y, 0..width, samples)).sum()
+        self.area_error(plane, 0..height, 0..width, samples)
     }
 
-    /// The same for a part of a line.
-    fn line_error(
+    /// The same for an area. It starts at a multiple of 8 luma samples.
+    fn area_error(
         &self,
         plane: usize,
-        row: usize,
+        rows: Range<usize>,
         columns: Range<usize>,
         samples: &Grid<u16>,
     ) -> f32 {
-        let source = self.source[plane].row(row, columns.clone());
-        let samples = samples.row(row, columns.clone());
-        let shifts = self.sequence.shifts(plane);
-        self.quality.line_error(shifts, (row, columns.start), source, samples)
+        let (place, size) = ((rows.start, columns.start), (columns.len(), rows.len()));
+        let [source, samples] = [&self.source[plane], samples]
+            .map(|samples| (samples.tail(place.0, place.1), samples.stride()));
+        self.quality.error(self.sequence.shifts(plane), place, size, source, samples)
     }
 }
 

@@ -1,0 +1,605 @@
+//! Vectors for all processors. The compiler finds the right instructions for the loops.
+
+use super::{first, first_mut, Floats, Ints, Mask, Rows, RowsMut, Short, Shorts, Simd};
+use std::ops::{Add, Mul, Neg, Sub};
+
+/// Vectors with `L` numbers of 32 bits.
+#[derive(Clone, Copy)]
+pub(crate) struct Portable<const L: usize>;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Vector<T, const L: usize>([T; L]);
+
+/// Computes each part of a vector. This is a loop, because functions like `map` would often stay
+/// calls.
+macro_rules! vector {
+    (|$i:ident| $value:expr) => {{
+        let mut result = [Default::default(); L];
+        for $i in 0..L {
+            result[$i] = $value;
+        }
+        Vector(result)
+    }};
+}
+
+impl<const L: usize> Simd for Portable<L> {
+    const LANES: usize = L;
+    type Floats = Vector<f32, L>;
+    type Ints = Vector<i32, L>;
+    type Shorts = Vector<[i16; 2], L>;
+    type Mask = Vector<bool, L>;
+    type Four = Portable<4>;
+    type Eight = Portable<8>;
+
+    #[inline(always)]
+    fn four(self) -> Portable<4> {
+        Portable
+    }
+
+    #[inline(always)]
+    fn eight(self) -> Portable<8> {
+        Portable
+    }
+
+    #[inline(always)]
+    fn floats(self, value: f32) -> Self::Floats {
+        Vector([value; L])
+    }
+
+    #[inline(always)]
+    fn load_floats(self, values: &[f32]) -> Self::Floats {
+        Vector(*first(values))
+    }
+
+    #[inline(always)]
+    fn load_four_floats(self, values: &[f32]) -> Self::Floats {
+        let values: &[f32; 4] = first(values);
+        let mut result = [0.0; L];
+        result[..4].copy_from_slice(values);
+        Vector(result)
+    }
+
+    #[inline(always)]
+    fn repeat_floats<const GROUP: usize>(self, values: &[f32]) -> Self::Floats {
+        vector!(|i| values[i / GROUP])
+    }
+
+    #[inline(always)]
+    fn floats_from_ints(self, values: Self::Ints) -> Self::Floats {
+        vector!(|i| values.0[i] as f32)
+    }
+
+    #[inline(always)]
+    fn ints(self, value: i32) -> Self::Ints {
+        Vector([value; L])
+    }
+
+    #[inline(always)]
+    fn load_ints(self, values: &[i32]) -> Self::Ints {
+        Vector(*first(values))
+    }
+
+    #[inline(always)]
+    fn floats_from_shorts(self, values: &[i16]) -> Self::Floats {
+        let values: &[i16; L] = first(values);
+        vector!(|i| f32::from(values[i]))
+    }
+
+    #[inline(always)]
+    fn ints_from_samples(self, values: &[u16]) -> Self::Ints {
+        let values: &[u16; L] = first(values);
+        vector!(|i| i32::from(values[i]))
+    }
+
+    #[inline(always)]
+    fn short_pairs(self, first: i16, second: i16) -> Self::Shorts {
+        Vector([[first, second]; L])
+    }
+
+    #[inline(always)]
+    fn load_shorts<T: Short, const N: usize>(self, values: &[T]) -> Self::Shorts {
+        let values: &[T; N] = first(values);
+        let mut result = [[0; 2]; L];
+        for (pair, values) in result.iter_mut().zip(values.chunks_exact(2)) {
+            *pair = [values[0].to_i16(), values[1].to_i16()];
+        }
+        Vector(result)
+    }
+
+    #[inline(always)]
+    fn load_rows<T: Short, const W: usize>(self, rows: Rows<T, W>, y: usize) -> Self::Shorts {
+        let mut result = [[0; 2]; L];
+        for (i, numbers) in result.as_flattened_mut().chunks_exact_mut(W).enumerate() {
+            for (number, value) in numbers.iter_mut().zip(rows.row(y + i)) {
+                *number = value.to_i16();
+            }
+        }
+        Vector(result)
+    }
+}
+
+impl<const L: usize> Add for Vector<f32, L> {
+    type Output = Self;
+    #[inline(always)]
+    fn add(self, other: Self) -> Self {
+        vector!(|i| self.0[i] + other.0[i])
+    }
+}
+
+impl<const L: usize> Sub for Vector<f32, L> {
+    type Output = Self;
+    #[inline(always)]
+    fn sub(self, other: Self) -> Self {
+        vector!(|i| self.0[i] - other.0[i])
+    }
+}
+
+impl<const L: usize> Neg for Vector<f32, L> {
+    type Output = Self;
+    #[inline(always)]
+    fn neg(self) -> Self {
+        vector!(|i| -self.0[i])
+    }
+}
+
+impl<const L: usize> Mul for Vector<f32, L> {
+    type Output = Self;
+    #[inline(always)]
+    fn mul(self, other: Self) -> Self {
+        vector!(|i| self.0[i] * other.0[i])
+    }
+}
+
+impl<const L: usize> Mul<f32> for Vector<f32, L> {
+    type Output = Self;
+    #[inline(always)]
+    fn mul(self, factor: f32) -> Self {
+        vector!(|i| self.0[i] * factor)
+    }
+}
+
+impl<const L: usize> Floats for Vector<f32, L> {
+    type Ints = Vector<i32, L>;
+
+    #[inline(always)]
+    fn to_bits(self) -> Vector<i32, L> {
+        vector!(|i| self.0[i].to_bits() as i32)
+    }
+
+    #[inline(always)]
+    fn round(self) -> Vector<i32, L> {
+        vector!(|i| self.0[i].round_ties_even() as i32)
+    }
+
+    #[inline(always)]
+    fn abs(self) -> Self {
+        vector!(|i| self.0[i].abs())
+    }
+
+    #[inline(always)]
+    fn min(self, other: Self) -> Self {
+        vector!(|i| if self.0[i] < other.0[i] { self.0[i] } else { other.0[i] })
+    }
+
+    #[inline(always)]
+    fn take_turns<const GROUP: usize>(self, other: Self) -> Self {
+        vector!(|i| if i / GROUP % 2 == 0 { self.0[i] } else { other.0[i] })
+    }
+
+    #[inline(always)]
+    fn is_above(self, other: Self) -> Vector<bool, L> {
+        vector!(|i| self.0[i] > other.0[i])
+    }
+
+    #[inline(always)]
+    fn only(self, mask: Vector<bool, L>) -> Self {
+        vector!(|i| if mask.0[i] { self.0[i] } else { 0.0 })
+    }
+
+    #[inline(always)]
+    fn store(self, output: &mut [f32]) {
+        *first_mut(output) = self.0;
+    }
+
+    #[inline(always)]
+    fn transpose(rows: &mut [Self]) {
+        transpose(rows);
+    }
+}
+
+impl<const L: usize> Add for Vector<i32, L> {
+    type Output = Self;
+    #[inline(always)]
+    fn add(self, other: Self) -> Self {
+        vector!(|i| self.0[i].wrapping_add(other.0[i]))
+    }
+}
+
+impl<const L: usize> Sub for Vector<i32, L> {
+    type Output = Self;
+    #[inline(always)]
+    fn sub(self, other: Self) -> Self {
+        vector!(|i| self.0[i].wrapping_sub(other.0[i]))
+    }
+}
+
+impl<const L: usize> Neg for Vector<i32, L> {
+    type Output = Self;
+    #[inline(always)]
+    fn neg(self) -> Self {
+        vector!(|i| self.0[i].wrapping_neg())
+    }
+}
+
+impl<const L: usize> Mul<i32> for Vector<i32, L> {
+    type Output = Self;
+    #[inline(always)]
+    fn mul(self, factor: i32) -> Self {
+        vector!(|i| self.0[i].wrapping_mul(factor))
+    }
+}
+
+impl<const L: usize> Ints for Vector<i32, L> {
+    type Shorts = Vector<[i16; 2], L>;
+    type Mask = Vector<bool, L>;
+
+    #[inline(always)]
+    fn store(self, output: &mut [i32]) {
+        *first_mut(output) = self.0;
+    }
+
+    #[inline(always)]
+    fn shift_left(self, bits: u32) -> Self {
+        vector!(|i| self.0[i] << bits)
+    }
+
+    #[inline(always)]
+    fn shift_right(self, bits: u32) -> Self {
+        vector!(|i| self.0[i] >> bits)
+    }
+
+    #[inline(always)]
+    fn min(self, other: Self) -> Self {
+        vector!(|i| Ord::min(self.0[i], other.0[i]))
+    }
+
+    #[inline(always)]
+    fn max(self, other: Self) -> Self {
+        vector!(|i| Ord::max(self.0[i], other.0[i]))
+    }
+
+    #[inline(always)]
+    fn clamp(self, lowest: i32, highest: i32) -> Self {
+        vector!(|i| self.0[i].max(lowest).min(highest))
+    }
+
+    #[inline(always)]
+    fn offset(self, value: i32) -> Self {
+        vector!(|i| self.0[i].wrapping_add(value))
+    }
+
+    #[inline(always)]
+    fn transpose(rows: &mut [Self]) {
+        transpose(rows);
+    }
+
+    #[inline(always)]
+    fn sum(self) -> i32 {
+        let mut sum = 0i32;
+        for value in self.0 {
+            sum = sum.wrapping_add(value);
+        }
+        sum
+    }
+
+    #[inline(always)]
+    fn add_neighbors(self, other: Self) -> Self {
+        let mut result = [0i32; L];
+        for i in 0..L {
+            let numbers = if i % 4 < 2 { &self.0 } else { &other.0 };
+            let first = i / 4 * 4 + i % 2 * 2;
+            result[i] = numbers[first].wrapping_add(numbers[first + 1]);
+        }
+        Vector(result)
+    }
+
+    #[inline(always)]
+    fn store_samples(self, output: &mut [u16]) {
+        let output: &mut [u16; L] = first_mut(output);
+        for (output, value) in output.iter_mut().zip(self.0) {
+            *output = value as u16;
+        }
+    }
+
+    #[inline(always)]
+    fn is(self, other: Self) -> Vector<bool, L> {
+        vector!(|i| self.0[i] == other.0[i])
+    }
+
+    #[inline(always)]
+    fn is_above(self, other: Self) -> Vector<bool, L> {
+        vector!(|i| self.0[i] > other.0[i])
+    }
+
+    #[inline(always)]
+    fn replace(self, mask: Vector<bool, L>, other: Self) -> Self {
+        vector!(|i| if mask.0[i] { other.0[i] } else { self.0[i] })
+    }
+
+    #[inline(always)]
+    fn look_up(self, table: &[i32; 8]) -> Self {
+        vector!(|i| table[self.0[i] as usize % 8])
+    }
+
+    #[inline(always)]
+    fn move_on<const N: usize>(self, next: Self) -> Self {
+        vector!(|i| if i + N < L { self.0[i + N] } else { next.0[i + N - L] })
+    }
+
+    #[inline(always)]
+    fn pack(self, other: Self) -> Self::Shorts {
+        let mut result = [[0; 2]; L];
+        for i in 0..2 * L {
+            let numbers = if i % 8 < 4 { &self.0 } else { &other.0 };
+            let value = numbers[i / 8 * 4 + i % 4];
+            result[i / 2][i % 2] = value.clamp(-(1 << 15), (1 << 15) - 1) as i16;
+        }
+        Vector(result)
+    }
+
+    #[inline(always)]
+    fn shift_and_alternate(self, other: Self, bits: u32) -> Self::Shorts {
+        vector!(|i| [(self.0[i] >> bits) as i16, (other.0[i] >> bits) as i16])
+    }
+}
+
+impl<const L: usize> Mask for Vector<bool, L> {
+    #[inline(always)]
+    fn and(self, other: Self) -> Self {
+        vector!(|i| self.0[i] & other.0[i])
+    }
+
+    #[inline(always)]
+    fn bits(self) -> u32 {
+        let mut bits = 0;
+        for i in 0..L {
+            bits |= u32::from(self.0[i]) << i;
+        }
+        bits
+    }
+}
+
+impl<const L: usize> Add for Vector<[i16; 2], L> {
+    type Output = Self;
+    #[inline(always)]
+    fn add(self, other: Self) -> Self {
+        let sum = |a: i16, b: i16| a.wrapping_add(b);
+        vector!(|i| [sum(self.0[i][0], other.0[i][0]), sum(self.0[i][1], other.0[i][1])])
+    }
+}
+
+impl<const L: usize> Sub for Vector<[i16; 2], L> {
+    type Output = Self;
+    #[inline(always)]
+    fn sub(self, other: Self) -> Self {
+        let difference = |a: i16, b: i16| a.wrapping_sub(b);
+        vector!(|i| {
+            [difference(self.0[i][0], other.0[i][0]), difference(self.0[i][1], other.0[i][1])]
+        })
+    }
+}
+
+impl<const L: usize> Shorts for Vector<[i16; 2], L> {
+    type Ints = Vector<i32, L>;
+
+    #[inline(always)]
+    fn store<T: Short, const N: usize>(self, output: &mut [T]) {
+        let output: &mut [T; N] = first_mut(output);
+        for (output, pair) in output.chunks_exact_mut(2).zip(self.0) {
+            output[0] = T::from_i16(pair[0]);
+            output[1] = T::from_i16(pair[1]);
+        }
+    }
+
+    #[inline(always)]
+    fn store_rows<T: Short, const W: usize>(self, rows: &mut RowsMut<T, W>, y: usize) {
+        for (i, numbers) in self.0.as_flattened().chunks_exact(W).enumerate() {
+            for (value, &number) in rows.row(y + i).iter_mut().zip(numbers) {
+                *value = T::from_i16(number);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn clamp(self, lowest: i16, highest: i16) -> Self {
+        let mut result = self.0;
+        for value in result.as_flattened_mut() {
+            *value = (*value).max(lowest).min(highest);
+        }
+        Vector(result)
+    }
+
+    #[inline(always)]
+    fn shift_right(self, bits: u32) -> Self {
+        vector!(|i| [self.0[i][0] >> bits, self.0[i][1] >> bits])
+    }
+
+    #[inline(always)]
+    fn shift_right_unsigned(self, bits: u32) -> Self {
+        let mut result = self.0;
+        for value in result.as_flattened_mut() {
+            *value = (*value as u16 >> bits) as i16;
+        }
+        Vector(result)
+    }
+
+    #[inline(always)]
+    fn abs(self) -> Self {
+        vector!(|i| [self.0[i][0].wrapping_abs(), self.0[i][1].wrapping_abs()])
+    }
+
+    #[inline(always)]
+    fn min(self, other: Self) -> Self {
+        vector!(|i| [self.0[i][0].min(other.0[i][0]), self.0[i][1].min(other.0[i][1])])
+    }
+
+    #[inline(always)]
+    fn max(self, other: Self) -> Self {
+        vector!(|i| [self.0[i][0].max(other.0[i][0]), self.0[i][1].max(other.0[i][1])])
+    }
+
+    #[inline(always)]
+    fn min_unsigned(self, other: Self) -> Self {
+        let mut result = self.0;
+        for (a, &b) in result.as_flattened_mut().iter_mut().zip(other.0.as_flattened()) {
+            *a = (*a as u16).min(b as u16) as i16;
+        }
+        Vector(result)
+    }
+
+    #[inline(always)]
+    fn reduce(self, other: Self) -> Self {
+        let mut result = self.0;
+        for (a, &b) in result.as_flattened_mut().iter_mut().zip(other.0.as_flattened()) {
+            *a = (*a as u16).saturating_sub(b as u16) as i16;
+        }
+        Vector(result)
+    }
+
+    #[inline(always)]
+    fn negate_with(self, other: Self) -> Self {
+        let mut result = self.0;
+        for (a, &b) in result.as_flattened_mut().iter_mut().zip(other.0.as_flattened()) {
+            // This is -1 for negative numbers. Then all bits change, which is one less.
+            let sign = b >> 15;
+            *a = (*a ^ sign).wrapping_sub(sign);
+        }
+        Vector(result)
+    }
+
+    #[inline(always)]
+    fn multiply(self, other: Self) -> Self {
+        let mut result = self.0;
+        for (a, &b) in result.as_flattened_mut().iter_mut().zip(other.0.as_flattened()) {
+            *a = a.wrapping_mul(b);
+        }
+        Vector(result)
+    }
+
+    #[inline(always)]
+    fn is_above(self, other: Self) -> Self {
+        vector!(|i| {
+            let ([a, b], [c, d]) = (self.0[i], other.0[i]);
+            [-i16::from(a > c), -i16::from(b > d)]
+        })
+    }
+
+    #[inline(always)]
+    fn and(self, mask: Self) -> Self {
+        vector!(|i| [self.0[i][0] & mask.0[i][0], self.0[i][1] & mask.0[i][1]])
+    }
+
+    #[inline(always)]
+    fn replace(self, mask: Self, other: Self) -> Self {
+        vector!(|i| {
+            let ([a, b], [c, d], [m, n]) = (self.0[i], other.0[i], mask.0[i]);
+            [a & !m | c & m, b & !n | d & n]
+        })
+    }
+
+    #[inline(always)]
+    fn is_zero(self) -> bool {
+        let mut all = 0;
+        for value in self.0.as_flattened() {
+            all |= value;
+        }
+        all == 0
+    }
+
+    #[inline(always)]
+    fn interleave(self, other: Self) -> [Self; 2] {
+        let mut results = [[[0; 2]; L]; 2];
+        for (i, result) in results.iter_mut().enumerate() {
+            for (k, pair) in result.iter_mut().enumerate() {
+                // Part of 128 bits, and pair of numbers in it
+                let from = k / 4 * 4 + 2 * i + k % 4 / 2;
+                *pair = [self.0[from][k % 2], other.0[from][k % 2]];
+            }
+        }
+        results.map(Vector)
+    }
+
+    #[inline(always)]
+    fn multiply_pairs(self, other: Self) -> Self::Ints {
+        vector!(|i| {
+            let ([a, b], [c, d]) = (self.0[i], other.0[i]);
+            (i32::from(a) * i32::from(c)).wrapping_add(i32::from(b) * i32::from(d))
+        })
+    }
+
+    #[inline(always)]
+    fn multiply_high(self, other: Self) -> Self {
+        vector!(|i| {
+            let ([a, b], [c, d]) = (self.0[i], other.0[i]);
+            let first = i32::from(a) * i32::from(c) + (1 << 14);
+            let second = i32::from(b) * i32::from(d) + (1 << 14);
+            [(first >> 15) as i16, (second >> 15) as i16]
+        })
+    }
+}
+
+#[inline(always)]
+fn transpose<T: Copy + Default, const L: usize>(rows: &mut [Vector<T, L>]) {
+    let rows: &mut [Vector<T, L>; L] = first_mut(rows);
+    let mut columns = [Vector([T::default(); L]); L];
+    for y in 0..L {
+        for x in 0..L {
+            columns[x].0[y] = rows[y].0[x];
+        }
+    }
+    *rows = columns;
+}
+
+/// Adds up the absolute differences between two blocks whose rows have `W` bytes: 4, 8, or a
+/// multiple of 16. The height is even.
+#[cfg(any(test, not(target_arch = "x86_64")))]
+#[inline]
+pub(crate) fn add_up_differences<const W: usize>(
+    (a, a_stride): (&[u8], usize),
+    (b, b_stride): (&[u8], usize),
+    height: usize,
+) -> u32 {
+    let mut total = 0;
+    for y in 0..height {
+        let (a, b) = (&a[y * a_stride..][..W], &b[y * b_stride..][..W]);
+        for x in 0..W {
+            total += u32::from(a[x].abs_diff(b[x]));
+        }
+    }
+    total
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+    use crate::encode::tests::Random;
+    use crate::simd::x86;
+
+    #[test]
+    fn differences_match() {
+        let mut random = Random::new(1);
+        let mut samples = || (0..70 * 32).map(|_| random.below(256) as u8).collect::<Vec<_>>();
+        let (a, b) = (samples(), samples());
+        let blocks = [(&a[..], 67), (&b[3..], 70)];
+        macro_rules! check {
+            ($($width:literal)*) => {$(
+                for height in [2, 8, 30] {
+                    let expected = add_up_differences::<$width>(blocks[0], blocks[1], height);
+                    let sum = x86::add_up_differences::<$width>(blocks[0], blocks[1], height);
+                    assert_eq!(sum, expected, "{} {height}", $width);
+                }
+            )*};
+        }
+        check!(4 8 16 32 64);
+    }
+}

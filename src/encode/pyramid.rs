@@ -2,6 +2,7 @@
 
 use crate::grid::Grid;
 use crate::header::FrameSize;
+use crate::simd::add_up_differences;
 
 /// How far the samples at the edges are repeated outside of a plane.
 pub(super) const BORDER: usize = 96;
@@ -90,38 +91,20 @@ impl Pyramid {
     }
 }
 
-/// The sum of the absolute differences between two blocks. The width must be 4, 8, or a multiple of
-/// 16.
-pub(super) fn difference(
-    (a, a_stride): (&[u8], usize),
-    (b, b_stride): (&[u8], usize),
-    (width, height): (usize, usize),
-) -> u32 {
-    match width {
-        4 => rows::<4>((a, a_stride), (b, b_stride), width, height),
-        8 => rows::<8>((a, a_stride), (b, b_stride), width, height),
-        _ => rows::<16>((a, a_stride), (b, b_stride), width, height),
-    }
-}
+/// Samples, and the distance between their rows.
+type Samples<'a> = (&'a [u8], usize);
 
-/// Compares `N` samples at a time.
-#[inline(never)]
-fn rows<const N: usize>(
-    (a, a_stride): (&[u8], usize),
-    (b, b_stride): (&[u8], usize),
-    width: usize,
-    height: usize,
-) -> u32 {
-    let mut total = 0;
-    for y in 0..height {
-        let a = &a[y * a_stride..][..width];
-        let b = &b[y * b_stride..][..width];
-        for (a, b) in a.chunks_exact(N).zip(b.chunks_exact(N)) {
-            // The compiler has a fast instruction for this sum.
-            total += (0..N).map(|i| u32::from(a[i].abs_diff(b[i]))).sum::<u32>();
-        }
+/// The sum of the absolute differences between two blocks. The width is 4, 8, 16, 32 or 64.
+#[inline]
+pub(super) fn difference(a: Samples, b: Samples, (width, height): (usize, usize)) -> u32 {
+    match width {
+        4 => add_up_differences::<4>(a, b, height),
+        8 => add_up_differences::<8>(a, b, height),
+        16 => add_up_differences::<16>(a, b, height),
+        32 => add_up_differences::<32>(a, b, height),
+        64 => add_up_differences::<64>(a, b, height),
+        _ => unreachable!("there are no such blocks"),
     }
-    total
 }
 
 #[cfg(test)]

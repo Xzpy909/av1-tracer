@@ -117,12 +117,11 @@ impl UnitSearch<'_> {
         let mut gains = Grid::new(filters.rows(), filters.columns(), 0.0);
         let all = 0..self.samples.rows().end;
         for part in units.parts(all.clone()) {
-            for row in part.rows {
-                let error = |samples: &Grid<u16>| {
-                    self.filters.line_error(self.plane, row, part.columns.clone(), samples)
-                };
-                gains[part.unit] += error(self.samples) - error(output);
-            }
+            let error = |samples: &Grid<u16>| {
+                let (rows, columns) = (part.rows.clone(), part.columns.clone());
+                self.filters.area_error(self.plane, rows, columns, samples)
+            };
+            gains[part.unit] += error(self.samples) - error(output);
         }
         let mut cdf = cdfs.modes.use_wiener;
         let mut previous = Previous::default();

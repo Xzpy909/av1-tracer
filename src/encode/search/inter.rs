@@ -3,7 +3,8 @@
 use super::memory::{self, Memory};
 use super::prediction::{Predictor, Room};
 use super::{Search, Square, SUPERBLOCK_LOG2, WHOLE};
-use crate::block::{mode, BlockInfo, Mv, TxSize};
+use crate::block::{mode, BlockInfo, BlockSize, Mv, TxSize};
+use crate::encode::costs::PART_PRICE;
 use crate::encode::estimate::{estimate, estimate_squares};
 use crate::encode::motion::{refine, Offset};
 use crate::encode::plan::{parts, InterMode, Mark, ModeContexts, PlannedBlock};
@@ -56,6 +57,16 @@ pub(super) struct InterSearch {
 
 /// Some reference frames, with one bit for each name.
 type Names = u8;
+
+/// What it costs to write everything about a way but its motion, in units of 1/1024 bits. This is
+/// the same for all ways with the same reference frames and without anything special.
+#[derive(Clone, Copy)]
+struct CommonParts {
+    /// The reference frames, and that the motion mode is simple.
+    references: u32,
+    /// The usual filters, if the mode has any.
+    filters: u32,
+}
 
 /// The bits for the reference frames of a block. Blocks without any have names that are not
 /// positive.
@@ -153,17 +164,19 @@ impl Search<'_> {
             let candidates = self.find_candidates(block, references);
             let motion_modes = self.count_motion_modes(block, name);
             let known = InterMode { motion_modes, ..InterMode::nearest(references, &candidates) };
-            self.add_way(block, known, ways);
+            let common = self.count_common_parts(block, &known);
+            self.add_way(block, common, known, ways);
             for index in (1..4).filter(|&i| i == 1 || candidates.count > i) {
                 let mv = candidates.vectors(index);
-                let index = index as u8;
-                self.add_way(block, InterMode { mode: mode::NEAR_MV, mv, index, ..known }, ways);
+                let way = InterMode { mode: mode::NEAR_MV, mv, index: index as u8, ..known };
+                self.add_way(block, common, way, ways);
             }
-            let mv = candidates.global;
-            self.add_way(block, InterMode { mode: mode::GLOBAL_MV, mv, ..known }, ways);
+            let way = InterMode { mode: mode::GLOBAL_MV, mv: candidates.global, ..known };
+            self.add_way(block, common, way, ways);
             let mv = self.find_motion(block, name, &candidates);
             vectors[name as usize] = mv;
-            self.add_new_way(block, &candidates, InterMode { mv: [mv, Mv::ZERO], ..known }, ways);
+            let way = InterMode { mv: [mv, Mv::ZERO], ..known };
+            self.add_new_way(block, common, &candidates, way, ways);
             let estimates = ways[first..].iter().map(|way| way.estimate);
             ranking.push((estimates.fold(f32::INFINITY, f32::min), name));
         }
@@ -177,27 +190,28 @@ impl Search<'_> {
         for &references in inter.pairs.iter().filter(is_likely) {
             let candidates = self.find_candidates(block, references);
             let known = InterMode::nearest(references, &candidates);
-            self.add_way(block, known, ways);
+            let common = self.count_common_parts(block, &known);
+            self.add_way(block, common, known, ways);
             for index in (1..4).filter(|&i| i == 1 || candidates.count > i) {
                 let mv = candidates.vectors(index);
-                let index = index as u8;
-                let mode = mode::NEAR_NEAR_MV;
-                self.add_way(block, InterMode { mode, mv, index, ..known }, ways);
+                let way = InterMode { mode: mode::NEAR_NEAR_MV, mv, index: index as u8, ..known };
+                self.add_way(block, common, way, ways);
             }
             let mv = references.map(|name| vectors[name as usize]);
-            self.add_new_way(block, &candidates, InterMode { mv, ..known }, ways);
+            self.add_new_way(block, common, &candidates, InterMode { mv, ..known }, ways);
             for (mode, new) in [(mode::NEAREST_NEW_MV, 1), (mode::NEW_NEAREST_MV, 0)] {
                 let predicted = candidates.vectors(0);
                 let mut mixed = predicted;
                 mixed[new] = mv[new];
-                self.add_way(block, InterMode { mode, mv: mixed, predicted, ..known }, ways);
+                let way = InterMode { mode, mv: mixed, predicted, ..known };
+                self.add_way(block, common, way, ways);
             }
             for (mode, new) in [(mode::NEAR_NEW_MV, 1), (mode::NEW_NEAR_MV, 0)] {
                 let predicted = candidates.vectors(1);
                 let mut mixed = predicted;
                 mixed[new] = mv[new];
-                let index = 1;
-                self.add_way(block, InterMode { mode, mv: mixed, predicted, index, ..known }, ways);
+                let way = InterMode { mode, mv: mixed, predicted, index: 1, ..known };
+                self.add_way(block, common, way, ways);
             }
         }
         ways.sort_by(|a, b| a.estimate.total_cmp(&b.estimate));
@@ -273,7 +287,8 @@ impl Search<'_> {
             });
         }
         if mode.mv != way.mode.mv {
-            self.add_new_way(block, &candidates, mode, ways);
+            let common = self.count_common_parts(block, &mode);
+            self.add_new_way(block, common, &candidates, mode, ways);
         }
     }
 
@@ -376,10 +391,25 @@ impl Search<'_> {
         }
     }
 
+    /// Counts everything about a way but its motion. The mode must be one that has filters.
+    fn count_common_parts(&mut self, block: &PlannedBlock, mode: &InterMode) -> CommonParts {
+        let block = PlannedBlock { inter: Some(*mode), ..*block };
+        let references = self.count_parts(|writer| {
+            writer.is_inter(&block);
+            writer.references(block.size, mode.references, &writer.neighbors(&block));
+            writer.motion_mode(block.size, mode);
+        });
+        let filters = self.count_parts(|writer| {
+            writer.filters(block.size, mode, &writer.neighbors(&block));
+        });
+        CommonParts { references, filters }
+    }
+
     /// Adds a way with new vectors. The candidate for which they need the fewest bits is chosen.
     fn add_new_way(
         &mut self,
         block: &PlannedBlock,
+        common: CommonParts,
         candidates: &Candidates,
         way: InterMode,
         ways: &mut Vec<Way>,
@@ -388,23 +418,27 @@ impl Search<'_> {
         let choices = (0..3).filter(|&i| i == 0 || candidates.count > i).map(|i| {
             let predicted = candidates.vectors(i);
             let way = InterMode { mode, predicted, index: i as u8, ..way };
-            (self.count_bits(|writer| writer.motion(&way)), way)
+            (self.count_parts(|writer| writer.motion(&way)), way)
         });
-        let best = choices.min_by(|a, b| a.0.total_cmp(&b.0));
+        let best = choices.min_by_key(|&(parts, _)| parts);
         let (_, best) = best.expect("there is at least one candidate");
-        self.add_way(block, best, ways);
+        self.add_way(block, common, best, ways);
     }
 
     /// Adds a way to predict a block, with an estimate of its cost.
-    fn add_way(&mut self, block: &PlannedBlock, mode: InterMode, ways: &mut Vec<Way>) {
-        let block = PlannedBlock { inter: Some(mode), ..*block };
-        let bits = self.count_bits(|writer| {
-            writer.is_inter(&block);
-            writer.inter_mode(&block, &mode);
-        });
+    fn add_way(
+        &mut self,
+        block: &PlannedBlock,
+        common: CommonParts,
+        mode: InterMode,
+        ways: &mut Vec<Way>,
+    ) {
+        let filters = if mode.has_filters(block.size) { common.filters } else { 0 };
+        let motion = self.count_parts(|writer| writer.motion(&mode));
+        let bits = (common.references + motion + filters) as f32 * PART_PRICE;
         let is_same = |way: &&Way| way.mode.references == mode.references && way.mode.mv == mode.mv;
         let known = ways.iter().find(is_same).map(|way| way.difference);
-        let difference = known.unwrap_or_else(|| self.difference(&block, &mode));
+        let difference = known.unwrap_or_else(|| self.difference(block, &mode));
         let estimate = bits + difference * self.quality.estimate_prices[0];
         ways.push(Way { mode, bits, difference, estimate });
     }
@@ -412,28 +446,50 @@ impl Search<'_> {
     /// Estimates how much the luma samples are off if a block is predicted in a certain way. The
     /// motion mode must be simple.
     pub(super) fn difference(&mut self, block: &PlannedBlock, mode: &InterMode) -> f32 {
-        let block = PlannedBlock { inter: Some(*mode), ..*block };
         if block.size.width().min(block.size.height()) < 8 {
+            let block = PlannedBlock { inter: Some(*mode), ..*block };
             self.predict_inter_apart(&block);
             return self.estimate_apart(&block);
         }
         let motion = (mode.references, mode.mv, mode.filters);
-        let (places, size) = memory::parts((block.row, block.column), block.size);
-        let parts = places.map(|(row, column)| {
-            let known = self.inter.memory.find((row, column), size, motion);
-            known.unwrap_or_else(|| {
-                let part = PlannedBlock { row, column, size, ..block };
-                self.predict_inter_apart(&part);
-                let mut squares = [0.0; 16];
-                let squares = &mut squares[..size.width() * size.height() / 64];
-                let bit_depth = self.frame.sequence.info.bit_depth;
-                let [samples, predicted] = self.samples_apart(&part);
-                estimate_squares(samples, predicted, size.width(), bit_depth, squares);
-                self.inter.memory.add((row, column), size, motion, squares);
-                squares.iter().sum()
-            })
-        });
-        parts.sum()
+        let ((rows, columns), size) = memory::parts(block.size);
+        let mut sum = 0.0;
+        for row in 0..rows {
+            for column in 0..columns {
+                let row = block.row + row * size.height4();
+                let column = block.column + column * size.width4();
+                sum += self.difference_of_part((row, column), size, motion);
+            }
+        }
+        sum
+    }
+
+    /// The same for a part of a block, which comes from the memory if this has been tried before.
+    fn difference_of_part(
+        &mut self,
+        place: (usize, usize),
+        size: BlockSize,
+        motion: memory::Motion,
+    ) -> f32 {
+        let number = self.inter.memory.find(place, motion);
+        if let Some(known) = self.inter.memory.sum(number, place, size) {
+            return known;
+        }
+        let mut predictor = Predictor {
+            frame: self.frame,
+            surroundings: self.frame.surroundings(&self.tile_rows, &self.columns, &self.blocks),
+            room: &mut self.inter.room,
+        };
+        predictor.predict_luma(motion, place, size, &mut self.prediction[..]);
+        let mut squares = [0.0; 16];
+        let squares = &mut squares[..size.width() * size.height() / 64];
+        let bit_depth = self.frame.sequence.info.bit_depth;
+        let source = &self.frame.source[0];
+        let samples = (source.tail(place.0 * 4, place.1 * 4), source.stride());
+        let predicted = (&self.prediction[..], size.width());
+        estimate_squares(samples, predicted, size.width(), bit_depth, squares);
+        self.inter.memory.add(number, place, size, squares);
+        squares.iter().sum()
     }
 
     /// Estimates how much the luma samples in `self.prediction` are off.
@@ -669,7 +725,8 @@ impl Search<'_> {
         let samples = (source.tail(y, x), source.stride());
         self.coder.subtract(samples, (predicted.tail(y, x), predicted.stride()), size);
         let coded = self.choose_levels(block, plane, place, size, color_type, TRIED_TYPES);
-        let count = self.add_levels(plane, place, size, coded.kind);
+        self.add_levels(plane, place, size, &coded);
+        let count = coded.count;
         let area = (size.width4(), size.height4());
         let first_error = self.error_cost(plane, place, area) * coded.visibility[0];
         let error = match count {
@@ -702,8 +759,8 @@ impl Search<'_> {
         let matrix = self.quality.matrices(plane).get(size, kind);
         let output = &mut self.prediction[..];
         self.coder.rebuild(kind, size, (quantizer, matrix), levels, output, width);
-        let lines = self.prediction.chunks_exact(width);
-        self.error_cost_of(lines, plane, place, (size.width4(), size.height4()))
+        let samples = (&self.prediction[..], width);
+        self.error_cost_of(samples, plane, place, (size.width4(), size.height4()))
     }
 
     /// Adds the levels of a block to its prediction.

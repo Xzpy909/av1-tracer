@@ -1,14 +1,17 @@
 //! Choosing the strengths of the directional filter (CDEF).
 
 use super::Filters;
-use crate::encode::quality::{squared_error, BIT_PRICE, WEIGHT_SIZE};
-use crate::filter::cdef::{add_blocks, mark_outside, Block, Filter};
+use crate::encode::quality::{BIT_PRICE, WEIGHT_SIZE};
+use crate::filter::cdef::{
+    add_blocks, add_primary, add_secondary, change, mark_outside, neighbors, Block, Filter, Kernel,
+};
 use crate::filter::CodedFrame;
 use crate::grid::Grid;
 use crate::header::{Cdef, CdefStrength, FrameHeader};
+use crate::simd::{dispatch, Ints, Rows, Shorts, Simd};
 
 /// The strengths to choose from: along the lines in a block, and across them. Others are rarely
-/// better than these.
+/// better than these. `try_rows` depends on their order.
 const STRENGTHS: [(u8, u8); 16] = [
     (0, 0),
     (0, 1),
@@ -93,26 +96,35 @@ impl Filters<'_> {
         for (plane, samples) in planes.iter().enumerate() {
             let filters = STRENGTHS.map(|strength| Filter::new(frame, plane, to_header(strength)));
             let shifts = frame.shifts(plane);
-            let (width, height) = (8 >> shifts.0, 8 >> shifts.1);
-            let load = |samples: &Grid<u16>, (y, x): (usize, usize)| {
-                let mut output = [0; 64];
-                for (y, row) in (y..y + height).zip(output.chunks_exact_mut(width)) {
-                    row.copy_from_slice(samples.row(y, x..x + width));
-                }
-                output
-            };
+            let height = 8 >> shifts.1;
+            let input = (samples.data(), samples.stride());
             for block in blocks.iter() {
                 let (row, column) = block.place((0, 0));
                 let weight = self.quality.weights[(row / WEIGHT_SIZE, column / WEIGHT_SIZE)];
-                let place = block.place(shifts);
-                let source = load(&self.source[plane], place);
-                let unfiltered = load(samples, place);
-                for (filter, sum) in filters.iter().zip(&mut sums[plane.min(1)]) {
-                    let mut output = unfiltered;
-                    filter.apply(block, samples, &mut output, width);
+                let (y, x) = block.place(shifts);
+                let source = (self.source[plane].tail(y, x), self.source[plane].stride());
+                let place = samples.index(y, x);
+                let kernels = std::array::from_fn(|i| filters[i].kernel(block));
+                let results = match shifts.0 {
+                    0 => try_strengths(
+                        &kernels,
+                        Rows::<_, 8>::new(source, height),
+                        input,
+                        place,
+                        height,
+                    ),
+                    _ => try_strengths(
+                        &kernels,
+                        Rows::<_, 4>::new(source, height),
+                        input,
+                        place,
+                        height,
+                    ),
+                };
+                for (result, sum) in results.outputs.iter().zip(&mut sums[plane.min(1)]) {
                     let error = match plane {
-                        0 => texture_error(&source, &output, frame.sequence.info.bit_depth),
-                        _ => squared_error(&source, &output) as f32,
+                        0 => texture_error(results.source, *result, frame.sequence.info.bit_depth),
+                        _ => result.error as f32,
                     };
                     *sum += error * weight * self.weights[plane];
                 }
@@ -128,18 +140,156 @@ fn to_header((primary, secondary): (u8, u8)) -> CdefStrength {
     CdefStrength { primary, secondary }
 }
 
-/// The squared error of a block with 8x8 samples, which counts more if there is less texture than
-/// in the source, or more. The filter could otherwise smooth too much.
-pub(super) fn texture_error(source: &[u16; 64], output: &[u16; 64], bit_depth: u8) -> f32 {
-    let variance = |samples: &[u16; 64]| {
-        let sum: u32 = samples.iter().map(|&v| u32::from(v)).sum();
-        let squares: u32 = samples.iter().map(|&v| (i32::from(v as i16)).pow(2) as u32).sum();
-        squares as f32 - sum as f32 * sum as f32 / 64.0
+/// The error of a block with 8x8 samples, which counts more if there is less texture than in the
+/// source, or more. The filter could otherwise smooth too much.
+fn texture_error(source: Sums, output: Sums, bit_depth: u8) -> f32 {
+    let variance = |Sums { samples, squares, .. }: Sums| {
+        squares as f32 - samples as f32 * samples as f32 / 64.0
     };
     let (a, b) = (variance(source), variance(output));
     let scale = (1 << (2 * (bit_depth - 8))) as f32;
     let factor = 0.5 * (a + b + 400.0 * scale) / (a * b + 20_000.0 * scale * scale).sqrt();
-    squared_error(source, output) as f32 * factor
+    output.error as f32 * factor
+}
+
+/// Sums for all samples of a block.
+#[derive(Clone, Copy, Default)]
+struct Sums {
+    samples: i32,
+    squares: i32,
+    /// The squared differences from the source.
+    error: i32,
+}
+
+/// What came out of the filter with each strength.
+struct Results {
+    source: Sums,
+    outputs: [Sums; STRENGTHS.len()],
+}
+
+dispatch! {
+    /// Filters a block with all strengths. The color planes only need the errors.
+    fn try_strengths[const W: usize](
+        kernels: &[Kernel; STRENGTHS.len()],
+        source: Rows<u16, W>,
+        input: (&[u16], usize),
+        place: usize,
+        height: usize,
+    ) -> Results = try_block;
+}
+
+#[inline(always)]
+fn try_block<S: Simd, const W: usize>(
+    simd: S,
+    kernels: &[Kernel; STRENGTHS.len()],
+    source: Rows<u16, W>,
+    input: (&[u16], usize),
+    place: usize,
+    height: usize,
+) -> Results {
+    // The smallest blocks have 16 samples.
+    if W == 4 {
+        try_rows(simd.eight(), kernels, source, input, place, height)
+    } else {
+        try_rows(simd, kernels, source, input, place, height)
+    }
+}
+
+/// Everything that several strengths have in common is only done once: the differences between
+/// samples, and the influence of others with the same strength along the lines or across them.
+#[inline(always)]
+fn try_rows<S: Simd, const W: usize>(
+    simd: S,
+    kernels: &[Kernel; STRENGTHS.len()],
+    source: Rows<u16, W>,
+    input: (&[u16], usize),
+    place: usize,
+    height: usize,
+) -> Results {
+    let zero = simd.shorts(0);
+    let samples = Rows::<_, W>::new((&input.0[place..], input.1), height);
+    // Without a filter along the lines, their direction does not matter.
+    let directions = [kernels[1].direction, kernels[4].direction];
+    let along = neighbors::<W>(input, place, height, directions[1]);
+    let across = directions
+        .map(|direction| [2, 6].map(|turn| neighbors::<W>(input, place, height, direction + turn)));
+    let mut source_sums = [simd.ints(0); 3];
+    let mut sums = [[simd.ints(0); 3]; STRENGTHS.len()];
+    for y in (0..height).step_by(2 * S::LANES / W) {
+        let samples = simd.load_rows(samples, y);
+        let source = simd.load_rows(source, y);
+        add(simd, &mut source_sums, source, source);
+        // The range of all samples around a sample
+        let (mut min, mut max) = (samples, samples);
+
+        // The influence along the lines, for the 9 strengths there are
+        let mut differences = [(zero, zero); 4];
+        for (difference, rows) in differences.iter_mut().zip(along) {
+            let others = simd.load_rows(rows, y);
+            (min, max) = (min.min_unsigned(others), max.max(others));
+            *difference = (others - samples, (others - samples).abs());
+        }
+        let mut primary = [zero; 9];
+        for (i, primary) in primary.iter_mut().enumerate() {
+            let kernel = &kernels[if i > 0 { i + 7 } else { 4 }];
+            let mut sums = [zero; 2];
+            for (i, &(difference, size)) in differences.iter().enumerate() {
+                sums[i / 2] = sums[i / 2] + kernel.primary.apply(simd, difference, size);
+            }
+            *primary = add_primary(simd, sums, kernel.primary_taps);
+        }
+
+        // The influence across the lines, for both directions and 3 strengths
+        let mut secondary = [[zero; 3]; 2];
+        for (i, secondary) in secondary.iter_mut().enumerate() {
+            let mut differences = [(zero, zero); 8];
+            for (difference, rows) in differences.iter_mut().zip(across[i].as_flattened()) {
+                let others = simd.load_rows(*rows, y);
+                if i == 1 {
+                    (min, max) = (min.min_unsigned(others), max.max(others));
+                }
+                *difference = (others - samples, (others - samples).abs());
+            }
+            for (i, secondary) in secondary.iter_mut().enumerate() {
+                let mut sums = [zero; 2];
+                for (k, &(difference, size)) in differences.iter().enumerate() {
+                    let influence = kernels[i + 1].secondary.apply(simd, difference, size);
+                    sums[k % 4 / 2] = sums[k % 4 / 2] + influence;
+                }
+                *secondary = add_secondary(sums);
+            }
+        }
+
+        add(simd, &mut sums[0], samples, source);
+        for i in 0..3 {
+            add(simd, &mut sums[1 + i], change(simd, samples, secondary[0][i]), source);
+            let result = change(simd, samples, primary[0] + secondary[1][i]);
+            add(simd, &mut sums[5 + i], result.max(min).min(max), source);
+        }
+        add(simd, &mut sums[4], change(simd, samples, primary[0]), source);
+        for i in 1..9 {
+            add(simd, &mut sums[7 + i], change(simd, samples, primary[i]), source);
+        }
+    }
+    let mut results = Results { source: total(source_sums), outputs: Default::default() };
+    for (output, sums) in results.outputs.iter_mut().zip(sums) {
+        *output = total(sums);
+    }
+    results
+}
+
+/// Adds some samples to the sums for a block.
+#[inline(always)]
+fn add<S: Simd>(simd: S, sums: &mut [S::Ints; 3], samples: S::Shorts, source: S::Shorts) {
+    let difference = samples - source;
+    sums[0] = sums[0] + samples.multiply_pairs(simd.shorts(1));
+    sums[1] = sums[1] + samples.multiply_pairs(samples);
+    sums[2] = sums[2] + difference.multiply_pairs(difference);
+}
+
+#[inline(always)]
+fn total<V: Ints>(sums: [V; 3]) -> Sums {
+    Sums { samples: sums[0].sum(), squares: sums[1].sum(), error: sums[2].sum() }
 }
 
 /// Chooses up to 8 pairs of strengths for luma and color, and one of them for each area.
@@ -193,4 +343,60 @@ fn choose_strengths(errors: &Errors) -> (Cdef, Vec<usize>) {
         (0..pairs.len()).min_by(|a, b| error(a).total_cmp(&error(b))).unwrap_or(0)
     };
     (cdef, (0..areas).map(choose).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encode::tests::Random;
+    use crate::filter::cdef::tests::{slow_filter, surroundings, PLACE, STRIDE};
+    use crate::simd::with_all_vectors;
+
+    /// The results are the same as with one strength after the other.
+    #[test]
+    fn tries_all_strengths() {
+        // The last argument is only there to choose the width.
+        fn check<S: Simd, const W: usize>(
+            simd: S,
+            kernels: &[Kernel; STRENGTHS.len()],
+            source: &[u16],
+            input: &[u16],
+            height: usize,
+            _: [(); W],
+        ) {
+            let rows = Rows::<_, W>::new((source, 9), height);
+            let results = try_block(simd, kernels, rows, (input, STRIDE), PLACE, height);
+            for (kernel, result) in kernels.iter().zip(results.outputs) {
+                let (mut samples, mut squares, mut error) = (0, 0, 0);
+                for (y, x) in (0..height).flat_map(|y| (0..W).map(move |x| (y, x))) {
+                    let sample = slow_filter(kernel, input, PLACE + y * STRIDE + x);
+                    let sample = i32::from(sample);
+                    samples += sample;
+                    squares += sample * sample;
+                    error += (sample - i32::from(source[y * 9 + x])).pow(2);
+                }
+                let result = (result.samples, result.squares, result.error);
+                assert_eq!(result, (samples, squares, error));
+            }
+            let source: Vec<_> = (0..height).flat_map(|y| rows.row(y).map(i32::from)).collect();
+            assert_eq!(results.source.samples, source.iter().sum());
+            assert_eq!(results.source.squares, source.iter().map(|sample| sample * sample).sum());
+            assert_eq!(results.source.error, 0);
+        }
+
+        let mut random = Random::new(1);
+        for i in 0..60 {
+            let bit_depth = [8, 10, 12][i % 3];
+            let (damping, direction) = (3 + random.below(4) as u8, random.below(8));
+            let kernels = STRENGTHS.map(|(primary, secondary)| {
+                let strengths = [primary, secondary].map(|v| i32::from(v) << (bit_depth - 8));
+                let direction = if primary > 0 { direction } else { 0 };
+                Kernel::new(strengths, damping, bit_depth, direction)
+            });
+            let input = surroundings(bit_depth, &mut random);
+            let source: Vec<_> = (0..72).map(|_| random.below(1 << bit_depth) as u16).collect();
+            with_all_vectors!(check(&kernels, &source, &input, 8, [(); 8]));
+            with_all_vectors!(check(&kernels, &source, &input, [4, 8][i % 2], [(); 4]));
+        }
+    }
 }

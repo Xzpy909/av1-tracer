@@ -22,6 +22,13 @@ pub(super) trait SymbolSink {
         self.symbol(usize::from(value), cdf);
     }
 
+    /// Takes everything about the difference between a vector to another frame and its candidate,
+    /// if this is possible. Otherwise its symbols have to come one after the other.
+    #[inline(always)]
+    fn vector(&mut self, _difference: [i32; 2]) -> bool {
+        false
+    }
+
     /// Takes a bit whose two values are equally likely.
     #[inline]
     fn bit(&mut self, value: bool) {

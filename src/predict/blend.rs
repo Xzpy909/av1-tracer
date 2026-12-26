@@ -2,6 +2,7 @@
 
 use super::inter::{first_shift, to_i16, BIAS, MAX_SIZE};
 use crate::block::{mode, BlockSize};
+use crate::simd::{dispatch, Ints, Shorts, Simd};
 
 /// Weights for the samples of a block, from 0 to 64, in rows of `MAX_SIZE`.
 pub(crate) type Mask = [u8; MAX_SIZE * MAX_SIZE];
@@ -176,12 +177,45 @@ fn prediction_shift(bit_depth: u8) -> u32 {
     7 - first_shift(bit_depth)
 }
 
-/// How many samples are combined side by side. Weights are repeated as often, because the compiler
-/// has faster instructions for products of 16-bit numbers if both are read from memory.
-const LANES: usize = 8;
+dispatch! {
+    /// Combines two predictions with the same weights for all samples. The sum of the weights is
+    /// 16.
+    pub(crate) fn mix(
+        predictions: [&[i16]; 2],
+        weights: [i32; 2],
+        bit_depth: u8,
+        output: &mut [u16],
+        stride: usize,
+        width: usize,
+    ) = mix_any_width;
+}
 
-/// Combines two predictions with the same weights for all samples. The sum of the weights is 16.
-pub(crate) fn mix(
+#[inline(always)]
+fn mix_any_width<S: Simd>(
+    simd: S,
+    predictions: [&[i16]; 2],
+    weights: [i32; 2],
+    bit_depth: u8,
+    output: &mut [u16],
+    stride: usize,
+    width: usize,
+) {
+    let (four, eight) = (simd.four(), simd.eight());
+    match width {
+        2 => mix_rows::<_, 2>(four, predictions, weights, bit_depth, output, stride, width),
+        4 => mix_rows::<_, 4>(four, predictions, weights, bit_depth, output, stride, width),
+        8 => mix_rows::<_, 8>(four, predictions, weights, bit_depth, output, stride, width),
+        17.. if S::LANES == 16 => {
+            mix_rows::<_, 32>(simd, predictions, weights, bit_depth, output, stride, width);
+        }
+        _ => mix_rows::<_, 16>(eight, predictions, weights, bit_depth, output, stride, width),
+    }
+}
+
+/// Combines `W` samples at a time.
+#[inline(always)]
+fn mix_rows<S: Simd, const W: usize>(
+    simd: S,
     predictions: [&[i16]; 2],
     weights: [i32; 2],
     bit_depth: u8,
@@ -191,18 +225,17 @@ pub(crate) fn mix(
 ) {
     let max = (1 << bit_depth) - 1;
     let shift = prediction_shift(bit_depth) + 4;
-    let offset = 16 * BIAS + (1 << shift >> 1);
-    let weights = weights.map(|weight| [weight as i16; LANES]);
+    let offset = simd.ints(16 * BIAS + (1 << shift >> 1));
+    let weights = simd.short_pairs(weights[0] as i16, weights[1] as i16);
     let rows = predictions[0].chunks_exact(width).zip(predictions[1].chunks_exact(width));
     for (output, (first, second)) in output.chunks_mut(stride).zip(rows) {
-        let samples = first.chunks(LANES).zip(second.chunks(LANES));
-        for (output, (first, second)) in output[..width].chunks_mut(LANES).zip(samples) {
-            let weights = weights[0].iter().zip(&weights[1]);
-            let samples = first.iter().zip(second).zip(weights);
-            for (output, ((&first, &second), (&a, &b))) in output.iter_mut().zip(samples) {
-                let sum = i32::from(first) * i32::from(a) + i32::from(second) * i32::from(b);
-                *output = to_i16((sum + offset) >> shift).clamp(0, max) as u16;
-            }
+        let samples = first.chunks_exact(W).zip(second.chunks_exact(W));
+        for (output, (first, second)) in output[..width].chunks_exact_mut(W).zip(samples) {
+            let first = simd.load_shorts::<_, W>(first);
+            let [low, high] = first.interleave(simd.load_shorts::<_, W>(second));
+            let low = (low.multiply_pairs(weights) + offset).shift_right(shift);
+            let high = (high.multiply_pairs(weights) + offset).shift_right(shift);
+            low.pack(high).clamp(0, max).store::<_, W>(output);
         }
     }
 }

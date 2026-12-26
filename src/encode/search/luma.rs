@@ -175,12 +175,7 @@ impl Search<'_> {
     /// Predicts an area into `self.prediction`.
     pub(super) fn predict_apart(&mut self, mode: IntraMode, (predictor, filter): &Around) {
         let width = 1 << predictor.width_log2;
-        if mode::is_directional(mode.mode) {
-            // This can change the samples around the area.
-            predictor.clone().run(mode, || *filter, &mut self.prediction[..], width);
-        } else {
-            predictor.predict(mode, &mut self.prediction[..], width);
-        }
+        predictor.run(mode, || *filter, &mut self.prediction[..], width);
     }
 
     /// Predicts an area of a plane, and estimates how many coefficients the rest needs. The
