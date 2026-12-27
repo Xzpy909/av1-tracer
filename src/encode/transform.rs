@@ -8,7 +8,7 @@
 
 use super::quantizer::logarithms;
 use crate::block::TxSize;
-use crate::simd::{dispatch, Aligned, Floats, Ints, Simd};
+use crate::simd::{dispatch, Aligned, Floats, Ints, Lines, LinesMut, Simd};
 use crate::transform::{reversed_bits, Kernel, TxType, ADST_ORDER, ANGLES, COSINES};
 use std::f32::consts::SQRT_2;
 
@@ -281,23 +281,26 @@ fn columns<S: Simd, const N: usize, const PLACES: usize>(
     output: &mut [f32],
 ) {
     let coded_height = N.min(32);
+    let stride = PLACES * coded_height;
     for x in (0..width).step_by(S::LANES) {
+        let input = Lines::new((&input[x..], width), S::LANES, N);
+        let mut differences = [simd.floats(0.0); N];
+        for (y, differences) in differences.iter_mut().enumerate() {
+            *differences = simd.floats_from_shorts(input.line(y));
+        }
         for (place, kernel) in KERNELS.into_iter().enumerate() {
             if kernels >> place & 1 == 0 {
                 continue;
             }
-            let mut values = [simd.floats(0.0); N];
-            for (y, value) in values.iter_mut().enumerate() {
-                let y = if kernel == Kernel::FlipAdst { N - 1 - y } else { y };
-                *value = simd.floats_from_shorts(&input[y * width + x..]);
-            }
-            apply(kernel, &mut values);
-            let start = place % PLACES * coded_height;
+            let mut values = differences;
+            transform(kernel, &mut values);
+            let start = x * stride + place % PLACES * coded_height;
+            let output = (&mut output[start..], stride);
+            let mut output = LinesMut::new(output, coded_height, S::LANES);
             for (i, rows) in values[..coded_height].chunks_exact_mut(S::LANES).enumerate() {
                 Floats::transpose(rows);
                 for (column, values) in rows.iter().enumerate() {
-                    let column = &mut output[(x + column) * PLACES * coded_height + start..];
-                    values.store(&mut column[i * S::LANES..]);
+                    values.store(&mut output.line(column)[i * S::LANES..]);
                 }
             }
         }
@@ -317,8 +320,9 @@ fn rows<S: Simd, const N: usize>(
 ) {
     for y in (0..height).step_by(S::LANES) {
         let values = transform_part::<_, N>(simd, kernel, &input[y..], height);
+        let mut output = LinesMut::new((&mut output[y..], height), S::LANES, N.min(32));
         for (x, &values) in values[..N.min(32)].iter().enumerate() {
-            (values * scale).store(&mut output[x * height + y..]);
+            (values * scale).store(output.line(x));
         }
     }
 }
@@ -331,12 +335,12 @@ fn transform_part<S: Simd, const N: usize>(
     input: &[f32],
     stride: usize,
 ) -> [S::Floats; N] {
+    let input = Lines::new((input, stride), S::LANES, N);
     let mut values = [simd.floats(0.0); N];
-    for (x, value) in values.iter_mut().enumerate() {
-        let x = if kernel == Kernel::FlipAdst { N - 1 - x } else { x };
-        *value = simd.load_floats(&input[x * stride..]);
+    for (x, values) in values.iter_mut().enumerate() {
+        *values = simd.load_floats(input.line(x));
     }
-    apply(kernel, &mut values);
+    transform(kernel, &mut values);
     values
 }
 
@@ -357,21 +361,17 @@ fn estimated_rows<S: Simd, const N: usize>(
         // The kernels for the columns that this part has
         let here = ((1 << (S::LANES / height).max(1)) - 1) << (start / height);
         let mut sums = [simd.ints(0); 4];
-        for (i, kernel) in KERNELS.into_iter().enumerate() {
-            if ways.wanted[i] & here == 0 {
-                continue;
-            }
-            let values = transform_part::<_, N>(simd, kernel, &input[start..], stride);
-            for (x, &values) in values.iter().enumerate() {
-                let place = x * stride + start;
-                let mut values = values * scale;
-                if let Some(matrix) = ways.matrix.filter(|_| kernel != Kernel::Identity) {
-                    values = values * simd.load_floats(&matrix[place..]);
+        // The compiler makes code for each of the kernels, instead of asking many times which one
+        // it is.
+        macro_rules! run {
+            ($($way:literal)*) => {$(
+                if ways.wanted[$way] & here != 0 {
+                    let (place, output) = ((start, stride), &mut output[$way]);
+                    sums[$way] = estimated_way::<_, N, $way>(simd, ways, input, place, scale, output);
                 }
-                values.store(&mut output[i][place..]);
-                sums[i] = sums[i] + logarithms(simd, values * ways.factor);
-            }
+            )*};
         }
+        run!(0 1 2 3);
         // Each part with 4 numbers has the same kernel for the columns. It gets the sums for all
         // kernels for the rows.
         let [a, b, c, d] = sums;
@@ -384,6 +384,44 @@ fn estimated_rows<S: Simd, const N: usize>(
             }
         }
     }
+}
+
+/// Transforms the first rows with one of the `KERNELS`. Returns the sums of the estimates.
+#[inline(always)]
+fn estimated_way<S: Simd, const N: usize, const WAY: usize>(
+    simd: S,
+    ways: &AllWays<'_>,
+    input: &[f32],
+    (start, stride): (usize, usize),
+    scale: f32,
+    output: &mut [f32],
+) -> S::Ints {
+    let kernel = const { KERNELS[WAY] };
+    let values = transform_part::<_, N>(simd, kernel, &input[start..], stride);
+    let mut matrix = None;
+    if let (Some(factors), true) = (ways.matrix, kernel != Kernel::Identity) {
+        matrix = Some(Lines::new((&factors[start..], stride), S::LANES, N));
+    }
+    let mut output = LinesMut::new((&mut output[start..], stride), S::LANES, N);
+    let mut sums = simd.ints(0);
+    for (x, &values) in values.iter().enumerate() {
+        let mut values = values * scale;
+        if let Some(matrix) = &matrix {
+            values = values * simd.load_floats(matrix.line(x));
+        }
+        values.store(output.line(x));
+        sums = sums + logarithms(simd, values * ways.factor);
+    }
+    sums
+}
+
+/// Transforms values that come in their usual order.
+#[inline(always)]
+fn transform<F: Floats, const N: usize>(kernel: Kernel, values: &mut [F; N]) {
+    if kernel == Kernel::FlipAdst {
+        values.reverse();
+    }
+    apply(kernel, values);
 }
 
 #[inline(always)]

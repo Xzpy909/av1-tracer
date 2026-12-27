@@ -515,6 +515,7 @@ macro_rules! instructions {
         load: $load_floats:ident, $load_ints:ident,
         half: $load_half:ident, $from_signed:ident, $from_unsigned:ident, $to_floats:ident,
         shorts: $load_shorts:ident, $load_rows:ident,
+        bytes: $block:ty, $load_block:ident, $find_closest:ident, $add_up_differences:ident,
     })*) => {$(
         impl Simd for $simd {
             const LANES: usize = $lanes;
@@ -522,6 +523,7 @@ macro_rules! instructions {
             type Ints = $ints;
             type Shorts = $shorts;
             type Mask = $mask;
+            type Block = $block;
             type Four = Xmm;
             type Eight = $eight;
 
@@ -596,13 +598,28 @@ macro_rules! instructions {
             }
 
             #[inline(always)]
+            fn load_block(self, rows: Rows<u8, 8>) -> $block {
+                $load_block(rows)
+            }
+
+            #[inline(always)]
             fn find_closest(
                 self,
-                block: Rows<u8, 8>,
+                block: $block,
                 others: Rows<u8, 16>,
                 prices: &[u16; 8],
             ) -> (u16, usize) {
-                find_closest(block, others, prices)
+                $find_closest(block, others, prices)
+            }
+
+            #[inline(always)]
+            fn add_up_differences<const W: usize>(
+                self,
+                a: Rows<u8, W>,
+                b: Rows<u8, W>,
+                height: usize,
+            ) -> u32 {
+                $add_up_differences(a, b, height)
             }
         }
     )*};
@@ -615,6 +632,7 @@ instructions! {
         load: _mm_loadu_ps, _mm_loadu_si128,
         half: _mm_loadl_epi64, _mm_cvtepi16_epi32, _mm_cvtepu16_epi32, _mm_cvtepi32_ps,
         shorts: load_shorts8, load_rows8,
+        bytes: [__m128i; 4], load_block16, find_closest16, add_up_differences16,
     }
     Ymm(8): Floats8, Ints8, Shorts16, Mask8 {
         eight: Ymm = Ymm(()),
@@ -623,6 +641,7 @@ instructions! {
         load: _mm256_loadu_ps, _mm256_loadu_si256,
         half: _mm_loadu_si128, _mm256_cvtepi16_epi32, _mm256_cvtepu16_epi32, _mm256_cvtepi32_ps,
         shorts: load_shorts16, load_rows16,
+        bytes: [__m256i; 4], load_block32, find_closest32, add_up_differences32,
     }
     Zmm(16): Floats16, Ints16, Shorts32, Mask16 {
         eight: Ymm = Ymm(()),
@@ -631,6 +650,7 @@ instructions! {
         load: _mm512_loadu_ps, _mm512_loadu_si512,
         half: _mm256_loadu_si256, _mm512_cvtepi16_epi32, _mm512_cvtepu16_epi32, _mm512_cvtepi32_ps,
         shorts: load_shorts32, load_rows32,
+        bytes: [__m256i; 4], load_block32, find_closest32, add_up_differences32,
     }
 }
 
@@ -1006,69 +1026,124 @@ fn alternate32(first: __m512i, second: __m512i) -> __m512i {
     run!(_mm512_mask_blend_epi16(0xAAAA_AAAA, first, second))
 }
 
+/// See [`Simd::load_block`]. Each vector has two rows.
+#[inline(always)]
+fn load_block16(rows: Rows<u8, 8>) -> [__m128i; 4] {
+    let mut block = [run!(_mm_setzero_si128()); 4];
+    for (i, pair) in block.iter_mut().enumerate() {
+        *pair = load_pair(rows.row(2 * i), rows.row(2 * i + 1));
+    }
+    block
+}
+
+/// The same for vectors with a row in each half.
+#[inline(always)]
+fn load_block32(rows: Rows<u8, 8>) -> [__m256i; 4] {
+    let mut block = [run!(_mm256_setzero_si256()); 4];
+    for (i, pair) in block.iter_mut().enumerate() {
+        // Each half only needs its first 8 bytes.
+        let rows = run!(_mm256_castsi128_si256(load_pair(rows.row(2 * i), rows.row(2 * i + 1))));
+        *pair = run!(_mm256_permute4x64_epi64::<0b01_01_00_00>(rows));
+    }
+    block
+}
+
 /// See [`Simd::find_closest`].
 #[inline(always)]
-fn find_closest(block: Rows<u8, 8>, others: Rows<u8, 16>, prices: &[u16; 8]) -> (u16, usize) {
-    run! {
-        let mut sums = _mm_loadu_si128(prices.as_ptr().cast());
-        for y in 0..8 {
-            let row = _mm_loadl_epi64(block.row(y).as_ptr().cast());
-            let others = _mm_loadu_si128(others.row(y).as_ptr().cast());
-            // The left half of the row, and then the right one
-            sums = _mm_adds_epu16(sums, _mm_mpsadbw_epu8::<0b000>(others, row));
-            sums = _mm_adds_epu16(sums, _mm_mpsadbw_epu8::<0b101>(others, row));
+fn find_closest16(block: [__m128i; 4], others: Rows<u8, 16>, prices: &[u16; 8]) -> (u16, usize) {
+    let mut sums = run!(_mm_loadu_si128(prices.as_ptr().cast()));
+    for (i, rows) in block.into_iter().enumerate() {
+        let (above, below) = (others.row(2 * i).as_ptr(), others.row(2 * i + 1).as_ptr());
+        run! {
+            let (above, below) = (_mm_loadu_si128(above.cast()), _mm_loadu_si128(below.cast()));
+            // The left half of each row, and then the right one
+            sums = _mm_adds_epu16(sums, _mm_mpsadbw_epu8::<0b000>(above, rows));
+            sums = _mm_adds_epu16(sums, _mm_mpsadbw_epu8::<0b101>(above, rows));
+            sums = _mm_adds_epu16(sums, _mm_mpsadbw_epu8::<0b010>(below, rows));
+            sums = _mm_adds_epu16(sums, _mm_mpsadbw_epu8::<0b111>(below, rows));
         }
-        let best = _mm_cvtsi128_si32(_mm_minpos_epu16(sums)) as u32;
-        (best as u16, (best >> 16) as usize)
     }
+    find_lowest(sums)
 }
 
-/// Adds up the absolute differences between two blocks whose rows have `W` bytes: 4, 8, or a
-/// multiple of 16. The height is even. All processors have the instructions for this.
-#[inline]
-pub(crate) fn add_up_differences<const W: usize>(
-    (a, a_stride): (&[u8], usize),
-    (b, b_stride): (&[u8], usize),
-    height: usize,
-) -> u32 {
-    let needed = |stride: usize| (height - 1).saturating_mul(stride).saturating_add(W);
-    assert!(height % 2 == 0 && a.len() >= needed(a_stride) && b.len() >= needed(b_stride));
-    let (a, b) = (a.as_ptr(), b.as_ptr());
-    // SAFETY: All rows are inside of the slices, as the check above makes sure.
-    unsafe {
-        let mut sum = _mm_setzero_si128();
-        for y in (0..height).step_by(if W < 16 { 2 } else { 1 }) {
-            let (a, b) = (a.add(y * a_stride), b.add(y * b_stride));
-            if W < 16 {
-                // Two rows
-                let (next_a, next_b) = (a.add(a_stride), b.add(b_stride));
-                let load = if W == 4 { load_pair::<4> } else { load_pair::<8> };
-                sum = _mm_add_epi64(sum, _mm_sad_epu8(load(a, next_a), load(b, next_b)));
-            } else {
-                for x in (0..W).step_by(16) {
-                    let (a, b) = (a.add(x).cast(), b.add(x).cast());
-                    let part = _mm_sad_epu8(_mm_loadu_si128(a), _mm_loadu_si128(b));
-                    sum = _mm_add_epi64(sum, part);
-                }
+/// The same for two rows at a time.
+#[inline(always)]
+fn find_closest32(block: [__m256i; 4], others: Rows<u8, 16>, prices: &[u16; 8]) -> (u16, usize) {
+    let mut sums = run!(_mm256_setzero_si256());
+    for (i, rows) in block.into_iter().enumerate() {
+        let (above, below) = (others.row(2 * i).as_ptr(), others.row(2 * i + 1).as_ptr());
+        run! {
+            let (above, below) = (_mm_loadu_si128(above.cast()), _mm_loadu_si128(below.cast()));
+            let others = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(above), below);
+            sums = _mm256_add_epi16(sums, _mm256_mpsadbw_epu8::<0b000_000>(others, rows));
+            sums = _mm256_add_epi16(sums, _mm256_mpsadbw_epu8::<0b101_101>(others, rows));
+        }
+    }
+    find_lowest(run! {
+        let (above, below) = (_mm256_castsi256_si128(sums), _mm256_extracti128_si256::<1>(sums));
+        let prices = _mm_loadu_si128(prices.as_ptr().cast());
+        _mm_adds_epu16(_mm_add_epi16(above, below), prices)
+    })
+}
+
+/// The lowest number, and the first place that has it.
+#[inline(always)]
+fn find_lowest(numbers: __m128i) -> (u16, usize) {
+    let lowest = run!(_mm_cvtsi128_si32(_mm_minpos_epu16(numbers))) as u32;
+    (lowest as u16, (lowest >> 16) as usize)
+}
+
+/// See [`Simd::add_up_differences`]. This works with 16 bytes at a time.
+#[inline(always)]
+fn add_up_differences16<const W: usize>(a: Rows<u8, W>, b: Rows<u8, W>, height: usize) -> u32 {
+    let mut sum = run!(_mm_setzero_si128());
+    let (a, b) = (a.pairs(), b.pairs());
+    for y in 0..height / 2 {
+        let (above, below) = ((a[0].row(y), b[0].row(y)), (a[1].row(y), b[1].row(y)));
+        if W < 16 {
+            let (a, b) = (load_pair(above.0, below.0), load_pair(above.1, below.1));
+            sum = run!(_mm_add_epi64(sum, _mm_sad_epu8(a, b)));
+            continue;
+        }
+        for (a, b) in [above, below] {
+            for x in (0..W).step_by(16) {
+                let (a, b): (&[u8; 16], &[u8; 16]) = (first(&a[x..]), first(&b[x..]));
+                let (a, b) = (a.as_ptr().cast(), b.as_ptr().cast());
+                let part = run!(_mm_sad_epu8(_mm_loadu_si128(a), _mm_loadu_si128(b)));
+                sum = run!(_mm_add_epi64(sum, part));
             }
         }
-        _mm_cvtsi128_si32(_mm_add_epi64(sum, _mm_unpackhi_epi64(sum, sum))) as u32
     }
+    run!(_mm_cvtsi128_si32(_mm_add_epi64(sum, _mm_unpackhi_epi64(sum, sum))) as u32)
 }
 
-/// Loads `W` bytes from two places, which is 4 or 8.
-///
-/// # Safety
-///
-/// Both places need that many bytes.
+/// The same for up to 32 bytes at a time.
 #[inline(always)]
-unsafe fn load_pair<const W: usize>(a: *const u8, b: *const u8) -> __m128i {
-    // SAFETY: see above
-    unsafe {
-        if W == 4 {
-            _mm_unpacklo_epi32(_mm_loadu_si32(a.cast()), _mm_loadu_si32(b.cast()))
-        } else {
-            _mm_unpacklo_epi64(_mm_loadl_epi64(a.cast()), _mm_loadl_epi64(b.cast()))
+fn add_up_differences32<const W: usize>(a: Rows<u8, W>, b: Rows<u8, W>, height: usize) -> u32 {
+    if W < 32 {
+        return add_up_differences16(a, b, height);
+    }
+    let mut sum = run!(_mm256_setzero_si256());
+    for y in 0..height {
+        let (a, b) = (a.row(y), b.row(y));
+        for x in (0..W).step_by(32) {
+            let (a, b): (&[u8; 32], &[u8; 32]) = (first(&a[x..]), first(&b[x..]));
+            let (a, b) = (a.as_ptr().cast(), b.as_ptr().cast());
+            let part = run!(_mm256_sad_epu8(_mm256_loadu_si256(a), _mm256_loadu_si256(b)));
+            sum = run!(_mm256_add_epi64(sum, part));
         }
     }
+    // The sums have less than 32 bits.
+    sum8(Ints8(sum)) as u32
+}
+
+/// Loads two rows with 4 or 8 bytes.
+#[inline(always)]
+fn load_pair<const W: usize>(a: &[u8; W], b: &[u8; W]) -> __m128i {
+    let (a, b) = (a.as_ptr(), b.as_ptr());
+    run!(match W {
+        4 => _mm_unpacklo_epi32(_mm_loadu_si32(a.cast()), _mm_loadu_si32(b.cast())),
+        8 => _mm_unpacklo_epi64(_mm_loadl_epi64(a.cast()), _mm_loadl_epi64(b.cast())),
+        _ => panic!("there is no such vector"),
+    })
 }

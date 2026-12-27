@@ -13,8 +13,10 @@ use crate::predict::warp::Warp;
 use crate::tile::candidates::Surroundings;
 use crate::tile::MotionMode;
 
+/// The largest width and height of a block.
+const MAX_SIZE: usize = 64;
 /// The largest number of samples in a block.
-const MAX_AREA: usize = 64 * 64;
+const MAX_AREA: usize = MAX_SIZE * MAX_SIZE;
 
 /// Room for predictions that will be combined.
 pub(super) struct Room {
@@ -26,7 +28,11 @@ pub(super) struct Room {
 
 impl Default for Room {
     fn default() -> Self {
-        Room { buffers: Buffers::default(), parts: Parts::default(), other: vec![0; MAX_AREA] }
+        Room {
+            buffers: Buffers::for_size(MAX_SIZE),
+            parts: Parts::default(),
+            other: vec![0; MAX_AREA],
+        }
     }
 }
 

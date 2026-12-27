@@ -1,7 +1,7 @@
 //! Quick estimates of how much it takes to encode differences.
 
 use super::differences::Samples;
-use crate::simd::{dispatch, Ints, Shorts, Simd};
+use crate::simd::{dispatch, Ints, Rows, Shorts, Simd};
 
 /// Adds up the sizes of the coefficients after a Hadamard transform, which is similar to the real
 /// ones, but much faster. The differences between the samples and their prediction are transformed
@@ -90,10 +90,7 @@ fn large_squares<S: Simd, const W: usize>(
     let ones = simd.short_pairs(1, 1);
     for (y, squares) in squares.chunks_exact_mut(width / 8).enumerate() {
         for (x, squares) in squares.chunks_exact_mut(W / 8).enumerate() {
-            let mut rows = [ones; 8];
-            for (i, row) in rows.iter_mut().enumerate() {
-                *row = subtract::<S, W>(simd, samples, predicted, (x * W, y * 8 + i), shift);
-            }
+            let mut rows = subtract::<_, W, 8>(simd, samples, predicted, (x * W, y * 8), shift);
             combine_rows(&mut rows, 4);
             combine_rows(&mut rows, 2);
             combine_rows(&mut rows, 1);
@@ -134,12 +131,11 @@ fn small_squares<S: Simd>(
     let mut sum = simd.ints(0);
     for y in (0..height).step_by(4 + step_y) {
         for x in (0..width).step_by(4 + step_x) {
-            let mut rows = [ones; 4];
-            for (i, row) in rows.iter_mut().enumerate() {
-                let (first, second) = ((x, y + i), (x + step_x, y + i + step_y));
-                let first = subtract::<_, 4>(simd, samples, predicted, first, shift);
-                let second = subtract::<_, 4>(simd, samples, predicted, second, shift);
-                [*row, _] = first.interleave(second);
+            let mut rows = subtract::<_, 4, 4>(simd, samples, predicted, (x, y), shift);
+            let place = (x + step_x, y + step_y);
+            let others = subtract::<_, 4, 4>(simd, samples, predicted, place, shift);
+            for i in 0..4 {
+                [rows[i], _] = rows[i].interleave(others[i]);
             }
             combine_rows(&mut rows, 2);
             combine_rows(&mut rows, 1);
@@ -159,18 +155,25 @@ fn small_squares<S: Simd>(
     }
 }
 
-/// The differences of `W` samples next to each other.
+/// The differences between `N` rows of samples and their prediction. Each has `W` samples.
 #[inline(always)]
-fn subtract<S: Simd, const W: usize>(
+fn subtract<S: Simd, const W: usize, const N: usize>(
     simd: S,
     (samples, stride): Samples,
     (predicted, predicted_stride): Samples,
     (x, y): (usize, usize),
     shift: u32,
-) -> S::Shorts {
-    let samples = simd.load_shorts::<_, W>(&samples[y * stride + x..]);
-    let predicted = simd.load_shorts::<_, W>(&predicted[y * predicted_stride + x..]);
-    (samples - predicted).shift_right(shift)
+) -> [S::Shorts; N] {
+    let samples = Rows::<_, W>::new((&samples[y * stride + x..], stride), N);
+    let predicted = (&predicted[y * predicted_stride + x..], predicted_stride);
+    let predicted = Rows::<_, W>::new(predicted, N);
+    let mut differences = [simd.shorts(0); N];
+    for (i, difference) in differences.iter_mut().enumerate() {
+        let samples = simd.load_shorts::<_, W>(samples.row(i));
+        let predicted = simd.load_shorts::<_, W>(predicted.row(i));
+        *difference = (samples - predicted).shift_right(shift);
+    }
+    differences
 }
 
 /// Replaces each two rows at a distance with their sum and their difference.

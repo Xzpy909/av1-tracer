@@ -190,15 +190,22 @@ impl VectorCosts {
 impl VectorPartCosts {
     fn update(&mut self, cdfs: &MvComponentCdfs, header: &FrameHeader) {
         self.signs = [0, 1].map(|sign| size(sign, &cdfs.sign));
-        for (whole, cost) in self.whole.iter_mut().enumerate() {
-            let class = whole.max(1).ilog2() as usize;
-            *cost = size(class, &cdfs.class);
-            if class == 0 {
-                *cost += size(whole, &cdfs.class0_bit);
-            } else {
-                let bits = cdfs.bits[..class].iter().enumerate();
-                *cost += bits.map(|(i, cdf)| size(whole >> i & 1, cdf)).sum::<u32>();
+        let (shortest, mut others) = self.whole.split_at_mut(2);
+        for (whole, cost) in shortest.iter_mut().enumerate() {
+            *cost = size(0, &cdfs.class) + size(whole, &cdfs.class0_bit);
+        }
+        // Each class has twice as many lengths as the one before, with one more bit.
+        for class in 1..=MAX_VECTOR.ilog2() as usize - 1 {
+            let (costs, longer) = others.split_at_mut(1 << class);
+            costs[0] = size(class, &cdfs.class);
+            for (i, cdf) in cdfs.bits[..class].iter().enumerate() {
+                let bit = [0, 1].map(|value| size(value, cdf));
+                let (without, with) = costs[..2 << i].split_at_mut(1 << i);
+                for (without, with) in without.iter_mut().zip(with) {
+                    (*without, *with) = (*without + bit[0], *without + bit[1]);
+                }
             }
+            others = longer;
         }
         let [zero, one] = &cdfs.class0_fr;
         let rows = [(zero, &cdfs.class0_hp), (one, &cdfs.class0_hp), (&cdfs.fr, &cdfs.hp)];

@@ -9,7 +9,7 @@ use super::motion::{guess_motion, refine, Guesses, WholeSamples};
 use super::quality::squared_error;
 use crate::block::Mv;
 use crate::predict::inter::{predict, Buffers, Motion, Scale, Source, ToSamples, SHARP};
-use crate::simd::{dispatch, Simd};
+use crate::simd::{dispatch, Rows, RowsMut, Simd};
 use crate::threads::Threads;
 
 /// So many frames before and after a frame help to clean it.
@@ -73,7 +73,7 @@ impl Cleaner<'_> {
             Sums { totals, weights: vec![1.0; stride * height], stride }
         });
         let mut planes: Vec<Sums> = planes.collect();
-        let mut buffers = Buffers::default();
+        let mut buffers = Buffers::for_size(SIZE);
         for place in (0..self.original.planes()[0].stride() / SIZE).map(|column| (row, column)) {
             for (other, guesses) in &self.others {
                 let mv = self.find_motion(place, other, guesses, &mut buffers);
@@ -203,19 +203,36 @@ dispatch! {
 #[inline(always)]
 fn add_plane_with(
     _: impl Simd,
-    (samples, stride): (&[u16], usize),
+    samples: (&[u16], usize),
     predicted: &[u16; AREA],
     shifts: Option<(usize, usize)>,
     luma: &mut Errors,
-    (totals, weights, sums_stride): BlockSums,
+    sums: BlockSums,
+) -> bool {
+    match shifts {
+        Some((1, _)) => add_columns::<{ SIZE / 2 }>(samples, predicted, shifts, luma, sums),
+        _ => add_columns::<SIZE>(samples, predicted, shifts, luma, sums),
+    }
+}
+
+/// Does the work for a plane whose blocks are `W` samples wide.
+#[inline(always)]
+fn add_columns<const W: usize>(
+    samples: (&[u16], usize),
+    predicted: &[u16; AREA],
+    shifts: Option<(usize, usize)>,
+    luma: &mut Errors,
+    (totals, weights, stride): BlockSums,
 ) -> bool {
     let (shift_x, shift_y) = shifts.unwrap_or((0, 0));
-    let (width, height) = (SIZE >> shift_x, SIZE >> shift_y);
+    let height = SIZE >> shift_y;
+    let samples = Rows::<_, W>::new(samples, height);
+    let predicted = Rows::<_, W>::new((predicted, W), height);
     let mut errors = [0.0; AREA];
+    let mut rows = RowsMut::<_, W>::new((&mut errors, W), height);
     for y in 0..height {
-        let (a, b) = (&samples[y * stride..][..width], &predicted[y * width..][..width]);
-        let errors = &mut errors[y * width..][..width];
-        for x in 0..width {
+        let (a, b, errors) = (samples.row(y), predicted.row(y), rows.row(y));
+        for x in 0..W {
             let difference = f32::from(a[x]) - f32::from(b[x]);
             errors[x] = difference * difference * luma.scale;
         }
@@ -227,20 +244,22 @@ fn add_plane_with(
             return false;
         }
     }
-    blur(&mut errors, width, height);
+    blur::<W>(&mut errors, height);
+    let mut errors = RowsMut::<_, W>::new((&mut errors, W), height);
+    let luma_rows = Rows::<_, SIZE>::new((&luma.values, SIZE), SIZE);
+    let mut totals = RowsMut::<_, W>::new((totals, stride), height);
+    let mut weights = RowsMut::<_, W>::new((weights, stride), height);
     for y in 0..height {
-        let errors = &mut errors[y * width..][..width];
+        let errors = errors.row(y);
         if shifts.is_some() {
             // Color follows luma.
-            let luma = &luma.values[(y << shift_y) * SIZE..][..SIZE];
-            for x in 0..width {
-                errors[x] = (25.0 * errors[x] + 4.0 * luma[x << shift_x]) / 29.0;
+            let luma = luma_rows.row(y << shift_y);
+            for x in 0..W {
+                errors[x] = (25.0 * errors[x] + 4.0 * luma[(x << shift_x) % SIZE]) / 29.0;
             }
         }
-        let predicted = &predicted[y * width..][..width];
-        let totals = &mut totals[y * sums_stride..][..width];
-        let weights = &mut weights[y * sums_stride..][..width];
-        for x in 0..width {
+        let (predicted, totals, weights) = (predicted.row(y), totals.row(y), weights.row(y));
+        for x in 0..W {
             let error = (5.0 * errors[x] + luma.average) / 6.0;
             // Close to exp(-error), but without a tail
             let root = (1.0 - error / 4.0).max(0.0);
@@ -252,34 +271,33 @@ fn add_plane_with(
     true
 }
 
-/// Replaces each value by the average of the 5x5 around it. At the edges, the outermost ones count
-/// several times.
+/// Replaces each value by the average of the 5x5 around it. The rows have `W` values. At the edges,
+/// the outermost ones count several times.
 #[inline(always)]
-fn blur(values: &mut [f32; AREA], width: usize, height: usize) {
+fn blur<const W: usize>(values: &mut [f32; AREA], height: usize) {
+    let mut rows = RowsMut::<_, W>::new((values, W), height);
     for y in 0..height {
-        let values = &mut values[y * width..][..width];
-        let mut row = [0.0; SIZE + 4];
-        row[2..width + 2].copy_from_slice(values);
-        row[..2].fill(values[0]);
-        row[width + 2..width + 4].fill(values[width - 1]);
-        add_five([0, 1, 2, 3, 4].map(|i| &row[i..i + width]), values);
-        for value in values {
-            *value /= 25.0;
+        let row = rows.row(y);
+        let mut around = [0.0; SIZE + 4];
+        around[2..W + 2].copy_from_slice(row);
+        around[..2].fill(row[0]);
+        around[W + 2..W + 4].fill(row[W - 1]);
+        for x in 0..W {
+            let sum = around[x] + around[x + 1] + around[x + 2] + around[x + 3] + around[x + 4];
+            row[x] = sum / 25.0;
         }
     }
     let old = *values;
+    let old = Rows::<_, W>::new((&old, W), height);
+    let mut rows = RowsMut::<_, W>::new((values, W), height);
     for y in 0..height {
-        let rows = [y.saturating_sub(2), y.saturating_sub(1), y, y + 1, y + 2];
-        let rows = rows.map(|y| &old[y.min(height - 1) * width..][..width]);
-        add_five(rows, &mut values[y * width..][..width]);
-    }
-}
-
-#[inline(always)]
-fn add_five(rows: [&[f32]; 5], output: &mut [f32]) {
-    let [a, b, c, d, e] = rows.map(|row| &row[..output.len()]);
-    for x in 0..output.len() {
-        output[x] = a[x] + b[x] + c[x] + d[x] + e[x];
+        let (above, below) = ([y.saturating_sub(2), y.saturating_sub(1)], [y + 1, y + 2]);
+        let (a, b, c) = (old.row(above[0]), old.row(above[1]), old.row(y));
+        let (d, e) = (old.row(below[0].min(height - 1)), old.row(below[1].min(height - 1)));
+        let row = rows.row(y);
+        for x in 0..W {
+            row[x] = a[x] + b[x] + c[x] + d[x] + e[x];
+        }
     }
 }
 

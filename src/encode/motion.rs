@@ -206,26 +206,26 @@ impl<F: FnMut(Mv) -> f32> Refinement<F> {
 }
 
 /// A block, and the best place in the other frame so far.
-struct Block<'a> {
+struct Block<'a, S: Simd> {
     row: usize,
     column: usize,
-    samples: Rows<'a, u8, SIZE>,
+    samples: S::Block,
     reference: &'a SmallPlane,
     offset: Offset,
     cost: u16,
 }
 
-impl<'a> Block<'a> {
+impl<'a, S: Simd> Block<'a, S> {
     #[inline(always)]
     fn new(
-        simd: impl Simd,
-        current: &'a SmallPlane,
+        simd: S,
+        current: &SmallPlane,
         reference: &'a SmallPlane,
         row: usize,
         column: usize,
     ) -> Self {
         let samples = current.tail((row * SIZE) as isize, (column * SIZE) as isize);
-        let samples = Rows::new((samples, current.stride), SIZE);
+        let samples = simd.load_block(Rows::new((samples, current.stride), SIZE));
         let mut block = Block { row, column, samples, reference, offset: (0, 0), cost: u16::MAX };
         block.attempt::<1>(simd, (0, 0));
         block
@@ -234,7 +234,7 @@ impl<'a> Block<'a> {
     /// Looks at up to 8 places next to each other, and keeps the best one if it is better. The
     /// offset is that of the first one.
     #[inline(always)]
-    fn attempt<const COUNT: usize>(&mut self, simd: impl Simd, (y, x): Offset) {
+    fn attempt<const COUNT: usize>(&mut self, simd: S, (y, x): Offset) {
         let row = (self.row * SIZE) as isize + y as isize;
         let column = (self.column * SIZE) as isize + x as isize;
         // The motion of other blocks can lead too far away.
@@ -254,7 +254,7 @@ impl<'a> Block<'a> {
     }
 
     #[inline(always)]
-    fn look_everywhere(&mut self, simd: impl Simd) {
+    fn look_everywhere(&mut self, simd: S) {
         for y in -RANGE..=RANGE {
             for x in (-RANGE..RANGE).step_by(8) {
                 self.attempt::<8>(simd, (y, x));
@@ -266,23 +266,30 @@ impl<'a> Block<'a> {
     /// Looks around the best place for the blocks nearby: those in the copy with half of the size,
     /// and those that come before in this one.
     #[inline(always)]
-    fn start_with(&mut self, simd: impl Simd, smaller: &Guesses, found: &Guesses) {
+    fn start_with(&mut self, simd: S, smaller: &Guesses, found: &Guesses) {
         let (last_row, last_column) = (smaller.rows().end - 1, smaller.columns().end - 1);
         // The block with the same samples, and the one that is next to it on the same side
         let both = |i: usize, last: usize| {
             [i / 2, if i % 2 > 0 { (i / 2 + 1).min(last) } else { (i / 2).saturating_sub(1) }]
         };
-        for row in both(self.row, last_row) {
-            for column in both(self.column, last_column) {
-                let (y, x) = smaller[(row, column)];
-                self.attempt::<1>(simd, (2 * y, 2 * x));
-            }
+        let (rows, columns) = (both(self.row, last_row), both(self.column, last_column));
+        let double = |(y, x)| (2 * y, 2 * x);
+        // Not to move has been tried before.
+        let mut offsets = [(0, 0); 7];
+        for (i, (row, column)) in rows.iter().flat_map(|&r| columns.map(|c| (r, c))).enumerate() {
+            offsets[1 + i] = double(smaller[(row, column)]);
         }
         if self.row > 0 {
-            self.attempt::<1>(simd, found[(self.row - 1, self.column)]);
+            offsets[5] = found[(self.row - 1, self.column)];
         }
         if self.column > 0 {
-            self.attempt::<1>(simd, found[(self.row, self.column - 1)]);
+            offsets[6] = found[(self.row, self.column - 1)];
+        }
+        // Most often, many of them are the same.
+        for i in 1..offsets.len() {
+            if !offsets[..i].contains(&offsets[i]) {
+                self.attempt::<1>(simd, offsets[i]);
+            }
         }
         for _ in 0..2 {
             let (y, x) = self.offset;

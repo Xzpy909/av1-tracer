@@ -15,15 +15,13 @@ mod twice;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 
-#[cfg(not(target_arch = "x86_64"))]
-pub(crate) use portable::add_up_differences;
 pub(crate) use portable::Portable;
-pub(crate) use rows::{Rows, RowsMut};
+pub(crate) use rows::{Lines, LinesMut, Rows, RowsMut};
 use std::ops::{Add, Deref, DerefMut, Mul, Neg, Sub};
 #[cfg(target_arch = "x86_64")]
 pub(crate) use twice::Twice;
 #[cfg(target_arch = "x86_64")]
-pub(crate) use x86::{add_up_differences, Level, Xmm, Ymm, Zmm};
+pub(crate) use x86::{Level, Xmm, Ymm, Zmm};
 
 /// The instructions of a processor for vectors of one size.
 ///
@@ -35,6 +33,8 @@ pub(crate) trait Simd: Copy {
     type Ints: Ints<Shorts = Self::Shorts, Mask = Self::Mask>;
     type Shorts: Shorts<Ints = Self::Ints>;
     type Mask: Mask;
+    /// A block of 8x8 bytes.
+    type Block: Copy;
     /// The same for vectors with 4 and 8 numbers of 32 bits.
     type Four: Simd;
     type Eight: Simd;
@@ -69,15 +69,25 @@ pub(crate) trait Simd: Copy {
     /// `W` is 4 or 8.
     fn load_rows<T: Short, const W: usize>(self, rows: Rows<T, W>, y: usize) -> Self::Shorts;
 
-    /// Compares a block of 8x8 bytes with 8 others, which start next to each other. Returns the
-    /// lowest sum of a price and the absolute differences, and the first place that has it. Sums do
-    /// not get larger than `u16::MAX`.
+    fn load_block(self, rows: Rows<u8, 8>) -> Self::Block;
+    /// Compares a block with 8 others, which start next to each other. Returns the lowest sum of a
+    /// price and the absolute differences, and the first place that has it. Sums do not get larger
+    /// than `u16::MAX`.
     fn find_closest(
         self,
-        block: Rows<u8, 8>,
+        block: Self::Block,
         others: Rows<u8, 16>,
         prices: &[u16; 8],
     ) -> (u16, usize);
+
+    /// Adds up the absolute differences between two blocks of bytes. The width is 4, 8, or a
+    /// multiple of 16, and the height is even.
+    fn add_up_differences<const W: usize>(
+        self,
+        a: Rows<u8, W>,
+        b: Rows<u8, W>,
+        height: usize,
+    ) -> u32;
 }
 
 /// `Simd::LANES` floating point numbers.

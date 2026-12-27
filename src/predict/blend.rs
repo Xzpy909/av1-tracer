@@ -2,7 +2,7 @@
 
 use super::inter::{first_shift, to_i16, BIAS, MAX_SIZE};
 use crate::block::{mode, BlockSize};
-use crate::simd::{dispatch, Ints, Shorts, Simd};
+use crate::simd::{dispatch, Ints, Rows, RowsMut, Shorts, Simd};
 
 /// Weights for the samples of a block, from 0 to 64, in rows of `MAX_SIZE`.
 pub(crate) type Mask = [u8; MAX_SIZE * MAX_SIZE];
@@ -227,15 +227,17 @@ fn mix_rows<S: Simd, const W: usize>(
     let shift = prediction_shift(bit_depth) + 4;
     let offset = simd.ints(16 * BIAS + (1 << shift >> 1));
     let weights = simd.short_pairs(weights[0] as i16, weights[1] as i16);
-    let rows = predictions[0].chunks_exact(width).zip(predictions[1].chunks_exact(width));
-    for (output, (first, second)) in output.chunks_mut(stride).zip(rows) {
-        let samples = first.chunks_exact(W).zip(second.chunks_exact(W));
-        for (output, (first, second)) in output[..width].chunks_exact_mut(W).zip(samples) {
-            let first = simd.load_shorts::<_, W>(first);
-            let [low, high] = first.interleave(simd.load_shorts::<_, W>(second));
+    let height = predictions[0].len() / width;
+    for x in (0..width).step_by(W) {
+        let first = Rows::<_, W>::new((&predictions[0][x..], width), height);
+        let second = Rows::<_, W>::new((&predictions[1][x..], width), height);
+        let mut output = RowsMut::<_, W>::new((&mut output[x..], stride), height);
+        for y in 0..height {
+            let first = simd.load_shorts::<_, W>(first.row(y));
+            let [low, high] = first.interleave(simd.load_shorts::<_, W>(second.row(y)));
             let low = (low.multiply_pairs(weights) + offset).shift_right(shift);
             let high = (high.multiply_pairs(weights) + offset).shift_right(shift);
-            low.pack(high).clamp(0, max).store::<_, W>(output);
+            low.pack(high).clamp(0, max).store::<_, W>(output.row(y));
         }
     }
 }

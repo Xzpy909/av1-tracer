@@ -4,6 +4,7 @@
 use super::frame::Original;
 use super::quality::WEIGHT_SIZE;
 use crate::grid::Grid;
+use crate::simd::Rows;
 use crate::threads::Threads;
 
 /// What hides errors in a kind of pictures.
@@ -32,33 +33,40 @@ pub(super) fn weights(original: &Original, masking: Masking, threads: &Threads) 
     threads.fill_rows(output.data_mut(), columns, 8, |row, weights| {
         for (column, weight) in weights.iter_mut().enumerate() {
             let place = [row, column].map(|index| (index * WEIGHT_SIZE) as isize);
-            let samples = plane.tail(place[0], place[1]);
+            let quarters = add_up_quarters(plane.tail(place[0], place[1]), plane.stride);
             // Blocks with an edge have a smooth part too, where errors are easier to see.
-            let half = WEIGHT_SIZE / 2;
-            let parts = [0, half, half * plane.stride, half * plane.stride + half];
             let visibility = |variance: f32| ((variance + 12.0) / 112.0).powf(-masking.texture);
-            let square = |start, side| average_and_variance(&samples[start..], plane.stride, side);
-            let parts: f32 = parts.map(|start| visibility(square(start, half).1)).iter().sum();
-            let (average, variance) = square(0, WEIGHT_SIZE);
-            let in_texture = (visibility(variance) * parts / 4.0).sqrt();
+            let area = WEIGHT_SIZE * WEIGHT_SIZE;
+            let parts = quarters.map(|sums| visibility(average_and_variance(sums, area / 4).1));
+            let sums = [0, 1].map(|i| quarters.iter().map(|sums| sums[i]).sum());
+            let (average, variance) = average_and_variance(sums, area);
+            let in_texture = (visibility(variance) * parts.iter().sum::<f32>() / 4.0).sqrt();
             *weight = in_texture * (masking.light * (1.0 - average / 128.0)).exp2();
         }
     });
     output
 }
 
-/// The average and the variance of the samples in a square.
-fn average_and_variance(samples: &[u8], stride: usize, side: usize) -> (f32, f32) {
-    let (mut sum, mut squares) = (0, 0);
-    for row in samples.chunks(stride).take(side) {
-        for &sample in &row[..side] {
-            sum += u32::from(sample);
-            squares += u32::from(sample).pow(2);
+/// Adds up the samples in each quarter of a block, and their squares.
+fn add_up_quarters(samples: &[u8], stride: usize) -> [[u32; 2]; 4] {
+    const HALF: usize = WEIGHT_SIZE / 2;
+    let rows = Rows::<_, WEIGHT_SIZE>::new((samples, stride), WEIGHT_SIZE);
+    let mut quarters = [[0; 2]; 4];
+    for y in 0..WEIGHT_SIZE {
+        for (x, samples) in rows.row(y).as_chunks::<HALF>().0.iter().enumerate() {
+            let samples = samples.map(u32::from);
+            let [sum, squares] = &mut quarters[y / HALF * 2 + x];
+            *sum += samples.iter().sum::<u32>();
+            *squares += samples.iter().map(|sample| sample * sample).sum::<u32>();
         }
     }
-    let area = (side * side) as f32;
-    let average = sum as f32 / area;
-    (average, squares as f32 / area - average.powi(2))
+    quarters
+}
+
+/// The average and the variance of some samples, from their sum and that of their squares.
+fn average_and_variance([sum, squares]: [u32; 2], count: usize) -> (f32, f32) {
+    let average = sum as f32 / count as f32;
+    (average, squares as f32 / count as f32 - average.powi(2))
 }
 
 #[cfg(test)]

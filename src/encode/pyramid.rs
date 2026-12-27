@@ -2,7 +2,7 @@
 
 use crate::grid::Grid;
 use crate::header::FrameSize;
-use crate::simd::add_up_differences;
+use crate::simd::{dispatch, Rows, Simd};
 use crate::threads::Threads;
 
 /// How far the samples at the edges are repeated outside of a plane.
@@ -103,17 +103,35 @@ impl Pyramid {
 /// Samples, and the distance between their rows.
 type Samples<'a> = (&'a [u8], usize);
 
-/// The sum of the absolute differences between two blocks. The width is 4, 8, 16, 32 or 64.
-#[inline]
-pub(super) fn difference(a: Samples, b: Samples, (width, height): (usize, usize)) -> u32 {
+dispatch! {
+    /// The sum of the absolute differences between two blocks. The width is 4, 8, 16, 32 or 64, and
+    /// the height is even.
+    pub(super) fn difference(
+        a: Samples,
+        b: Samples,
+        size: (usize, usize),
+    ) -> u32 = difference_of_any_width;
+}
+
+#[inline(always)]
+fn difference_of_any_width<S: Simd>(
+    simd: S,
+    a: Samples,
+    b: Samples,
+    (width, height): (usize, usize),
+) -> u32 {
     match width {
-        4 => add_up_differences::<4>(a, b, height),
-        8 => add_up_differences::<8>(a, b, height),
-        16 => add_up_differences::<16>(a, b, height),
-        32 => add_up_differences::<32>(a, b, height),
-        64 => add_up_differences::<64>(a, b, height),
-        _ => unreachable!("there are no such blocks"),
+        4 => add_up::<S, 4>(simd, a, b, height),
+        8 => add_up::<S, 8>(simd, a, b, height),
+        16 => add_up::<S, 16>(simd, a, b, height),
+        32 => add_up::<S, 32>(simd, a, b, height),
+        _ => add_up::<S, 64>(simd, a, b, height),
     }
+}
+
+#[inline(always)]
+fn add_up<S: Simd, const W: usize>(simd: S, a: Samples, b: Samples, height: usize) -> u32 {
+    simd.add_up_differences(Rows::<_, W>::new(a, height), Rows::new(b, height), height)
 }
 
 #[cfg(test)]

@@ -28,6 +28,7 @@ impl<const L: usize> Simd for Portable<L> {
     type Ints = Vector<i32, L>;
     type Shorts = Vector<[i16; 2], L>;
     type Mask = Vector<bool, L>;
+    type Block = [[u8; 8]; 8];
     type Four = Portable<4>;
     type Eight = Portable<8>;
 
@@ -110,15 +111,24 @@ impl<const L: usize> Simd for Portable<L> {
     }
 
     #[inline(always)]
+    fn load_block(self, rows: Rows<u8, 8>) -> [[u8; 8]; 8] {
+        let mut block = [[0; 8]; 8];
+        for y in 0..8 {
+            block[y] = *rows.row(y);
+        }
+        block
+    }
+
+    #[inline(always)]
     fn find_closest(
         self,
-        block: Rows<u8, 8>,
+        block: [[u8; 8]; 8],
         others: Rows<u8, 16>,
         prices: &[u16; 8],
     ) -> (u16, usize) {
         let mut sums = *prices;
         for y in 0..8 {
-            let (row, others) = (block.row(y), others.row(y));
+            let (row, others) = (block[y], others.row(y));
             for x in 0..8 {
                 for i in 0..8 {
                     sums[i] = sums[i].saturating_add(row[x].abs_diff(others[x + i]).into());
@@ -132,6 +142,23 @@ impl<const L: usize> Simd for Portable<L> {
             }
         }
         best
+    }
+
+    #[inline(always)]
+    fn add_up_differences<const W: usize>(
+        self,
+        a: Rows<u8, W>,
+        b: Rows<u8, W>,
+        height: usize,
+    ) -> u32 {
+        let mut total = 0;
+        for y in 0..height {
+            let (a, b) = (a.row(y), b.row(y));
+            for x in 0..W {
+                total += u32::from(a[x].abs_diff(b[x]));
+            }
+        }
+        total
     }
 }
 
@@ -547,47 +574,32 @@ fn transpose<T: Copy + Default, const L: usize>(rows: &mut [Vector<T, L>]) {
     *rows = columns;
 }
 
-/// Adds up the absolute differences between two blocks whose rows have `W` bytes: 4, 8, or a
-/// multiple of 16. The height is even.
-#[cfg(any(test, not(target_arch = "x86_64")))]
-#[inline]
-pub(crate) fn add_up_differences<const W: usize>(
-    (a, a_stride): (&[u8], usize),
-    (b, b_stride): (&[u8], usize),
-    height: usize,
-) -> u32 {
-    let mut total = 0;
-    for y in 0..height {
-        let (a, b) = (&a[y * a_stride..][..W], &b[y * b_stride..][..W]);
-        for x in 0..W {
-            total += u32::from(a[x].abs_diff(b[x]));
-        }
-    }
-    total
-}
-
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
     use super::*;
     use crate::encode::tests::Random;
-    use crate::simd::{with_all_vectors, x86};
+    use crate::simd::with_all_vectors;
 
-    #[test]
-    fn differences_match() {
+    #[inline(always)]
+    fn check_differences<S: Simd, const W: usize>(simd: S, _: [(); W]) {
         let mut random = Random::new(1);
         let mut samples = || (0..70 * 32).map(|_| random.below(256) as u8).collect::<Vec<_>>();
         let (a, b) = (samples(), samples());
-        let blocks = [(&a[..], 67), (&b[3..], 70)];
-        macro_rules! check {
-            ($($width:literal)*) => {$(
-                for height in [2, 8, 30] {
-                    let expected = add_up_differences::<$width>(blocks[0], blocks[1], height);
-                    let sum = x86::add_up_differences::<$width>(blocks[0], blocks[1], height);
-                    assert_eq!(sum, expected, "{} {height}", $width);
-                }
-            )*};
+        for height in [2, 8, 30] {
+            let (a, b) = (Rows::<_, W>::new((&a, 67), height), Rows::new((&b[3..], 70), height));
+            let rows = (0..height).map(|y| a.row(y).iter().zip(b.row(y)));
+            let sum = rows.flatten().map(|(a, &b)| u32::from(a.abs_diff(b))).sum();
+            assert_eq!(simd.add_up_differences(a, b, height), sum, "{W}x{height}");
         }
-        check!(4 8 16 32 64);
+    }
+
+    #[test]
+    fn differences_match() {
+        with_all_vectors!(check_differences([(); 4]));
+        with_all_vectors!(check_differences([(); 8]));
+        with_all_vectors!(check_differences([(); 16]));
+        with_all_vectors!(check_differences([(); 32]));
+        with_all_vectors!(check_differences([(); 64]));
     }
 
     #[inline(always)]
@@ -601,8 +613,9 @@ mod tests {
             let largest = if i % 5 == 0 { 1 << 16 } else { 40 };
             let prices = [0; 8].map(|_: u16| random.below(largest) as u16);
             let (block, others) = (Rows::new((&block, 9), 8), Rows::new((&samples, 20), 8));
-            let expected = Portable::<8>.find_closest(block, others, &prices);
-            assert_eq!(simd.find_closest(block, others, &prices), expected);
+            let expected =
+                Portable::<8>.find_closest(Portable::<8>.load_block(block), others, &prices);
+            assert_eq!(simd.find_closest(simd.load_block(block), others, &prices), expected);
             let sum = |i: usize| -> u32 {
                 let rows = (0..8).map(|y| (block.row(y), &others.row(y)[i..]));
                 let differences =

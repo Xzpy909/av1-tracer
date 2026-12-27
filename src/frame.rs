@@ -282,12 +282,20 @@ impl Frame {
         };
         // RGB has no color planes with gray in the middle.
         let values = [convert(false), convert(color.matrix != 0)];
+        let shift = u32::from(bit_depth.saturating_sub(self.bit_depth()));
         let planes = self.planes().enumerate().map(|(i, plane)| {
             let values = &values[i.min(1)];
+            // Most often, there are only new bits at the end. This is much faster than the table.
+            let is_shifted = (0..).zip(values).all(|(sample, &value)| value == sample << shift);
             let mut output = Grid::new(0..plane.height(), 0..plane.width(), 0);
             for (y, row) in plane.rows().enumerate() {
-                let converted = row.iter().map(|&sample| values[usize::from(sample)]);
-                output.row_mut(y, 0..row.len()).iter_mut().zip(converted).for_each(|(o, s)| *o = s);
+                let places = output.row_mut(y, 0..row.len()).iter_mut().zip(row);
+                match is_shifted {
+                    true => places.for_each(|(output, &sample)| *output = sample << shift),
+                    false => {
+                        places.for_each(|(output, &sample)| *output = values[usize::from(sample)])
+                    }
+                }
             }
             output
         });

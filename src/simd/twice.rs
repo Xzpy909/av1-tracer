@@ -13,6 +13,7 @@ impl<S: Simd> Simd for Twice<S> {
     type Ints = Twice<S::Ints>;
     type Shorts = Twice<S::Shorts>;
     type Mask = Twice<S::Mask>;
+    type Block = S::Block;
     type Four = S;
     type Eight = Self;
 
@@ -86,13 +87,28 @@ impl<S: Simd> Simd for Twice<S> {
     }
 
     #[inline(always)]
+    fn load_block(self, rows: Rows<u8, 8>) -> S::Block {
+        self.0.load_block(rows)
+    }
+
+    #[inline(always)]
     fn find_closest(
         self,
-        block: Rows<u8, 8>,
+        block: S::Block,
         others: Rows<u8, 16>,
         prices: &[u16; 8],
     ) -> (u16, usize) {
         self.0.find_closest(block, others, prices)
+    }
+
+    #[inline(always)]
+    fn add_up_differences<const W: usize>(
+        self,
+        a: Rows<u8, W>,
+        b: Rows<u8, W>,
+        height: usize,
+    ) -> u32 {
+        self.0.add_up_differences(a, b, height)
     }
 }
 
