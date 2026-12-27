@@ -284,21 +284,22 @@ with this size at the same quality:
 
 | Speed | Photos | | Screenshots | | Videos | |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0 | 4.7 times | -2.6 % | 1.5 times | -1.7 % | 4.7 times | -4.6 % |
-| 1 | 2.1 times | -1.5 % | 1.3 times | -1.6 % | 2.1 times | -2.7 % |
+| 0 | 4.7 times | -2.6 % | 1.5 times | -1.7 % | 4.2 times | -2.8 % |
+| 1 | 2.1 times | -1.5 % | 1.3 times | -1.6 % | 2.0 times | -1.6 % |
 | 2 | 1 | | 1 | | 1 | |
-| 3 | 0.59 times | +1.4 % | 0.84 times | +1.1 % | 0.67 times | +2.4 % |
-| 4 | 0.49 times | +2.0 % | 0.68 times | +2.3 % | 0.46 times | +5.2 % |
-| 5 | 0.34 times | +3.7 % | 0.51 times | +4.3 % | 0.35 times | +7.9 % |
-| 6 | 0.27 times | +5.9 % | 0.41 times | +7.3 % | 0.28 times | +10.6 % |
-| 7 | 0.24 times | +7.4 % | 0.32 times | +9.5 % | 0.22 times | +15.3 % |
+| 3 | 0.59 times | +1.4 % | 0.84 times | +1.1 % | 0.66 times | +2.3 % |
+| 4 | 0.49 times | +2.0 % | 0.68 times | +2.3 % | 0.47 times | +4.4 % |
+| 5 | 0.34 times | +3.7 % | 0.51 times | +4.3 % | 0.35 times | +6.4 % |
+| 6 | 0.27 times | +5.9 % | 0.41 times | +7.3 % | 0.26 times | +8.6 % |
+| 7 | 0.24 times | +7.4 % | 0.32 times | +9.5 % | 0.19 times | +12.4 % |
 
-The sizes are averages for the three scores from above. The videos are the same as there. The images
-are 9 other photos with 0.25 to 0.4 megapixels, at qualities from 60 to 90, and 10 other screenshots,
-at qualities from 40 to 90. Their numbers are newer than those in the first table. Since then, photos
-with a quality of 80 or more need less time, for example 0.36 times as much at 100 with the default
-speed. Their files are about as large as before at the same quality, and 2 % larger if it is above
-96. Screenshots have become 2 to 3 % smaller at the fast levels.
+The sizes are averages for the three scores from above. The images are 9 other photos with 0.25 to
+0.4 megapixels, at qualities from 60 to 90, and 10 other screenshots, at qualities from 40 to 90. The
+videos are 13 other clips with 10 to 33 frames and 0.1 to 0.23 megapixels, at quantizers 60 and 130.
+These numbers are newer than those in the first table. Since then, photos with a quality of 80 or
+more need less time, for example 0.36 times as much at 100 with the default speed. Their files are
+about as large as before at the same quality, and 2 % larger if it is above 96. Screenshots have
+become 2 to 3 % smaller at the fast levels.
 
 The higher the quality is, the more there is to encode. For the same 9 photos, one thread of a server
 needs this many seconds per megapixel:

@@ -83,13 +83,14 @@ pub(super) struct WholeSamples<'a> {
 }
 
 impl WholeSamples<'_> {
-    /// Looks at another place, and keeps it if it is better.
-    pub fn attempt(&mut self, offset: Offset) {
+    /// Looks at another place, and keeps it if it is better. Returns its cost, which is infinite if
+    /// it is too far out of the frame.
+    pub fn attempt(&mut self, offset: Offset) -> f32 {
         let (offset_y, offset_x) = (offset.0 as isize, offset.1 as isize);
         let (y, x) = (self.place.0 + offset_y, self.place.1 + offset_x);
         // The filters between samples need some more on each side.
         if !self.reference.has_block((y, x), self.size, 8) {
-            return;
+            return f32::INFINITY;
         }
         let samples = (self.current.tail(self.place.0, self.place.1), self.current.stride);
         let other = (self.reference.tail(y, x), self.reference.stride);
@@ -103,59 +104,79 @@ impl WholeSamples<'_> {
         if cost < self.cost {
             (self.offset, self.cost) = (offset, cost);
         }
+        cost
     }
 
-    /// Goes step by step to better places nearby.
-    pub fn improve(&mut self) {
+    /// Goes step by step to better places nearby. Returns the costs of the places around the best one:
+    /// above and below, and to the left and to the right.
+    pub fn improve(&mut self) -> [[f32; 2]; 2] {
+        let mut costs = [[f32::INFINITY; 2]; 2];
         for _ in 0..MAX_STEPS {
             let (y, x) = self.offset;
-            for (step_y, step_x) in [(-1, 0), (0, -1), (0, 1), (1, 0)] {
-                self.attempt((y + step_y, x + step_x));
-            }
+            let above = self.attempt((y - 1, x));
+            let row = [self.attempt((y, x - 1)), self.attempt((y, x + 1))];
+            costs = [[above, self.attempt((y + 1, x))], row];
             if self.offset == (y, x) {
                 break;
             }
         }
+        costs
     }
 }
 
-/// The distance of the first places that `refine` looks at.
-const FIRST_STEP: i16 = 4;
-
-/// Looks for a better vector nearby. The result differs from the start by a multiple of
-/// `last_step`. `price` gives the cost of a vector.
-pub(super) fn refine(start: Mv, last_step: i16, price: impl FnMut(Mv) -> f32) -> Mv {
+/// Looks for a better vector than two others. For each of the `rings`, it tries the places at this
+/// distance from the best one so far: above, below, to the left and to the right. Then it guesses
+/// where the best one is. The vectors differ by multiples of `last_step`. `price` gives the cost of
+/// a vector.
+pub(super) fn refine(
+    [start, guess]: [Mv; 2],
+    rings: &[i16],
+    last_step: i16,
+    price: impl FnMut(Mv) -> f32,
+) -> Mv {
     let mut search = Refinement { best: (f32::INFINITY, start), price };
-    let middle = search.attempt(start);
-    let costs = search.attempt_around(start, FIRST_STEP);
-    let [row, col] = costs.map(|costs| {
-        let steps = guess_best(costs, middle) / f32::from(last_step);
-        steps.round() as i16 * last_step
-    });
-    if (row, col) != (0, 0) {
-        search.attempt(Mv { row: start.row + row, col: start.col + col });
+    search.attempt(start);
+    if guess != start {
+        search.attempt(guess);
     }
-
-    let center = search.best.1;
-    let costs = search.attempt_around(center, last_step);
-    let [row, col] =
-        costs.map(|[before, after]| if before < after { -last_step } else { last_step });
-    search.attempt(Mv { row: center.row + row, col: center.col + col });
+    for &ring in rings {
+        let (cost, center) = search.best;
+        let ring = ring.max(last_step);
+        let costs = search.attempt_around(center, ring);
+        let guess = guess_best(center, cost, ring, costs, last_step);
+        if guess != search.best.1 {
+            search.attempt(guess);
+        }
+    }
     search.best.1
 }
 
-/// Guesses the best place on a line from the costs in the middle, and in both directions at the
-/// distance of the first step. The cost should grow evenly with the distance from the best place.
-fn guess_best([before, after]: [f32; 2], middle: f32) -> f32 {
-    let step = f32::from(FIRST_STEP);
-    let growth = before.max(after) - middle;
-    if growth > 0.0 {
-        (step * (before - after) / (2.0 * growth)).clamp(-1.5 * step, 1.5 * step)
-    } else if before < after {
-        -step
-    } else {
-        step
-    }
+/// Guesses the best vector from the costs of one, and of those above, below, to the left and to the
+/// right, which have a certain distance from it. In both directions, the cost should grow evenly
+/// with the distance from the best place.
+pub(super) fn guess_best(
+    center: Mv,
+    cost: f32,
+    distance: i16,
+    costs: [[f32; 2]; 2],
+    last_step: i16,
+) -> Mv {
+    let distance = f32::from(distance);
+    let [row, col] = costs.map(|[before, after]| {
+        let growth = before.max(after) - cost;
+        let steps = if before == after || !growth.is_finite() {
+            // Nothing is known if one of them is out of the frame.
+            0.0
+        } else if growth > 0.0 {
+            (distance * (before - after) / (2.0 * growth)).clamp(-1.5 * distance, 1.5 * distance)
+        } else if before < after {
+            -distance
+        } else {
+            distance
+        };
+        (steps / f32::from(last_step)).round() as i16 * last_step
+    });
+    Mv { row: center.row + row, col: center.col + col }
 }
 
 /// The best vector so far, with its cost.
@@ -291,11 +312,18 @@ mod tests {
         }
     }
 
+    /// The cost of a vector if it grows evenly with the distance from the best one.
+    fn even_cost(mv: Mv, best: Mv) -> f32 {
+        f32::from((mv.row - best.row).abs() + (mv.col - best.col).abs()) + 7.5
+    }
+
     /// A few attempts are enough if the cost grows evenly.
     #[test]
     fn refines_vectors() {
         let start = Mv { row: 40, col: -24 };
-        for (last_step, distance) in [(1, 5), (2, 6_i16)] {
+        for (rings, last_step, distance, most) in
+            [(&[4, 1][..], 1, 5, 11), (&[4, 1], 2, 6_i16, 11), (&[2, 1], 1, 3, 11), (&[2], 1, 2, 6)]
+        {
             for i in 0..121 {
                 let [row, col] = [i / 11 - 5, i % 11 - 5].map(|steps: i16| steps * last_step);
                 if row.abs().max(col.abs()) > distance {
@@ -303,13 +331,28 @@ mod tests {
                 }
                 let best = Mv { row: start.row + row, col: start.col + col };
                 let mut attempts = 0;
-                let found = refine(start, last_step, |mv| {
+                let found = refine([start; 2], rings, last_step, |mv| {
                     attempts += 1;
-                    f32::from((mv.row - best.row).abs() + (mv.col - best.col).abs()) + 7.5
+                    even_cost(mv, best)
                 });
                 assert_eq!(found, best);
-                assert!(attempts <= 11, "{attempts} attempts");
+                assert!(attempts <= most, "{attempts} attempts");
             }
+        }
+    }
+
+    /// The costs of whole samples tell where the best place between them is.
+    #[test]
+    fn guesses_fractions() {
+        let center = Mv { row: 16, col: -8 };
+        for (row, col) in (-4..=4).flat_map(|row| (-4..=4).map(move |col| (row, col))) {
+            let best = Mv { row: center.row + row, col: center.col + col };
+            let cost =
+                |row, col| even_cost(Mv { row: center.row + row, col: center.col + col }, best);
+            let costs = [[cost(-8, 0), cost(8, 0)], [cost(0, -8), cost(0, 8)]];
+            assert_eq!(guess_best(center, cost(0, 0), 8, costs, 1), best);
+            let outside = [[f32::INFINITY, cost(8, 0)], costs[1]];
+            assert_eq!(guess_best(center, cost(0, 0), 8, outside, 1), Mv { row: 16, ..best });
         }
     }
 

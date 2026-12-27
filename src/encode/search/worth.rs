@@ -236,12 +236,8 @@ impl Search<'_> {
     /// variance of their samples, compared with the lowest one.
     fn contrast_range(&self, square: Square) -> f32 {
         let unit = f32::from(1u16 << (self.frame.sequence.info.bit_depth - 8));
-        let mut contrasts = square.quarters().map(|quarter| {
-            let columns = quarter.column * 4..(quarter.column + quarter.length4()) * 4;
-            let rows = quarter.row * 4..(quarter.row + quarter.length4()) * 4;
-            let lines = rows.map(|row| self.frame.source[0].row(row, columns.clone()));
-            (variance(lines) / unit.powi(2) + 1.0).log2()
-        });
+        let variances = self.contrasts.of_quarters(square);
+        let mut contrasts = variances.map(|variance| (variance / unit.powi(2) + 1.0).log2());
         contrasts.sort_by(f32::total_cmp);
         contrasts[3] - contrasts[0]
     }
@@ -250,20 +246,6 @@ impl Search<'_> {
 /// The logarithm of the cost for each sample.
 fn logarithm(cost: f32) -> f32 {
     (cost + 1.0 / 512.0).log2() + 6.0
-}
-
-/// The variance of the samples in some lines.
-fn variance<'a>(lines: impl Iterator<Item = &'a [u16]>) -> f32 {
-    let (mut count, mut sum, mut squares) = (0, 0, 0);
-    for line in lines {
-        count += line.len();
-        sum += line.iter().map(|&sample| u32::from(sample)).sum::<u32>();
-        // At most 32 numbers with 24 bits
-        let line_squares: u32 = line.iter().map(|&sample| u32::from(sample).pow(2)).sum();
-        squares += u64::from(line_squares);
-    }
-    let average = f64::from(sum) / count as f64;
-    (squares as f64 / count as f64 - average.powi(2)) as f32
 }
 
 #[cfg(test)]
@@ -300,12 +282,5 @@ mod tests {
         // Far more expensive than anything that the weights know
         let signs = [1.0, 10.0, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         assert_eq!(guess(signs, 0.0), [small, large, large, large]);
-    }
-
-    #[test]
-    fn variances() {
-        let lines = [[0, 4], [0, 4], [2, 2]];
-        assert_eq!(variance(lines.iter().map(|line| &line[..])), 8.0 / 3.0);
-        assert_eq!(variance([[4095; 32]; 32].iter().map(|line| &line[..])), 0.0);
     }
 }

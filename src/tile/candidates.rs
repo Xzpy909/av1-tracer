@@ -496,91 +496,80 @@ impl Surroundings<'_> {
     /// Collects blocks around this one with the same reference frame, which show how the motion
     /// changes from place to place.
     pub fn find_warp_samples(&self, block: Located) -> WarpSamples {
-        let size = block.info.size;
-        let (width, height) = (size.width4(), size.height4());
-        let (row, column) = (block.row, block.column);
-        let frame_size = &self.header.size;
         let mut samples = WarpSamples::default();
-        let mut use_top_left = true;
-        let mut use_top_right = true;
-        let above = row.checked_sub(1);
-        let left = column.checked_sub(1);
-        if let Some(other) = self.block_at(above, Some(column)) {
-            let other_width = other.size.width4();
-            if width <= other_width {
-                let offset = column % other_width;
-                use_top_left &= offset == 0;
-                use_top_right &= other_width - offset <= width;
-                self.add_warp_sample(block, &mut samples, above, Some(column));
-            } else {
-                let mut i = 0;
-                while i < width.min(frame_size.mi_cols - column) {
-                    let Some(other) = self.block_at(above, Some(column + i)) else { break };
-                    self.add_warp_sample(block, &mut samples, above, Some(column + i));
-                    i += width.min(other.size.width4());
-                }
+        self.visit_closest(block, |row, column, other| {
+            if other.references == [block.info.references[0], NONE] {
+                samples.add(block, (row, column), other);
             }
-        }
-        if let Some(other) = self.block_at(Some(row), left) {
-            let other_height = other.size.height4();
-            if height <= other_height {
-                use_top_left &= row % other_height == 0;
-                self.add_warp_sample(block, &mut samples, Some(row), left);
-            } else {
-                let mut i = 0;
-                while i < height.min(frame_size.mi_rows - row) {
-                    let Some(other) = self.block_at(Some(row + i), left) else { break };
-                    self.add_warp_sample(block, &mut samples, Some(row + i), left);
-                    i += height.min(other.size.height4());
-                }
-            }
-        }
-        if use_top_left {
-            self.add_warp_sample(block, &mut samples, above, left);
-        }
-        if use_top_right && width.max(height) <= 16 {
-            self.add_warp_sample(block, &mut samples, above, Some(column + width));
-        }
+        });
         if samples.count == 0 && samples.scanned > 0 {
             samples.count = 1;
         }
         samples
     }
 
-    fn add_warp_sample(
-        &self,
-        block: Located,
-        samples: &mut WarpSamples,
-        row: Option<usize>,
-        column: Option<usize>,
-    ) {
-        if samples.scanned >= samples.list.len() {
-            return;
-        }
-        let (Some(row), Some(column)) = (row, column) else { return };
-        let Some(other) = self.block_at(Some(row), Some(column)) else { return };
-        if !other.is_decoded || other.references != [block.info.references[0], NONE] {
-            return;
-        }
-        // The centers of both blocks, in units of 1/8 sample
-        let center = |start: usize, length: usize| ((start * 4 + length * 2) as i32 - 1) * 8;
-        let start = |position: usize, length: usize| position & !(length - 1);
-        let (width, height) = (other.size.width4(), other.size.height4());
-        let y = center(start(row, height), height);
-        let x = center(start(column, width), width);
+    /// The reference frames for which `find_warp_samples` finds something, with one bit for each
+    /// name. The references of the block itself do not matter.
+    pub fn names_with_warp_samples(&self, block: Located) -> u8 {
+        let mut names = 0;
+        self.visit_closest(block, |_, _, other| {
+            if other.references[1] == NONE {
+                names |= 1 << other.references[0];
+            }
+        });
+        names
+    }
 
-        let own = block.info.mv[0];
-        let difference = u32::from(other.mv[0].row.abs_diff(own.row))
-            + u32::from(other.mv[0].col.abs_diff(own.col));
+    /// Calls a function with the place of each decoded block that touches this one from above or
+    /// from the left.
+    fn visit_closest(&self, block: Located, mut visit: impl FnMut(usize, usize, &BlockInfo)) {
         let size = block.info.size;
-        let is_close = difference <= size.width().max(size.height()).clamp(16, 112) as u32;
-        samples.scanned += 1;
-        if !is_close && samples.scanned > 1 {
-            return;
+        let (width, height) = (size.width4(), size.height4());
+        let (row, column) = (block.row, block.column);
+        let frame_size = &self.header.size;
+        let mut visit = |row: Option<usize>, column: Option<usize>| {
+            let other = self.block_at(row, column)?;
+            if other.is_decoded {
+                visit(row?, column?, &other);
+            }
+            Some(other.size)
+        };
+        let mut use_top_left = true;
+        let mut use_top_right = true;
+        let above = row.checked_sub(1);
+        let left = column.checked_sub(1);
+        if let Some(other) = visit(above, Some(column)) {
+            let other_width = other.width4();
+            if width <= other_width {
+                let offset = column % other_width;
+                use_top_left &= offset == 0;
+                use_top_right &= other_width - offset <= width;
+            } else {
+                let mut i = other_width;
+                while i < width.min(frame_size.mi_cols - column) {
+                    let Some(other) = visit(above, Some(column + i)) else { break };
+                    i += width.min(other.width4());
+                }
+            }
         }
-        samples.list[samples.count] =
-            [y, x, y + i32::from(other.mv[0].row), x + i32::from(other.mv[0].col)];
-        samples.count += usize::from(is_close);
+        if let Some(other) = visit(Some(row), left) {
+            let other_height = other.height4();
+            if height <= other_height {
+                use_top_left &= row % other_height == 0;
+            } else {
+                let mut i = other_height;
+                while i < height.min(frame_size.mi_rows - row) {
+                    let Some(other) = visit(Some(row + i), left) else { break };
+                    i += height.min(other.height4());
+                }
+            }
+        }
+        if use_top_left {
+            visit(above, left);
+        }
+        if use_top_right && width.max(height) <= 16 {
+            visit(above, Some(column + width));
+        }
     }
 }
 
@@ -597,6 +586,32 @@ pub(crate) struct WarpSamples {
 impl WarpSamples {
     pub fn as_slice(&self) -> &[[i32; 4]] {
         &self.list[..self.count]
+    }
+
+    /// Adds a block at a position if there is still room, and if its motion is not too different.
+    fn add(&mut self, block: Located, (row, column): (usize, usize), other: &BlockInfo) {
+        if self.scanned >= self.list.len() {
+            return;
+        }
+        // The centers of both blocks, in units of 1/8 sample
+        let center = |start: usize, length: usize| ((start * 4 + length * 2) as i32 - 1) * 8;
+        let start = |position: usize, length: usize| position & !(length - 1);
+        let (width, height) = (other.size.width4(), other.size.height4());
+        let y = center(start(row, height), height);
+        let x = center(start(column, width), width);
+
+        let own = block.info.mv[0];
+        let difference = u32::from(other.mv[0].row.abs_diff(own.row))
+            + u32::from(other.mv[0].col.abs_diff(own.col));
+        let size = block.info.size;
+        let is_close = difference <= size.width().max(size.height()).clamp(16, 112) as u32;
+        self.scanned += 1;
+        if !is_close && self.scanned > 1 {
+            return;
+        }
+        self.list[self.count] =
+            [y, x, y + i32::from(other.mv[0].row), x + i32::from(other.mv[0].col)];
+        self.count += usize::from(is_close);
     }
 }
 

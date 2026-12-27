@@ -239,6 +239,7 @@ pub(super) fn encode_frame(
     let size = header.size;
     let source = original.planes();
     let kind = match sources {
+        Sources::OtherFrames(_) if header.refresh == 0 => Kind::LeafFrame,
         Sources::OtherFrames(_) => Kind::InterFrame,
         _ if original.is_drawing => Kind::Drawing,
         _ if header.screen_content => Kind::Screenshot,

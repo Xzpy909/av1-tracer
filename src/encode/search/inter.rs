@@ -52,6 +52,8 @@ struct Single {
     known: InterMode,
     /// The number of the way with a new vector.
     new: usize,
+    /// Where the best new vector could be if it does not have to go to a whole sample.
+    guess: Mv,
     /// The lowest estimate of all ways.
     estimate: f32,
 }
@@ -179,7 +181,9 @@ impl Search<'_> {
             if single.estimate > self.effort.motion.limit(rank, lowest, samples) {
                 continue;
             }
-            let mv = self.refine_motion(block, name, &single.candidates, whole[0]);
+            let rings = self.effort.motion_rings[rank.min(1)];
+            let starts = [whole[0], single.guess];
+            let mv = self.refine_motion(block, name, &single.candidates, starts, rings);
             vectors[name as usize] = mv;
             if mv != whole[0] {
                 let way = InterMode { mv: [mv, Mv::ZERO], ..single.known };
@@ -284,12 +288,15 @@ impl Search<'_> {
         found.clear();
         let inter = self.frame.inter.expect("there are reference frames");
         let likely = self.likely_references(block);
+        let motion_modes = self.count_motion_modes(block);
         for &name in inter.names.iter().filter(|&&name| likely >> name & 1 == 1) {
             let first = ways.len();
             let references = [name, NONE];
             let candidates = self.find_candidates(block, references);
-            let motion_modes = self.count_motion_modes(block, name);
-            let known = InterMode { motion_modes, ..InterMode::nearest(references, &candidates) };
+            let known = InterMode {
+                motion_modes: motion_modes[name as usize],
+                ..InterMode::nearest(references, &candidates)
+            };
             let common = self.count_common_parts(block, &known);
             self.add_way(block, common, known, ways);
             for index in (1..4).filter(|&i| i == 1 || candidates.count > i) {
@@ -299,14 +306,14 @@ impl Search<'_> {
             }
             let way = InterMode { mode: mode::GLOBAL_MV, mv: candidates.global, ..known };
             self.add_way(block, common, way, ways);
-            let mv = self.find_motion(block, name, &candidates);
+            let [mv, guess] = self.find_motion(block, name, &candidates);
             let way = InterMode { mv: [mv, Mv::ZERO], ..known };
             let way = self.new_way(block, common, &candidates, way, ways);
             let new = ways.len();
             ways.push(way);
             let estimates = ways[first..].iter().map(|way| way.estimate);
             let estimate = estimates.fold(f32::INFINITY, f32::min);
-            found.push(Single { candidates, common, known, new, estimate });
+            found.push(Single { candidates, common, known, new, guess, estimate });
         }
     }
 
@@ -353,10 +360,11 @@ impl Search<'_> {
         let candidates = self.find_candidates(block, way.mode.references);
         let mut mode = InterMode { filters: [0; 2], ..way.mode };
         let predicted = candidates.vectors(0);
-        for round in 0..2 * self.effort.pair_rounds {
+        let Effort { pair_rounds, pair_rings, .. } = self.effort;
+        for round in 0..2 * pair_rounds {
             let list = round % 2;
             let start = mode.mv[list];
-            mode.mv[list] = refine(start, self.frame.vector_step(), |mv| {
+            mode.mv[list] = refine([start; 2], pair_rings, self.frame.vector_step(), |mv| {
                 mode.mv[list] = mv;
                 let bits = self.count_bits(|writer| writer.new_vector(mv, predicted[list]));
                 bits + self.difference(block, &mode) * self.quality.estimate_prices[0]
@@ -410,9 +418,9 @@ impl Search<'_> {
         self.frame.surroundings(&self.tile_rows, &self.columns, &self.blocks)
     }
 
-    /// How many motion modes there are for a block with one reference frame.
-    fn count_motion_modes(&self, block: &PlannedBlock, name: i8) -> u8 {
-        let info = BlockInfo { size: block.size, references: [name, NONE], ..BlockInfo::default() };
+    /// How many motion modes there are for a block with one of the reference frames, for each name.
+    fn count_motion_modes(&self, block: &PlannedBlock) -> [u8; 8] {
+        let info = BlockInfo { size: block.size, ..BlockInfo::default() };
         let located = Located { row: block.row, column: block.column, info: &info };
         let surroundings = self.surroundings();
         let header = self.frame.header;
@@ -420,14 +428,11 @@ impl Search<'_> {
             || block.size.width().min(block.size.height()) < 8
             || !surroundings.has_inter_neighbors(located)
         {
-            1
-        } else if surroundings.find_warp_samples(located).as_slice().is_empty()
-            || !header.warped_motion
-        {
-            2
-        } else {
-            3
+            return [1; 8];
         }
+        let names =
+            if header.warped_motion { surroundings.names_with_warp_samples(located) } else { 0 };
+        std::array::from_fn(|name| 2 + (names >> name & 1))
     }
 
     /// Finds the best motion mode for a way to predict a block.

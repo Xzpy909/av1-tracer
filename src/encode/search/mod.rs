@@ -7,6 +7,7 @@
 //! of the frame, unless a comment says something else.
 
 mod chroma;
+mod contrast;
 mod copy;
 mod draft;
 mod inter;
@@ -38,6 +39,7 @@ use crate::predict::intra::{EdgeFilter, IntraMode, IntraPredictor};
 use crate::predict::known::KnownParts;
 use crate::tile::coefficients::Levels;
 use crate::tile::Partition;
+use contrast::Contrasts;
 use draft::Draft;
 use inter::InterSearch;
 use luma::Candidate;
@@ -110,6 +112,7 @@ pub(super) struct Search<'a> {
     /// What the last square costs as a single block, or infinity if this is not known.
     whole_cost: f32,
     draft: Draft,
+    contrasts: Contrasts,
 }
 
 /// The samples of an area, and the edges after it.
@@ -204,6 +207,7 @@ impl<'a> Search<'a> {
             saved: Default::default(),
             whole_cost: 0.0,
             draft: Draft::default(),
+            contrasts: Contrasts::default(),
             effort: *frame.effort,
             frame,
             row,
@@ -322,6 +326,8 @@ impl<'a> Search<'a> {
         self.known.start((square.row, square.column), SUPERBLOCK, tile_end);
         self.inter.clear();
         self.costs.restart(&self.cdfs);
+        let luma = &self.frame.source[0];
+        self.contrasts.start((luma.tail(square.row * 4, square.column * 4), luma.stride()));
         if self.frame.inter.is_some() {
             self.vector_costs.update(&self.cdfs.modes.mv[0], self.frame.header);
         }

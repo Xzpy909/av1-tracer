@@ -114,7 +114,7 @@ impl Cleaner<'_> {
         let source = &self.original.planes()[0];
         let samples = source.tail(row * SIZE, column * SIZE);
         let mut predicted = [0; AREA];
-        refine(start, 1, |mv| {
+        refine([start; 2], &[4, 1], 1, |mv| {
             self.predict(0, (row, column), other, mv, buffers, &mut predicted);
             let rows = samples.chunks(source.stride()).zip(predicted.chunks_exact(SIZE));
             rows.map(|(a, b)| squared_error(&a[..SIZE], b)).sum::<u32>() as f32

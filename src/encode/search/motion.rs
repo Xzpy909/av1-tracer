@@ -2,7 +2,7 @@
 
 use super::{Search, SUPERBLOCK};
 use crate::block::{mode, Mv};
-use crate::encode::motion::{refine, WholeSamples};
+use crate::encode::motion::{guess_best, refine, WholeSamples};
 use crate::encode::plan::{InterMode, ModeContexts, PlannedBlock};
 use crate::encode::quality::BIT_PRICE;
 use crate::header::NONE;
@@ -10,13 +10,14 @@ use crate::tile::candidates::Candidates;
 use crate::tile::MotionMode;
 
 impl Search<'_> {
-    /// Finds the best motion by whole samples for a block and a reference frame.
+    /// Finds the best motion by whole samples for a block and a reference frame. Returns this
+    /// vector, and a guess for the best one between the samples.
     pub(super) fn find_motion(
         &mut self,
         block: &PlannedBlock,
         name: i8,
         candidates: &Candidates,
-    ) -> Mv {
+    ) -> [Mv; 2] {
         let inter = self.frame.inter.expect("there are reference frames");
         let reference = inter.references[name as usize].as_ref().expect("the frame exists");
         let guesses = inter.guesses[name as usize].as_ref().expect("the frame has been compared");
@@ -52,27 +53,30 @@ impl Search<'_> {
                 search.attempt(offset);
             }
         }
-        search.improve();
+        let costs = search.improve();
         let offset = search.offset;
         for row in rows.step_by(2) {
             let first = cell((row, columns.start));
             found[first..first + columns.len().div_ceil(2)].fill(Some(offset));
         }
-        Mv::new(offset.0 * 8, offset.1 * 8)
+        let mv = Mv::new(offset.0 * 8, offset.1 * 8);
+        [mv, guess_best(mv, search.cost, 8, costs, self.frame.vector_step())]
     }
 
-    /// Looks for a better vector between the samples.
+    /// Looks for a better vector between the samples. `starts` are those from `find_motion`, and
+    /// `rings` the distances for `refine`.
     pub(super) fn refine_motion(
         &mut self,
         block: &PlannedBlock,
         name: i8,
         candidates: &Candidates,
-        start: Mv,
+        starts: [Mv; 2],
+        rings: &[i16],
     ) -> Mv {
         let way = InterMode {
             mode: mode::NEW_MV,
             references: [name, NONE],
-            mv: [start, Mv::ZERO],
+            mv: [starts[0], Mv::ZERO],
             predicted: candidates.vectors(0),
             index: 0,
             filters: [0; 2],
@@ -81,10 +85,8 @@ impl Search<'_> {
             warp: None,
             contexts: ModeContexts::default(),
         };
-        (0..self.effort.motion_rounds).fold(start, |start, _| {
-            refine(start, self.frame.vector_step(), |mv| {
-                self.price_vector(block, InterMode { mv: [mv, Mv::ZERO], ..way })
-            })
+        refine(starts, rings, self.frame.vector_step(), |mv| {
+            self.price_vector(block, InterMode { mv: [mv, Mv::ZERO], ..way })
         })
     }
 

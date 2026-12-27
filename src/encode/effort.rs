@@ -21,6 +21,8 @@ pub(super) enum Kind {
     KeyFrame,
     /// A frame that can be predicted from others.
     InterFrame,
+    /// The same, but no others are predicted from this one.
+    LeafFrame,
 }
 
 /// What the search for the best way to encode a frame looks at. The more this is, the smaller the
@@ -46,12 +48,14 @@ pub(super) struct Effort {
     pub combined_references: Rule,
     /// For which reference frames to look for a vector between the samples.
     pub motion: Rule,
-    /// How often this improves a vector.
-    pub motion_rounds: usize,
+    /// How far from the best vector to look for a better one, step by step, in units of 1/8 sample.
+    /// The first list is for the best reference frame, and the second one for all others.
+    pub motion_rings: [&'static [i16]; 2],
     /// Whether to look for better vectors for the best pair of reference frames.
     pub pair_motion: Rule,
-    /// How often this improves both of them.
+    /// How often this improves both of them, and the same distances.
     pub pair_rounds: usize,
+    pub pair_rings: &'static [i16],
     /// For which ways to predict a block to compare all filters, and all motion modes.
     pub filters: Rule,
     pub motion_modes: Rule,
@@ -94,6 +98,8 @@ pub(super) struct Effort {
     /// To choose the strengths of the directional filter, one of so many blocks is filtered. This
     /// is 1, 2 or 4.
     pub direction_blocks: usize,
+    /// Whether to use the filters that bring the parts of a frame closer to the source.
+    pub restoration: bool,
 }
 
 /// Tells whether something is worth its time.
@@ -211,19 +217,19 @@ const KEY_FRAMES: [Prices; 8] = [
     prices(-3.5, -3.0, -3.0, -4.0),
     prices(-2.5, -2.9, -2.5, -2.5),
     prices(-2.1, -2.5, -2.1, -2.1),
-    prices(-1.6, -2.0, -1.6, -1.6),
-    prices(-1.3, -1.7, -1.3, -1.3),
-    prices(-0.5, -1.0, -0.5, -0.5),
-    prices(0.3, -1.0, 0.1, 0.0),
+    prices(-1.4, -1.9, -0.7, -1.6),
+    prices(-1.0, -1.5, 0.3, -1.3),
+    prices(-0.5, -1.0, 0.3, -0.5),
+    prices(0.3, -1.0, 0.4, 0.0),
 ];
 const INTER_FRAMES: [Prices; 8] = [
     prices(-8.0, -2.5, -3.0, -5.0),
     prices(-2.5, -1.0, -1.5, -4.0),
     prices(0.3, 0.2, -0.5, -3.5),
     prices(1.3, 0.4, 0.2, -3.5),
-    prices(1.7, 0.5, 0.8, -1.0),
-    prices(2.0, 0.6, 1.4, -0.6),
-    prices(2.5, 0.8, 2.2, -0.6),
+    prices(1.7, 0.5, 0.8, -3.2),
+    prices(2.0, 0.6, 1.4, -3.0),
+    prices(2.5, 0.8, 2.2, -2.0),
     prices(3.5, 1.1, 2.5, -0.6),
 ];
 
@@ -262,7 +268,7 @@ impl Effort {
             Kind::Drawing => DRAWINGS,
             Kind::Screenshot => SCREENSHOTS,
             Kind::KeyFrame => KEY_FRAMES,
-            Kind::InterFrame => INTER_FRAMES,
+            Kind::InterFrame | Kind::LeafFrame => INTER_FRAMES,
         };
         let prices = match kind {
             // Letters and symbols need small blocks with a high quality too.
@@ -272,7 +278,7 @@ impl Effort {
         let rule = |base, growth, rank, distance, count| {
             Rule::new(Gain { base, growth, rank, distance }, prices.usual, count)
         };
-        let is_inter = kind == Kind::InterFrame;
+        let is_inter = matches!(kind, Kind::InterFrame | Kind::LeafFrame);
         Effort {
             quarters: prices.quarters,
             others: prices.others,
@@ -282,9 +288,14 @@ impl Effort {
             likely_references: rule(8.5, 1.0, 1.5, 2.0, 7),
             combined_references: rule(11.0, 1.0, 1.5, 2.0, 7),
             motion: rule(12.0, 1.6, 0.0, 4.0, 7),
-            motion_rounds: if speed == 0 { 2 } else { 1 },
+            motion_rings: match speed {
+                0..3 => [&[2, 1], &[2, 1]],
+                3..6 => [&[2, 1], &[]],
+                _ => [&[2], &[]],
+            },
             pair_motion: rule(13.5, 1.8, 0.0, 16.0, 4),
             pair_rounds: if speed == 0 { 2 } else { 1 },
+            pair_rings: if speed < 6 { &[4, 1] } else { &[4] },
             filters: rule(8.2, 1.0, 2.2, 12.0, 4),
             motion_modes: rule(11.0, 1.5, 1.2, 4.0, 4),
             measured_ways: rule(8.5, 1.0, 0.8, 3.0, if speed == 0 { 8 } else { 4 }),
@@ -307,9 +318,12 @@ impl Effort {
             level_step: [1, 1, 2, 2, 2, 4, 4, 4][speed],
             direction_blocks: match kind {
                 Kind::Image | Kind::Drawing | Kind::Screenshot => [1, 1, 2, 2, 2, 4, 4, 4][speed],
-                // Others are predicted from these frames, so they need the best filters.
-                Kind::KeyFrame | Kind::InterFrame => 1,
+                // The more others are predicted from a frame, the more its filters matter.
+                Kind::KeyFrame => 1,
+                Kind::InterFrame => [1, 1, 1, 1, 1, 1, 2, 2][speed],
+                Kind::LeafFrame => [1, 1, 1, 1, 1, 1, 4, 4][speed],
             },
+            restoration: speed < 6 || kind != Kind::LeafFrame,
         }
     }
 }
@@ -318,8 +332,14 @@ impl Effort {
 mod tests {
     use super::*;
 
-    const KINDS: [Kind; 5] =
-        [Kind::Image, Kind::Drawing, Kind::Screenshot, Kind::KeyFrame, Kind::InterFrame];
+    const KINDS: [Kind; 6] = [
+        Kind::Image,
+        Kind::Drawing,
+        Kind::Screenshot,
+        Kind::KeyFrame,
+        Kind::InterFrame,
+        Kind::LeafFrame,
+    ];
 
     #[test]
     fn logarithms_are_close() {
