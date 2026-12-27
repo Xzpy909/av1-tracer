@@ -6,6 +6,10 @@ use crate::header::{ALTREF_FRAME, BWDREF_FRAME, GOLDEN_FRAME, LAST_FRAME};
 /// The highest speed. The lowest one is 0.
 pub(super) const FASTEST: u8 = 9;
 
+/// The speed of the first pass, which only finds out how much data a video needs. It is the highest
+/// one, but does even less for frames with reference frames.
+pub(super) const FIRST_PASS: u8 = FASTEST + 1;
+
 /// The speed without a choice.
 pub(crate) const DEFAULT_SPEED: u8 = 2;
 
@@ -349,7 +353,8 @@ impl Effort {
 
     /// `cost` is what each sample of an image will probably cost on average, as a logarithm.
     pub fn new(speed: u8, kind: Kind, cost: f32) -> Self {
-        let speed = usize::from(speed);
+        let is_first_pass = speed == FIRST_PASS;
+        let speed = usize::from(speed.min(FASTEST));
         let levels = match kind {
             Kind::Image => IMAGES,
             Kind::Drawing => DRAWINGS,
@@ -357,7 +362,12 @@ impl Effort {
             Kind::KeyFrame => KEY_FRAMES,
             Kind::InterFrame | Kind::LeafFrame => INTER_FRAMES,
         };
-        let prices = levels[speed].for_cost(cost, kind);
+        let mut prices = levels[speed].for_cost(cost, kind);
+        if is_first_pass {
+            prices.usual += 1.0;
+            prices.quarters += 0.6;
+            prices.halves += 1.0;
+        }
         let rule = |base, growth, rank, distance, count| {
             Rule::new(Gain { base, growth, rank, distance }, prices.usual, count)
         };
@@ -530,7 +540,7 @@ mod tests {
     fn higher_speeds_do_less() {
         for (kind, cost) in KINDS.into_iter().flat_map(|kind| [(kind, -4.0), (kind, 1.0)]) {
             let efforts: Vec<Effort> =
-                (0..=FASTEST).map(|speed| Effort::new(speed, kind, cost)).collect();
+                (0..=FIRST_PASS).map(|speed| Effort::new(speed, kind, cost)).collect();
             for pair in efforts.windows(2) {
                 let [slow, fast] = [pair[0], pair[1]].map(|effort| {
                     let rules = [effort.blocks, effort.tried_modes, effort.tried_types];

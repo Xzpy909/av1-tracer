@@ -112,3 +112,26 @@ then than those from libaom at speed 6 without any loss, and 16 % smaller than P
 times as long. Lossless WebP is better at this: its files are 14 % smaller for the photos, and less
 than half as large for the screenshots. Some of these images were used while the encoder was
 developed.
+
+## Two passes for a bitrate
+
+How far the video bitrate is from the wanted one, on average and at most, for 4 parts of two films with
+a minute each and 12 with 10 seconds, at 640x264 or 640x272. The bitrates are 150, 400 and 1200 kb/s.
+
+| Encoder | 1 minute | 10 seconds |
+| --- | ---: | ---: |
+| av1-tracer, speed 9 and 8 | 0.7 %, 2.5 % | 1.6 %, 8.0 % |
+| x264, medium | 0.4 %, 1.1 % | 1.4 %, 3.8 % |
+| SVT-AV1, preset 8 | 6.0 %, 14.2 % | 5.4 %, 16.1 % |
+
+The other two ran through FFmpeg. The parts of the films were also used to develop this, and other
+videos can be further off.
+
+The first pass is the same for all speeds. On 4 threads, for 15 seconds with 1920x818 samples, it makes
+speed 9 take 1.6 times as long as with a single pass, speed 8 1.5 times, and speed 5 1.2 times. With
+speed 2 it is 1.06 times, measured with a small video.
+
+All scenes get the same quantizer, so the size of a scene follows from what is in it. With 30 clips as
+the scenes of a video, this was compared with larger steps for scenes that need a lot of data, like
+x264 does in a similar way. The average SSIMULACRA2 score would be up to 1.9 points higher then, but the
+five worst scenes would lose 5 to 9 points.

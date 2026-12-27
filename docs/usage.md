@@ -115,6 +115,65 @@ it, and decoders add new noise that looks alike. This brings back the look of da
 films for about 1 KB in 12 seconds. The number is how much comes back, in percent, and 0 by default.
 Measures like SSIMULACRA2 compare single samples, so they get worse with it.
 
+### A bitrate
+
+If the file should have a certain size, the encoder goes through the video twice. The first pass finds
+out how much data the video needs, and the second one uses that:
+
+```rust
+use av1_tracer::{Encoder, FirstPass};
+
+// 2000 kb/s at 24 frames per second
+let mut first_pass = FirstPass::new(settings.clone(), 2_000_000, (24, 1))?;
+for frame in read_frames() {
+    first_pass.add(&frame)?;
+}
+let analysis = first_pass.finish()?;
+let mut encoder = Encoder::with_analysis(settings, &analysis)?;
+// Now encode the same frames again, as above.
+```
+
+The whole video gets about the same quality, so scenes with much detail and motion get more data than
+others. `analysis.to_string()` and `parse` store the analysis in a file, and the second pass can have
+another speed. How close it gets, and how long the first pass takes, is in
+[Speed and size of the encoder](encoder-benchmarks.md).
+
+With `av1enc`, this is `--bitrate`:
+
+```text
+av1enc --bitrate 2000 input.y4m output.ivf
+```
+
+A pipe can only be read once, so it needs two calls. `--stats` is a file for what the first one finds
+out:
+
+```text
+ffmpeg -v error -i input.mp4 -strict -1 -f yuv4mpegpipe - | av1enc --pass 1 --bitrate 2000 --stats video.txt -
+ffmpeg -v error -i input.mp4 -strict -1 -f yuv4mpegpipe - | av1enc --pass 2 --stats video.txt - output.ivf
+```
+
+### Zones
+
+Parts of a video can look better or worse than the rest, for example the credits:
+
+```rust
+use av1_tracer::{Zone, ZoneQuality};
+
+settings.zones = vec![
+    Zone { first: 0, last: 239, quality: ZoneQuality::Percent(150) },
+    Zone { first: 5000, last: 5999, quality: ZoneQuality::Quantizer(160) },
+];
+```
+
+Both frames belong to the zone, and the first one of the video has the number 0. `Percent` is about how
+much data the zone gets compared with what it would get otherwise. With a bitrate, the rest of the video
+makes up for zones. If zones overlap, the last one counts. `av1enc` has the same syntax as x264, with
+factors in place of percents:
+
+```text
+av1enc --zones 0,239,b=1.5/5000,5999,q=160 input.y4m output.ivf
+```
+
 ## Speed
 
 `EncoderSettings::speed` and `avif::EncodeOptions::speed` are numbers from 0 to 9. With 0, files get

@@ -3,7 +3,8 @@
 use crate::damage::Random;
 use crate::videos::{decode, raw_samples, video};
 use av1_tracer::{
-    ChromaLayout, ColorInfo, EncodeError, Encoder, EncoderSettings, Frame, IvfWriter, Packet,
+    Analysis, ChromaLayout, ColorInfo, EncodeError, Encoder, EncoderSettings, FirstPass, Frame,
+    IvfWriter, Packet, Zone, ZoneQuality,
 };
 
 /// Videos in all formats: with 8 bits, 10 bits, 12 bits and 4:2:2, 4:4:4, and without color.
@@ -33,7 +34,10 @@ pub fn encode(frame: &Frame, quantizers: &[u8]) -> Vec<Packet> {
 
 /// Encodes all frames of a video.
 pub fn encode_video(frames: &[Frame], settings: EncoderSettings) -> Vec<Packet> {
-    let mut encoder = Encoder::new(settings).unwrap();
+    encode_with(Encoder::new(settings).unwrap(), frames)
+}
+
+fn encode_with(mut encoder: Encoder, frames: &[Frame]) -> Vec<Packet> {
     let mut packets = Vec::new();
     for frame in frames {
         packets.extend(encoder.encode(frame).unwrap());
@@ -161,6 +165,96 @@ fn any_number_of_threads() {
     }
 }
 
+/// Three scenes with 90 frames. The second one moves faster.
+fn scenes() -> Vec<Frame> {
+    let frames = decode(video("inter.ivf")).unwrap();
+    let place = |i: usize| match i {
+        0..40 => i / 4,
+        40..60 => i % 10,
+        _ => 9 - (i - 60) / 4,
+    };
+    (0..90).map(|i| frames[place(i) % frames.len()].clone()).collect()
+}
+
+fn analyze(frames: &[Frame], settings: &EncoderSettings, bits_per_second: u64) -> Analysis {
+    let mut first_pass = FirstPass::new(settings.clone(), bits_per_second, (30, 1)).unwrap();
+    let progress = first_pass.progress();
+    for frame in frames {
+        first_pass.add(frame).unwrap();
+    }
+    let analysis = first_pass.finish().unwrap();
+    assert_eq!((analysis.frames(), progress.frames()), (frames.len(), frames.len()));
+    analysis
+}
+
+/// The size gets close to the bitrate, and does not depend on the number of threads.
+#[test]
+fn two_passes_reach_a_bitrate() {
+    let frames = scenes();
+    let mut settings = EncoderSettings::default();
+    settings.speed = 9;
+    // This is far from what the first pass knows.
+    let mut other = analyze(&frames, &settings, 100_000);
+    for bits_per_second in [100_000, 300_000] {
+        let encode = |threads, analysis: Option<&Analysis>| {
+            let mut settings = settings.clone();
+            settings.threads = threads;
+            let own = analyze(&frames, &settings, bits_per_second);
+            let encoder = Encoder::with_analysis(settings, analysis.unwrap_or(&own)).unwrap();
+            encode_with(encoder, &frames)
+        };
+        let packets = encode(1, None);
+        let data = ivf(&frames[0], &packets);
+        assert!(data == ivf(&frames[0], &encode(5, None)), "threads change the result");
+        for (packet, decoded) in packets.iter().zip(decode(&data).unwrap()) {
+            assert!(raw_samples(&packet.frame) == raw_samples(&decoded));
+        }
+        let ratio = |packets: &[Packet]| {
+            let bytes: usize = packets.iter().map(|packet| packet.data.len()).sum();
+            (bytes * 8 * 30) as f64 / (packets.len() as u64 * bits_per_second) as f64
+        };
+        let exact = ratio(&packets);
+        assert!((0.9..1.1).contains(&exact), "{bits_per_second}: {exact}");
+        other.set_bits_per_second(bits_per_second).unwrap();
+        let far = ratio(&encode(2, Some(&other)));
+        assert!((0.8..1.25).contains(&far), "{bits_per_second}: {far}");
+    }
+
+    let mut encoder = Encoder::with_analysis(settings, &other).unwrap();
+    for frame in &frames[..80] {
+        encoder.encode(frame).unwrap();
+    }
+    assert!(matches!(encoder.finish(), Err(EncodeError::Invalid(_))), "some frames are missing");
+}
+
+/// Zones start and end exactly at their frames, and do not change the others much.
+#[test]
+fn zones_change_the_quality() {
+    let frames = scenes();
+    let sizes = |zones: &[(usize, usize, ZoneQuality)]| {
+        let mut settings = settings(110);
+        settings.speed = 9;
+        let zone = |&(first, last, quality)| Zone { first, last, quality };
+        settings.zones = zones.iter().map(zone).collect();
+        let packets = encode_video(&frames, settings);
+        let decoded = decode(&ivf(&frames[0], &packets)).unwrap();
+        for (packet, decoded) in packets.iter().zip(&decoded) {
+            assert!(raw_samples(&packet.frame) == raw_samples(decoded));
+        }
+        let size = |range: std::ops::Range<usize>| {
+            packets[range].iter().map(|packet| packet.data.len()).sum::<usize>() as f64
+        };
+        [size(0..41), size(41..57), size(57..90)]
+    };
+    let usual = sizes(&[]);
+    let more = sizes(&[(41, 56, ZoneQuality::Percent(200))]);
+    let fewer =
+        sizes(&[(0, 500, ZoneQuality::Percent(200)), (41, 56, ZoneQuality::Quantizer(200))]);
+    assert!(more[1] > 1.5 * usual[1], "{usual:?}, {more:?}");
+    assert!((more[0] / usual[0] - 1.0).abs() < 0.1, "{usual:?}, {more:?}");
+    assert!(fewer[1] < 0.7 * usual[1] && fewer[0] > 1.3 * usual[0], "{usual:?}, {fewer:?}");
+}
+
 /// Threads may still be busy when nobody needs the results any more.
 #[test]
 fn encoder_can_stop_early() {
@@ -216,6 +310,13 @@ fn wrong_input() {
     let mut too_fast = settings(100);
     too_fast.speed = EncoderSettings::MAX_SPEED + 1;
     assert!(matches!(Encoder::new(too_fast), Err(EncodeError::Invalid(_))));
+
+    let mut backwards = settings(100);
+    backwards.zones = vec![Zone { first: 5, last: 4, quality: ZoneQuality::Quantizer(9) }];
+    assert!(matches!(Encoder::new(backwards), Err(EncodeError::Invalid(_))));
+    for (bits, rate) in [(0, (24, 1)), (1000, (0, 1)), (1000, (24, 0))] {
+        assert!(matches!(FirstPass::new(settings(100), bits, rate), Err(EncodeError::Invalid(_))));
+    }
 
     let mut encoder = Encoder::new(settings(100)).unwrap();
     encoder.encode(&new(3, 1, 8, gray, &[&[0, 9, 255]]).unwrap()).unwrap();
