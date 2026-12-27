@@ -115,6 +115,31 @@ This was checked with libavif 1.4.2, which gives the same colors except for roun
 the map, also in files from libavif. So do not set `options.bit_depth` for such files, and use the
 picture for normal screens as the base.
 
+### JPEG photos
+
+Photos from Android phones and iPhones often have a gain map already. `avif::jpeg` reads them with
+everything that belongs to them:
+
+```rust
+use av1_tracer::avif::{self, jpeg, EncodeOptions, Options, Upsampling};
+
+let info = jpeg::read_info(&photo)?;
+let mut options = EncodeOptions::default();
+options.layout = Some(info.layout);
+options.gain_map = jpeg::decode_gain_map(&photo)?;
+options.exif = jpeg::read_exif(&photo)?;
+options.xmp = jpeg::read_xmp(&photo)?;
+let mut settings = Options::default();
+settings.upsampling = Upsampling::Nearest; // Keeps the color samples as they are
+let file = avif::encode(&jpeg::decode_with(&photo, &settings)?, &options)?;
+```
+
+With a quality of 100, leave out the layout and the settings, because smaller color planes lose something.
+
+The map keeps its size and its numbers. Only those from iPhones are changed, because they mean something
+else there. The pixels are the same as with libjpeg, and already turned as the Exif data says. The Exif
+data can hold the place where the photo was taken, so leave it out if nobody should know.
+
 ### Encoding videos
 
 A video needs frames that consist of planes:
@@ -252,7 +277,7 @@ not help, because the library chooses between vector instructions by itself.
 
 The first one writes the frames of a video as raw samples, one plane after the other. The second
 shows the size and format of a video, and the third turns an AVIF image into a PPM file, or a PAM
-file if it has transparency. The last two encode: one turns a PPM, PGM or PAM file into an AVIF image,
+file if it has transparency. The last two encode: one turns a JPEG, PPM, PGM or PAM file into an AVIF image,
 and the other makes a video from a `.y4m` file, which holds raw frames.
 
 ```
@@ -260,12 +285,14 @@ cargo run --release --example av1dec -- input.ivf output.yuv
 cargo run --release --example av1info -- input.ivf
 cargo run --release --example avif2ppm -- input.avif output.ppm
 cargo run --release --example ppm2avif -- --quality 70 input.ppm output.avif
+cargo run --release --example ppm2avif -- photo.jpg output.avif
 cargo run --release --example ppm2avif -- --hdr hdr.ppm input.ppm output.avif
 cargo run --release --example avif2ppm -- --headroom 2 input.avif hdr.ppm
 cargo run --release --example av1enc -- --quantizer 60 --speed 4 input.y4m output.ivf
 ```
 
-With `--hdr`, the file gets a gain map from a version for HDR screens, and `--headroom` uses one.
+JPEG photos keep their gain map, unless there is `--no-gain-map`. With `--hdr`, the file gets a gain map
+from a version for HDR screens, and `--headroom` uses one.
 
 The programs that encode show how far they are, and how large the result is. With `--quiet`, there is
 only one line at the end, and `--help` explains all options. Without a terminal, there are no colors and

@@ -14,7 +14,7 @@
 //! ```
 //!
 //! [`Animation`] decodes animated images, and [`encode`] makes files. A [`GainMap`] turns an image
-//! into its version for HDR screens.
+//! into its version for HDR screens. [`jpeg`] reads photos with everything that belongs to them.
 
 mod animation;
 mod boxes;
@@ -22,7 +22,9 @@ mod color;
 mod encode;
 mod from_rgb;
 mod gain_map;
+pub mod jpeg;
 mod light;
+mod profile;
 mod raster;
 mod write;
 

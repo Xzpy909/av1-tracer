@@ -11,13 +11,13 @@ use av1_tracer::{ColorInfo, DecodeError, EncodeError};
 pub const GAIN_MAP: &[u8] = include_bytes!("../data/gain-map.avif");
 
 /// The sample of PQ from 0 to 1 for an amount of light, where 1 is normal white.
-fn pq(light: f64) -> f64 {
+pub fn pq(light: f64) -> f64 {
     let power = (light * 203.0 / 10000.0).powf(1305.0 / 8192.0);
     ((107.0 + 2413.0 * power) / (128.0 + 2392.0 * power)).powf(2523.0 / 32.0)
 }
 
 /// The light for a sample of sRGB with 8 bits.
-fn light(sample: u8) -> f64 {
+pub fn light(sample: u8) -> f64 {
     let sample = f64::from(sample) / 255.0;
     if sample <= 0.04045 {
         sample / 12.92
@@ -27,7 +27,7 @@ fn light(sample: u8) -> f64 {
 }
 
 /// All samples from 0 to 1.
-fn samples(image: &Image) -> Vec<f64> {
+pub fn samples(image: &Image) -> Vec<f64> {
     let max = f64::from((1 << image.bit_depth) - 1);
     match &image.pixels {
         Pixels::U8(samples) => samples.iter().map(|&sample| f64::from(sample) / max).collect(),

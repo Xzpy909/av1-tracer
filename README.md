@@ -16,7 +16,8 @@ It is still in development.
   film grain. Every pixel is the same as with dav1d in 264 test videos. It encodes with 8, 10 and
   12 bits too, with a constant quality or in two passes for a bitrate.
 - **Images:** decodes and encodes AVIF images with transparency, ICC profile, Exif and XMP, also
-  without any loss, and with gain maps for HDR screens. It decodes animated ones too.
+  without any loss, and with gain maps for HDR screens. It decodes animated ones too. JPEG photos
+  keep their gain map (Ultra HDR, iPhone) and metadata when they become AVIF files.
 - **Damaged files** give errors, and never a panic.
 
 [What works, and what is not supported](docs/status.md)

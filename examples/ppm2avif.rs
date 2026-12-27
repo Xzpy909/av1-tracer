@@ -1,6 +1,7 @@
-//! Encodes a PPM, PGM or PAM file as an AVIF image.
+//! Encodes a JPEG, PPM, PGM or PAM file as an AVIF image.
 //!
-//! Usage: `ppm2avif [OPTIONS] INPUT OUTPUT`. FFmpeg can make the input from any image:
+//! Usage: `ppm2avif [OPTIONS] INPUT OUTPUT`. JPEG photos keep their metadata and the gain map for HDR
+//! screens. FFmpeg can make the input from any other image:
 //!
 //! ```text
 //! ffmpeg -i input.png output.pam
@@ -11,9 +12,10 @@
 mod shared;
 
 use av1_tracer::avif::{
-    self, EncodeOptions, GainMap, GainMapOptions, Image, ImageContent, ImageProgress, Pixels,
+    self, jpeg, EncodeOptions, GainMap, GainMapOptions, Image, ImageContent, ImageProgress,
+    Options, Pixels, Upsampling,
 };
-use av1_tracer::{ChromaLayout, ColorInfo, EncoderSettings};
+use av1_tracer::{ChromaLayout, ColorInfo, DecodeError, EncoderSettings};
 use shared::{duration, file_error, layout_name, size, Arguments, Screen, Style};
 use std::process::ExitCode;
 use std::time::Instant;
@@ -21,7 +23,7 @@ use std::time::Instant;
 const NAME: &str = "ppm2avif";
 
 /// All options, and whether there is a value behind them.
-const OPTIONS: [(&str, bool); 8] = [
+const OPTIONS: [(&str, bool); 9] = [
     ("--quality", true),
     ("--lossless", false),
     ("--speed", true),
@@ -29,11 +31,12 @@ const OPTIONS: [(&str, bool); 8] = [
     ("--bits", true),
     ("--hdr", true),
     ("--hdr-color", true),
+    ("--no-gain-map", false),
     ("--quiet", false),
 ];
 
 const HELP: &str = "\
-Encodes a PPM, PGM or PAM image as an AVIF file.
+Encodes a JPEG, PPM, PGM or PAM image as an AVIF file.
 
 ppm2avif [OPTIONS] INPUT OUTPUT
 
@@ -41,10 +44,13 @@ Picture
   --quality 0-100     100 loses nothing, but needs much more data. Default: 80
   --lossless          The same as --quality 100
   --speed 0-MAX_SPEED         0 makes the smallest files, MAX_SPEED is the fastest. Default: 2
-  --420               Smaller files, but colored edges get blurry
+  --420               Smaller files, but colored edges get blurry. JPEG files keep
+                      their own layout, which is often this one
   --bits 8|10|12      Bits per sample. Default: as the input
 
 HDR screens
+  The gain map of a JPEG photo (Ultra HDR, iPhone) is kept
+  --no-gain-map       Leave it out
   --hdr FILE          The same picture for HDR screens. The file gets a gain map
                       from it, and other screens still show INPUT.
                       Chrome ignores the map if INPUT is stored with 10 bits
@@ -55,7 +61,7 @@ Output
   --quiet             Only one line at the end
   --help, --version
 
-Any image:
+Any other image:
   ffmpeg -v error -i in.png image.pam
   ffmpeg -v error -i hdr.avif -pix_fmt rgb48 hdr.ppm";
 
@@ -83,7 +89,13 @@ fn run(screen: &mut Screen) -> Result<(), String> {
 
     let hdr_color = hdr_color(arguments.text("--hdr-color"))?;
 
-    let image = open_image(input)?;
+    let file = std::fs::read(input).map_err(|error| file_error("open", input, &error))?;
+    let image = if jpeg::is_jpeg(&file) {
+        open_jpeg(&file, &mut options, !arguments.has("--no-gain-map"))
+            .map_err(|error| format!("{input} cannot be read: {error}"))?
+    } else {
+        read_image(&file).ok_or_else(|| wrong_format(input))?
+    };
     if !is_quiet {
         let (width, height, bits) = (image.width, image.height, image.bit_depth);
         let channels = ["gray", "gray with alpha", "RGB", "RGB with alpha"];
@@ -207,12 +219,37 @@ fn hdr_color(name: Option<&str>) -> Result<ColorInfo, String> {
 
 fn open_image(name: &str) -> Result<Image, String> {
     let data = std::fs::read(name).map_err(|error| file_error("open", name, &error))?;
-    read_image(&data).ok_or_else(|| {
-        format!(
-            "{name} is not a PPM, PGM or PAM file. FFmpeg can turn it into one:\n\n  \
-             ffmpeg -v error -i {name} image.pam"
-        )
-    })
+    read_image(&data).ok_or_else(|| wrong_format(name))
+}
+
+fn wrong_format(name: &str) -> String {
+    format!(
+        "{name} is not a JPEG, PPM, PGM or PAM file. FFmpeg can turn it into one:\n\n  \
+         ffmpeg -v error -i {name} image.pam"
+    )
+}
+
+/// Reads a photo, and puts what belongs to it into the options.
+fn open_jpeg(
+    file: &[u8],
+    options: &mut EncodeOptions,
+    with_gain_map: bool,
+) -> Result<Image, DecodeError> {
+    let info = jpeg::read_info(file)?;
+    let mut settings = Options::default();
+    // More color samples would only make the file larger. But without any loss, the pixels must stay
+    // as they are, and gray images do not need a choice.
+    let is_smaller = matches!(info.layout, ChromaLayout::Yuv420 | ChromaLayout::Yuv422);
+    if is_smaller && !options.lossless && options.quality < 100 {
+        options.layout = options.layout.or(Some(info.layout));
+        settings.upsampling = Upsampling::Nearest;
+    }
+    if with_gain_map {
+        options.gain_map = jpeg::decode_gain_map(file)?;
+    }
+    options.exif = jpeg::read_exif(file)?;
+    options.xmp = jpeg::read_xmp(file)?;
+    jpeg::decode_with(file, &settings)
 }
 
 fn read_image(file: &[u8]) -> Option<Image> {
