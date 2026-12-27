@@ -1,27 +1,28 @@
 //! Two-dimensional arrays that may cover only a part of the frame.
 
-use std::ops::{Index, IndexMut, Range};
+use std::marker::PhantomData;
+use std::ops::{Deref, DerefMut, Index, IndexMut, Range};
 use std::slice::ChunksExactMut;
 
 /// A rectangular part of a frame. Positions are always those within the frame, so the code for
-/// tiles can ignore where the tile is.
+/// tiles can ignore where the tile is. `D` has the values.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Grid<T> {
-    data: Vec<T>,
+pub(crate) struct Grid<T, D = Vec<T>> {
+    data: D,
     stride: usize,
     /// Where the array starts. With a border around the frame this can be a wrapped negative number.
     first_row: usize,
     first_column: usize,
+    values: PhantomData<T>,
 }
+
+/// Some rows of an array. Several threads can change different ones at the same time.
+pub(crate) type GridMut<'a, T> = Grid<T, &'a mut [T]>;
 
 impl<T: Copy> Grid<T> {
     pub fn new(rows: Range<usize>, columns: Range<usize>, value: T) -> Self {
-        Grid {
-            data: vec![value; rows.len() * columns.len()],
-            stride: columns.len(),
-            first_row: rows.start,
-            first_column: columns.start,
-        }
+        let data = vec![value; rows.len() * columns.len()];
+        Self::from_data(rows, columns, data)
     }
 
     /// The same for the columns of a frame with a border on both sides. The rows are not known yet:
@@ -29,9 +30,30 @@ impl<T: Copy> Grid<T> {
     pub fn with_border(rows: usize, columns: usize, border: usize, value: T) -> Self {
         let stride = columns + 2 * border;
         let first_column = 0usize.wrapping_sub(border);
-        Grid { data: vec![value; rows * stride], stride, first_row: 0, first_column }
+        let data = vec![value; rows * stride];
+        Grid { data, stride, first_row: 0, first_column, values: PhantomData }
     }
 
+    /// Makes an array from its values.
+    pub fn from_data(rows: Range<usize>, columns: Range<usize>, data: Vec<T>) -> Self {
+        debug_assert_eq!(data.len(), rows.len() * columns.len());
+        let (first_row, first_column) = (rows.start, columns.start);
+        Grid { data, stride: columns.len(), first_row, first_column, values: PhantomData }
+    }
+
+    pub fn into_data(self) -> Vec<T> {
+        self.data
+    }
+
+    /// Uses the memory for other rows and columns. The values can still be those from before.
+    pub fn reuse(&mut self, rows: Range<usize>, columns: Range<usize>, value: T) {
+        let mut data = std::mem::take(&mut self.data);
+        data.resize(rows.len() * columns.len(), value);
+        *self = Self::from_data(rows, columns, data);
+    }
+}
+
+impl<T: Copy, D: Deref<Target = [T]>> Grid<T, D> {
     /// Uses the array for other rows, which start `border` rows before `row`.
     pub fn move_to(&mut self, row: usize, border: usize) {
         self.first_row = row.wrapping_sub(border);
@@ -47,20 +69,6 @@ impl<T: Copy> Grid<T> {
     /// All values, row after row.
     pub fn data(&self) -> &[T] {
         &self.data
-    }
-
-    pub fn data_mut(&mut self) -> &mut [T] {
-        &mut self.data
-    }
-
-    /// Makes an array from its values.
-    pub fn from_data(rows: Range<usize>, columns: Range<usize>, data: Vec<T>) -> Self {
-        debug_assert_eq!(data.len(), rows.len() * columns.len());
-        Grid { data, stride: columns.len(), first_row: rows.start, first_column: columns.start }
-    }
-
-    pub fn into_data(self) -> Vec<T> {
-        self.data
     }
 
     pub fn columns(&self) -> Range<usize> {
@@ -82,23 +90,45 @@ impl<T: Copy> Grid<T> {
         &self.data[self.index(row, column)..]
     }
 
-    #[inline]
-    pub fn tail_mut(&mut self, row: usize, column: usize) -> &mut [T] {
-        let index = self.index(row, column);
-        &mut self.data[index..]
-    }
-
     /// Part of a row.
     #[inline]
     pub fn row(&self, row: usize, columns: Range<usize>) -> &[T] {
         let index = self.index(row, columns.start);
         &self.data[index..index + columns.len()]
     }
+}
+
+impl<T: Copy, D: DerefMut<Target = [T]>> Grid<T, D> {
+    pub fn data_mut(&mut self) -> &mut [T] {
+        &mut self.data
+    }
+
+    /// The whole array, for functions that also change parts of others.
+    pub fn view_mut(&mut self) -> GridMut<'_, T> {
+        let Grid { ref mut data, stride, first_row, first_column, values } = *self;
+        Grid { data, stride, first_row, first_column, values }
+    }
+
+    #[inline]
+    pub fn tail_mut(&mut self, row: usize, column: usize) -> &mut [T] {
+        let index = self.index(row, column);
+        &mut self.data[index..]
+    }
 
     #[inline]
     pub fn row_mut(&mut self, row: usize, columns: Range<usize>) -> &mut [T] {
         let index = self.index(row, columns.start);
         &mut self.data[index..index + columns.len()]
+    }
+
+    /// The rows one after the other, together with the border.
+    pub fn lines_mut(&mut self) -> ChunksExactMut<'_, T> {
+        self.data.chunks_exact_mut(self.stride)
+    }
+
+    /// Copies a part of a row from another array, where it is at the same position.
+    pub fn copy_row(&mut self, other: &Grid<T>, row: usize, columns: Range<usize>) {
+        self.row_mut(row, columns.clone()).copy_from_slice(other.row(row, columns));
     }
 
     pub fn fill(&mut self, rows: Range<usize>, columns: Range<usize>, value: T) {
@@ -108,7 +138,7 @@ impl<T: Copy> Grid<T> {
     }
 }
 
-impl<T: Copy> Index<(usize, usize)> for Grid<T> {
+impl<T: Copy, D: Deref<Target = [T]>> Index<(usize, usize)> for Grid<T, D> {
     type Output = T;
 
     /// The value at a row and column.
@@ -118,7 +148,7 @@ impl<T: Copy> Index<(usize, usize)> for Grid<T> {
     }
 }
 
-impl<T: Copy> IndexMut<(usize, usize)> for Grid<T> {
+impl<T: Copy, D: DerefMut<Target = [T]>> IndexMut<(usize, usize)> for Grid<T, D> {
     #[inline]
     fn index_mut(&mut self, (row, column): (usize, usize)) -> &mut T {
         let index = self.index(row, column);
@@ -128,19 +158,21 @@ impl<T: Copy> IndexMut<(usize, usize)> for Grid<T> {
 
 /// Divides planes into bands, so that several threads can change them at the same time. `rows` are
 /// in luma samples like the `height` of the bands, and `shift` tells how much smaller a plane is, as
-/// a power of two. Gives the rows of each plane for each band. They start at the first column.
+/// a power of two. Gives the rows of each plane for each band.
 pub(crate) fn split_into_bands<T: Copy>(
     planes: &mut [Grid<T>],
     rows: Range<usize>,
     height: usize,
     shift: impl Fn(usize) -> usize,
-) -> Vec<Vec<ChunksExactMut<'_, T>>> {
+) -> Vec<Vec<GridMut<'_, T>>> {
     let mut bands: Vec<Vec<_>> = rows.clone().step_by(height).map(|_| Vec::new()).collect();
     for (plane, grid) in planes.iter_mut().enumerate() {
-        let (shift, stride) = (shift(plane), grid.stride);
-        let parts = grid.tail_mut(rows.start >> shift, 0).chunks_mut((height >> shift) * stride);
-        for (band, part) in bands.iter_mut().zip(parts) {
-            band.push(part.chunks_exact_mut(stride));
+        let (shift, stride, first_column) = (shift(plane), grid.stride, grid.first_column);
+        let (mut first_row, height) = (rows.start >> shift, height >> shift);
+        let parts = grid.tail_mut(first_row, first_column).chunks_mut(height * stride);
+        for (band, data) in bands.iter_mut().zip(parts) {
+            band.push(Grid { data, stride, first_row, first_column, values: PhantomData });
+            first_row += height;
         }
     }
     bands
@@ -163,11 +195,11 @@ mod tests {
     fn bands_have_rows_of_all_planes() {
         // The second plane has half the height.
         let mut planes = [Grid::new(0..11, 0..4, 0), Grid::new(0..6, 0..2, 0)];
-        for (i, band) in
-            split_into_bands(&mut planes, 2..11, 4, |plane| plane).into_iter().enumerate()
-        {
-            let count = band.into_iter().map(|rows| rows.map(|row| row.fill(i + 1)).count());
-            assert!(count.eq([[4, 2], [4, 2], [1, 1]][i]));
+        let bands = split_into_bands(&mut planes, 2..11, 4, |plane| plane);
+        for (i, mut band) in bands.into_iter().enumerate() {
+            let rows = [[2..6, 1..3], [6..10, 3..5], [10..11, 5..6]];
+            assert!(band.iter().map(GridMut::rows).eq(rows[i].clone()));
+            band.iter_mut().for_each(|rows| rows.fill(rows.rows(), rows.columns(), i + 1));
         }
         let first = |plane: usize| planes[plane].data().iter().step_by(4 >> plane);
         assert!(first(0).eq(&[0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3]));

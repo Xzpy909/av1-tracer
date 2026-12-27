@@ -74,12 +74,8 @@ impl SmallPlane {
     fn half(&self, threads: &Threads) -> Self {
         let size = (self.width.div_ceil(2), self.height.div_ceil(2));
         SmallPlane::new(size, threads, |y, output| {
-            let above = self.tail(2 * y as isize, 0)[..2 * output.len()].chunks_exact(2);
-            let below = self.tail(2 * y as isize + 1, 0)[..2 * output.len()].chunks_exact(2);
-            for (output, (above, below)) in output.iter_mut().zip(above.zip(below)) {
-                let sum = u16::from(above[0]) + u16::from(above[1]);
-                *output = ((sum + u16::from(below[0]) + u16::from(below[1]) + 2) >> 2) as u8;
-            }
+            let [above, below] = [0, 1].map(|i| self.tail((2 * y + i) as isize, 0));
+            average(above, below, output);
         })
     }
 }
@@ -89,9 +85,7 @@ impl Pyramid {
     pub fn new(luma: &Grid<u16>, size: &FrameSize, bit_depth: u8, threads: &Threads) -> Self {
         let shift = bit_depth - 8;
         let full = SmallPlane::new((size.width, size.height), threads, |y, output| {
-            for (output, &sample) in output.iter_mut().zip(luma.row(y, 0..size.width)) {
-                *output = (sample >> shift) as u8;
-            }
+            to_bytes(luma.row(y, 0..size.width), shift.into(), output);
         });
         let half = full.half(threads);
         let quarter = half.half(threads);
@@ -104,6 +98,12 @@ impl Pyramid {
 type Samples<'a> = (&'a [u8], usize);
 
 dispatch! {
+    /// Drops the lowest bits of samples.
+    fn to_bytes(samples: &[u16], shift: u32, output: &mut [u8]) = to_bytes_with;
+
+    /// Makes one sample from each two in two rows.
+    fn average(above: &[u8], below: &[u8], output: &mut [u8]) = average_with;
+
     /// The sum of the absolute differences between two blocks. The width is 4, 8, 16, 32 or 64, and
     /// the height is even.
     pub(super) fn difference(
@@ -111,6 +111,24 @@ dispatch! {
         b: Samples,
         size: (usize, usize),
     ) -> u32 = difference_of_any_width;
+}
+
+/// The compiler turns this into vector instructions.
+#[inline(always)]
+fn to_bytes_with(_: impl Simd, samples: &[u16], shift: u32, output: &mut [u8]) {
+    for (output, &sample) in output.iter_mut().zip(samples) {
+        *output = (sample >> shift) as u8;
+    }
+}
+
+/// The same here
+#[inline(always)]
+fn average_with(_: impl Simd, above: &[u8], below: &[u8], output: &mut [u8]) {
+    let pairs = above.as_chunks::<2>().0.iter().zip(below.as_chunks::<2>().0);
+    for (output, (above, below)) in output.iter_mut().zip(pairs) {
+        let sum = u16::from(above[0]) + u16::from(above[1]);
+        *output = ((sum + u16::from(below[0]) + u16::from(below[1]) + 2) >> 2) as u8;
+    }
 }
 
 #[inline(always)]

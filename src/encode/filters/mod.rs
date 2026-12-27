@@ -11,9 +11,9 @@ use super::plan::Plan;
 use super::quality::FrameQuality;
 use crate::block::{BlockInfo, TxSize};
 use crate::cdf::Cdfs;
-use crate::filter::cdef::filter_directions;
+use crate::filter::cdef::{filter_directions, REACH};
 use crate::filter::CodedFrame;
-use crate::grid::{split_into_bands, Grid};
+use crate::grid::{split_into_bands, Grid, GridMut};
 use crate::header::{FrameHeader, FrameSize, SequenceHeader};
 use crate::threads::Threads;
 use std::ops::Range;
@@ -86,7 +86,7 @@ pub(super) struct ChosenFilters {
 
 impl ChosenFilters {
     /// Leaves all samples as they are.
-    pub fn none(size: &FrameSize) -> Self {
+    fn none(size: &FrameSize) -> Self {
         let (rows, columns) = (size.mi_rows.div_ceil(16), size.mi_cols.div_ceil(16));
         ChosenFilters { cdef: Grid::new(0..rows, 0..columns, -1), restoration: Vec::new() }
     }
@@ -109,59 +109,60 @@ pub(super) struct Filters<'a> {
 const BAND: usize = 16;
 
 impl Filters<'_> {
-    /// Chooses the filters, puts their settings into the header, and runs them.
+    /// Chooses the filters, puts their settings into the header, and runs them. The planes come
+    /// from `with_border`. Returns the filters, and the final planes.
     pub fn run(
         &self,
         header: &mut FrameHeader,
         cdfs: &Cdfs,
-        planes: &mut [Grid<u16>],
-    ) -> ChosenFilters {
-        self.choose_levels(header, planes);
-        let mut deblocked: Vec<Grid<u16>> = planes.iter().map(with_border).collect();
-        self.smooth_edges(header, planes, &mut deblocked);
-        let cdef = self.choose_directions(header, &mut deblocked);
-        self.filter_directions(header, &cdef, &deblocked, planes);
-        let restoration = self.restore(header, cdfs, &deblocked, planes);
-        ChosenFilters { cdef, restoration }
+        mut planes: Vec<Grid<u16>>,
+    ) -> (ChosenFilters, Vec<Grid<u16>>) {
+        if header.intrabc {
+            let chosen = ChosenFilters::none(&header.size);
+            let copies = self.filter_directions(header, &chosen.cdef, &planes);
+            return (chosen, copies);
+        }
+        self.choose_levels(header, &planes);
+        self.smooth_edges(header, &mut planes);
+        let cdef = self.choose_directions(header, &mut planes);
+        let mut filtered = self.filter_directions(header, &cdef, &planes);
+        let restoration = self.restore(header, cdfs, &planes, &mut filtered);
+        (ChosenFilters { cdef, restoration }, filtered)
     }
 
-    /// Runs the directional filter.
+    /// Runs the directional filter. The new planes have no border.
     fn filter_directions(
         &self,
         header: &FrameHeader,
         cdef: &Grid<i8>,
         inputs: &[Grid<u16>],
-        outputs: &mut [Grid<u16>],
-    ) {
+    ) -> Vec<Grid<u16>> {
         let frame = self.frame(header, cdef);
-        self.fill_in_bands(outputs, |rows| {
-            let copy = |(plane, input): (usize, &Grid<u16>)| self.copy_rows(plane, input, &rows);
-            let mut samples: Vec<Grid<u16>> = inputs.iter().enumerate().map(copy).collect();
-            let rows = rows.start * 4..rows.end.min(header.size.mi_rows) * 4;
-            filter_directions(&frame, rows, inputs, &mut samples);
-            samples
+        let mut outputs: Vec<_> =
+            self.source.iter().map(|plane| Grid::new(plane.rows(), plane.columns(), 0)).collect();
+        self.change_bands(&mut outputs, 0, |i, outputs| {
+            for (output, input) in outputs.iter_mut().zip(inputs) {
+                output.rows().for_each(|row| output.copy_row(input, row, output.columns()));
+            }
+            let rows = i * BAND * 4..((i + 1) * BAND).min(header.size.mi_rows) * 4;
+            filter_directions(&frame, rows, inputs, outputs);
         });
+        outputs
     }
 
-    /// Fills all planes with new samples, which several threads make at once. `work` gets the rows
-    /// of a band in units of 4 luma samples. It returns at least these rows of each plane.
-    fn fill_in_bands(
+    /// Lets several threads change all planes. `work` gets the number of a band, and its rows of
+    /// each plane. The first band starts at a row in units of 4 luma samples.
+    fn change_bands(
         &self,
-        outputs: &mut [Grid<u16>],
-        work: impl Fn(Range<usize>) -> Vec<Grid<u16>> + Sync,
+        planes: &mut [Grid<u16>],
+        first_row: usize,
+        work: impl Fn(usize, &mut [GridMut<u16>]) + Sync,
     ) {
         let shift = |plane: usize| self.sequence.shifts(plane).1;
-        let end = self.grids.blocks.rows().end * 4;
-        let bands = split_into_bands(outputs, 0..end, BAND * 4, shift);
-        self.threads.in_parallel(bands.into_iter().enumerate().collect(), |(i, outputs)| {
-            let results = work(i * BAND..(i + 1) * BAND);
-            for (plane, (samples, output)) in results.iter().zip(outputs).enumerate() {
-                for (y, line) in ((i * BAND * 4) >> shift(plane)..).zip(output) {
-                    let samples = samples.row(y, samples.columns());
-                    line[..samples.len()].copy_from_slice(samples);
-                }
-            }
-        });
+        let rows = first_row * 4..self.grids.blocks.rows().end * 4;
+        let bands = split_into_bands(planes, rows, BAND * 4, shift);
+        let bands = bands.into_iter().enumerate().collect();
+        self.threads.in_parallel(bands, |(i, mut planes)| work(i, &mut planes));
     }
 
     /// Copies some rows of a plane, given in units of 4 luma samples.
@@ -195,11 +196,10 @@ impl Filters<'_> {
     }
 }
 
-/// Makes a plane of the same size, which has space for two more samples on each side.
-fn with_border(plane: &Grid<u16>) -> Grid<u16> {
-    const BORDER: usize = 2;
+/// Makes a plane of the same size, which has some space on each side for the directional filter.
+pub(super) fn with_border(plane: &Grid<u16>) -> Grid<u16> {
     let (rows, columns) = (plane.rows(), plane.columns());
-    let mut output = Grid::with_border(rows.len() + 2 * BORDER, columns.len(), BORDER, 0);
-    output.move_to(rows.start, BORDER);
+    let mut output = Grid::with_border(rows.len() + 2 * REACH, columns.len(), REACH, 0);
+    output.move_to(rows.start, REACH);
     output
 }

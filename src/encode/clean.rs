@@ -8,6 +8,7 @@ use super::frame::Original;
 use super::motion::{guess_motion, refine, Guesses, WholeSamples};
 use super::quality::squared_error;
 use crate::block::Mv;
+use crate::grid::{split_into_bands, Grid, GridMut};
 use crate::predict::inter::{predict, Buffers, Motion, Scale, Source, ToSamples, SHARP};
 use crate::simd::{dispatch, Rows, RowsMut, Simd};
 use crate::threads::Threads;
@@ -33,11 +34,11 @@ struct Cleaner<'a> {
     tolerance: f32,
 }
 
-/// The samples of a plane in a row of blocks: sums over several frames, and how much they count.
+/// Sums of the samples at each place of a block over several frames, and how much they count. The
+/// rows are as wide as the block in the plane.
 struct Sums {
-    totals: Vec<f32>,
-    weights: Vec<f32>,
-    stride: usize,
+    totals: [f32; AREA],
+    weights: [f32; AREA],
 }
 
 /// Mixes a frame with others that show almost the same. `step` is the size of the steps between
@@ -52,36 +53,43 @@ pub(super) fn clean(
         .in_parallel(others.to_vec(), |other| (other, guess_motion(&original.luma, &other.luma)));
     let unit = (1u32 << (2 * (original.picture.bit_depth - 8))) as f32;
     let cleaner = Cleaner { original, others, tolerance: step.powi(2).min(MAX_TOLERANCE) * unit };
-    let rows: Vec<usize> = (0..original.planes()[0].rows().end / SIZE).collect();
-    let cleaned = threads.in_parallel(rows, |row| cleaner.clean_row(row));
-    let mut planes = original.planes().to_vec();
-    for (i, plane) in planes.iter_mut().enumerate() {
-        let samples = cleaned.iter().flat_map(|row| &row[i]);
-        plane.data_mut().iter_mut().zip(samples).for_each(|(output, &sample)| *output = sample);
-    }
+    let grid = |plane: &Grid<u16>| Grid::new(plane.rows(), plane.columns(), 0);
+    let mut planes: Vec<Grid<u16>> = original.planes().iter().map(grid).collect();
+    let rows = planes[0].rows();
+    let bands = split_into_bands(&mut planes, rows, SIZE, |plane| original.picture.shifts(plane).1);
+    let bands = bands.into_iter().enumerate().collect();
+    threads.in_parallel(bands, |(row, mut outputs)| cleaner.clean_row(row, &mut outputs));
     original.with_planes(planes, threads)
 }
 
 impl Cleaner<'_> {
-    /// Cleans a row of blocks. Gives the samples of each plane.
-    fn clean_row(&self, row: usize) -> Vec<Vec<u16>> {
-        let picture = &self.original.picture;
-        let planes = self.original.planes().iter().enumerate().map(|(i, plane)| {
-            let (stride, height) = (plane.stride(), SIZE >> picture.shifts(i).1);
-            let samples = &plane.tail(row * height, 0)[..stride * height];
-            let totals = samples.iter().map(|&sample| f32::from(sample)).collect();
-            Sums { totals, weights: vec![1.0; stride * height], stride }
-        });
-        let mut planes: Vec<Sums> = planes.collect();
+    /// Cleans a row of blocks. `outputs` are its samples in each plane.
+    fn clean_row(&self, row: usize, outputs: &mut [GridMut<u16>]) {
         let mut buffers = Buffers::for_size(SIZE);
-        for place in (0..self.original.planes()[0].stride() / SIZE).map(|column| (row, column)) {
+        for column in 0..self.original.planes()[0].stride() / SIZE {
+            let mut sums = [const { Sums { totals: [0.0; AREA], weights: [1.0; AREA] } }; 3];
+            for (i, sums) in sums.iter_mut().enumerate().take(outputs.len()) {
+                let Part { samples, shifts, .. } = self.part(i, (row, column));
+                start_sums(samples, shifts, &mut sums.totals);
+            }
             for (other, guesses) in &self.others {
-                let mv = self.find_motion(place, other, guesses, &mut buffers);
-                self.add(place, other, mv, &mut buffers, &mut planes);
+                let mv = self.find_motion((row, column), other, guesses, &mut buffers);
+                self.add((row, column), other, mv, &mut buffers, &mut sums);
+            }
+            for (i, (sums, output)) in sums.iter().zip(&mut *outputs).enumerate() {
+                let Part { start, shifts, .. } = self.part(i, (row, column));
+                let stride = output.stride();
+                store_averages(sums, shifts, output.tail_mut(start.0, start.1), stride);
             }
         }
-        let average = |(&total, &weight): (&f32, &f32)| (total / weight + 0.5) as u16;
-        planes.iter().map(|p| p.totals.iter().zip(&p.weights).map(average).collect()).collect()
+    }
+
+    /// A block in one of the planes.
+    fn part(&self, plane: usize, (row, column): (usize, usize)) -> Part<'_> {
+        let shifts = self.original.picture.shifts(plane);
+        let start = ((row * SIZE) >> shifts.1, (column * SIZE) >> shifts.0);
+        let source = &self.original.planes()[plane];
+        Part { start, shifts, samples: (source.tail(start.0, start.1), source.stride()) }
     }
 
     /// Finds out where a block is in another frame.
@@ -152,27 +160,32 @@ impl Cleaner<'_> {
     /// Adds the samples of a block from another frame. They count less where they are different.
     fn add(
         &self,
-        (row, column): (usize, usize),
+        place: (usize, usize),
         other: &Original,
         mv: Mv,
         buffers: &mut Buffers,
-        planes: &mut [Sums],
+        sums: &mut [Sums; 3],
     ) {
         let mut luma = Errors { values: [0.0; AREA], average: 0.0, scale: 1.0 / self.tolerance };
-        for (i, sums) in planes.iter_mut().enumerate() {
-            let shifts = self.original.picture.shifts(i);
-            let (width, height) = (SIZE >> shifts.0, SIZE >> shifts.1);
+        for (i, sums) in sums.iter_mut().enumerate().take(other.planes().len()) {
             let mut predicted = [0; AREA];
-            self.predict(i, (row, column), other, mv, buffers, &mut predicted);
-            let source = &self.original.planes()[i];
-            let samples = (source.tail(row * height, column * width), source.stride());
-            let start = column * width;
-            let sums = (&mut sums.totals[start..], &mut sums.weights[start..], sums.stride);
+            self.predict(i, place, other, mv, buffers, &mut predicted);
+            let Part { samples, shifts, .. } = self.part(i, place);
             if !add_plane(samples, &predicted, (i > 0).then_some(shifts), &mut luma, sums) {
                 return;
             }
         }
     }
+}
+
+/// A block of the frame to clean in one of the planes.
+struct Part<'a> {
+    /// The row and column of the first sample.
+    start: (usize, usize),
+    /// How much smaller the plane is than luma, as powers of two.
+    shifts: (usize, usize),
+    /// The samples from the first one on, and the distance between their rows.
+    samples: (&'a [u16], usize),
 }
 
 /// The squared differences between the luma samples of a block and those from another frame. One
@@ -184,20 +197,82 @@ struct Errors {
     scale: f32,
 }
 
-/// Sums of samples and weights from a position on, and the distance between their rows
-type BlockSums<'a> = (&'a mut [f32], &'a mut [f32], usize);
-
 dispatch! {
-    /// Adds a plane of a block. Color planes have a size that differs from luma by `shifts`. Luma
-    /// comes first, and gives its errors. If the block is too different, nothing is added, and the
-    /// result is `false`.
+    /// Starts with the samples of a block. Its plane is smaller than luma by `shifts`.
+    fn start_sums(
+        samples: (&[u16], usize),
+        shifts: (usize, usize),
+        totals: &mut [f32; AREA],
+    ) = start_with;
+
+    /// Adds a plane of a block. Color planes are smaller than luma by `shifts`. Luma comes first,
+    /// and gives its errors. If the block is too different, nothing is added, and the result is
+    /// `false`.
     fn add_plane(
         samples: (&[u16], usize),
         predicted: &[u16; AREA],
         shifts: Option<(usize, usize)>,
         luma: &mut Errors,
-        sums: BlockSums,
+        sums: &mut Sums,
     ) -> bool = add_plane_with;
+
+    /// Stores the averages of all frames.
+    fn store_averages(
+        sums: &Sums,
+        shifts: (usize, usize),
+        output: &mut [u16],
+        stride: usize,
+    ) = store_with;
+}
+
+#[inline(always)]
+fn start_with(
+    _: impl Simd,
+    samples: (&[u16], usize),
+    (shift_x, shift_y): (usize, usize),
+    totals: &mut [f32; AREA],
+) {
+    #[inline(always)]
+    fn start<const W: usize>(samples: (&[u16], usize), height: usize, totals: &mut [f32; AREA]) {
+        let samples = Rows::<_, W>::new(samples, height);
+        let mut totals = RowsMut::<_, W>::new((totals, W), height);
+        for y in 0..height {
+            let (samples, totals) = (samples.row(y), totals.row(y));
+            for x in 0..W {
+                totals[x] = f32::from(samples[x]);
+            }
+        }
+    }
+    match shift_x {
+        0 => start::<SIZE>(samples, SIZE >> shift_y, totals),
+        _ => start::<{ SIZE / 2 }>(samples, SIZE >> shift_y, totals),
+    }
+}
+
+#[inline(always)]
+fn store_with(
+    _: impl Simd,
+    sums: &Sums,
+    (shift_x, shift_y): (usize, usize),
+    output: &mut [u16],
+    stride: usize,
+) {
+    #[inline(always)]
+    fn store<const W: usize>(sums: &Sums, height: usize, output: (&mut [u16], usize)) {
+        let totals = Rows::<_, W>::new((&sums.totals, W), height);
+        let weights = Rows::<_, W>::new((&sums.weights, W), height);
+        let mut output = RowsMut::<_, W>::new(output, height);
+        for y in 0..height {
+            let (totals, weights, output) = (totals.row(y), weights.row(y), output.row(y));
+            for x in 0..W {
+                output[x] = (totals[x] / weights[x] + 0.5) as u16;
+            }
+        }
+    }
+    match shift_x {
+        0 => store::<SIZE>(sums, SIZE >> shift_y, (output, stride)),
+        _ => store::<{ SIZE / 2 }>(sums, SIZE >> shift_y, (output, stride)),
+    }
 }
 
 #[inline(always)]
@@ -207,7 +282,7 @@ fn add_plane_with(
     predicted: &[u16; AREA],
     shifts: Option<(usize, usize)>,
     luma: &mut Errors,
-    sums: BlockSums,
+    sums: &mut Sums,
 ) -> bool {
     match shifts {
         Some((1, _)) => add_columns::<{ SIZE / 2 }>(samples, predicted, shifts, luma, sums),
@@ -222,7 +297,7 @@ fn add_columns<const W: usize>(
     predicted: &[u16; AREA],
     shifts: Option<(usize, usize)>,
     luma: &mut Errors,
-    (totals, weights, stride): BlockSums,
+    sums: &mut Sums,
 ) -> bool {
     let (shift_x, shift_y) = shifts.unwrap_or((0, 0));
     let height = SIZE >> shift_y;
@@ -230,16 +305,18 @@ fn add_columns<const W: usize>(
     let predicted = Rows::<_, W>::new((predicted, W), height);
     let mut errors = [0.0; AREA];
     let mut rows = RowsMut::<_, W>::new((&mut errors, W), height);
+    let mut columns = [0.0; W];
     for y in 0..height {
         let (a, b, errors) = (samples.row(y), predicted.row(y), rows.row(y));
         for x in 0..W {
             let difference = f32::from(a[x]) - f32::from(b[x]);
             errors[x] = difference * difference * luma.scale;
+            columns[x] += errors[x];
         }
     }
     if shifts.is_none() {
         luma.values = errors;
-        luma.average = errors.iter().sum::<f32>() / AREA as f32;
+        luma.average = columns.iter().sum::<f32>() / AREA as f32;
         if luma.average > 4.0 {
             return false;
         }
@@ -247,20 +324,20 @@ fn add_columns<const W: usize>(
     blur::<W>(&mut errors, height);
     let mut errors = RowsMut::<_, W>::new((&mut errors, W), height);
     let luma_rows = Rows::<_, SIZE>::new((&luma.values, SIZE), SIZE);
-    let mut totals = RowsMut::<_, W>::new((totals, stride), height);
-    let mut weights = RowsMut::<_, W>::new((weights, stride), height);
+    let mut totals = RowsMut::<_, W>::new((&mut sums.totals, W), height);
+    let mut weights = RowsMut::<_, W>::new((&mut sums.weights, W), height);
     for y in 0..height {
         let errors = errors.row(y);
         if shifts.is_some() {
             // Color follows luma.
             let luma = luma_rows.row(y << shift_y);
             for x in 0..W {
-                errors[x] = (25.0 * errors[x] + 4.0 * luma[(x << shift_x) % SIZE]) / 29.0;
+                errors[x] = 25.0 / 29.0 * errors[x] + 4.0 / 29.0 * luma[(x << shift_x) % SIZE];
             }
         }
         let (predicted, totals, weights) = (predicted.row(y), totals.row(y), weights.row(y));
         for x in 0..W {
-            let error = (5.0 * errors[x] + luma.average) / 6.0;
+            let error = 5.0 / 6.0 * errors[x] + 1.0 / 6.0 * luma.average;
             // Close to exp(-error), but without a tail
             let root = (1.0 - error / 4.0).max(0.0);
             let weight = (root * root) * (root * root);
@@ -284,7 +361,7 @@ fn blur<const W: usize>(values: &mut [f32; AREA], height: usize) {
         around[W + 2..W + 4].fill(row[W - 1]);
         for x in 0..W {
             let sum = around[x] + around[x + 1] + around[x + 2] + around[x + 3] + around[x + 4];
-            row[x] = sum / 25.0;
+            row[x] = 1.0 / 25.0 * sum;
         }
     }
     let old = *values;

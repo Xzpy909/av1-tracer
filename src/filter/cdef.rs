@@ -5,10 +5,10 @@ use super::CodedFrame;
 use crate::grid::Grid;
 use crate::header::{CdefStrength, FrameHeader, FrameSize};
 use crate::simd::{dispatch, Rows, RowsMut, Shorts, Simd};
-use std::ops::Range;
+use std::ops::{DerefMut, Range};
 
 /// How far the filter looks, in samples.
-const REACH: usize = 2;
+pub(crate) const REACH: usize = 2;
 /// Stands for samples outside of the frame. It is so different from all others that it has no
 /// influence on them. With a sign it is below all of them, and without one it is above.
 const OUTSIDE: u16 = 0x8000;
@@ -21,11 +21,11 @@ pub(super) fn is_used(header: &FrameHeader) -> bool {
 
 /// Filters some rows of luma samples, and the same part of the other planes. `outputs` has a copy
 /// of the samples. The input has space around the frame, which `mark_outside` must have filled.
-pub(crate) fn filter_directions(
+pub(crate) fn filter_directions<D: DerefMut<Target = [u16]>>(
     frame: &CodedFrame,
     rows: Range<usize>,
     inputs: &[Grid<u16>],
-    outputs: &mut [Grid<u16>],
+    outputs: &mut [Grid<u16, D>],
 ) {
     let cdef = &frame.header.cdef;
     let mut blocks = Vec::with_capacity(16);
@@ -109,7 +109,21 @@ pub(crate) struct Block {
     variance: i32,
 }
 
+/// One more than the largest value of `Block::clarity`.
+pub(crate) const CLARITIES: usize = 14;
+
 impl Block {
+    /// How clear the direction is, in a few steps. This is 0 if there is none.
+    pub fn clarity(&self) -> usize {
+        match self.variance {
+            0 => 0,
+            variance => {
+                let log2 = (variance >> 6).checked_ilog2().unwrap_or(0) as usize;
+                (1 + log2).min(CLARITIES - 1)
+            }
+        }
+    }
+
     /// The position in a plane, in samples.
     pub fn place(&self, (shift_x, shift_y): (usize, usize)) -> (usize, usize) {
         ((self.row * 4) >> shift_y, (self.column * 4) >> shift_x)
@@ -221,24 +235,31 @@ impl Filter {
     }
 
     /// Finds out how to filter a block.
-    pub fn kernel(&self, block: &Block) -> Kernel {
+    fn kernel(&self, block: &Block) -> Kernel {
+        Kernel { direction: self.direction(block), ..self.kernel_for(block.clarity()) }
+    }
+
+    /// The direction of the lines in a block, in this plane. This is 0 if the filter has no strength
+    /// along the lines.
+    pub fn direction(&self, block: &Block) -> usize {
+        match self.shifts {
+            _ if self.strength.primary == 0 => 0,
+            (1, 0) => [7, 0, 2, 4, 5, 6, 6, 6][block.direction],
+            (0, 1) => [1, 2, 2, 2, 3, 4, 6, 0][block.direction],
+            _ => block.direction,
+        }
+    }
+
+    /// How to filter all blocks with the same clarity, without their direction.
+    pub fn kernel_for(&self, clarity: usize) -> Kernel {
         let shift = self.bit_depth - 8;
         let mut primary = i32::from(self.strength.primary) << shift;
         let secondary = i32::from(self.strength.secondary) << shift;
-        let mut direction = if primary > 0 { block.direction } else { 0 };
         if self.is_luma {
             // Weaker where there is no clear direction
-            let clarity = (block.variance >> 6).checked_ilog2().map_or(0, |log2| log2.min(12));
-            let is_flat = block.variance == 0;
-            primary = if is_flat { 0 } else { (primary * (4 + clarity as i32) + 8) >> 4 };
-        } else if primary > 0 {
-            direction = match self.shifts {
-                (1, 0) => [7, 0, 2, 4, 5, 6, 6, 6][direction],
-                (0, 1) => [1, 2, 2, 2, 3, 4, 6, 0][direction],
-                _ => direction,
-            };
+            primary = if clarity == 0 { 0 } else { (primary * (3 + clarity as i32) + 8) >> 4 };
         }
-        Kernel::new([primary, secondary], self.damping, self.bit_depth, direction)
+        Kernel::new([primary, secondary], self.damping, self.bit_depth, 0)
     }
 }
 

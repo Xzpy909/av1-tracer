@@ -248,9 +248,7 @@ impl Frame {
             if all_bits(samples) > max {
                 return Err(EncodeError::Invalid("a sample is too large for the bit depth"));
             }
-            let mut grid = Grid::new(0..height, 0..width, 0);
-            grid.tail_mut(0, 0).copy_from_slice(samples);
-            grids.push(grid);
+            grids.push(Grid::from_data(0..height, 0..width, samples.to_vec()));
         }
         Ok(Self::from_planes(size, bit_depth, layout, color, grids))
     }
@@ -272,34 +270,38 @@ impl Frame {
     /// With fewer bits, the values are rounded. Going back from more bits gives the same frame
     /// again.
     pub fn with_bit_depth(&self, bit_depth: u8) -> Result<Frame, EncodeError> {
-        check_bit_depth(bit_depth)?;
+        let conversion = self.conversion(bit_depth)?;
         if bit_depth == self.bit_depth() {
             return Ok(self.clone());
         }
         let Picture { size, layout, color, .. } = *self.picture;
-        let convert = |has_middle| {
-            converted_values((self.bit_depth(), bit_depth), color.full_range, has_middle)
-        };
-        // RGB has no color planes with gray in the middle.
-        let values = [convert(false), convert(color.matrix != 0)];
-        let shift = u32::from(bit_depth.saturating_sub(self.bit_depth()));
         let planes = self.planes().enumerate().map(|(i, plane)| {
-            let values = &values[i.min(1)];
-            // Most often, there are only new bits at the end. This is much faster than the table.
-            let is_shifted = (0..).zip(values).all(|(sample, &value)| value == sample << shift);
             let mut output = Grid::new(0..plane.height(), 0..plane.width(), 0);
             for (y, row) in plane.rows().enumerate() {
-                let places = output.row_mut(y, 0..row.len()).iter_mut().zip(row);
-                match is_shifted {
-                    true => places.for_each(|(output, &sample)| *output = sample << shift),
-                    false => {
-                        places.for_each(|(output, &sample)| *output = values[usize::from(sample)])
-                    }
-                }
+                conversion.convert(i, row, output.row_mut(y, 0..row.len()));
             }
             output
         });
         Ok(Self::from_planes(size, bit_depth, layout, color, planes.collect()))
+    }
+
+    /// How to get another number of bits per sample.
+    pub(crate) fn conversion(&self, bit_depth: u8) -> Result<Conversion, EncodeError> {
+        check_bit_depth(bit_depth)?;
+        let color = self.color();
+        let change = |has_middle| {
+            let shift = u32::from(bit_depth.saturating_sub(self.bit_depth()));
+            let values =
+                converted_values((self.bit_depth(), bit_depth), color.full_range, has_middle);
+            let is_shifted = (0..).zip(&values).all(|(sample, &value)| value == sample << shift);
+            if is_shifted {
+                Change::Shift(shift)
+            } else {
+                Change::Table(values)
+            }
+        };
+        // RGB has no color planes with gray in the middle.
+        Ok(Conversion { bit_depth, changes: [change(false), change(color.matrix != 0)] })
     }
 
     /// The width in samples of the first plane.
@@ -348,6 +350,35 @@ impl Frame {
 /// looking at each of them.
 pub(crate) fn all_bits(samples: &[u16]) -> u16 {
     samples.iter().fold(0, |bits, &sample| bits | sample)
+}
+
+/// How to change the number of bits per sample.
+pub(crate) struct Conversion {
+    /// The new number.
+    pub bit_depth: u8,
+    /// For the first plane, and for the others.
+    changes: [Change; 2],
+}
+
+enum Change {
+    /// There are only new bits at the end. This is the most frequent change, and much faster than
+    /// the other one.
+    Shift(u32),
+    /// The new value for each one.
+    Table(Vec<u16>),
+}
+
+impl Conversion {
+    /// Converts some samples of a plane.
+    pub fn convert(&self, plane: usize, samples: &[u16], output: &mut [u16]) {
+        let places = output.iter_mut().zip(samples);
+        match &self.changes[plane.min(1)] {
+            Change::Shift(shift) => places.for_each(|(output, &sample)| *output = sample << shift),
+            Change::Table(values) => {
+                places.for_each(|(output, &sample)| *output = values[usize::from(sample)])
+            }
+        }
+    }
 }
 
 /// What becomes of each value of a sample if the number of bits changes from the first to the second

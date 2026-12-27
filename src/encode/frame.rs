@@ -3,7 +3,7 @@
 use super::bits::{write_obu, BitWriter};
 use super::copies::{Copies, Finished};
 use super::effort::{Effort, Kind};
-use super::filters::{ChosenFilters, Filters};
+use super::filters::Filters;
 use super::group::References;
 use super::headers;
 use super::motion::{guess_motion, Guesses};
@@ -15,7 +15,7 @@ use super::search::SUPERBLOCK_LOG2;
 use super::tile::{search_frame, SearchedFrame};
 use crate::block::{BlockInfo, BlockSize};
 use crate::cdf::Cdfs;
-use crate::frame::{Frame, Picture, Reference};
+use crate::frame::{Conversion, Frame, Picture, Reference};
 use crate::grid::Grid;
 use crate::header::{
     FilmGrain, FrameHeader, FrameSize, Segmentation, SequenceHeader, StreamInfo, ALTREF_FRAME,
@@ -49,6 +49,13 @@ pub(super) struct Original {
 
 impl Original {
     pub fn new(frame: &Frame, threads: &Threads) -> Self {
+        let conversion =
+            frame.conversion(frame.bit_depth()).expect("frames have a valid bit depth");
+        Self::converted(frame, &conversion, threads)
+    }
+
+    /// The same with another number of bits per sample.
+    pub fn converted(frame: &Frame, conversion: &Conversion, threads: &Threads) -> Self {
         let size = FrameSize::new(frame.width(), frame.height());
         let planes = frame.planes().enumerate().map(|(i, plane)| {
             let (shift_x, shift_y) = if i > 0 { frame.layout().shifts() } else { (0, 0) };
@@ -58,16 +65,15 @@ impl Original {
             threads.fill_rows(output.data_mut(), width, SUPERBLOCK, |y, row| {
                 let samples = plane.row(y.min(plane.height() - 1));
                 let (inside, outside) = row.split_at_mut(samples.len());
-                inside.copy_from_slice(samples);
-                outside.fill(samples[samples.len() - 1]);
+                conversion.convert(i, samples, inside);
+                outside.fill(inside[samples.len() - 1]);
             });
             output
         });
-        let (planes, bit_depth) = (planes.collect(), frame.bit_depth());
-        Self::from_picture(
-            Picture::from_planes(size, bit_depth, frame.layout(), frame.color(), planes),
-            threads,
-        )
+        let planes = planes.collect();
+        let picture =
+            Picture::from_planes(size, conversion.bit_depth, frame.layout(), frame.color(), planes);
+        Self::from_picture(picture, threads)
     }
 
     /// The same frame with other samples.
@@ -296,14 +302,11 @@ pub(super) fn encode_frame(
         progress: original.progress.as_ref(),
         effort,
     };
-    let SearchedFrame { mut planes, grids, tiles } = search_frame(&context, threads);
+    let SearchedFrame { planes, grids, tiles } = search_frame(&context, threads);
     let weights = usual_weights(sequence, &header);
     let filters = Filters { sequence, source, grids, weights, quality, effort, threads };
     let mut filtered_header = header.clone();
-    let chosen = match header.intrabc {
-        true => ChosenFilters::none(&size),
-        false => filters.run(&mut filtered_header, context.cdfs, &mut planes),
-    };
+    let (chosen, planes) = filters.run(&mut filtered_header, context.cdfs, planes);
     let blocks = filters.grids.blocks;
     let context = FrameContext { header: &filtered_header, ..context };
     let written = threads.in_parallel(tiles, |tile| tile.write(&context, &chosen));

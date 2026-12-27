@@ -2,7 +2,7 @@
 
 use super::frame::Original;
 use crate::grid::Grid;
-use crate::simd::{dispatch, Simd};
+use crate::simd::{dispatch, Rows, Simd};
 use crate::threads::Threads;
 
 /// The largest number of colors in a palette.
@@ -489,45 +489,106 @@ pub(super) fn few_colors(original: &Original, threads: &Threads) -> f32 {
 /// most screen recordings. This is stricter than `few_colors`, because the edges of black bars
 /// and smooth drawings have few colors, too, but do not gain from palettes.
 pub(super) fn has_sharp_shapes(original: &Original, threads: &Threads) -> bool {
-    /// The size of the parts to look at.
-    const SIZE: usize = 16;
     /// The smallest share of parts with shapes, in percent of those that have more than one color.
     const MIN_SHARE: f32 = 1.2;
     let samples = &original.planes()[0];
     let min_contrast = 32 << (original.picture.bit_depth - 8);
     let size = &original.picture.size;
-    let (rows, columns) = (size.height / SIZE, size.width / SIZE);
+    let (rows, columns) = (size.height / SHAPE_SIZE, size.width / SHAPE_SIZE);
     let found = threads.in_parallel((0..rows).collect(), |row| {
-        let (mut shapes, mut all) = (0, 0);
-        for column in 0..columns {
-            let lines = (row * SIZE..(row + 1) * SIZE)
-                .map(|y| samples.row(y, column * SIZE..(column + 1) * SIZE));
-            let mut part = [[0; SIZE]; SIZE];
-            part.iter_mut().zip(lines).for_each(|(output, line)| output.copy_from_slice(line));
-            all += usize::from(part.as_flattened().iter().any(|&s| s != part[0][0]));
-            shapes += usize::from(is_shape(&part, min_contrast));
-        }
-        (shapes, all)
+        let samples = (samples.tail(row * SHAPE_SIZE, 0), samples.stride());
+        count_shapes(samples, columns, min_contrast)
     });
-    let sum = |a: (usize, usize), b: (usize, usize)| (a.0 + b.0, a.1 + b.1);
-    let (shapes, all) = found.into_iter().fold((0, 0), sum);
+    let (shapes, all) = found.into_iter().fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
     shapes as f32 * 100.0 > all as f32 * MIN_SHARE
 }
 
-/// Whether at least half of a square has exactly the same color, there is some of it in each row and
-/// column, and other samples are much brighter or darker.
-fn is_shape<const SIZE: usize>(part: &[[u16; SIZE]; SIZE], min_contrast: u16) -> bool {
-    let samples = part.as_flattened();
-    let (min, max) = samples.iter().fold((u16::MAX, 0), |(a, b), &s| (a.min(s), b.max(s)));
-    if max - min < min_contrast {
-        return false;
+/// The size of the squares where `has_sharp_shapes` looks for shapes.
+const SHAPE_SIZE: usize = 16;
+
+dispatch! {
+    /// Counts how many squares next to each other have a shape in them, and how many have more than
+    /// one color.
+    fn count_shapes(
+        samples: (&[u16], usize),
+        squares: usize,
+        min_contrast: u16,
+    ) -> (usize, usize) = count_shapes_with;
+}
+
+/// The compiler turns this into vector instructions.
+#[inline(always)]
+fn count_shapes_with(
+    _: impl Simd,
+    (samples, stride): (&[u16], usize),
+    squares: usize,
+    min_contrast: u16,
+) -> (usize, usize) {
+    let (mut shapes, mut all) = (0, 0);
+    for i in 0..squares {
+        let square = Rows::new((&samples[i * SHAPE_SIZE..], stride), SHAPE_SIZE);
+        let (mut min, mut max) = (*square.row(0), *square.row(0));
+        for y in 1..SHAPE_SIZE {
+            let row = square.row(y);
+            for x in 0..SHAPE_SIZE {
+                (min[x], max[x]) = (min[x].min(row[x]), max[x].max(row[x]));
+            }
+        }
+        let (min, max) =
+            (min.into_iter().fold(u16::MAX, u16::min), max.into_iter().fold(0, u16::max));
+        all += usize::from(min < max);
+        // Other samples have to be much brighter or darker than the background.
+        shapes += usize::from(max - min >= min_contrast && has_background(square));
     }
-    // If half of the samples are the same, that is the one in the middle.
-    let mut sorted = samples.to_vec();
-    let background = *sorted.select_nth_unstable(samples.len() / 2).1;
-    samples.iter().filter(|&&s| s == background).count() * 2 >= samples.len()
-        && part.iter().all(|row| row.contains(&background))
-        && (0..SIZE).all(|x| part.iter().any(|row| row[x] == background))
+    (shapes, all)
+}
+
+/// Whether at least half of a square has exactly the same color, and there is some of it in each row
+/// and column.
+#[inline(always)]
+fn has_background(square: Rows<u16, SHAPE_SIZE>) -> bool {
+    /// This number of samples is one half.
+    const HALF: u16 = (SHAPE_SIZE * SHAPE_SIZE / 2) as u16;
+    // In each column, samples vote for their color, and two with different colors cancel each other
+    // out. If more than half of all samples have the same color, then this is also what is left when
+    // the columns cancel each other out. For exactly one half, this needs one of the others less. So
+    // the first sample does not vote.
+    let (mut colors, mut votes) = (*square.row(0), [1; SHAPE_SIZE]);
+    votes[0] = 0u16;
+    for y in 1..SHAPE_SIZE {
+        let row = square.row(y);
+        for x in 0..SHAPE_SIZE {
+            let color = if votes[x] == 0 { row[x] } else { colors[x] };
+            votes[x] = if color == row[x] { votes[x] + 1 } else { votes[x].wrapping_sub(1) };
+            colors[x] = color;
+        }
+    }
+    let winner = colors.into_iter().zip(votes).fold((0, 0), |(color, votes), (other, more)| {
+        match color == other {
+            true => (color, votes + more),
+            false if votes < more => (other, more - votes),
+            false => (color, votes - more),
+        }
+    });
+    for color in [square.row(0)[0], winner.0] {
+        let (mut darker, mut same, mut is_in_rows) = ([0; SHAPE_SIZE], [0; SHAPE_SIZE], true);
+        for y in 0..SHAPE_SIZE {
+            let (row, mut count) = (square.row(y), 0);
+            for x in 0..SHAPE_SIZE {
+                let is_same = u16::from(row[x] == color);
+                darker[x] += u16::from(row[x] < color);
+                same[x] += is_same;
+                count += is_same;
+            }
+            is_in_rows &= count > 0;
+        }
+        let (darker, count) = (darker.iter().sum::<u16>(), same.iter().sum::<u16>());
+        // The background also has to be the color in the middle if all samples are sorted.
+        if count >= HALF && darker <= HALF && darker + count > HALF {
+            return is_in_rows && same.iter().all(|&count| count > 0);
+        }
+    }
+    false
 }
 
 /// Whether a square has few colors, and a high contrast between them. The last bits of the samples
@@ -567,17 +628,52 @@ mod tests {
 
     #[test]
     fn letters_are_shapes_but_edges_are_not() {
-        let part = |sample: fn(usize, usize) -> u16| {
-            is_shape(
-                &std::array::from_fn::<_, 16, _>(|y| std::array::from_fn(|x| sample(x, y))),
-                32,
-            )
+        let is_shape = |sample: fn(usize, usize) -> u16| {
+            let samples: Vec<u16> = (0..256).map(|i| sample(i % 16, i / 16)).collect();
+            count_shapes((&samples, 16), 1, 32) == (1, 1)
         };
-        assert!(part(|x, y| if x % 5 == 1 && y % 8 < 6 { 20 } else { 230 }));
+        assert!(is_shape(|x, y| if x % 5 == 1 && y % 8 < 6 { 20 } else { 230 }));
         // A low contrast, the edge of a black bar, and a smooth drawing
-        assert!(!part(|x, y| if x % 5 == 1 && y % 8 < 6 { 210 } else { 230 }));
-        assert!(!part(|x, y| if y < 9 { 16 } else { 90 + x as u16 }));
-        assert!(!part(|x, y| 60 + 9 * (x + y) as u16));
+        assert!(!is_shape(|x, y| if x % 5 == 1 && y % 8 < 6 { 210 } else { 230 }));
+        assert!(!is_shape(|x, y| if y < 9 { 16 } else { 90 + x as u16 }));
+        assert!(!is_shape(|x, y| 60 + 9 * (x + y) as u16));
+    }
+
+    #[inline(always)]
+    fn check_shapes<S: Simd>(simd: S) {
+        let mut random = Random::new(5);
+        let mut found = [0; 2];
+        for i in 0..2000 {
+            // Often, just about half of the samples have the same color.
+            let (color, others) = (random.below(4) as u16 * 100, 1 + random.below(3));
+            let mut samples = [0; 256].map(|_: u16| random.below(others) as u16 * 100 + 100);
+            let count = 124 + random.below(9);
+            for sample in &mut samples[..count] {
+                *sample = color;
+            }
+            for i in (1..256).rev() {
+                samples.swap(i, random.below(i + 1));
+            }
+            if i % 4 == 0 {
+                samples[random.below(16) * 16..][..16].fill(color + 100);
+            }
+            let mut sorted = samples;
+            sorted.sort_unstable();
+            let background = sorted[128];
+            let is_shape = sorted[255] - sorted[0] >= 150
+                && samples.iter().filter(|&&sample| sample == background).count() >= 128
+                && samples.chunks(16).all(|row| row.contains(&background))
+                && (0..16).all(|x| samples.chunks(16).any(|row| row[x] == background));
+            let (shapes, all) = count_shapes_with(simd, (&samples, 16), 1, 150);
+            assert_eq!((shapes == 1, all == 1), (is_shape, sorted[0] < sorted[255]));
+            found[shapes] += 1;
+        }
+        assert!(found.iter().all(|&count| count > 200), "{found:?}");
+    }
+
+    #[test]
+    fn shapes_have_a_background() {
+        with_all_vectors!(check_shapes());
     }
 
     #[test]

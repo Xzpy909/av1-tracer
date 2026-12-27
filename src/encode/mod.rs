@@ -16,6 +16,7 @@ mod group;
 mod headers;
 mod importance;
 mod levels;
+mod logarithm;
 mod matrix;
 mod motion;
 mod palette;
@@ -232,7 +233,7 @@ impl Encoder {
         let size = FrameSize::new(frame.width(), frame.height());
         check_color(frame.layout(), &frame.color())?;
         let bit_depth = self.settings.bit_depth.unwrap_or(frame.bit_depth().max(10));
-        let frame = &frame.with_bit_depth(bit_depth)?;
+        let conversion = frame.conversion(bit_depth)?;
         let usual = sequence_header(&size, bit_depth, frame.layout(), frame.color());
         let sequence = SequenceHeader {
             info: StreamInfo { film_grain: self.settings.film_grain > 0, ..usual.info },
@@ -246,7 +247,7 @@ impl Encoder {
             return Err(EncodeError::Invalid("a frame has another size or format than the first"));
         }
         self.sequence = Some(sequence);
-        let mut original = Original::new(frame, &self.threads);
+        let mut original = Original::converted(frame, &conversion, &self.threads);
         if let Some(last) = self.waiting.back().or(self.earlier.last()) {
             original.starts_scene = is_new_scene(&last.luma, &original.luma);
         }

@@ -2,7 +2,7 @@
 
 use super::color::luma_weights;
 use super::Image;
-use crate::grid::{split_into_bands, Grid};
+use crate::grid::{split_into_bands, Grid, GridMut};
 use crate::header::{ChromaLayout, ColorInfo};
 use crate::simd::{dispatch, Simd};
 use crate::threads::Threads;
@@ -70,12 +70,13 @@ pub(super) fn to_planes<T: Copy + Into<f32> + Sync>(
     let (shift_x, shift_y) = shifts(planes.len() - 1);
     let bands = split_into_bands(&mut planes, 0..height, ROWS, |plane| shifts(plane).1);
     let work = samples.chunks(ROWS * width * channels).zip(bands).collect();
-    threads.in_parallel(work, |(samples, mut planes): (&[T], Vec<_>)| {
+    threads.in_parallel(work, |(samples, mut planes): (&[T], Vec<GridMut<u16>>)| {
+        let mut lines: Vec<_> = planes.iter_mut().map(GridMut::lines_mut).collect();
         let mut differences = [(); 2].map(|_| vec![0.0; width]);
         let mut sums = [(); 2].map(|_| vec![0.0; (width + shift_x) >> shift_x]);
         for rows in samples.chunks((width * channels) << shift_y) {
             sums.iter_mut().for_each(|sums| sums.fill(0.0));
-            for (row, luma) in rows.chunks_exact(width * channels).zip(planes[0].by_ref()) {
+            for (row, luma) in rows.chunks_exact(width * channels).zip(lines[0].by_ref()) {
                 split_colors(&colors, row, channels, luma, &mut differences);
                 for (sums, differences) in sums.iter_mut().zip(&differences) {
                     add_differences(differences, 1 << shift_x, sums);
@@ -83,12 +84,12 @@ pub(super) fn to_planes<T: Copy + Into<f32> + Sync>(
             }
             let count = (rows.len() / (width * channels)) << shift_x;
             let factors = [blue, red].map(|weight| 0.5 / (1.0 - weight) / count as f32);
-            for ((plane, sums), factor) in planes[1..].iter_mut().zip(&mut sums).zip(factors) {
+            for ((lines, sums), factor) in lines[1..].iter_mut().zip(&mut sums).zip(factors) {
                 if width % (1 << shift_x) > 0 {
                     // The last one has only half as many pixels.
                     sums[width >> shift_x] *= 2.0;
                 }
-                let line = plane.next().expect("there is a row for every other one");
+                let line = lines.next().expect("there is a row for every other one");
                 store_differences(sums, factor, middle, colors.max, line);
             }
         }

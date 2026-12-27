@@ -4,6 +4,7 @@ use super::Filters;
 use crate::encode::quality::{BIT_PRICE, WEIGHT_SIZE};
 use crate::filter::cdef::{
     add_blocks, add_primary, add_secondary, change, mark_outside, neighbors, Block, Filter, Kernel,
+    CLARITIES,
 };
 use crate::filter::CodedFrame;
 use crate::grid::Grid;
@@ -31,9 +32,35 @@ const STRENGTHS: [(u8, u8); 16] = [
     (15, 0),
 ];
 
+/// The first one that filters along the lines.
+const FIRST_ALONG: usize = 4;
+
 /// The errors of 64x64 areas after filtering them, for luma and color and for each strength. Each
 /// entry has the errors of all areas.
 type Errors = [[Vec<f32>; STRENGTHS.len()]; 2];
+
+/// The filters with all strengths. Their direction is missing.
+type Kernels = [Kernel; STRENGTHS.len()];
+
+/// How to filter the blocks of a plane with each strength.
+struct PlaneFilters {
+    /// One of those with a strength along the lines.
+    along: Filter,
+    /// The filters for each clarity of blocks.
+    kernels: [Kernels; CLARITIES],
+}
+
+impl PlaneFilters {
+    fn new(frame: &CodedFrame, plane: usize) -> Self {
+        let filters = STRENGTHS.map(|strength| Filter::new(frame, plane, to_header(strength)));
+        PlaneFilters {
+            kernels: std::array::from_fn(|clarity| {
+                filters.each_ref().map(|filter| filter.kernel_for(clarity))
+            }),
+            along: Filter::new(frame, plane, to_header(STRENGTHS[FIRST_ALONG])),
+        }
+    }
+}
 
 impl Filters<'_> {
     /// Finds the strengths that bring the frame closest to the source. Returns the choice for
@@ -50,6 +77,8 @@ impl Filters<'_> {
         let frame = self.frame(header, &choices);
         mark_outside(&frame, 0..size.mi_rows * 4, planes);
         let planes = &*planes;
+        let filters = (0..planes.len()).map(|plane| PlaneFilters::new(&frame, plane));
+        let filters: Vec<PlaneFilters> = filters.collect();
         let results = self.threads.in_parallel((0..rows).collect(), |row| {
             let mut errors = Errors::default();
             let mut areas = Vec::new();
@@ -61,7 +90,7 @@ impl Filters<'_> {
                 }
                 if !blocks.is_empty() {
                     areas.push((row, column));
-                    self.measure_area(&frame, planes, &mut blocks, &mut errors);
+                    self.measure_area(&frame, planes, &filters, &mut blocks, &mut errors);
                 }
             }
             (areas, errors)
@@ -86,6 +115,7 @@ impl Filters<'_> {
         &self,
         frame: &CodedFrame,
         planes: &[Grid<u16>],
+        filters: &[PlaneFilters],
         blocks: &mut Vec<Block>,
         errors: &mut Errors,
     ) {
@@ -100,8 +130,7 @@ impl Filters<'_> {
             block.find_direction(&planes[0], frame.sequence.info.bit_depth);
         }
         let mut sums = [[0.0; STRENGTHS.len()]; 2];
-        for (plane, samples) in planes.iter().enumerate() {
-            let filters = STRENGTHS.map(|strength| Filter::new(frame, plane, to_header(strength)));
+        for (plane, (samples, filters)) in planes.iter().zip(filters).enumerate() {
             let shifts = frame.shifts(plane);
             let height = 8 >> shifts.1;
             let input = (samples.data(), samples.stride());
@@ -111,17 +140,20 @@ impl Filters<'_> {
                 let (y, x) = block.place(shifts);
                 let source = (self.source[plane].tail(y, x), self.source[plane].stride());
                 let place = samples.index(y, x);
-                let kernels = std::array::from_fn(|i| filters[i].kernel(block));
+                let kernels = &filters.kernels[block.clarity()];
+                let direction = filters.along.direction(block);
                 let results = match shifts.0 {
                     0 => try_strengths(
-                        &kernels,
+                        kernels,
+                        direction,
                         Rows::<_, 8>::new(source, height),
                         input,
                         place,
                         height,
                     ),
                     _ => try_strengths(
-                        &kernels,
+                        kernels,
+                        direction,
                         Rows::<_, 4>::new(source, height),
                         input,
                         place,
@@ -177,7 +209,8 @@ struct Results {
 dispatch! {
     /// Filters a block with all strengths. The color planes only need the errors.
     fn try_strengths[const W: usize](
-        kernels: &[Kernel; STRENGTHS.len()],
+        kernels: &Kernels,
+        direction: usize,
         source: Rows<u16, W>,
         input: (&[u16], usize),
         place: usize,
@@ -188,7 +221,8 @@ dispatch! {
 #[inline(always)]
 fn try_block<S: Simd, const W: usize>(
     simd: S,
-    kernels: &[Kernel; STRENGTHS.len()],
+    kernels: &Kernels,
+    direction: usize,
     source: Rows<u16, W>,
     input: (&[u16], usize),
     place: usize,
@@ -196,9 +230,9 @@ fn try_block<S: Simd, const W: usize>(
 ) -> Results {
     // The smallest blocks have 16 samples.
     if W == 4 {
-        try_rows(simd.eight(), kernels, source, input, place, height)
+        try_rows(simd.eight(), kernels, direction, source, input, place, height)
     } else {
-        try_rows(simd, kernels, source, input, place, height)
+        try_rows(simd, kernels, direction, source, input, place, height)
     }
 }
 
@@ -207,7 +241,8 @@ fn try_block<S: Simd, const W: usize>(
 #[inline(always)]
 fn try_rows<S: Simd, const W: usize>(
     simd: S,
-    kernels: &[Kernel; STRENGTHS.len()],
+    kernels: &Kernels,
+    direction: usize,
     source: Rows<u16, W>,
     input: (&[u16], usize),
     place: usize,
@@ -216,7 +251,7 @@ fn try_rows<S: Simd, const W: usize>(
     let zero = simd.shorts(0);
     let samples = Rows::<_, W>::new((&input.0[place..], input.1), height);
     // Without a filter along the lines, their direction does not matter.
-    let directions = [kernels[1].direction, kernels[4].direction];
+    let directions = [0, direction];
     let along = neighbors::<W>(input, place, height, directions[1]);
     let across = directions
         .map(|direction| [2, 6].map(|turn| neighbors::<W>(input, place, height, direction + turn)));
@@ -388,14 +423,15 @@ mod tests {
         // The last argument is only there to choose the width.
         fn check<S: Simd, const W: usize>(
             simd: S,
-            kernels: &[Kernel; STRENGTHS.len()],
+            kernels: &Kernels,
+            direction: usize,
             source: &[u16],
             input: &[u16],
             height: usize,
             _: [(); W],
         ) {
             let rows = Rows::<_, W>::new((source, 9), height);
-            let results = try_block(simd, kernels, rows, (input, STRIDE), PLACE, height);
+            let results = try_block(simd, kernels, direction, rows, (input, STRIDE), PLACE, height);
             for (kernel, result) in kernels.iter().zip(results.outputs) {
                 let (mut samples, mut squares, mut error) = (0, 0, 0);
                 for (y, x) in (0..height).flat_map(|y| (0..W).map(move |x| (y, x))) {
@@ -425,8 +461,8 @@ mod tests {
             });
             let input = surroundings(bit_depth, &mut random);
             let source: Vec<_> = (0..72).map(|_| random.below(1 << bit_depth) as u16).collect();
-            with_all_vectors!(check(&kernels, &source, &input, 8, [(); 8]));
-            with_all_vectors!(check(&kernels, &source, &input, [4, 8][i % 2], [(); 4]));
+            with_all_vectors!(check(&kernels, direction, &source, &input, 8, [(); 8]));
+            with_all_vectors!(check(&kernels, direction, &source, &input, [4, 8][i % 2], [(); 4]));
         }
     }
 }

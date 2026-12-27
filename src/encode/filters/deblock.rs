@@ -108,19 +108,19 @@ impl Filters<'_> {
     }
 
     /// Smooths the edges in all planes, if the filter is on.
-    pub(super) fn smooth_edges(
-        &self,
-        header: &FrameHeader,
-        inputs: &[Grid<u16>],
-        outputs: &mut [Grid<u16>],
-    ) {
-        let is_on = header.loop_filter.levels[..2] != [0, 0];
-        self.fill_in_bands(outputs, |rows| {
-            let smooth = |(i, plane): (usize, &Grid<u16>)| match is_on {
-                true => self.smooth_rows(header, i, plane, rows.clone()),
-                false => self.copy_rows(i, plane, &rows),
-            };
-            inputs.iter().enumerate().map(smooth).collect()
+    pub(super) fn smooth_edges(&self, header: &FrameHeader, planes: &mut [Grid<u16>]) {
+        let cdef = Grid::default();
+        let frame = self.frame(header, &cdef);
+        let deblock = Deblock::new(header, planes.len());
+        self.change_bands(planes, 0, |i, planes| {
+            let rows = i * BAND..(i + 1) * BAND;
+            deblock.smooth_vertical_edges(&frame, planes, rows.clone());
+            deblock.smooth_horizontal_edges(&frame, planes, rows.start + 1..rows.end);
+        });
+        // The edges between two of the bands lie in the middle of these.
+        self.change_bands(planes, BAND / 2, |i, planes| {
+            let row = (i + 1) * BAND;
+            deblock.smooth_horizontal_edges(&frame, planes, row..row + 1);
         });
     }
 

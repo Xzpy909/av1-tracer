@@ -1,14 +1,14 @@
 //! Encoding the tiles of a frame, which do not depend on each other.
 
 use super::edges::{Edge, Edges};
-use super::filters::{BlockGrids, ChosenFilters};
+use super::filters::{with_border, BlockGrids, ChosenFilters};
 use super::frame::FrameContext;
 use super::plan::{Plan, Square};
 use super::search::{RowEnd, Search, SUPERBLOCK, SUPERBLOCK_LOG2};
 use super::symbol::{Gap, SymbolEncoder, SymbolList, SymbolSink};
 use super::writer::BlockWriter;
 use crate::cdf::Cdfs;
-use crate::grid::{split_into_bands, Grid};
+use crate::grid::{split_into_bands, Grid, GridMut};
 use crate::pool::lock;
 use crate::threads::Threads;
 use crate::tile::coefficients::Levels;
@@ -18,17 +18,10 @@ use std::sync::Mutex;
 
 /// A frame whose blocks are decided. Only the filters are still missing.
 pub(super) struct SearchedFrame {
-    /// The samples that the decoder will get before the filters.
+    /// The samples that the decoder will get before the filters. The planes have a border.
     pub planes: Vec<Grid<u16>>,
     pub grids: BlockGrids,
     pub tiles: Vec<ListedTile>,
-}
-
-struct SearchedTile {
-    /// The planes of each row of superblocks, which also have some lines above it.
-    samples: Vec<Vec<Grid<u16>>>,
-    grids: BlockGrids,
-    symbols: ListedTile,
 }
 
 /// A tile that is ready to be written.
@@ -46,47 +39,29 @@ pub(super) fn search_frame(frame: &FrameContext, threads: &Threads) -> SearchedF
     let starts = [&frame.header.tiles.row_starts, &frame.header.tiles.column_starts];
     let [rows, columns] = starts.map(|starts| starts.windows(2).map(|ends| ends[0]..ends[1]));
     let areas = rows.flat_map(|rows| columns.clone().map(move |columns| (rows.clone(), columns)));
-    let tiles = threads
-        .in_parallel(areas.collect(), |(rows, columns)| search_tile(frame, rows, columns, threads));
-
-    let grid = |plane: &Grid<u16>| Grid::new(plane.rows(), plane.columns(), 0);
-    let mut planes: Vec<Grid<u16>> = frame.source.iter().map(grid).collect();
-    let shift = |plane: usize| frame.shifts(plane).1;
-    let end = planes[0].rows().end;
-    let bands = split_into_bands(&mut planes, 0..end, SUPERBLOCK * 4, shift);
+    let mut planes: Vec<Grid<u16>> = frame.source.iter().map(with_border).collect();
+    let rows = frame.source[0].rows();
+    let bands = split_into_bands(&mut planes, rows, SUPERBLOCK * 4, |plane| frame.shifts(plane).1);
     // There can be several tiles next to each other.
-    let mut parts: Vec<Vec<Vec<Grid<u16>>>> = bands.iter().map(|_| Vec::new()).collect();
-    let (mut grids, mut lists) = (Vec::new(), Vec::new());
-    for tile in tiles {
-        let first = tile.symbols.rows.start / SUPERBLOCK;
-        parts[first..].iter_mut().zip(tile.samples).for_each(|(parts, new)| parts.push(new));
-        grids.push(tile.grids);
-        lists.push(tile.symbols);
-    }
-    let work = bands.into_iter().zip(parts).enumerate().collect();
-    threads.in_parallel(work, |(row, (outputs, parts)): (usize, (Vec<_>, _))| {
-        for (plane, output) in outputs.into_iter().enumerate() {
-            for (y, line) in ((row * SUPERBLOCK * 4) >> shift(plane)..).zip(output) {
-                for samples in parts.iter().map(|planes| &planes[plane]) {
-                    line[samples.columns()].copy_from_slice(samples.row(y, samples.columns()));
-                }
-            }
-        }
+    let bands: Vec<_> = bands.into_iter().map(Mutex::new).collect();
+    let tiles = threads.in_parallel(areas.collect(), |(rows, columns)| {
+        let outputs = &bands[rows.start / SUPERBLOCK..];
+        search_tile(frame, rows, columns, outputs, threads)
     });
-    SearchedFrame {
-        planes,
-        grids: BlockGrids::join(grids, &frame.header.size, threads),
-        tiles: lists,
-    }
+    let (grids, tiles) = tiles.into_iter().unzip();
+    let grids = BlockGrids::join(grids, &frame.header.size, threads);
+    SearchedFrame { planes, grids, tiles }
 }
 
-/// Decides how to encode the blocks of a tile.
+/// Decides how to encode the blocks of a tile. `outputs` are the rows of all planes, for each row
+/// of superblocks from the first one of the tile on.
 fn search_tile(
     frame: &FrameContext,
     rows: Range<usize>,
     columns: Range<usize>,
+    outputs: &[Mutex<Vec<GridMut<u16>>>],
     threads: &Threads,
-) -> SearchedTile {
+) -> (BlockGrids, ListedTile) {
     let starts: Vec<usize> = rows.clone().step_by(SUPERBLOCK).collect();
     let ends: Vec<Mutex<RowEnd>> = starts.iter().map(|_| Mutex::default()).collect();
     let plans: Vec<Mutex<Option<Plan>>> = starts.iter().map(|_| Mutex::default()).collect();
@@ -99,21 +74,26 @@ fn search_tile(
             listing.add_row(&plan);
         }
     };
-    let searches = starts.iter().map(|_| (None, Vec::new())).collect();
+    // Those that have finished a row can go through another one.
+    let unused: Mutex<Vec<Box<Search>>> = Mutex::default();
+    let searches = starts.iter().map(|_| None).collect();
     let count = columns.len().div_ceil(SUPERBLOCK);
     // Each row stays two superblocks behind the one above.
-    let searches = threads.in_rows(searches, count, 2, |i, (started, samples)| {
-        let mut search = started.take().unwrap_or_else(|| {
-            Box::new(Search::new(frame, starts[i], rows.clone(), columns.clone()))
+    threads.in_rows(searches, count, 2, |i, started: &mut Option<Box<Search>>| {
+        let mut search = started.take().unwrap_or_else(|| match lock(&unused).pop() {
+            Some(mut search) => {
+                search.move_to(starts[i]);
+                search
+            }
+            None => Box::new(Search::new(frame, starts[i], rows.clone(), columns.clone())),
         });
         search.search_next(i.checked_sub(1).map(|above| &ends[above]), &ends[i]);
         if let Some(progress) = frame.progress {
             progress.add_superblock();
         }
         if search.is_finished() {
-            let (planes, plan) = search.finish();
-            *samples = planes;
-            *lock(&plans[i]) = Some(plan);
+            *lock(&plans[i]) = Some(search.finish(&mut lock(&outputs[i])));
+            lock(&unused).push(search);
             list_rows();
         } else {
             *started = Some(search);
@@ -124,11 +104,7 @@ fn search_tile(
     let Listing { finished, grids, symbols, cdfs, .. } =
         listing.into_inner().expect("a panic would have ended this function");
     assert_eq!(finished, starts.len());
-    SearchedTile {
-        samples: searches.into_iter().map(|(_, samples)| samples).collect(),
-        grids,
-        symbols: ListedTile { rows, columns, symbols, cdfs },
-    }
+    (grids, ListedTile { rows, columns, symbols, cdfs })
 }
 
 /// Lists the symbols of a tile, one row of superblocks after the other.

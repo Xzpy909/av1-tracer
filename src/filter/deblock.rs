@@ -2,10 +2,10 @@
 
 use super::CodedFrame;
 use crate::block::{mode, BlockInfo, TxSize};
-use crate::grid::Grid;
+use crate::grid::{Grid, GridMut};
 use crate::header::{FrameHeader, INTRA_FRAME};
 use crate::simd::{dispatch, Shorts, Simd};
-use std::ops::Range;
+use std::ops::{DerefMut, Range};
 
 const MAX_LEVEL: i32 = 63;
 
@@ -57,27 +57,27 @@ impl Deblock {
 
     /// Smooths the vertical edges in some rows, given in units of 4 luma samples. No edge has an
     /// influence on another one of the same direction, so the order does not matter.
-    pub fn smooth_vertical_edges(
+    pub fn smooth_vertical_edges<D: DerefMut<Target = [u16]>>(
         &self,
         frame: &CodedFrame,
-        planes: &mut [Grid<u16>],
+        planes: &mut [Grid<u16, D>],
         rows: Range<usize>,
     ) {
         for filter in self.filters(frame, Pass::Vertical) {
-            filter.filter_vertical_edges(&mut planes[filter.plane], rows.clone());
+            filter.filter_vertical_edges(planes[filter.plane].view_mut(), rows.clone());
         }
     }
 
     /// Smooths the horizontal edges at the top of some rows. Samples on both sides must have gone
     /// through the filter for vertical edges before.
-    pub fn smooth_horizontal_edges(
+    pub fn smooth_horizontal_edges<D: DerefMut<Target = [u16]>>(
         &self,
         frame: &CodedFrame,
-        planes: &mut [Grid<u16>],
+        planes: &mut [Grid<u16, D>],
         rows: Range<usize>,
     ) {
         for filter in self.filters(frame, Pass::Horizontal) {
-            filter.filter_horizontal_edges(&mut planes[filter.plane], rows.clone());
+            filter.filter_horizontal_edges(planes[filter.plane].view_mut(), rows.clone());
         }
     }
 
@@ -91,10 +91,10 @@ impl Deblock {
         [vertical, horizontal]: [Range<usize>; 2],
     ) {
         for filter in self.filters(frame, Pass::Vertical).filter(|filter| filter.plane == plane) {
-            filter.filter_vertical_edges(samples, vertical.clone());
+            filter.filter_vertical_edges(samples.view_mut(), vertical.clone());
         }
         for filter in self.filters(frame, Pass::Horizontal).filter(|filter| filter.plane == plane) {
-            filter.filter_horizontal_edges(samples, horizontal.clone());
+            filter.filter_horizontal_edges(samples.view_mut(), horizontal.clone());
         }
     }
 }
@@ -198,7 +198,7 @@ impl PlaneFilter<'_> {
         }
     }
 
-    fn filter_vertical_edges(&self, samples: &mut Grid<u16>, rows: Range<usize>) {
+    fn filter_vertical_edges(&self, mut samples: GridMut<u16>, rows: Range<usize>) {
         let stride = samples.stride();
         let step = 1 << self.shifts.1;
         let rows = rows.start..rows.end.min(self.header.size.height.div_ceil(4));
@@ -248,7 +248,7 @@ impl PlaneFilter<'_> {
         None
     }
 
-    fn filter_horizontal_edges(&self, samples: &mut Grid<u16>, rows: Range<usize>) {
+    fn filter_horizontal_edges(&self, mut samples: GridMut<u16>, rows: Range<usize>) {
         let (shift_x, shift_y) = self.shifts;
         let size = &self.header.size;
         let start = rows.start.next_multiple_of(1 << shift_y).max(1 << shift_y);
@@ -283,7 +283,7 @@ impl PlaneFilter<'_> {
                         }
                         _ => {
                             if let Some((edge, end)) = run {
-                                self.smooth_run(samples, y, edge, end);
+                                self.smooth_run(&mut samples, y, edge, end);
                             }
                             run = Some((Edge { place, reach, level }, place + 4));
                         }
@@ -292,13 +292,13 @@ impl PlaneFilter<'_> {
                 column = end;
             }
             if let Some((edge, end)) = run {
-                self.smooth_run(samples, y, edge, end);
+                self.smooth_run(&mut samples, y, edge, end);
             }
         }
     }
 
     /// Smooths a horizontal edge from its place up to an end.
-    fn smooth_run(&self, samples: &mut Grid<u16>, y: usize, edge: Edge, end: usize) {
+    fn smooth_run(&self, samples: &mut GridMut<u16>, y: usize, edge: Edge, end: usize) {
         let stride = samples.stride();
         let limits = Limits::new(self.header, edge.level, self.bit_depth);
         let samples = samples.tail_mut(y - edge.reach, edge.place);

@@ -32,7 +32,7 @@ use super::quality::Quality;
 use super::writer::BlockWriter;
 use crate::block::{BlockInfo, BlockSize};
 use crate::cdf::Cdfs;
-use crate::grid::Grid;
+use crate::grid::{Grid, GridMut};
 use crate::pool::lock;
 use crate::predict::cfl::LumaChanges;
 use crate::predict::intra::{EdgeFilter, IntraMode, IntraPredictor};
@@ -172,22 +172,8 @@ impl<'a> Search<'a> {
         tile_rows: Range<usize>,
         columns: Range<usize>,
     ) -> Self {
-        let end = columns.end.next_multiple_of(SUPERBLOCK);
-        let planes = (0..frame.sequence.planes()).map(|plane| {
-            let (shift_x, shift_y) = frame.shifts(plane);
-            let start = (row * 4) >> shift_y;
-            let rows = start.saturating_sub(1)..start + (64 >> shift_y);
-            Grid::new(rows, (columns.start * 4) >> shift_x..(end * 4) >> shift_x, 0)
-        });
-        let blocks = match frame.has_vectors() {
-            true => {
-                let rows = row.saturating_sub(ROWS_ABOVE)..row + SUPERBLOCK;
-                Grid::new(rows, columns.start..end, BlockInfo::default())
-            }
-            false => Grid::default(),
-        };
-        Search {
-            planes: planes.collect(),
+        let mut search = Search {
+            planes: vec![Grid::default(); frame.sequence.planes()],
             known: KnownParts::new(frame.shifts(1), &frame.header.size),
             edges: Edges::default(),
             cdfs: Box::new(frame.cdfs.clone()),
@@ -195,7 +181,7 @@ impl<'a> Search<'a> {
             costs: LevelCosts::default(),
             vector_costs: VectorCosts::default(),
             plan: Plan::default(),
-            blocks,
+            blocks: Grid::default(),
             coder: TransformCoder::default(),
             results: Results::default(),
             levels: Default::default(),
@@ -214,6 +200,26 @@ impl<'a> Search<'a> {
             tile_rows,
             columns,
             finished: 0,
+        };
+        search.move_to(row);
+        search
+    }
+
+    /// Prepares to go through another row in the same tile.
+    pub fn move_to(&mut self, row: usize) {
+        (self.row, self.finished, self.edges) = (row, 0, Edges::default());
+        let columns = self.columns.start..self.columns.end.next_multiple_of(SUPERBLOCK);
+        for (plane, samples) in self.planes.iter_mut().enumerate() {
+            let (shift_x, shift_y) = self.frame.shifts(plane);
+            let start = (row * 4) >> shift_y;
+            let rows = start.saturating_sub(1)..start + (64 >> shift_y);
+            samples.reuse(rows, (columns.start * 4) >> shift_x..(columns.end * 4) >> shift_x, 0);
+        }
+        if self.frame.has_vectors() {
+            let rows = row.saturating_sub(ROWS_ABOVE)..row + SUPERBLOCK;
+            self.blocks.reuse(rows, columns, BlockInfo::default());
+            // None of them has been decided.
+            self.blocks.data_mut().fill(BlockInfo::default());
         }
     }
 
@@ -243,10 +249,13 @@ impl<'a> Search<'a> {
         self.finished == self.count()
     }
 
-    /// The samples that the decoder will get before the filters, with one line above the row, and
-    /// what has been decided.
-    pub fn finish(self) -> (Vec<Grid<u16>>, Plan) {
-        (self.planes, self.plan)
+    /// Copies the samples that the decoder will get before the filters into the planes of the
+    /// frame, and returns what has been decided.
+    pub fn finish(&mut self, outputs: &mut [GridMut<u16>]) -> Plan {
+        for (samples, output) in self.planes.iter().zip(outputs) {
+            output.rows().for_each(|row| output.copy_row(samples, row, samples.columns()));
+        }
+        std::mem::take(&mut self.plan)
     }
 
     /// The number of superblocks in the row.
