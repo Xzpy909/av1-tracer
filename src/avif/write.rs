@@ -15,12 +15,21 @@ pub(super) struct NewItem {
     pub data: Vec<u8>,
     pub properties: Vec<NewProperty>,
     /// Items that this one refers to, and in which way. The numbers are indices.
-    pub references: Vec<(Kind, usize)>,
+    pub references: Vec<(Kind, Vec<usize>)>,
+    /// Whether this is an image that is not meant to be shown alone.
+    pub is_hidden: bool,
 }
 
 impl NewItem {
     pub fn new(kind: &Kind, data: Vec<u8>, properties: Vec<NewProperty>) -> Self {
-        NewItem { kind: *kind, content_type: b"", data, properties, references: Vec::new() }
+        NewItem {
+            kind: *kind,
+            content_type: b"",
+            data,
+            properties,
+            references: Vec::new(),
+            is_hidden: false,
+        }
     }
 }
 
@@ -47,12 +56,11 @@ impl NewProperty {
         })
     }
 
-    /// How many bits each channel has.
-    pub fn channels(info: &StreamInfo) -> Self {
+    /// How many channels there are, and how many bits each of them has.
+    pub fn channels(count: usize, bit_depth: u8) -> Self {
         Self::new(b"pixi", false, |output| {
-            let count = info.layout.planes();
             output.extend([0, 0, 0, 0, count as u8]);
-            output.extend(vec![info.bit_depth; count]);
+            output.extend(vec![bit_depth; count]);
         })
     }
 
@@ -125,7 +133,8 @@ fn profile_brand(info: &StreamInfo) -> Option<&'static Kind> {
     }
 }
 
-/// Makes a file. The first item is the main image, and `info` describes it.
+/// Makes a file. The first item is the main image, and `info` describes it. If there is an item of
+/// the kind `tmap`, it is a better version of the main image for programs that understand it.
 pub(super) fn write_file(items: &[NewItem], info: &StreamInfo) -> Result<Vec<u8>, EncodeError> {
     let size: usize = items.iter().map(|item| item.data.len()).sum();
     // There is some room left for the boxes in front of the data.
@@ -133,10 +142,12 @@ pub(super) fn write_file(items: &[NewItem], info: &StreamInfo) -> Result<Vec<u8>
         return Err(EncodeError::Unsupported("files of 4 GB"));
     }
     let number = |index: usize| (index as u16 + 1).to_be_bytes();
+    let better_version = items.iter().position(|item| &item.kind == b"tmap");
 
     let mut file = Vec::new();
     write_box(&mut file, b"ftyp", |output| {
         output.extend(b"avif\0\0\0\0avifmif1miaf");
+        output.extend(better_version.iter().flat_map(|_| b"tmap"));
         output.extend(profile_brand(info).into_iter().flatten());
     });
     // Where the file says where the data of each item starts
@@ -169,7 +180,7 @@ pub(super) fn write_file(items: &[NewItem], info: &StreamInfo) -> Result<Vec<u8>
             output.extend((items.len() as u16).to_be_bytes());
             for (i, item) in items.iter().enumerate() {
                 write_box(output, b"infe", |output| {
-                    output.extend([2, 0, 0, 0]);
+                    output.extend([2, 0, 0, u8::from(item.is_hidden)]);
                     output.extend(number(i));
                     output.extend([0; 2]);
                     output.extend(item.kind);
@@ -188,14 +199,25 @@ pub(super) fn write_file(items: &[NewItem], info: &StreamInfo) -> Result<Vec<u8>
                     for (kind, to) in &item.references {
                         write_box(output, kind, |output| {
                             output.extend(number(i));
-                            output.extend([0, 1]);
-                            output.extend(number(*to));
+                            output.extend((to.len() as u16).to_be_bytes());
+                            output.extend(to.iter().flat_map(|&to| number(to)));
                         });
                     }
                 }
             });
         }
         write_box(output, b"iprp", |output| write_properties(output, items));
+        if let Some(better_version) = better_version {
+            write_box(output, b"grpl", |output| {
+                // Images that replace each other. The best one comes first.
+                write_box(output, b"altr", |output| {
+                    // The number of the group must not be that of an item.
+                    let numbers = [items.len(), 1, better_version, 0].map(|i| i as u32 + 1);
+                    output.extend([0; 4]);
+                    output.extend(numbers.iter().flat_map(|number| number.to_be_bytes()));
+                });
+            });
+        }
     });
     write_box(&mut file, b"mdat", |output| {
         // The main image comes last. Programs can then show a part of it while the file is loading.

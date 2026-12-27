@@ -175,6 +175,8 @@ impl<'a> Colors<'a> {
 pub(super) enum Property<'a> {
     Av1Config(Av1Config<'a>),
     Size(u32, u32),
+    /// The bits per sample of the first channel.
+    Bits(u8),
     Colors(Colors<'a>),
     Transform(Transform),
     /// The name of the kind of an auxiliary image.
@@ -213,7 +215,9 @@ impl<'a> Property<'a> {
             }
             b"a1op" => Property::OperatingPoint(r.u8()?),
             b"lsel" => Property::Layer(r.u16()?),
-            b"a1lx" | b"pixi" | b"pasp" | b"clli" | b"mdcv" | b"cclv" | b"amve" | b"udes" => {
+            // The version, the number of channels, and the bits of each. The rest does not matter.
+            b"pixi" => r.rest().get(5).map_or(Property::Ignored, |&bits| Property::Bits(bits)),
+            b"a1lx" | b"pasp" | b"clli" | b"mdcv" | b"cclv" | b"amve" | b"udes" => {
                 Property::Ignored
             }
             _ => Property::Unknown,
@@ -256,6 +260,8 @@ pub(super) struct Meta<'a> {
     references: BTreeMap<(Kind, u32), Vec<u32>>,
     /// The alpha image of each image that has one.
     alpha: BTreeMap<u32, u32>,
+    /// Groups of images that replace each other. The best one comes first.
+    alternatives: Vec<Vec<u32>>,
     idat: &'a [u8],
 }
 
@@ -269,6 +275,7 @@ impl<'a> Meta<'a> {
             properties: Vec::new(),
             references: BTreeMap::new(),
             alpha: BTreeMap::new(),
+            alternatives: Vec::new(),
             idat: &[],
         };
         let mut locations = Vec::new();
@@ -291,6 +298,8 @@ impl<'a> Meta<'a> {
                 b"iloc" => locations = parse_locations(content)?,
                 b"iref" => meta.references = parse_references(content)?,
                 b"iprp" => (meta.properties, associations) = parse_properties(content)?,
+                // Images can be decoded without this.
+                b"grpl" => meta.alternatives = parse_alternatives(content).unwrap_or_default(),
                 b"idat" => meta.idat = content.rest(),
                 _ => {}
             }
@@ -340,6 +349,22 @@ impl<'a> Meta<'a> {
     /// The alpha image that belongs to an image.
     pub fn alpha(&self, id: u32) -> Option<u32> {
         self.alpha.get(&id).copied()
+    }
+
+    /// The image that says how to turn one of these images into a version for other screens, and
+    /// the image with the gain map for this.
+    pub fn gain_map(&self, images: &[&Item]) -> Option<(&Item<'a>, &Item<'a>)> {
+        self.items().filter(|item| &item.kind == b"tmap").find_map(|tone_map| {
+            let &[base, map] = self.references(b"dimg", tone_map.id) else { return None };
+            // Without such a group, the file does not say that it is about the same picture.
+            let is_better = self.alternatives.iter().any(|group| {
+                let place = |id: u32| group.iter().position(|&other| other == id);
+                let own = images.iter().filter_map(|image| place(image.id)).min();
+                place(tone_map.id).zip(own).is_some_and(|(tone_map, own)| tone_map < own)
+            });
+            let is_wanted = is_better && images.iter().any(|image| image.id == base);
+            is_wanted.then_some(tone_map).zip(self.items.get(&map))
+        })
     }
 
     /// The properties of an item, in the order in which transformations are applied.
@@ -504,6 +529,21 @@ fn parse_references(mut r: Reader) -> Result<BTreeMap<(Kind, u32), Vec<u32>>> {
         references.entry((kind, from)).or_insert(to);
     }
     Ok(references)
+}
+
+fn parse_alternatives(mut r: Reader) -> Result<Vec<Vec<u32>>> {
+    let mut groups = Vec::new();
+    while !r.is_empty() {
+        let (kind, mut r) = r.next_box()?;
+        if &kind != b"altr" {
+            continue;
+        }
+        r.version_and_flags()?;
+        r.u32()?; // The number of the group
+        let count = r.u32()?;
+        groups.push((0..count).map(|_| r.u32()).collect::<Result<_>>()?);
+    }
+    Ok(groups)
 }
 
 /// The indices of the properties of each item, and whether each must be understood.

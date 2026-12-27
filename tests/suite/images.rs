@@ -4,6 +4,7 @@
 //! `grid.avif` and `animation.avif` are lossless.
 
 use crate::damage::Random;
+use crate::gain_maps::GAIN_MAP;
 use av1_tracer::avif::{self, Animation, Image, Options, Pixels, Upsampling};
 use av1_tracer::DecodeError;
 
@@ -154,6 +155,9 @@ fn decode_all(file: &[u8]) {
     options.max_pixels = 1 << 16;
     let _ = (avif::decode_with(file, &options), avif::read_info(file));
     let _ = (avif::read_exif(file), avif::read_xmp(file));
+    if let Ok(Some(gain_map)) = avif::decode_gain_map_with(file, &options) {
+        let _ = avif::decode_with(file, &options).map(|image| gain_map.apply(&image, 1.0));
+    }
     if let Ok(animation) = Animation::open_with(file, &options) {
         animation.frames().take(3).for_each(drop);
     }
@@ -162,7 +166,7 @@ fn decode_all(file: &[u8]) {
 #[test]
 fn damaged_files() {
     let mut random = Random(1);
-    for file in [PHOTO, TEN_BITS, GRID, ANIMATION] {
+    for file in [PHOTO, TEN_BITS, GRID, ANIMATION, GAIN_MAP] {
         for length in (0..file.len()).step_by(7) {
             decode_all(&file[..length]);
         }

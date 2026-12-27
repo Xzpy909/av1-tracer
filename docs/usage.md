@@ -74,6 +74,49 @@ are about twice as large as with a quality of 99, so 99 is the better choice if 
 If the image has more than 12 bits, or if the options ask for smaller color planes or fewer bits,
 something still gets lost. `options.lossless` gives an error instead.
 
+### Gain maps for HDR screens
+
+A file can hold a picture for normal screens and one for HDR screens. It stores the first one, and a
+small map that tells how much brighter each place is in the other. Programs that do not know gain
+maps show the normal picture. To make such a file, you need both versions with the same size:
+
+```rust
+use av1_tracer::avif::{self, EncodeOptions, GainMap, GainMapOptions, Image, Pixels};
+use av1_tracer::ColorInfo;
+
+let normal = Image::srgb(width, height, 3, samples);
+let hdr = Image {
+    bit_depth: 10,
+    pixels: Pixels::U16(hdr_samples),
+    color: ColorInfo::HDR, // BT.2020 with PQ
+    ..normal.clone()
+};
+let mut options = EncodeOptions::default();
+options.gain_map = Some(GainMap::new(&normal, &hdr, &GainMapOptions::default())?);
+let file = avif::encode(&normal, &options)?;
+```
+
+The map has half the width and height, which adds about 5 to 20 % to the size of a photo.
+`GainMapOptions` can change that. If you have a gain map from another file, fill in the fields of
+`GainMap` yourself.
+
+To show a file on an HDR screen, make the version for it:
+
+```rust
+let mut image = avif::decode(&file)?;
+if let Some(gain_map) = avif::decode_gain_map(&file)? {
+    // How much brighter than normal white the screen can be, as a power of two
+    image = gain_map.apply(&image, 2.0)?;
+}
+```
+
+This was checked with libavif 1.4.2, which gives the same colors except for rounding, and with Chrome
+159. Chrome showed the HDR version if the normal picture had 8 bits. If it had 10 bits, Chrome ignored
+the map, also in files from libavif. So do not set `options.bit_depth` for such files, and use the
+picture for normal screens as the base.
+
+### Encoding videos
+
 A video needs frames that consist of planes:
 
 ```rust
@@ -158,8 +201,12 @@ cargo run --release --example av1dec -- input.ivf output.yuv
 cargo run --release --example av1info -- input.ivf
 cargo run --release --example avif2ppm -- input.avif output.ppm
 cargo run --release --example ppm2avif -- --quality 70 input.ppm output.avif
+cargo run --release --example ppm2avif -- --hdr hdr.ppm input.ppm output.avif
+cargo run --release --example avif2ppm -- --headroom 2 input.avif hdr.ppm
 cargo run --release --example av1enc -- --quantizer 60 --speed 4 input.y4m output.ivf
 ```
+
+With `--hdr`, the file gets a gain map from a version for HDR screens, and `--headroom` uses one.
 
 The programs that encode show how far they are, and how large the result is. With `--quiet`, there is
 only one line at the end, and `--help` explains all options. Without a terminal, there are no colors and

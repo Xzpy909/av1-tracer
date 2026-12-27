@@ -13,13 +13,16 @@
 //! # Ok::<(), av1_tracer::DecodeError>(())
 //! ```
 //!
-//! [`Animation`] decodes animated images, and [`encode`] makes files.
+//! [`Animation`] decodes animated images, and [`encode`] makes files. A [`GainMap`] turns an image
+//! into its version for HDR screens.
 
 mod animation;
 mod boxes;
 mod color;
 mod encode;
 mod from_rgb;
+mod gain_map;
+mod light;
 mod raster;
 mod write;
 
@@ -31,6 +34,7 @@ use crate::obu::{read_obu, ObuKind};
 use crate::threads::in_parallel;
 use boxes::{Colors, Item, Kind, Meta, Property, Reader, Transform};
 use color::Alpha;
+use gain_map::Facts;
 use raster::{Raster, Sample};
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -41,6 +45,7 @@ type Samples = crate::grid::Grid<u16>;
 pub use crate::encode::{ImageContent, ImageFormat, ImageProgress};
 pub use animation::{Animation, AnimationFrame, Frames};
 pub use encode::{encode, encode_with_progress, EncodeOptions};
+pub use gain_map::{GainMap, GainMapChannel, GainMapOptions};
 
 /// Settings for [`decode_with`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -146,6 +151,8 @@ pub struct ImageInfo {
     pub has_alpha: bool,
     /// Whether the file also holds an animation, which [`Animation`] decodes.
     pub is_animated: bool,
+    /// Whether there is a gain map for HDR screens, which [`decode_gain_map`] decodes.
+    pub has_gain_map: bool,
     /// The meaning of the colors, if the file says it outside of the AV1 data.
     pub color: Option<ColorInfo>,
     /// The ICC color profile.
@@ -165,6 +172,45 @@ pub fn decode_with(file: &[u8], options: &Options) -> Result<Image, DecodeError>
     let animation = Animation::open_with(file, options)?;
     let first = animation.frames().next();
     Ok(first.ok_or(DecodeError::Invalid("the animation has no frames"))??.image)
+}
+
+/// Decodes the gain map of the main image, which leads to a version for other screens. Gives nothing
+/// if the file has none.
+pub fn decode_gain_map(file: &[u8]) -> Result<Option<GainMap>, DecodeError> {
+    decode_gain_map_with(file, &Options::default())
+}
+
+/// Decodes the gain map with other settings. They are about the map as an image, so use the same
+/// value of [`Options::apply_transforms`] as for the main image.
+pub fn decode_gain_map_with(
+    file: &[u8],
+    options: &Options,
+) -> Result<Option<GainMap>, DecodeError> {
+    let Some(meta) = find_meta(file)? else { return Ok(None) };
+    let main = MainImage::find(&meta)?;
+    let Some((tone_map, map)) = main.gain_map() else { return Ok(None) };
+    meta.check_properties(tone_map)?;
+    let Facts { channels, base_headroom, alternate_headroom, has_base_primaries } =
+        Facts::parse(&meta.data(tone_map)?)?;
+    let image = MainImage::from_item(&meta, map)?.decode(options)?;
+    let alternate = MainImage::from_item(&meta, tone_map)?;
+    let (color, icc_profile) = alternate.colors()?;
+    let bit_depth = meta.properties(tone_map).find_map(|property| match property {
+        Property::Bits(bit_depth) => Some(u32::from(*bit_depth)),
+        _ => None,
+    });
+    let gain_map = GainMap {
+        channels,
+        base_headroom,
+        alternate_headroom,
+        has_base_primaries,
+        color: color.unwrap_or_default(),
+        icc_profile,
+        bit_depth: bit_depth.unwrap_or(image.bit_depth),
+        image,
+    };
+    gain_map.check().map_err(DecodeError::Invalid)?;
+    Ok(Some(gain_map))
 }
 
 /// Reads the size and other facts about the main image, without decoding it.
@@ -228,7 +274,7 @@ fn find_meta(file: &[u8]) -> Result<Option<Meta<'_>>> {
     find_box(file, b"meta")?.map_or(Ok(None), |content| Meta::parse(file, content))
 }
 
-/// The main image of a file, and what the file says about it.
+/// The main image of a file, or another one of its images, and what the file says about it.
 struct MainImage<'m, 'a> {
     meta: &'m Meta<'a>,
     /// The image itself.
@@ -240,9 +286,12 @@ struct MainImage<'m, 'a> {
 
 impl<'m, 'a> MainImage<'m, 'a> {
     fn find(meta: &'m Meta<'a>) -> Result<Self> {
+        Self::from_item(meta, meta.item(meta.primary)?)
+    }
+
+    fn from_item(meta: &'m Meta<'a>, mut item: &'m Item<'a>) -> Result<Self> {
         /// More would hardly make sense.
         const MAX_CHAIN: usize = 5;
-        let mut item = meta.item(meta.primary)?;
         let mut chain = vec![item];
         while &item.kind == b"iden" {
             let &[source] = meta.references(b"dimg", item.id) else {
@@ -338,6 +387,12 @@ impl<'m, 'a> MainImage<'m, 'a> {
         tiles.filter(|tiles| !tiles.is_empty()).map(Layers::Tiles)
     }
 
+    /// What leads to the version for other screens: the image that stands for this version, and the
+    /// gain map.
+    fn gain_map(&self) -> Option<(&'m Item<'a>, &'m Item<'a>)> {
+        self.meta.gain_map(&self.chain)
+    }
+
     fn info(&self) -> Result<ImageInfo> {
         let (width, height) = self.size()?;
         let (color, icc_profile) = self.colors()?;
@@ -356,6 +411,7 @@ impl<'m, 'a> MainImage<'m, 'a> {
             bit_depth: u32::from(bit_depth),
             has_alpha: self.alpha().is_some(),
             is_animated: false,
+            has_gain_map: self.gain_map().is_some(),
             color,
             icc_profile,
         })
