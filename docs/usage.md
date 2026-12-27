@@ -1,0 +1,166 @@
+# How to use av1-tracer
+
+## Videos
+
+```rust
+use av1_tracer::{Decoder, StreamReader};
+
+let mut decoder = Decoder::new();
+for packet in StreamReader::new(&file)? {
+    for frame in decoder.decode(&packet?)? {
+        for plane in frame.planes() {
+            for row in plane.rows() {
+                // The samples of a row, as `u16` for all bit depths
+            }
+        }
+    }
+}
+```
+
+With several threads, `decode` can return frames whose samples are still in the works. Looking at a
+row waits for it. It is fastest to decode about 8 packets ahead before you look at the first frame,
+because then the threads always have enough to do. The example `av1dec` does this.
+
+`StreamReader` reads files that hold nothing but AV1: IVF, OBU and Annex B. For MP4, Matroska and
+WebM, a demuxer gives the packets.
+
+## Images
+
+```rust
+use av1_tracer::avif::{self, Animation, Pixels};
+
+let image = avif::decode(&file)?;
+match image.pixels {
+    Pixels::U8(samples) => {
+        // `image.channels` samples for each pixel: red, green, blue, and alpha if there is some
+    }
+    Pixels::U16(samples) => {
+        // The same for images with 10 or 12 bits, see `image.bit_depth`
+    }
+}
+
+for frame in Animation::open(&file)?.frames() {
+    let frame = frame?;
+    // Show `frame.image` for `frame.duration`.
+}
+```
+
+`avif::read_info` gives the size and format without decoding, and `avif::read_exif` and
+`avif::read_xmp` give the metadata. The colors stay as they are in the file. `image.color` and
+`image.icc_profile` tell what they mean.
+
+## Encoding
+
+An image needs its pixels as red, green and blue, with or without alpha, or as gray:
+
+```rust
+use av1_tracer::avif::{self, EncodeOptions, Image};
+
+let image = Image::srgb(width, height, 4, samples);
+let mut options = EncodeOptions::default();
+options.quality = 70; // From 0 to 100, which loses nothing
+options.exif = exif;
+let file = avif::encode(&image, &options)?;
+```
+
+For other colors and for more than 8 bits, fill in the fields of `Image` yourself. The options also
+have XMP, the size of the color planes, and the number of bits to store. With 10 bits, photos are
+about 5 % smaller at the same quality if this library decodes them, even if the image has only 8.
+Many other programs round such colors down, and lose most of that again.
+
+With a quality of 100, decoders get exactly the same pixels, and the same transparency. This was
+checked with libavif, dav1d and Chrome. The file has planes for green, blue and red then. Such photos
+are about twice as large as with a quality of 99, so 99 is the better choice if tiny errors are fine.
+If the image has more than 12 bits, or if the options ask for smaller color planes or fewer bits,
+something still gets lost. `options.lossless` gives an error instead.
+
+A video needs frames that consist of planes:
+
+```rust
+use av1_tracer::{ChromaLayout, ColorInfo, Encoder, EncoderSettings, Frame, IvfWriter};
+
+let mut settings = EncoderSettings::default();
+settings.quantizer = 60; // From 1 to 255. Smaller numbers look better and need more data.
+let mut encoder = Encoder::new(settings)?;
+let mut writer = IvfWriter::new(file, 1920, 1080, (24, 1))?;
+for [y, u, v] in pictures {
+    let layout = ChromaLayout::Yuv420;
+    let frame = Frame::new(1920, 1080, 8, layout, ColorInfo::default(), &[&y, &u, &v])?;
+    for packet in encoder.encode(&frame)? {
+        writer.write(&packet.data)?;
+    }
+}
+for packet in encoder.finish()? {
+    writer.write(&packet.data)?;
+}
+writer.finish()?;
+```
+
+`packet.frame` is the frame that a decoder gets from the packet. Most packets come some frames later,
+because the encoder looks at what follows. `encoder.progress()` counts the frames that are ready, and
+`packet.contents` tells how much data each of them needs. There is a key frame at the start of each new scene, and
+at least every `settings.key_distance` frames.
+
+Videos have at least 10 bits per sample. This makes them about 5 % smaller at the same quality, even
+if the frames have only 8 bits, because less is lost by rounding. If a player needs 8 bits, set
+`settings.bit_depth`. `Frame::with_bit_depth` converts single frames.
+
+Screen recordings use the same tools as screenshots: palettes, and copies of repeated parts in key
+frames. The encoder checks each frame for text and other sharp shapes, so there is nothing to set.
+This makes them 1 to 21 % smaller at the same quality. If the check is ever wrong, set
+`settings.screen_content`.
+
+Noise needs a lot of data, so most of it gets lost. With `settings.film_grain`, the encoder measures
+it, and decoders add new noise that looks alike. This brings back the look of dark scenes and old
+films for about 1 KB in 12 seconds. The number is how much comes back, in percent, and 0 by default.
+Measures like SSIMULACRA2 compare single samples, so they get worse with it.
+
+## Speed
+
+`EncoderSettings::speed` and `avif::EncodeOptions::speed` are numbers from 0 to 9. With 0, files get
+as small as possible. Each step needs less time, and a bit more data for the same quality. The default
+is 2. The last tables in [Speed and size of the encoder](encoder-benchmarks.md) show the difference.
+
+## Threads
+
+By default, there is one thread per CPU core. `Decoder::set_threads`, `avif::Options::threads`,
+`EncoderSettings::threads` and `avif::EncodeOptions::threads` change that. The result does not depend
+on it. Use 1 if your program already works on several files at once.
+
+The encoder works on several frames of a video at the same time, and on several rows of blocks in
+each of them. So it can make use of many cores. With many threads, up to 64 frames are in work at
+once, which needs more memory.
+
+## Build settings
+
+Link-time optimization makes the decoder and the encoder 1 to 4 % faster. The examples have it
+already. Cargo takes such settings only from the program that it builds, so if you use the library,
+add them to your own `Cargo.toml`:
+
+```toml
+[profile.release]
+codegen-units = 1
+lto = "fat"
+```
+
+Optimizing with a profile of test runs (PGO) brings only another 1 to 3 %. `target-cpu=native` does
+not help, because the library chooses between vector instructions by itself.
+
+## Examples
+
+The first one writes the frames of a video as raw samples, one plane after the other. The second
+shows the size and format of a video, and the third turns an AVIF image into a PPM file, or a PAM
+file if it has transparency. The last two encode: one turns a PPM, PGM or PAM file into an AVIF image,
+and the other makes a video from a `.y4m` file, which holds raw frames.
+
+```
+cargo run --release --example av1dec -- input.ivf output.yuv
+cargo run --release --example av1info -- input.ivf
+cargo run --release --example avif2ppm -- input.avif output.ppm
+cargo run --release --example ppm2avif -- --quality 70 input.ppm output.avif
+cargo run --release --example av1enc -- --quantizer 60 --speed 4 input.y4m output.ivf
+```
+
+The programs that encode show how far they are, and how large the result is. With `--quiet`, there is
+only one line at the end, and `--help` explains all options. Without a terminal, there are no colors and
+no line that changes. A program that can show both gets them if it sets `AV1_TRACER_TERMINAL=1`.
