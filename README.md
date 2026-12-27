@@ -201,7 +201,8 @@ cargo run --release --example av1enc -- --quantizer 60 --speed 4 input.y4m outpu
 ```
 
 The programs that encode show how far they are, and how large the result is. With `--quiet`, there is
-only one line at the end, and `--help` explains all options.
+only one line at the end, and `--help` explains all options. Without a terminal, there are no colors and
+no line that changes. A program that can show both gets them if it sets `AV1_TRACER_TERMINAL=1`.
 
 ## Speed and size
 
