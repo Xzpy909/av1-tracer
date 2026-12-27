@@ -33,9 +33,6 @@ impl Filters<'_> {
         // Small units fit better, which pays off if there are many bits anyway.
         let unit_size_log2 = if header.quantization.base_index < 100 { 7 } else { 8 };
         header.restoration = [Restoration { kind: RestorationKind::None, unit_size_log2 }; 3];
-        if !self.effort.restoration {
-            return Vec::new();
-        }
         let units = |plane: usize| Units::without_filters(self.sequence, header, plane);
         let mut search = UnitSearch {
             filters: self,

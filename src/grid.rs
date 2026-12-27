@@ -41,6 +41,12 @@ impl<T: Copy> Grid<T> {
         Grid { data, stride: columns.len(), first_row, first_column, values: PhantomData }
     }
 
+    /// The same for an array with a border on all sides. The first row behind it is `row`.
+    pub fn from_data_with_border(data: Vec<T>, stride: usize, row: usize, border: usize) -> Self {
+        let [first_row, first_column] = [row, 0].map(|first| first.wrapping_sub(border));
+        Grid { data, stride, first_row, first_column, values: PhantomData }
+    }
+
     pub fn into_data(self) -> Vec<T> {
         self.data
     }

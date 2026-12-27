@@ -110,7 +110,7 @@ const BAND: usize = 16;
 
 impl Filters<'_> {
     /// Chooses the filters, puts their settings into the header, and runs them. The planes come
-    /// from `with_border`. Returns the filters, and the final planes.
+    /// from `with_border`. Returns the filters, and the final planes, which can still have a border.
     pub fn run(
         &self,
         header: &mut FrameHeader,
@@ -125,9 +125,13 @@ impl Filters<'_> {
         self.choose_levels(header, &planes);
         self.smooth_edges(header, &mut planes);
         let cdef = self.choose_directions(header, &mut planes);
-        let mut filtered = self.filter_directions(header, &cdef, &planes);
-        let restoration = self.restore(header, cdfs, &planes, &mut filtered);
-        (ChosenFilters { cdef, restoration }, filtered)
+        if self.effort.restoration {
+            let mut filtered = self.filter_directions(header, &cdef, &planes);
+            let restoration = self.restore(header, cdfs, &planes, &mut filtered);
+            return (ChosenFilters { cdef, restoration }, filtered);
+        }
+        self.filter_directions_in_place(header, &cdef, &mut planes);
+        (ChosenFilters { cdef, restoration: Vec::new() }, planes)
     }
 
     /// Runs the directional filter. The new planes have no border.
@@ -148,6 +152,41 @@ impl Filters<'_> {
             filter_directions(&frame, rows, inputs, outputs);
         });
         outputs
+    }
+
+    /// Runs the directional filter without a copy of the whole frame. The planes have a border.
+    fn filter_directions_in_place(
+        &self,
+        header: &FrameHeader,
+        cdef: &Grid<i8>,
+        planes: &mut [Grid<u16>],
+    ) {
+        let frame = self.frame(header, cdef);
+        // The filter also looks at rows that belong to the bands next to its own. These are the last
+        // rows of each band and the first ones of the next, before any of them changes.
+        let bands = self.grids.blocks.rows().end.div_ceil(BAND);
+        let copy_rows = |i: usize, plane: &Grid<u16>, shift: usize| {
+            let start = plane.index((i * BAND * 4) >> shift, 0) - REACH * (plane.stride() + 1);
+            plane.data()[start..start + 2 * REACH * plane.stride()].to_vec()
+        };
+        let edges = |plane: usize| -> Vec<Vec<u16>> {
+            let shift = self.sequence.shifts(plane).1;
+            (0..=bands).map(|i| copy_rows(i, &planes[plane], shift)).collect()
+        };
+        let edges: Vec<_> = (0..planes.len()).map(edges).collect();
+        self.change_bands(planes, 0, |i, planes| {
+            if cdef.row(i, cdef.columns()).iter().all(|&index| index < 0) {
+                return;
+            }
+            let copy = |(plane, edges): (&GridMut<u16>, &Vec<Vec<u16>>)| {
+                let middle = plane.stride() * REACH;
+                let samples = [&edges[i][..middle], plane.data(), &edges[i + 1][middle..]].concat();
+                Grid::from_data_with_border(samples, plane.stride(), plane.rows().start, REACH)
+            };
+            let inputs: Vec<Grid<u16>> = planes.iter().zip(&edges).map(copy).collect();
+            let rows = i * BAND * 4..((i + 1) * BAND).min(header.size.mi_rows) * 4;
+            filter_directions(&frame, rows, &inputs, planes);
+        });
     }
 
     /// Lets several threads change all planes. `work` gets the number of a band, and its rows of

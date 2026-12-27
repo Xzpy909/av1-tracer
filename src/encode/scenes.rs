@@ -1,7 +1,8 @@
 //! Finds the frames where a new scene starts.
 
-use super::motion::Guesses;
-use super::pyramid::Pyramid;
+use super::motion::{Guesses, Offset};
+use super::pyramid::{Pyramid, SmallPlane};
+use crate::simd::{dispatch, Rows, Simd};
 
 /// Blocks with so many samples on each side are compared, in copies with half of the size.
 const SIZE: usize = 8;
@@ -9,53 +10,81 @@ const SIZE: usize = 8;
 /// Whether a frame shows something else than another one, given how things seem to have moved. Then
 /// it is of no use to predict it from there.
 pub(super) fn is_new_scene(before: &Pyramid, frame: &Pyramid, guesses: &Guesses) -> bool {
-    let (plane, other) = (&frame.planes[1], &before.planes[1]);
-    // How much the blocks differ from those in the other frame, and from simple predictions with
-    // the samples around them
+    let planes = [&frame.planes[1], &before.planes[1]];
     let (mut moved, mut apart) = (0, 0);
-    for (row, column) in guesses.rows().flat_map(|row| guesses.columns().map(move |c| (row, c))) {
-        let (y, x) = ((row * SIZE) as isize, (column * SIZE) as isize);
-        let samples = (plane.tail(y, x), plane.stride);
-        let offset = guesses[(row, column)];
-        let place = other.tail(y + (offset.0 / 2) as isize, x + (offset.1 / 2) as isize);
-        let above = &plane.tail(y - 1, x)[..SIZE];
-        let mut from_above = [0; SIZE * SIZE];
-        from_above.chunks_exact_mut(SIZE).for_each(|row| row.copy_from_slice(above));
-        let mut from_left = [0; SIZE * SIZE];
-        for (i, row) in from_left.chunks_exact_mut(SIZE).enumerate() {
-            row.fill(plane.tail(y + i as isize, x - 1)[0]);
-        }
-        let sum = |samples: &[u8]| samples.iter().map(|&s| u32::from(s)).sum::<u32>();
-        let left: u32 = (0..SIZE).map(|i| u32::from(from_left[i * SIZE])).sum();
-        let average = [((sum(above) + left + SIZE as u32) / (2 * SIZE as u32)) as u8; SIZE * SIZE];
-        let best = [from_above, from_left, average]
-            .iter()
-            .map(|predicted| difference(samples, (predicted, SIZE)))
-            .min()
-            .unwrap_or(0);
-        let still = other.tail(y, x);
-        let places = [place, still].map(|place| difference(samples, (place, other.stride)));
-        moved += places[0].min(places[1]).min(best);
-        apart += best;
+    for row in guesses.rows() {
+        let sums = compare_row(planes, row, guesses.row(row, guesses.columns()));
+        (moved, apart) = (moved + sums.0, apart + sums.1);
     }
     let count = (guesses.data().len() * SIZE * SIZE) as f32;
     moved as f32 > 0.855 * apart as f32 && moved as f32 > 1.5 * count
 }
 
+dispatch! {
+    /// Adds up how much the blocks in a row of the first plane differ from those in the second one,
+    /// and from simple predictions with the samples around them. The first sum only has the latter
+    /// where they are better. It is known roughly how far the blocks have moved.
+    fn compare_row(planes: [&SmallPlane; 2], row: usize, offsets: &[Offset]) -> (u32, u32)
+        = compare_row_with;
+}
+
+#[inline(always)]
+fn compare_row_with(
+    _: impl Simd,
+    [plane, other]: [&SmallPlane; 2],
+    row: usize,
+    offsets: &[Offset],
+) -> (u32, u32) {
+    let (mut moved, mut apart) = (0, 0);
+    for (column, &offset) in offsets.iter().enumerate() {
+        let (y, x) = ((row * SIZE) as isize, (column * SIZE) as isize);
+        let samples = Rows::new((plane.tail(y, x), plane.stride), SIZE);
+        let above = &plane.tail(y - 1, x)[..SIZE];
+        // From above, from the left, and the average of both
+        let mut predictions = [[0; SIZE * SIZE]; 3];
+        let mut sum = 0;
+        for i in 0..SIZE {
+            let left = plane.tail(y + i as isize, x - 1)[0];
+            predictions[0][i * SIZE..][..SIZE].copy_from_slice(above);
+            predictions[1][i * SIZE..][..SIZE].fill(left);
+            sum += u32::from(above[i]) + u32::from(left);
+        }
+        predictions[2].fill(((sum + SIZE as u32) / (2 * SIZE as u32)) as u8);
+        let mut best = u32::MAX;
+        for predicted in &predictions {
+            best = best.min(difference(samples, Rows::new((predicted, SIZE), SIZE)));
+        }
+        apart += best;
+        for offset in [(0, 0), offset] {
+            let place = other.tail(y + (offset.0 / 2) as isize, x + (offset.1 / 2) as isize);
+            best = best.min(difference(samples, Rows::new((place, other.stride), SIZE)));
+        }
+        moved += best;
+    }
+    (moved, apart)
+}
+
 /// How much two blocks differ. Another average counts only a bit, because the light can change
-/// within a scene.
-fn difference(a: (&[u8], usize), b: (&[u8], usize)) -> u32 {
+/// within a scene. The compiler turns the loops into vector instructions.
+#[inline(always)]
+fn difference(a: Rows<u8, SIZE>, b: Rows<u8, SIZE>) -> u32 {
     const COUNT: usize = SIZE * SIZE;
     let mut differences = [0; COUNT];
-    for (y, row) in differences.chunks_exact_mut(SIZE).enumerate() {
-        let (a, b) = (&a.0[y * a.1..][..SIZE], &b.0[y * b.1..][..SIZE]);
-        for (difference, (&a, &b)) in row.iter_mut().zip(a.iter().zip(b)) {
-            *difference = i32::from(a) - i32::from(b);
+    let mut sum = 0;
+    for y in 0..SIZE {
+        let (a, b) = (a.row(y), b.row(y));
+        for x in 0..SIZE {
+            let difference = i16::from(a[x]) - i16::from(b[x]);
+            differences[y * SIZE + x] = difference;
+            sum += difference;
         }
     }
-    let average = differences.iter().sum::<i32>() / COUNT as i32;
-    let rest: u32 = differences.iter().map(|d| (d - average).unsigned_abs()).sum();
-    rest + (8 * average.unsigned_abs()).min(COUNT as u32)
+    let average = sum / COUNT as i16;
+    let mut rest = 0;
+    for difference in differences {
+        rest += (difference - average).unsigned_abs();
+    }
+    u32::from(rest) + (8 * u32::from(average.unsigned_abs())).min(COUNT as u32)
 }
 
 #[cfg(test)]

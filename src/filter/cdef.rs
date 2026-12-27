@@ -131,49 +131,8 @@ impl Block {
 
     /// Compares how similar the samples along lines in each direction are.
     pub fn find_direction(&mut self, luma: &Grid<u16>, bit_depth: u8) {
-        // The sums of the samples on each line
-        let mut lines = [[0i16; 15]; 8];
-        let mut add = |direction: usize, first: usize, values: &[i16]| {
-            for (sum, value) in lines[direction][first..].iter_mut().zip(values) {
-                *sum += value;
-            }
-        };
-        for i in 0..8 {
-            let row = luma.row(self.row * 4 + i, self.column * 4..self.column * 4 + 8);
-            let row: [i16; 8] = std::array::from_fn(|j| (row[j] >> (bit_depth - 8)) as i16 - 128);
-            let reversed: [i16; 8] = std::array::from_fn(|j| row[7 - j]);
-            let pairs: [i16; 4] = std::array::from_fn(|j| row[2 * j] + row[2 * j + 1]);
-            let reversed_pairs: [i16; 4] = std::array::from_fn(|j| pairs[3 - j]);
-            add(0, i, &row);
-            add(1, i, &pairs);
-            add(2, i, &[pairs.iter().sum()]);
-            add(3, i, &reversed_pairs);
-            add(4, i, &reversed);
-            add(5, 3 - i / 2, &row);
-            add(6, 0, &row);
-            add(7, i / 2, &row);
-        }
-        /// 840 divided by the number of samples on a line
-        const FACTORS: [i32; 9] = [0, 840, 420, 280, 210, 168, 140, 120, 105];
-        let square = |x: i16| i32::from(x) * i32::from(x);
-        let mut costs = [0; 8];
-        for direction in [2, 6] {
-            costs[direction] = lines[direction][..8].iter().map(|&x| square(x)).sum::<i32>() * 105;
-        }
-        for direction in [0, 4] {
-            let line = &lines[direction];
-            costs[direction] = square(line[7]) * 105;
-            for i in 0..7 {
-                costs[direction] += (square(line[i]) + square(line[14 - i])) * FACTORS[i + 1];
-            }
-        }
-        for direction in [1, 3, 5, 7] {
-            let line = &lines[direction];
-            costs[direction] = line[3..8].iter().map(|&x| square(x)).sum::<i32>() * 105;
-            for j in 0..3 {
-                costs[direction] += (square(line[j]) + square(line[10 - j])) * FACTORS[2 * j + 2];
-            }
-        }
+        let samples = (luma.tail(self.row * 4, self.column * 4), luma.stride());
+        let costs = compare_directions(Rows::new(samples, 8), bit_depth - 8);
         let mut best = 0;
         for (direction, &cost) in costs.iter().enumerate() {
             if cost > best {
@@ -183,6 +142,81 @@ impl Block {
         }
         self.variance = (best - costs[(self.direction + 4) & 7]) >> 10;
     }
+}
+
+dispatch! {
+    /// Adds up the samples along the lines in each direction. The more the sums differ from the gray
+    /// in the middle, the more similar the samples on each line are.
+    fn compare_directions(samples: Rows<u16, 8>, shift: u8) -> [i32; 8] = compare_with_vectors;
+}
+
+/// The rows of a block with some space on both sides, so that they can move there.
+type WideRows = [[i16; 8 + 2 * SPACE]; 8];
+const SPACE: usize = 8;
+
+#[inline(always)]
+fn compare_with_vectors<S: Simd>(simd: S, samples: Rows<u16, 8>, shift: u8) -> [i32; 8] {
+    // The samples of all rows, and the sums of two next to each other. Then the same backwards.
+    let mut rows: WideRows = [[0; 8 + 2 * SPACE]; 8];
+    let [mut pairs, mut rows_back, mut pairs_back] = [rows; 3];
+    for y in 0..8 {
+        let line = samples.row(y);
+        for x in 0..8 {
+            rows[y][SPACE + x] = (line[x] >> shift) as i16 - 128;
+        }
+        for x in 0..8 {
+            rows_back[y][SPACE + x] = rows[y][SPACE + 7 - x];
+        }
+        for x in 0..4 {
+            pairs[y][SPACE + x] = rows[y][SPACE + 2 * x] + rows[y][SPACE + 2 * x + 1];
+        }
+        for x in 0..4 {
+            pairs_back[y][SPACE + x] = pairs[y][SPACE + 3 - x];
+        }
+    }
+
+    // Each row moves by another distance, so that all samples of a line are below each other.
+    let mut lines = [[0; 16]; 8];
+    add_moved(simd, &rows, [0, 1, 2, 3, 4, 5, 6, 7], &mut lines[0]);
+    add_moved(simd, &pairs, [0, 1, 2, 3, 4, 5, 6, 7], &mut lines[1]);
+    add_moved(simd, &pairs_back, [0, 1, 2, 3, 4, 5, 6, 7], &mut lines[3]);
+    add_moved(simd, &rows_back, [0, 1, 2, 3, 4, 5, 6, 7], &mut lines[4]);
+    add_moved(simd, &rows, [3, 3, 2, 2, 1, 1, 0, 0], &mut lines[5]);
+    add_moved(simd, &rows, [0; 8], &mut lines[6]);
+    add_moved(simd, &rows, [0, 0, 1, 1, 2, 2, 3, 3], &mut lines[7]);
+    for y in 0..8 {
+        for x in 0..4 {
+            lines[2][y] += pairs[y][SPACE + x];
+        }
+    }
+
+    /// 840 divided by the number of samples on each line: for diagonal lines, for rows and columns,
+    /// and for all others.
+    const FACTORS: [[i32; 16]; 3] = [
+        [840, 420, 280, 210, 168, 140, 120, 105, 120, 140, 168, 210, 280, 420, 840, 0],
+        [105, 105, 105, 105, 105, 105, 105, 105, 0, 0, 0, 0, 0, 0, 0, 0],
+        [420, 210, 140, 105, 105, 105, 105, 105, 140, 210, 420, 0, 0, 0, 0, 0],
+    ];
+    let mut costs = [0; 8];
+    for direction in 0..8 {
+        let factors = &FACTORS[[0, 2, 1, 2][direction % 4]];
+        for i in 0..16 {
+            let sum = i32::from(lines[direction][i]);
+            costs[direction] += sum * sum * factors[i];
+        }
+    }
+    costs
+}
+
+/// Adds up rows after moving them to the right.
+#[inline(always)]
+fn add_moved<S: Simd>(simd: S, rows: &WideRows, distances: [usize; 8], output: &mut [i16; 16]) {
+    let simd = simd.eight();
+    let mut sum = simd.shorts(0);
+    for y in 0..8 {
+        sum = sum + simd.load_shorts::<_, 16>(&rows[y][SPACE - distances[y]..]);
+    }
+    sum.store::<_, 16>(output);
 }
 
 /// The filter for the blocks of a 64x64 area in one plane.
@@ -498,6 +532,38 @@ pub(crate) mod tests {
             sum += i32::from(tap) * limit.min(size) * (other - sample).signum();
         }
         (sample + ((8 + sum - i32::from(sum < 0)) >> 4)).clamp(min, max) as u16
+    }
+
+    /// The costs of all directions, like in the specification. That of the best one is the highest.
+    fn slow_costs(samples: &[u16], stride: usize, shift: u8) -> [i32; 8] {
+        let mut lines = [[(0, 0); 15]; 8];
+        for (y, x) in (0..8).flat_map(|y| (0..8).map(move |x| (y, x))) {
+            let sample = i32::from(samples[y * stride + x] >> shift) - 128;
+            let places =
+                [y + x, y + x / 2, y, 3 + y - x / 2, 7 + y - x, 3 - y / 2 + x, x, y / 2 + x];
+            for (lines, place) in lines.iter_mut().zip(places) {
+                lines[place].0 += sample;
+                lines[place].1 += 1;
+            }
+        }
+        // The more samples there are on a line, the less the square of their sum counts.
+        lines.map(|lines| lines.iter().map(|&(sum, count)| sum * sum * 840 / count.max(1)).sum())
+    }
+
+    #[test]
+    fn directions_match_formula() {
+        let mut random = Random::new(2);
+        for i in 0..200 {
+            let bit_depth = [8, 10, 12][i % 3];
+            let samples: Vec<u16> =
+                (0..8 * 11).map(|_| random.below(1 << bit_depth) as u16).collect();
+            let expected = slow_costs(&samples, 11, bit_depth - 8);
+            let rows = Rows::new((&samples[..], 11), 8);
+            fn check(simd: impl Simd, rows: Rows<u16, 8>, shift: u8, expected: [i32; 8]) {
+                assert_eq!(compare_with_vectors(simd, rows, shift), expected);
+            }
+            with_all_vectors!(check(rows, bit_depth - 8, expected));
+        }
     }
 
     #[test]
