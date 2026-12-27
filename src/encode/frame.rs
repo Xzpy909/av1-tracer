@@ -9,7 +9,7 @@ use super::headers;
 use super::motion::{guess_motion, Guesses};
 use super::progress::ImageProgress;
 use super::pyramid::Pyramid;
-use super::quality::{usual_weights, FrameQuality};
+use super::quality::{guess_cost, usual_weights, FrameQuality};
 use super::repeats::Repeats;
 use super::search::SUPERBLOCK_LOG2;
 use super::tile::{search_frame, SearchedFrame};
@@ -284,14 +284,14 @@ pub(super) fn encode_frame(
         _ if sequence.info.still_picture => Kind::Image,
         _ => Kind::KeyFrame,
     };
-    let cost = match kind {
-        Kind::Image | Kind::Drawing if !header.coded_lossless => {
-            let weight = usual_weights(sequence, &header)[0];
-            quality.usual_cost(&source[0], weight, sequence.info.bit_depth)
-        }
-        // The effort for other frames does not depend on this, and neither does the search without
-        // any loss.
-        _ => 0.0,
+    // The effort for other frames does not depend on this, and neither does the search without any
+    // loss.
+    let cost = if kind.is_image() && !header.coded_lossless {
+        let weight = usual_weights(sequence, &header)[0];
+        let cost = quality.usual_cost(&source[0], weight, sequence.info.bit_depth);
+        guess_cost(kind, original.jpeg_share.is_some(), cost)
+    } else {
+        0.0
     };
     let effort = &Effort::new(speed, kind, cost);
     let (others, repeats) = match sources {

@@ -88,12 +88,14 @@ impl Edges {
     /// How large the blocks directly above and to the left of a square are, compared with its own
     /// size. This is the average difference of the base 2 logarithms. Where there is no block, it
     /// is as if there was one of 128x128 samples.
-    pub fn sizes_around(&self, square: Square) -> f32 {
+    pub fn sizes_around(&self, square: Square) -> [f32; 2] {
         let length = square.length4();
         let above = &self.above.sizes[square.column % 16..][..length];
         let left = &self.left.sizes[square.row % 16..][..length];
-        let sizes = above.iter().chain(left).map(|&size| f32::from(size.min(7)));
-        sizes.sum::<f32>() / (2 * length) as f32 - square.log2 as f32
+        [above, left].map(|sizes| {
+            let sum: f32 = sizes.iter().map(|&size| f32::from(size.min(7))).sum();
+            sum / length as f32 - square.log2 as f32
+        })
     }
 
     /// The segment that a block is likely to have, and the context for writing it.
@@ -278,11 +280,15 @@ mod tests {
     fn compares_sizes_with_neighbors() {
         let mut edges = Edges::default();
         edges.above.sizes = [3, 3, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5];
-        for (row, column, log2, difference) in
-            [(0, 0, 3, 2.0), (16, 2, 3, 2.5), (0, 24, 5, 1.0), (4, 0, 4, 1.25), (0, 0, 6, -0.3125)]
-        {
+        for (row, column, log2, above, left) in [
+            (0, 0, 3, 0.0, 4.0),
+            (16, 2, 3, 1.0, 4.0),
+            (0, 24, 5, 0.0, 2.0),
+            (4, 0, 4, -0.5, 3.0),
+            (0, 0, 6, -1.625, 1.0),
+        ] {
             let square = Square { row, column, log2 };
-            assert_eq!(edges.sizes_around(square), difference, "{square:?}");
+            assert_eq!(edges.sizes_around(square), [above, left], "{square:?}");
         }
     }
 }

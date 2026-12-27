@@ -20,7 +20,7 @@ const SIZE: usize = 16;
 const AREA: usize = SIZE * SIZE;
 
 /// The largest tolerance for squared differences between samples with 8 bits.
-const MAX_TOLERANCE: f32 = 15.0;
+const MAX_TOLERANCE: f32 = 10.0;
 
 /// A frame to clean.
 struct Cleaner<'a> {
@@ -413,7 +413,7 @@ mod tests {
         let others = [&frames[1], &frames[0], &frames[3], &frames[4]];
         let result = clean(&frames[2], &others, 20.0, &[4, 1], &Threads::new(2));
         let (before, after) = (error(&frames[2], &clear), error(&result, &clear));
-        assert!(after < 0.35 * before, "the error is {after} instead of {before}");
+        assert!(after < 0.45 * before, "the error is {after} instead of {before}");
     }
 
     #[test]

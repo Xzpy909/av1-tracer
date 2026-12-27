@@ -9,6 +9,7 @@
 mod chroma;
 mod contrast;
 mod copy;
+mod division;
 mod draft;
 mod inter;
 mod keys;
@@ -422,6 +423,9 @@ impl<'a> Search<'a> {
         let square = tries.square;
         if self.frame.header.coded_lossless {
             return self.split_lossless(tries);
+        }
+        if self.effort.kind.is_image() {
+            return self.divide(tries);
         }
         let is_inter = self.frame.inter.is_some();
         if is_inter {

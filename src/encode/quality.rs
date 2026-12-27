@@ -1,8 +1,10 @@
 //! How well the parts of a frame should look, and what bits may cost for that.
 
 use super::differences::{weighted_error, Samples};
+use super::effort::Kind;
 use super::estimate::estimate;
 use super::grain::Noise;
+use super::logarithm::log2;
 use super::matrix::Matrices;
 use super::quantizer::Quantizer;
 use crate::grid::Grid;
@@ -100,6 +102,20 @@ impl FrameQuality {
         let count = self.weights.data().len() * SIZE * SIZE;
         sum * ESTIMATE_PRICE * usual_weight.sqrt() / count as f32
     }
+}
+
+/// Guesses what each luma sample of an image will really cost on average, given
+/// `FrameQuality::usual_cost`. This is a base 2 logarithm.
+pub(super) fn guess_cost(kind: Kind, was_jpeg: bool, usual_cost: f32) -> f32 {
+    let (growth, change) = match kind {
+        _ if was_jpeg => (0.83, -1.7),
+        Kind::Drawing => (0.88, -1.5),
+        // Letters and symbols cost nearly the same with all qualities.
+        Kind::Screenshot => (0.47, -3.6),
+        _ => (1.0, -1.0),
+    };
+    // Images with only one color cost nothing.
+    growth * log2(usual_cost.max(1e-3)) + change
 }
 
 pub(super) fn geometric_average(values: &Grid<f32>) -> f32 {
@@ -301,7 +317,7 @@ pub(super) fn image_quantization(
         // Without some of the samples, most of the detail is lost anyway.
         ChromaLayout::Yuv420 => ([0.6, 0.42], 10),
         ChromaLayout::Yuv422 => ([0.83; 2], 10),
-        _ => ([2.0, 1.6], 6),
+        _ => ([2.15, 1.7], 6),
     };
     let matrix_levels = Some([luma, color, color]);
     Quantization { matrix_levels, ..with_color_steps(sequence, base_index, ratios) }
@@ -334,6 +350,20 @@ mod tests {
         // The same quantizer means about the same for all bit depths.
         assert!((step_size(100, 8) / step_size(100, 12) - 1.0).abs() < 0.3);
     }
+
+    /// Images that look more expensive are guessed to cost more, and those with only one color are
+    /// no problem.
+    #[test]
+    fn guessed_costs_rise() {
+        for kind in [Kind::Image, Kind::Drawing, Kind::Screenshot] {
+            for was_jpeg in [false, true] {
+                let costs = [0.0, 0.01, 1.0, 30.0].map(|cost| guess_cost(kind, was_jpeg, cost));
+                assert!(costs[0].is_finite());
+                assert!(costs.windows(2).all(|pair| pair[0] < pair[1]), "{costs:?}");
+            }
+        }
+    }
+
     /// A frame with 37x21 samples, where some parts matter more.
     fn frame_quality(bit_depth: u8) -> FrameQuality {
         let weights = [4.0, 1.0, 1.0, 1.0, 0.25].repeat(3);

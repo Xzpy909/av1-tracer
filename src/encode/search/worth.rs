@@ -1,11 +1,11 @@
-//! Guessing which ways to split a square are worth trying.
+//! Guessing which ways to split a square of a video are worth trying.
 //!
 //! Most of the time goes into splitting squares, and many of them stay whole in the end. After a
 //! square has been encoded as a single block, a few signs tell how much its cost will probably sink
 //! if it is split. The logarithm of this, compared with the time that it takes, is close to a
 //! weighted sum of the signs. Other signs tell before that whether the single block is worth its
 //! time. The weights come from searches that tried everything, in videos and images of all kinds
-//! with several qualities.
+//! with several qualities. For images, the module `division` has a guess with more signs.
 
 use super::super::plan::{InterMode, PlannedBlock, Square};
 use super::Search;
@@ -45,7 +45,7 @@ const INTER: Weights<8> = Weights {
     ],
 };
 
-/// The signs for images and other frames without reference frames. The first three are the same.
+/// The signs for frames without reference frames. The first three are the same.
 /// Then:
 ///
 /// 4. The quantizer of the frame
@@ -150,7 +150,7 @@ impl Search<'_> {
         let others = [
             self.quantizer_sign(),
             self.contrast_range(square),
-            self.edges.sizes_around(square),
+            self.size_around(square),
             weight.log2(),
             whole - quarters,
             quarters - smaller,
@@ -175,7 +175,7 @@ impl Search<'_> {
             1.0,
             self.quantizer_sign(),
             self.contrast_range(square),
-            self.edges.sizes_around(square),
+            self.size_around(square),
             self.edges.share_of_skips(square),
             weight.log2(),
         ];
@@ -185,11 +185,6 @@ impl Search<'_> {
 
     /// Whether it is worth trying a square as a single block.
     pub(super) fn is_whole_worth(&self, square: Square, signs: &Signs) -> bool {
-        // In most JPEG files, the color planes have only half as many rows and columns. A transform
-        // there belongs to this many luma samples.
-        if square.log2 == 4 && self.frame.jpeg_share.is_some() {
-            return true;
-        }
         let signs = signs.with_cost(signs.cost);
         let sum: f32 = WHOLE[square.log2 - 4].iter().zip(signs).map(|(a, b)| a * b).sum();
         sum > self.effort.whole
@@ -208,7 +203,7 @@ impl Search<'_> {
         let samples = (block.size.width() * block.size.height()) as f32;
         let logarithm = |cost: f32| logarithm(cost / samples);
         let cost = logarithm(cost);
-        let limits = [self.effort.quarters, self.effort.others];
+        let limits = [self.effort.quarters, self.effort.halves];
         if let Some(signs) = signs {
             return INTRA.judge(square.log2, &signs.with_cost(cost), limits);
         }
@@ -230,6 +225,12 @@ impl Search<'_> {
             self.quantizer_sign(),
         ];
         INTER.judge(square.log2, &signs, limits)
+    }
+
+    /// The size of the blocks above and to the left of a square, compared with its own.
+    fn size_around(&self, square: Square) -> f32 {
+        let [above, left] = self.edges.sizes_around(square);
+        (above + left) / 2.0
     }
 
     /// How much the contrast differs between the quarters of a square: the logarithm of the highest

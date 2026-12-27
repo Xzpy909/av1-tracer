@@ -13,16 +13,41 @@ use crate::threads::Threads;
 pub(super) struct Masking {
     /// How strongly texture does it, as a power of its variance.
     texture: f32,
+    /// The share of this that belongs to the texture around a block. One half is always for the
+    /// quarters of the block, and the rest is for the block as a whole.
+    surroundings: f32,
     /// How much less errors count in white than in middle gray, and there than in black, as a power
     /// of 2.
     light: f32,
 }
 
-pub(super) const VIDEO: Masking = Masking { texture: 0.33, light: 0.3 };
+pub(super) const VIDEO: Masking = Masking { texture: 0.33, surroundings: 0.0, light: 0.3 };
 /// For photos and drawings.
-pub(super) const PHOTO: Masking = Masking { texture: 0.35, light: 0.3 };
+pub(super) const PHOTO: Masking = Masking { texture: 0.35, surroundings: 0.2, light: 0.265 };
 /// For images with letters and symbols.
-pub(super) const TEXT: Masking = Masking { texture: 0.3, light: 0.0 };
+pub(super) const TEXT: Masking = Masking { texture: 0.3, surroundings: 0.0, light: 0.0 };
+
+impl Masking {
+    /// The base 2 logarithm of how well errors are seen in texture with a certain variance.
+    #[inline(always)]
+    fn visibility(&self, variance: f32) -> f32 {
+        -self.texture * log2((variance + 12.0) / 112.0)
+    }
+}
+
+/// What is known about 8x8 luma samples.
+#[derive(Clone, Copy, Default)]
+struct Block {
+    /// How much errors matter without what is around the block.
+    weight: f32,
+    variance: f32,
+}
+
+/// The area around a block has so many other blocks to each side.
+const REACH: usize = 2;
+
+/// Edges can have a much higher variance than any texture. They hide no more than this.
+const MAX_VARIANCE: f32 = 4000.0;
 
 /// How much errors matter in each 8x8 luma samples, compared with those in gray blocks with a usual
 /// amount of texture.
@@ -30,10 +55,32 @@ pub(super) fn weights(original: &Original, masking: Masking, threads: &Threads) 
     let size = &original.picture.size;
     let plane = &original.luma.planes[0];
     let (rows, columns) = (size.height.div_ceil(WEIGHT_SIZE), size.width.div_ceil(WEIGHT_SIZE));
+    let mut blocks = Grid::new(0..rows, 0..columns, Block::default());
+    threads.fill_rows(blocks.data_mut(), columns, 8, |row, blocks| {
+        let samples = plane.tail((row * WEIGHT_SIZE) as isize, 0);
+        weigh_row((samples, plane.stride), masking, blocks);
+    });
     let mut output = Grid::new(0..rows, 0..columns, 0.0);
     threads.fill_rows(output.data_mut(), columns, 8, |row, weights| {
-        let samples = plane.tail((row * WEIGHT_SIZE) as isize, 0);
-        weigh_row((samples, plane.stride), masking, weights);
+        let blocks_of = |row| blocks.row(row, 0..columns);
+        for (weight, block) in weights.iter_mut().zip(blocks_of(row)) {
+            *weight = block.weight;
+        }
+        if masking.surroundings == 0.0 {
+            return;
+        }
+        let near = row.saturating_sub(REACH)..(row + REACH + 1).min(rows);
+        let mut sums = vec![0.0; columns];
+        for row in near.clone() {
+            for (sum, block) in sums.iter_mut().zip(blocks_of(row)) {
+                *sum += block.variance.min(MAX_VARIANCE);
+            }
+        }
+        for (column, weight) in weights.iter_mut().enumerate() {
+            let sums = &sums[column.saturating_sub(REACH)..(column + REACH + 1).min(columns)];
+            let variance = sums.iter().sum::<f32>() / (near.len() * sums.len()) as f32;
+            *weight *= exp2(masking.surroundings * masking.visibility(variance));
+        }
     });
     output
 }
@@ -47,7 +94,7 @@ type Quarters<T> = [[T; COUNT]; 4];
 dispatch! {
     /// Weighs the blocks of a row. The samples of the last blocks may lie behind the end of the
     /// frame.
-    fn weigh_row(samples: (&[u8], usize), masking: Masking, weights: &mut [f32]) = weigh_blocks;
+    fn weigh_row(samples: (&[u8], usize), masking: Masking, blocks: &mut [Block]) = weigh_blocks;
 }
 
 /// The compiler turns most of this into vector instructions.
@@ -56,29 +103,29 @@ fn weigh_blocks<S: Simd>(
     simd: S,
     (samples, stride): (&[u8], usize),
     masking: Masking,
-    weights: &mut [f32],
+    blocks: &mut [Block],
 ) {
-    // The base 2 logarithm of the visibility of errors in texture with a certain variance
-    let visibility = |variance: f32| -masking.texture * log2((variance + 12.0) / 112.0);
-    for (i, weights) in weights.chunks_mut(COUNT).enumerate() {
+    for (i, blocks) in blocks.chunks_mut(COUNT).enumerate() {
         let samples = Rows::new((&samples[i * COUNT * WEIGHT_SIZE..], stride), WEIGHT_SIZE);
         let [sums, squares] = add_up_quarters(simd, samples);
         // Blocks with an edge have a smooth part too, where errors are easier to see.
         let mut parts = [0.0; COUNT];
         for (sums, squares) in sums.iter().zip(&squares) {
             for x in 0..COUNT {
-                parts[x] += exp2(visibility(variance(sums[x], squares[x], 16.0)));
+                parts[x] += exp2(masking.visibility(variance(sums[x], squares[x], 16.0)));
             }
         }
-        let mut results = [0.0; COUNT];
+        let mut results = [Block::default(); COUNT];
         for x in 0..COUNT {
             let sum = sums[0][x] + sums[1][x] + sums[2][x] + sums[3][x];
             let squares = squares[0][x] + squares[1][x] + squares[2][x] + squares[3][x];
-            let in_all = 0.5 * visibility(variance(sum, squares, 64.0));
+            let variance = variance(sum, squares, 64.0);
+            let in_all = (0.5 - masking.surroundings) * masking.visibility(variance);
             let light = masking.light * (1.0 - sum as f32 / (64.0 * 128.0));
-            results[x] = (parts[x] / 4.0).sqrt() * exp2(in_all + light);
+            let weight = (parts[x] / 4.0).sqrt() * exp2(in_all + light);
+            results[x] = Block { weight, variance };
         }
-        weights.copy_from_slice(&results[..weights.len()]);
+        blocks.copy_from_slice(&results[..blocks.len()]);
     }
 }
 
@@ -142,6 +189,24 @@ mod tests {
         assert!(row[0] > 1.5 && row[0] == row[2] && row[0] == row[4] && row[0] == row[7]);
         assert!(row[1] < row[0] && row[1] > row[5]);
         assert!(row[3] < 0.5 && row[5] > 1.5 * row[3]);
+    }
+
+    #[test]
+    fn texture_hides_errors_around_it() {
+        let mut picture = Grid::new(0..64, 0..64, 100);
+        for (row, column) in (0..64).flat_map(|row| (0..16).map(move |column| (row, column))) {
+            picture[(row, column)] = (row + column) as u16 % 2 * 200;
+        }
+        let original = part(&picture, 0, 0, 60);
+        let row = |masking| {
+            let weights = weights(&original, masking, &Threads::new(2));
+            [0, 1, 2, 3, 4, 7].map(|column| weights[(4, column)])
+        };
+        // The closer it is, the better errors are hidden, and the texture itself hides them best.
+        let [first, second, next, near, far, last] = row(PHOTO);
+        assert!(first < second && second < next && next < near && near < far && far == last);
+        let [first, second, next, near, far, last] = row(VIDEO);
+        assert!(first == second && second < next && next == near && near == far && far == last);
     }
 
     #[test]

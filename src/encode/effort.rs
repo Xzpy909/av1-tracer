@@ -28,17 +28,24 @@ pub(super) enum Kind {
     LeafFrame,
 }
 
+impl Kind {
+    /// Whether the ways to divide squares are guessed like in images.
+    pub fn is_image(self) -> bool {
+        matches!(self, Kind::Image | Kind::Drawing | Kind::Screenshot)
+    }
+}
+
 /// What the search for the best way to encode a frame looks at. The more this is, the smaller the
 /// files are, and the longer it takes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Effort {
-    /// How much it has to be worth to split a square, as a logarithm: into quarters, and in all
-    /// other ways.
-    pub quarters: f32,
-    pub others: f32,
-    /// How much it has to be worth to try a square as a single block if this is not likely to be the
-    /// best way.
+    pub kind: Kind,
+    /// How much it has to be worth to try a square as a single block, to split it into quarters, and
+    /// to split it into two halves. In videos, the last one is for all ways but quarters. These are
+    /// logarithms.
     pub whole: f32,
+    pub quarters: f32,
+    pub halves: f32,
     /// Whether to split a square into three or four parts that are not all squares.
     pub uneven_parts: Rule,
     /// The modes for a quick look at each square before the search.
@@ -233,100 +240,105 @@ fn logarithm(value: f32) -> f32 {
 /// How much something has to bring for its time at one of the speeds. These are all logarithms.
 #[derive(Clone, Copy, Debug)]
 struct Prices {
-    /// For everything but the ways to split squares
+    /// For everything but the ways to divide squares
     usual: f32,
-    /// For splitting a square into quarters, for all other ways to split it, and for trying it as a
-    /// single block
-    quarters: f32,
-    others: f32,
+    /// For trying a square as a single block, for splitting it into quarters, and for splitting it
+    /// into halves. Images and videos have their own scales for these.
     whole: f32,
+    quarters: f32,
+    halves: f32,
 }
 
-const fn prices(usual: f32, quarters: f32, others: f32, whole: f32) -> Prices {
-    Prices { usual, quarters, others, whole }
+const fn prices(usual: f32, whole: f32, quarters: f32, halves: f32) -> Prices {
+    Prices { usual, whole, quarters, halves }
 }
 
 /// The prices for each kind of frame. The first ones are for the lowest speed.
 const IMAGES: [Prices; 10] = [
-    prices(-4.0, -3.0, -3.0, -4.0),
-    prices(-1.3, -2.2, -1.8, -2.0),
-    prices(-1.2, -1.9, -0.7, -0.6),
-    prices(-0.7, -1.8, 0.2, -0.2),
-    prices(-0.5, -1.5, 1.5, 0.0),
-    prices(0.8, -0.9, 1.8, 0.2),
-    prices(1.9, -0.3, 2.0, 0.2),
-    prices(3.1, 0.2, 2.4, 0.2),
-    prices(4.0, 0.6, 2.8, 0.2),
-    prices(5.5, 1.0, 3.2, 0.2),
+    prices(-4.0, -20.0, -7.0, -7.5),
+    prices(-2.4, -5.0, -5.2, -6.0),
+    prices(-1.8, -4.1, -4.3, -5.0),
+    prices(-0.7, -3.7, -4.1, -4.3),
+    prices(0.2, -3.3, -3.9, -3.7),
+    prices(1.2, -3.0, -3.7, -3.2),
+    prices(2.2, -3.1, -3.4, -2.8),
+    prices(3.2, -3.2, -3.1, -2.5),
+    prices(4.1, -3.2, -2.9, -2.2),
+    prices(4.1, -3.3, -2.2, -2.1),
 ];
 const DRAWINGS: [Prices; 10] = [
-    prices(-4.0, -6.0, -6.0, -13.0),
-    prices(-2.6, -3.5, -4.0, -5.0),
-    prices(-2.2, -3.0, -2.3, -4.2),
-    prices(-2.0, -3.0, -1.3, -3.5),
-    prices(-1.6, -3.0, 0.1, -2.8),
-    prices(-1.0, -3.0, 2.2, -0.4),
-    prices(0.5, -2.8, 2.5, 0.2),
-    prices(1.0, -1.1, 2.5, 0.7),
-    prices(1.2, -1.0, 2.8, 1.0),
-    prices(1.5, -0.9, 3.2, 1.4),
+    prices(-4.0, -20.0, -9.0, -11.0),
+    prices(-2.6, -7.5, -6.2, -8.5),
+    prices(-2.2, -6.0, -4.6, -7.4),
+    prices(-1.8, -5.1, -4.3, -6.2),
+    prices(-1.2, -4.3, -4.0, -5.0),
+    prices(-0.4, -3.6, -3.8, -4.0),
+    prices(0.6, -3.6, -3.5, -3.4),
+    prices(1.0, -3.5, -3.2, -2.8),
+    prices(1.3, -3.5, -3.0, -2.3),
+    prices(1.8, -3.0, -2.6, -1.6),
 ];
 const SCREENSHOTS: [Prices; 10] = [
-    prices(-4.0, -8.0, -8.0, -13.0),
-    prices(-3.0, -6.0, -6.0, -13.0),
-    prices(-2.0, -5.0, -5.0, -13.0),
-    prices(0.0, -5.0, -5.0, -13.0),
-    prices(1.5, -5.0, -2.0, -13.0),
-    prices(3.0, -5.0, -1.0, -4.5),
-    prices(4.0, -5.0, 0.0, -4.0),
-    prices(4.5, -5.0, 1.0, -3.5),
-    prices(4.7, -5.0, 1.2, -3.3),
-    prices(5.0, -5.0, 1.5, -3.0),
+    prices(-4.0, -20.0, -11.0, -11.0),
+    prices(-3.7, -7.0, -7.5, -8.5),
+    prices(-3.3, -4.6, -6.0, -6.5),
+    prices(-1.4, -4.3, -5.5, -5.9),
+    prices(0.3, -4.1, -5.0, -5.2),
+    prices(1.8, -3.9, -4.5, -4.6),
+    prices(3.3, -3.7, -4.0, -4.2),
+    prices(4.7, -3.5, -3.6, -3.8),
+    prices(5.9, -3.4, -3.2, -3.4),
+    prices(5.9, -3.0, -2.6, -2.6),
 ];
 const KEY_FRAMES: [Prices; 10] = [
-    prices(-4.0, -3.0, -3.0, -4.0),
-    prices(-3.5, -3.0, -3.0, -4.0),
-    prices(-2.5, -2.9, -2.5, -2.5),
-    prices(-2.1, -2.5, -2.1, -2.1),
-    prices(-1.4, -1.9, -0.7, -1.6),
-    prices(-1.0, -1.5, 0.3, -1.3),
-    prices(-0.5, -1.0, 0.3, -0.5),
-    prices(0.3, -1.0, 0.4, 0.0),
-    prices(0.4, -0.8, 0.4, 0.5),
-    prices(1.2, 0.1, 1.3, 0.5),
+    prices(-4.0, -4.0, -3.0, -3.0),
+    prices(-3.5, -4.0, -3.0, -3.0),
+    prices(-2.5, -2.5, -2.9, -2.5),
+    prices(-2.1, -2.1, -2.5, -2.1),
+    prices(-1.4, -1.6, -1.9, -0.7),
+    prices(-1.0, -1.3, -1.5, 0.3),
+    prices(-0.5, -0.5, -1.0, 0.3),
+    prices(0.3, 0.0, -1.0, 0.4),
+    prices(0.4, 0.5, -0.8, 0.4),
+    prices(1.2, 0.5, 0.1, 1.3),
 ];
 const INTER_FRAMES: [Prices; 10] = [
-    prices(-8.0, -2.5, -3.0, -5.0),
-    prices(-2.5, -1.0, -1.5, -4.0),
-    prices(0.3, 0.2, -0.5, -3.5),
-    prices(1.3, 0.4, 0.2, -3.5),
-    prices(1.7, 0.5, 0.8, -3.2),
-    prices(2.0, 0.6, 1.4, -3.0),
-    prices(2.5, 0.8, 2.2, -2.0),
-    prices(3.5, 1.1, 2.5, -0.6),
-    prices(3.5, 1.3, 3.0, -1.0),
-    prices(3.5, 2.0, 3.0, -1.0),
+    prices(-8.0, -5.0, -2.5, -3.0),
+    prices(-2.5, -4.0, -1.0, -1.5),
+    prices(0.3, -3.5, 0.2, -0.5),
+    prices(1.3, -3.5, 0.4, 0.2),
+    prices(1.7, -3.2, 0.5, 0.8),
+    prices(2.0, -3.0, 0.6, 1.4),
+    prices(2.5, -2.0, 0.8, 2.2),
+    prices(3.5, -0.6, 1.1, 2.5),
+    prices(3.5, -1.0, 1.3, 3.0),
+    prices(3.5, -1.0, 2.0, 3.0),
 ];
 
-/// The logarithm of what a sample of a usual photo costs, see `FrameQuality::usual_cost`. This is for
-/// a rather low quality. With a very high one, it is about 4 more.
-const USUAL_COST: f32 = -2.0;
+/// The logarithm of what a sample of a usual photo costs. This is for a rather low quality. With a
+/// very high one, it is about 4 more.
+const USUAL_COST: f32 = -3.0;
 
 impl Prices {
-    /// The prices for a photo or a drawing whose samples have a certain cost on average.
+    /// The prices for an image whose samples probably cost this much on average, as a logarithm.
     ///
     /// If all blocks cost much, because the quality is high or because there is a lot of texture,
     /// then there seems to be a lot to save everywhere. But what matters is how much this is
-    /// compared with the size of the whole file. Other shapes of blocks save the least then, because
-    /// most of the bits are for noise, and noise costs about the same in all of them.
-    fn for_cost(self, cost: f32) -> Self {
-        // Images with only one color cost nothing.
-        let change = (logarithm(cost.max(1e-3)) - USUAL_COST).clamp(-4.0, 6.0);
+    /// compared with the size of the whole file.
+    fn for_cost(self, cost: f32, kind: Kind) -> Self {
+        let (usual, others) = match kind {
+            Kind::Image => (0.65, 0.77),
+            Kind::Drawing => (0.5, 0.72),
+            // Letters and symbols need small blocks with a high quality too.
+            Kind::Screenshot => (0.0, 0.5),
+            _ => return self,
+        };
+        let change = cost - USUAL_COST;
         Prices {
-            usual: self.usual + 0.5 * change,
-            quarters: self.quarters + 0.4 * change,
-            others: self.others + change.max(0.0),
-            ..self
+            usual: self.usual + usual * change,
+            whole: self.whole + others * change,
+            quarters: self.quarters + others * change,
+            halves: self.halves + others * change,
         }
     }
 }
@@ -335,7 +347,7 @@ impl Effort {
     /// The largest number of types of transforms that can be tried.
     pub const MAX_TYPES: usize = 4;
 
-    /// `cost` is what each sample will probably cost on average, see `FrameQuality::usual_cost`.
+    /// `cost` is what each sample of an image will probably cost on average, as a logarithm.
     pub fn new(speed: u8, kind: Kind, cost: f32) -> Self {
         let speed = usize::from(speed);
         let levels = match kind {
@@ -345,22 +357,20 @@ impl Effort {
             Kind::KeyFrame => KEY_FRAMES,
             Kind::InterFrame | Kind::LeafFrame => INTER_FRAMES,
         };
-        let prices = match kind {
-            // Letters and symbols need small blocks with a high quality too.
-            Kind::Image | Kind::Drawing => levels[speed].for_cost(cost),
-            _ => levels[speed],
-        };
+        let prices = levels[speed].for_cost(cost, kind);
         let rule = |base, growth, rank, distance, count| {
             Rule::new(Gain { base, growth, rank, distance }, prices.usual, count)
         };
+        let is_photo = kind == Kind::Image;
         let is_inter = matches!(kind, Kind::InterFrame | Kind::LeafFrame);
         // What is different for the last two speeds in frames with reference frames
         let is_fast = is_inter && speed >= 8;
         let fast = |base: f32, change: f32| if is_fast { base + change } else { base };
         Effort {
-            quarters: prices.quarters,
-            others: prices.others,
+            kind,
             whole: prices.whole,
+            quarters: prices.quarters,
+            halves: prices.halves,
             uneven_parts: rule(if is_inter { 8.0 } else { 8.5 }, 1.0, 0.0, 1.0, 1),
             drafted_modes: if speed < 5 { &ALL_MODES } else { &COMMON_MODES },
             blocks: rule(9.5, 1.0, 0.0, 6.0, 1),
@@ -397,11 +407,14 @@ impl Effort {
                 Kind::Drawing | Kind::Screenshot => speed < 7,
                 _ => speed < 8,
             },
-            measured_modes: rule(5.0, 0.4, 0.5, 20.0, 13),
+            measured_modes: rule(if is_photo { 5.2 } else { 5.0 }, 0.4, 0.5, 20.0, 13),
             tried_modes: rule(3.0, 0.35, 0.6, 50.0, 6),
             other_sizes: rule(0.5, 0.5, 0.8, 16.0, 6),
-            sizes: [rule(9.5, 1.2, 0.0, 1.0, 1), rule(7.0, 1.0, 0.0, 1.0, 1)],
-            luma_directions: if kind == Kind::Image && speed >= 5 { 1 } else { 2 },
+            sizes: [
+                rule(if is_photo { 10.0 } else { 9.5 }, 1.2, 0.0, 1.0, 1),
+                rule(7.0, 1.0, 0.0, 1.0, 1),
+            ],
+            luma_directions: if is_photo && speed >= 5 { 1 } else { 2 },
             compared_color_modes: match kind {
                 Kind::Image if speed >= 5 => &[mode::DC, mode::SMOOTH],
                 Kind::Image | Kind::Drawing | Kind::Screenshot if speed >= 2 => &COMMON_MODES,
@@ -486,19 +499,27 @@ mod tests {
         assert_eq!(limits, [2048.0, 1536.0, 1024.0, f32::NEG_INFINITY]);
     }
 
-    /// If all of a photo or a drawing costs much, less is worth its time. Nothing changes for other
-    /// frames.
+    /// If all of an image costs much, less is worth its time. Frames of videos are not like this.
     #[test]
     fn prices_rise_with_the_cost() {
         for kind in KINDS {
-            let [low, usual, high] = [0.0, 0.25, 4.0].map(|cost| Effort::new(2, kind, cost));
-            if matches!(kind, Kind::Image | Kind::Drawing) {
-                assert!(low.quarters < usual.quarters && usual.quarters < high.quarters);
-                assert!(low.others == usual.others && usual.others < high.others);
-                assert!(low.tried_modes.lowest < usual.tried_modes.lowest);
-                assert!(low.quarters.is_finite());
-            } else {
-                assert!(low == usual && usual == high);
+            let efforts = [-8.0, -3.0, 1.0].map(|cost| Effort::new(2, kind, cost));
+            for pair in efforts.windows(2) {
+                let [low, high] = [pair[0], pair[1]].map(|effort| {
+                    let Effort { whole, quarters, halves, .. } = effort;
+                    [whole, quarters, halves]
+                });
+                if kind.is_image() {
+                    assert!(low.iter().zip(high).all(|(&low, high)| low < high), "{pair:?}");
+                } else {
+                    assert_eq!(low, high);
+                }
+                // The other limits only rise for photos and drawings.
+                let [low, high] = [pair[0], pair[1]].map(|effort| effort.tried_modes.lowest);
+                match kind {
+                    Kind::Image | Kind::Drawing => assert!(low < high, "{pair:?}"),
+                    _ => assert_eq!(low, high),
+                }
             }
         }
     }
@@ -507,14 +528,14 @@ mod tests {
     /// try is good, it saves time.
     #[test]
     fn higher_speeds_do_less() {
-        for (kind, cost) in KINDS.into_iter().flat_map(|kind| [(kind, 0.1), (kind, 4.0)]) {
+        for (kind, cost) in KINDS.into_iter().flat_map(|kind| [(kind, -4.0), (kind, 1.0)]) {
             let efforts: Vec<Effort> =
                 (0..=FASTEST).map(|speed| Effort::new(speed, kind, cost)).collect();
             for pair in efforts.windows(2) {
                 let [slow, fast] = [pair[0], pair[1]].map(|effort| {
                     let rules = [effort.blocks, effort.tried_modes, effort.tried_types];
                     let [a, b, c] = rules.map(|rule| rule.lowest);
-                    [effort.quarters, effort.others, a, b, c]
+                    [effort.quarters, effort.halves, a, b, c]
                 });
                 assert!(slow.iter().zip(fast).all(|(&slow, fast)| slow <= fast), "{pair:?}");
                 assert_ne!(slow, fast);
