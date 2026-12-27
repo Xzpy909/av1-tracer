@@ -1,6 +1,6 @@
 //! Encoding AVIF images and decoding them again.
 
-use av1_tracer::avif::{self, EncodeOptions, Image, Options, Pixels};
+use av1_tracer::avif::{self, EncodeOptions, Image, ImageContent, ImageProgress, Options, Pixels};
 use av1_tracer::{ChromaLayout, ColorInfo, EncodeError};
 
 /// The first channels of a picture with smooth colors. One or two channels are gray, and alpha.
@@ -248,4 +248,23 @@ fn wrong_input() {
     options = default;
     options.exif = Some(b"something else".to_vec());
     assert!(is_invalid(&good, &options));
+}
+
+#[test]
+fn progress_ends_with_the_whole_image() {
+    let images = [
+        (picture(150, 100, 3), ImageContent::Photo, false),
+        (picture(150, 100, 4), ImageContent::Photo, true),
+        (text(400, 200, 30), ImageContent::Screenshot, false),
+    ];
+    for (image, content, has_alpha) in images {
+        let progress = ImageProgress::default();
+        assert_eq!((progress.share(), progress.format(), progress.content()), (0.0, None, None));
+        let file = avif::encode_with_progress(&image, &options(60), &progress).unwrap();
+        assert_eq!(file, avif::encode(&image, &options(60)).unwrap());
+        assert_eq!((progress.share(), progress.content()), (1.0, Some(content)));
+        let format = progress.format().unwrap();
+        assert_eq!((format.layout, format.bit_depth), (ChromaLayout::Yuv444, 8));
+        assert_eq!(format.has_alpha, has_alpha);
+    }
 }

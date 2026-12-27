@@ -23,6 +23,20 @@ pub(crate) use twice::Twice;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use x86::{Level, Xmm, Ymm, Zmm};
 
+/// The name of the vector instructions that the decoder and the encoder use on this processor, for
+/// example `AVX2`. There is none if the compiler had to choose them.
+pub fn vector_instructions() -> Option<&'static str> {
+    #[cfg(target_arch = "x86_64")]
+    return match Level::get() {
+        Level::Avx512(_) => Some("AVX-512"),
+        Level::Avx2(_) => Some("AVX2"),
+        Level::Sse4(_) => Some("SSE4.1"),
+        Level::Lower => None,
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    None
+}
+
 /// The instructions of a processor for vectors of one size.
 ///
 /// Functions that load something need slices that are long enough, and leave the rest alone.

@@ -224,3 +224,30 @@ fn wrong_input() {
     let frame = Frame::new(1, 1, 8, yuv, rgb, &[&[0], &[0], &[0]]).unwrap();
     assert!(Encoder::new(settings(100)).unwrap().encode(&frame).is_err());
 }
+
+#[test]
+fn packets_tell_what_they_contain() {
+    let frames = decode(video("inter.ivf")).unwrap();
+    let frames: Vec<Frame> = (0..20).map(|i| frames[i % frames.len()].clone()).collect();
+    let mut encoder = Encoder::new(settings(100)).unwrap();
+    let progress = encoder.progress();
+    assert!(encoder.info().is_none());
+    let mut packets = Vec::new();
+    for frame in &frames {
+        packets.extend(encoder.encode(frame).unwrap());
+        assert!(progress.frames() >= packets.len());
+    }
+    let info = encoder.info().unwrap();
+    assert_eq!((info.max_width as usize, info.bit_depth), (frames[0].width(), 10));
+    packets.extend(encoder.finish().unwrap());
+
+    assert_eq!(progress.frames(), frames.len());
+    let contents = |packet: &Packet| packet.contents.iter().map(|frame| frame.size).sum::<usize>();
+    assert!(packets.iter().all(|packet| contents(packet) < packet.data.len()));
+    assert_eq!(packets.iter().map(|packet| packet.contents.len()).sum::<usize>(), frames.len());
+    assert_eq!(packets[0].contents[0].layer, 0);
+    // The last frame of the group comes first, and has more data than those that nobody needs.
+    let group = &packets[1].contents;
+    assert_eq!(group[0].layer, 1);
+    assert!(group[0].quantizer < group[group.len() - 1].quantizer);
+}

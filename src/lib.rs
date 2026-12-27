@@ -59,8 +59,9 @@ mod tile;
 mod transform;
 
 pub use decoder::{read_info, Decoder};
-pub use encode::{Encoder, EncoderSettings, Packet};
+pub use encode::{EncodedFrame, Encoder, EncoderSettings, Packet, Progress};
 pub use error::{DecodeError, EncodeError};
 pub use frame::{Frame, Plane};
 pub use header::{ChromaLayout, ChromaPosition, ColorInfo, StreamInfo};
+pub use simd::vector_instructions;
 pub use stream::{IvfWriter, StreamReader};

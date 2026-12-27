@@ -1,44 +1,160 @@
 //! Encodes a PPM, PGM or PAM file as an AVIF image.
 //!
-//! Usage: `ppm2avif [--quality NUMBER] [--speed NUMBER] [--420] [--bits NUMBER] INPUT OUTPUT`. The
-//! quality goes from 0 to 100, and the speed from 0 for the smallest files to 7 for the least time.
-//! Without it, the speed is 2. With `--420`, the color planes have half the size. `--bits` changes
-//! the number of bits per sample to 8, 10 or 12. FFmpeg can make the input from any image:
+//! Usage: `ppm2avif [OPTIONS] INPUT OUTPUT`. FFmpeg can make the input from any image:
 //!
 //! ```text
 //! ffmpeg -i input.png output.pam
 //! ```
+//!
+//! `--help` explains the options.
 
-use av1_tracer::avif::{self, EncodeOptions, Image, Pixels};
-use av1_tracer::ChromaLayout;
-use std::error::Error;
+mod shared;
 
-fn main() -> Result<(), Box<dyn Error>> {
-    const USAGE: &str = "usage: ppm2avif [--quality NUMBER] [--speed NUMBER] [--420] \
-                         [--bits NUMBER] INPUT OUTPUT";
+use av1_tracer::avif::{self, EncodeOptions, Image, ImageContent, ImageProgress, Pixels};
+use av1_tracer::{ChromaLayout, EncoderSettings};
+use shared::{duration, file_error, layout_name, size, Arguments, Screen, Style};
+use std::process::ExitCode;
+use std::time::Instant;
+
+const NAME: &str = "ppm2avif";
+
+/// All options, and whether there is a value behind them.
+const OPTIONS: [(&str, bool); 5] = [
+    ("--quality", true),
+    ("--speed", true),
+    ("--420", false),
+    ("--bits", true),
+    ("--quiet", false),
+];
+
+const HELP: &str = "\
+Encodes a PPM, PGM or PAM image as an AVIF file.
+
+ppm2avif [OPTIONS] INPUT OUTPUT
+
+Picture
+  --quality 0-100     100 is the best. Default: 80
+  --speed 0-MAX_SPEED         0 makes the smallest files, MAX_SPEED is the fastest. Default: 2
+  --420               Smaller files, but colored edges get blurry
+  --bits 8|10|12      Bits per sample. Default: as the input
+
+Output
+  --quiet             Only one line at the end
+  --help, --version
+
+Any image:
+  ffmpeg -v error -i in.png image.pam";
+
+fn main() -> ExitCode {
+    let help = HELP.replace("MAX_SPEED", &EncoderSettings::MAX_SPEED.to_string());
+    shared::run(NAME, &help, run)
+}
+
+fn run(screen: &mut Screen) -> Result<(), String> {
+    let arguments = Arguments::read(std::env::args().skip(1), &OPTIONS)?;
     let mut options = EncodeOptions::default();
-    let mut arguments = std::env::args().skip(1).peekable();
-    if arguments.next_if_eq("--quality").is_some() {
-        options.quality = arguments.next().ok_or(USAGE)?.parse()?;
+    if let Some(quality) = arguments.number("--quality", 0..=100)? {
+        options.quality = quality;
     }
-    if arguments.next_if_eq("--speed").is_some() {
-        options.speed = arguments.next().ok_or(USAGE)?.parse()?;
+    if let Some(speed) = arguments.number("--speed", 0..=EncoderSettings::MAX_SPEED)? {
+        options.speed = speed;
     }
-    if arguments.next_if_eq("--420").is_some() {
+    if arguments.has("--420") {
         options.layout = Some(ChromaLayout::Yuv420);
     }
-    if arguments.next_if_eq("--bits").is_some() {
-        options.bit_depth = Some(arguments.next().ok_or(USAGE)?.parse()?);
-    }
-    let input = arguments.next().ok_or(USAGE)?;
-    let output = arguments.next().ok_or(USAGE)?;
+    options.bit_depth = arguments.bits()?;
+    let is_quiet = arguments.has("--quiet");
+    let [input, output] = arguments.input_and_output(NAME)?;
 
-    let image = read_image(&std::fs::read(input)?).ok_or("the input is not a PPM or PAM file")?;
-    let start = std::time::Instant::now();
-    let file = avif::encode(&image, &options)?;
-    eprintln!("{} bytes in {:.2} seconds", file.len(), start.elapsed().as_secs_f64());
-    std::fs::write(output, file)?;
+    let data = std::fs::read(input).map_err(|error| file_error("open", input, &error))?;
+    let image = read_image(&data).ok_or_else(|| {
+        format!(
+            "{input} is not a PPM, PGM or PAM file. FFmpeg can turn it into one:\n\n  \
+             ffmpeg -v error -i {input} image.pam"
+        )
+    })?;
+    if !is_quiet {
+        let (width, height, bits) = (image.width, image.height, image.bit_depth);
+        let channels = ["gray", "gray with alpha", "RGB", "RGB with alpha"];
+        let channels = channels[(image.channels as usize).clamp(1, 4) - 1];
+        screen.title(NAME, options.threads);
+        screen.fact("Input", &format!("{input}, {width}x{height}, {channels}, {bits} bits"));
+    }
+
+    let start = Instant::now();
+    let progress = ImageProgress::default();
+    let mut has_facts = is_quiet;
+    let mut show = |screen: &mut Screen| {
+        if !has_facts {
+            has_facts = show_facts(screen, output, &options, &progress);
+        }
+        let seconds = start.elapsed().as_secs_f64();
+        // Most images are ready before anybody can read this.
+        if has_facts && !is_quiet && screen.is_terminal && seconds > 0.5 {
+            let share = f64::from(progress.share());
+            let text = match share {
+                ..1.0 if share > 0.05 => {
+                    let left = shared::clock((seconds / share - seconds).ceil());
+                    format!("choosing blocks  {left} left")
+                }
+                ..1.0 => "choosing blocks".to_string(),
+                _ => "filters".to_string(),
+            };
+            // The filters take some time too, so it is not finished yet.
+            screen.live(&screen.bar(0.97 * share, &text));
+        }
+    };
+    let file = shared::watch(screen, &mut show, || {
+        avif::encode_with_progress(&image, &options, &progress)
+    });
+    let file = file.map_err(|error| error.to_string())?;
+    let seconds = start.elapsed().as_secs_f64();
+    show(screen);
+    screen.clear();
+    std::fs::write(output, &file).map_err(|error| file_error("write", output, &error))?;
+
+    let bytes = file.len();
+    if is_quiet {
+        screen.line(&format!("{bytes} bytes in {seconds:.2} seconds"));
+        return Ok(());
+    }
+    let pixels = f64::from(image.width) * f64::from(image.height);
+    let done = screen.paint(Style::Good, "Done");
+    let time = screen.paint(Style::Strong, &duration(seconds));
+    screen.line(&format!("{done} in {time}, {:.1} megapixels per second", pixels / 1e6 / seconds));
+    let raw = pixels * f64::from(image.channels) * if image.bit_depth > 8 { 2.0 } else { 1.0 };
+    let (bytes, text) = (bytes as f64, screen.paint(Style::Strong, &size(bytes as f64)));
+    let (rate, ratio) = (bytes * 8.0 / pixels, raw / bytes);
+    let ratio =
+        if ratio >= 1.0 { format!(", 1/{ratio:.0} of the raw image") } else { String::new() };
+    screen.fact("Size", &format!("{text}, {rate:.3} bits per pixel{ratio}"));
     Ok(())
+}
+
+/// Shows how the image is stored, and tells whether this is known yet.
+fn show_facts(
+    screen: &mut Screen,
+    output: &str,
+    options: &EncodeOptions,
+    progress: &ImageProgress,
+) -> bool {
+    let (Some(format), Some(content)) = (progress.format(), progress.content()) else {
+        return false;
+    };
+    let (layout, bits) = (layout_name(format.layout), format.bit_depth);
+    let alpha = if format.has_alpha { ", transparency" } else { "" };
+    screen.fact("Output", &format!("{output}, {layout}, {bits} bits{alpha}"));
+    screen.fact("Settings", &format!("quality {}, speed {}", options.quality, options.speed));
+    let content = match content {
+        ImageContent::Photo => "photo",
+        ImageContent::FormerJpeg => "photo that was a JPEG before",
+        ImageContent::Drawing => "drawing",
+        ImageContent::Screenshot => "text or few colors",
+        _ => "other",
+    };
+    screen.fact("Content", content);
+    screen.line("");
+    true
 }
 
 fn read_image(file: &[u8]) -> Option<Image> {
