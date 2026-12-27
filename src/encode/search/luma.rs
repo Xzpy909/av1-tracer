@@ -207,7 +207,7 @@ impl Search<'_> {
         if candidates.iter().all(|candidate| candidate.estimate > 1.5 * limit) {
             return;
         }
-        if self.frame.allows_filter_intra(block.size) {
+        if self.effort.filter_intra && self.frame.allows_filter_intra(block.size) {
             for filter in 0..5 {
                 let filter = Some(filter);
                 add(self, candidates, IntraMode { mode: mode::DC, filter, angle_delta: 0 });
@@ -219,7 +219,7 @@ impl Search<'_> {
         }
         if has_angles(block.size) {
             candidates[first_direction..].sort_by(|a, b| a.estimate.total_cmp(&b.estimate));
-            for i in 0..2 {
+            for i in 0..self.effort.luma_directions {
                 let best = candidates[first_direction + i];
                 add_close_directions(candidates, best, |mode| {
                     self.estimate_luma_mode(block, mode, &around)

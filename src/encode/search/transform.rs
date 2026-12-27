@@ -57,6 +57,8 @@ pub(super) struct Task {
     contexts: (usize, usize),
     /// Selects the types for luma.
     type_context: TypeContext,
+    /// Whether to try only the DCT for luma.
+    is_dct: bool,
     /// The only type for color, if the size allows it.
     color_type: TxType,
     segment: u8,
@@ -74,6 +76,8 @@ pub(super) struct Coded {
     pub count: usize,
     /// The cost of all bits.
     pub bits: f32,
+    /// What the error costs without the levels.
+    pub first_error: f32,
     /// What the rest of the error costs.
     pub error: f32,
     /// How well people see the error because of its frequencies, without the levels and with them.
@@ -84,7 +88,7 @@ impl Default for Coded {
     /// This is worse than anything else.
     fn default() -> Self {
         let (kind, error) = (TxType::DctDct, f32::INFINITY);
-        Coded { kind, count: 0, bits: 0.0, error, visibility: [1.0; 2] }
+        Coded { kind, count: 0, bits: 0.0, first_error: error, error, visibility: [1.0; 2] }
     }
 }
 
@@ -257,7 +261,8 @@ impl Search<'_> {
     ) -> Task {
         let contexts = self.edges.coefficient_contexts(block, plane, place, size);
         let (type_context, segment) = (TypeContext::new(block), self.quality.segment);
-        Task { plane, place, size, contexts, type_context, color_type, segment }
+        let is_dct = block.inter.is_some() && !self.effort.inter_types;
+        Task { plane, place, size, contexts, type_context, is_dct, color_type, segment }
     }
 
     /// Finds the best type and levels for the differences of a transform, with a limited number of
@@ -279,7 +284,7 @@ impl Search<'_> {
     fn try_types(&mut self, task: &Task, number: usize, ranks: Range<usize>, limit: f32) {
         let &Task { plane, place, size, contexts: (zero_context, sign_context), .. } = task;
         let weight = self.transform_weight(plane, place, size);
-        let types = (task.types().len() > 1).then_some(task.type_context);
+        let types = task.has_choice().then_some(task.type_context);
         self.costs.prepare(&mut self.cdfs, size, plane, types);
         let (coder, entry) = (&mut self.coder, self.results.entry(number));
         let quantizer = &self.quality.quantizers()[plane];
@@ -329,8 +334,9 @@ impl Search<'_> {
                 sign_context,
             );
             let visibility = visible / error.max(1.0);
+            let first_error = visible * weight;
             let mut zero_bits = self.costs.all_zero(size, zero_context, false);
-            if task.types().len() > 1 {
+            if task.has_choice() {
                 let costs = self.costs.for_types(size, task.type_context);
                 zero_bits += costs.costs[columns][rows] as f32 * price;
             }
@@ -340,7 +346,8 @@ impl Search<'_> {
                     kind,
                     count,
                     bits: bits + zero_bits,
-                    error: visible * weight - gain,
+                    first_error,
+                    error: first_error - gain,
                     // What is left is about the same for all frequencies.
                     visibility: [visibility, matrices.average()],
                 },
@@ -348,7 +355,8 @@ impl Search<'_> {
                     kind: TxType::DctDct,
                     count: 0,
                     bits: empty,
-                    error: visible * weight,
+                    first_error,
+                    error: first_error,
                     visibility: [visibility; 2],
                 },
             };
@@ -377,10 +385,16 @@ impl Search<'_> {
 }
 
 impl Task {
-    /// The types that the transform can have.
+    /// Whether the type has to be written.
+    fn has_choice(&self) -> bool {
+        self.plane == 0 && self.type_context.types(self.size).len() > 1
+    }
+
+    /// The types to try.
     fn types(&self) -> &[TxType] {
         let types = self.type_context.types(self.size);
         match self.plane {
+            0 if self.is_dct => &[TxType::DctDct],
             0 => types,
             _ if types.contains(&self.color_type) => std::slice::from_ref(&self.color_type),
             _ => &[TxType::DctDct],

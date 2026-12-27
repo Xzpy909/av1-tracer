@@ -129,7 +129,7 @@ fn prediction_between_frames() {
 #[test]
 fn speeds() {
     let frames = &decode(video("inter.ivf")).unwrap();
-    let results: Vec<(usize, f64)> = [0, 2, 4, 7]
+    let results: Vec<(usize, f64)> = [0, 2, 4, 7, 9]
         .into_iter()
         .map(|speed| {
             let mut settings = settings(60);
@@ -141,7 +141,7 @@ fn speeds() {
         })
         .collect();
     assert!(results.windows(2).all(|pair| pair[0].0 < pair[1].0), "{results:?}");
-    assert!(results.iter().all(|result| result.1 < 1.2 * results[0].1), "{results:?}");
+    assert!(results.iter().all(|result| result.1 < 1.5 * results[0].1), "{results:?}");
 }
 
 #[test]
@@ -214,7 +214,7 @@ fn wrong_input() {
     too_much_grain.film_grain = 101;
     assert!(matches!(Encoder::new(too_much_grain), Err(EncodeError::Invalid(_))));
     let mut too_fast = settings(100);
-    too_fast.speed = 8;
+    too_fast.speed = EncoderSettings::MAX_SPEED + 1;
     assert!(matches!(Encoder::new(too_fast), Err(EncodeError::Invalid(_))));
 
     let mut encoder = Encoder::new(settings(100)).unwrap();

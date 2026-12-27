@@ -102,7 +102,7 @@ impl Filters<'_> {
                 errors.extend(more);
             }
         }
-        let (cdef, chosen) = choose_strengths(&errors);
+        let (cdef, chosen) = choose_strengths(&errors, self.effort.color_strengths);
         header.cdef = Cdef { damping: header.cdef.damping, ..cdef };
         for (area, choice) in areas.into_iter().zip(chosen) {
             choices[area] = choice as i8;
@@ -130,7 +130,8 @@ impl Filters<'_> {
             block.find_direction(&planes[0], frame.sequence.info.bit_depth);
         }
         let mut sums = [[0.0; STRENGTHS.len()]; 2];
-        for (plane, (samples, filters)) in planes.iter().zip(filters).enumerate() {
+        let measured = if self.effort.color_strengths { planes.len() } else { 1 };
+        for (plane, (samples, filters)) in planes.iter().zip(filters).enumerate().take(measured) {
             let shifts = frame.shifts(plane);
             let height = 8 >> shifts.1;
             let input = (samples.data(), samples.stride());
@@ -358,8 +359,9 @@ fn add_with_vectors<S: Simd>(_: S, luma: &[f32], chroma: &[f32], before: &[f32])
     sums.iter().sum()
 }
 
-/// Chooses up to 8 pairs of strengths for luma and color, and one of them for each area.
-fn choose_strengths(errors: &Errors) -> (Cdef, Vec<usize>) {
+/// Chooses up to 8 pairs of strengths for luma and color, and one of them for each area. Both have
+/// the same strength in each pair unless `is_apart` is set.
+fn choose_strengths(errors: &Errors, is_apart: bool) -> (Cdef, Vec<usize>) {
     let areas = errors[0][0].len();
     let error_of = |(luma, chroma): (usize, usize), area: usize| {
         errors[0][luma][area] + errors[1][chroma][area]
@@ -376,7 +378,8 @@ fn choose_strengths(errors: &Errors) -> (Cdef, Vec<usize>) {
             add_smallest(&errors[0][luma], &errors[1][chroma], &before)
         };
         let all = (0..STRENGTHS.len() * STRENGTHS.len())
-            .map(|i| (i / STRENGTHS.len(), i % STRENGTHS.len()));
+            .map(|i| (i / STRENGTHS.len(), i % STRENGTHS.len()))
+            .filter(|&(luma, chroma)| is_apart || luma == chroma);
         let totals = all.map(|pair| (total(&pair), pair));
         totals.min_by(|a, b| a.0.total_cmp(&b.0)).expect("there are several strengths").1
     };

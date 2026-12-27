@@ -3,12 +3,15 @@
 use super::super::differences::Samples;
 use super::super::plan::Square;
 use super::SUPERBLOCK;
+use crate::block::BlockSize;
 use crate::simd::{dispatch, Ints, Rows, Shorts, Simd};
 
 /// The sums for squares of all sizes from 4x4 to 32x32 samples in a superblock.
 pub(super) struct Contrasts {
     /// Those with 4x4 samples come first, row by row, and then larger and larger ones.
     sums: [Sums; STARTS[4]],
+    /// For each square of 8x8, the sum of the standard deviations in its four squares of 4x4.
+    deviations: [f32; 64],
 }
 
 /// Where the squares of each size start, and the end.
@@ -23,7 +26,7 @@ struct Sums {
 
 impl Default for Contrasts {
     fn default() -> Self {
-        Contrasts { sums: [Sums::default(); STARTS[4]] }
+        Contrasts { sums: [Sums::default(); STARTS[4]], deviations: [0.0; 64] }
     }
 }
 
@@ -48,6 +51,27 @@ impl Contrasts {
                 };
             }
         }
+    }
+
+    /// Prepares everything for `deviation`.
+    pub fn find_deviations(&mut self) {
+        self.deviations = [0.0; 64];
+        for (i, sums) in self.sums[..STARTS[1]].iter().enumerate() {
+            let (row, column) = (i / SUPERBLOCK, i % SUPERBLOCK);
+            let (samples, squares) = (sums.samples as f32, sums.squares as f32);
+            let variance = (squares - samples * samples / 16.0) / 16.0;
+            self.deviations[row / 2 * 8 + column / 2] += variance.max(0.0).sqrt();
+        }
+    }
+
+    /// The average of the standard deviations in the squares of 4x4 samples in a block. For smaller
+    /// blocks than 8x8, this includes those next to it.
+    pub fn deviation(&self, (row, column): (usize, usize), size: BlockSize) -> f32 {
+        let (row, column) = (row % SUPERBLOCK / 2, column % SUPERBLOCK / 2);
+        let (rows, columns) = (size.height4().div_ceil(2), size.width4().div_ceil(2));
+        let lines = self.deviations.chunks_exact(8).skip(row).take(rows);
+        let sum: f32 = lines.flat_map(|line| &line[column..column + columns]).sum();
+        sum / (4 * rows * columns) as f32
     }
 
     /// The variances of the samples in the quarters of a square.

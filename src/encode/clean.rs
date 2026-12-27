@@ -13,9 +13,6 @@ use crate::predict::inter::{predict, Buffers, Motion, Scale, Source, ToSamples, 
 use crate::simd::{dispatch, Rows, RowsMut, Simd};
 use crate::threads::Threads;
 
-/// So many frames before and after a frame help to clean it.
-pub(super) const REACH: usize = 3;
-
 /// Blocks with so many luma samples on each side move as a whole.
 const SIZE: usize = 16;
 
@@ -32,6 +29,8 @@ struct Cleaner<'a> {
     others: Vec<(&'a Original, Guesses)>,
     /// Another frame counts much less if the squared differences between the samples are larger.
     tolerance: f32,
+    /// See `Cleaning`.
+    rings: &'static [i16],
 }
 
 /// Sums of the samples at each place of a block over several frames, and how much they count. The
@@ -42,17 +41,19 @@ struct Sums {
 }
 
 /// Mixes a frame with others that show almost the same. `step` is the size of the steps between
-/// levels, in samples with 8 bits.
+/// levels, in samples with 8 bits, and `rings` are those of `Cleaning`.
 pub(super) fn clean(
     original: &Original,
     others: &[&Original],
     step: f32,
+    rings: &'static [i16],
     threads: &Threads,
 ) -> Original {
     let others = threads
         .in_parallel(others.to_vec(), |other| (other, guess_motion(&original.luma, &other.luma)));
     let unit = (1u32 << (2 * (original.picture.bit_depth - 8))) as f32;
-    let cleaner = Cleaner { original, others, tolerance: step.powi(2).min(MAX_TOLERANCE) * unit };
+    let tolerance = step.powi(2).min(MAX_TOLERANCE) * unit;
+    let cleaner = Cleaner { original, others, tolerance, rings };
     let grid = |plane: &Grid<u16>| Grid::new(plane.rows(), plane.columns(), 0);
     let mut planes: Vec<Grid<u16>> = original.planes().iter().map(grid).collect();
     let rows = planes[0].rows();
@@ -120,7 +121,7 @@ impl Cleaner<'_> {
         let source = &self.original.planes()[0];
         let samples = source.tail(row * SIZE, column * SIZE);
         let mut predicted = [0; AREA];
-        refine([start; 2], &[4, 1], 1, |mv| {
+        refine([start; 2], self.rings, 1, |mv| {
             self.predict(0, (row, column), other, mv, buffers, &mut predicted);
             let rows = samples.chunks(source.stride()).zip(predicted.chunks_exact(SIZE));
             rows.map(|(a, b)| squared_error(&a[..SIZE], b)).sum::<u32>() as f32
@@ -410,7 +411,7 @@ mod tests {
             })
             .collect();
         let others = [&frames[1], &frames[0], &frames[3], &frames[4]];
-        let result = clean(&frames[2], &others, 20.0, &Threads::new(2));
+        let result = clean(&frames[2], &others, 20.0, &[4, 1], &Threads::new(2));
         let (before, after) = (error(&frames[2], &clear), error(&result, &clear));
         assert!(after < 0.35 * before, "the error is {after} instead of {before}");
     }
@@ -424,7 +425,7 @@ mod tests {
             planes[0].data_mut().iter_mut().for_each(|sample| *sample = random.below(256) as u16);
             frame.with_planes(planes, &Threads::new(1))
         };
-        let result = clean(&frame, &[&noise(), &noise()], 20.0, &Threads::new(2));
+        let result = clean(&frame, &[&noise(), &noise()], 20.0, &[4, 1], &Threads::new(2));
         // Only a block with a single color can look like the space outside of a frame.
         let samples = result.planes()[0].data().iter().zip(frame.planes()[0].data());
         let largest = samples.map(|(&a, &b)| a.abs_diff(b)).max();

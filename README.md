@@ -156,9 +156,9 @@ Measures like SSIMULACRA2 compare single samples, so they get worse with it.
 
 ### Speed
 
-`EncoderSettings::speed` and `avif::EncodeOptions::speed` are numbers from 0 to 7. With 0, files get
+`EncoderSettings::speed` and `avif::EncodeOptions::speed` are numbers from 0 to 9. With 0, files get
 as small as possible. Each step needs less time, and a bit more data for the same quality. The default
-is 2. The last table in [Speed and size](#speed-and-size) shows the difference.
+is 2. The last tables in [Speed and size](#speed-and-size) show the difference.
 
 ### Threads
 
@@ -225,14 +225,13 @@ On x86-64, the decoder and the encoder use SSE4.1, AVX2 or AVX-512 for most of t
 out which of these the processor has while they run, so this needs no special build. On other
 processors, the compiler has to find vector instructions by itself. The results are always the same.
 
-At the default speed, encoding takes about 1 second per megapixel for photos and videos on one
-thread, and 2 for screenshots. Photos with a high quality can take longer, see below. So do flat
-drawings and photos of the stars, about 3 times as long as others, because they can have palettes.
-The table compares the encoder with others, which also have one thread. Each row has the speed level
-that takes about as long, or less, and shows how much smaller the files are with the same score. It
-is for 14 photos and drawings, 4 screenshots and 9 clips that were not used while the encoder was
-developed. The clips have 65 frames with about 640x270 pixels, and all encoders store them with 10
-bits per sample. Images have 8.
+At the default speed, encoding takes about 1 second per megapixel for photos on one thread, 2 for
+videos, and 3 for screenshots. Flat drawings and photos of the stars take about 3 times as long as
+other photos, because they can have palettes. The table compares the encoder with others, which also
+have one thread. Each row has the speed level that takes about as long, or less, and shows how much
+smaller the files are with the same score. It is for 14 photos and drawings, 4 screenshots and 9
+clips that were not used while the encoder was developed. The clips have 65 frames with about
+640x270 pixels, and all encoders store them with 10 bits per sample. Images have 8.
 
 | Compared with | Our speed | Time | Same SSIMULACRA2 | Same Butteraugli | Same PSNR |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -275,6 +274,12 @@ those from SVT-AV1 at preset 2, if they have the same SSIMULACRA2 score. This ta
 quarters of the time. With the same PSNR, they are 13 and 16 % larger. Smaller versions of three of
 these clips were used while the encoder was developed.
 
+Speeds 8 and 9 are for videos that have to be ready soon. For 8 clips with 33 frames and 0.1 to 0.23
+megapixels, speed 8 takes 1.1 times as long as SVT-AV1 at preset 6. The files are 21 % smaller with
+the same SSIMULACRA2 score and 26 % with the same Butteraugli score, but 4 % larger with the same
+PSNR. Speed 9 takes 1.4 times as long as preset 8. Its files are 23 and 25 % smaller, and 1 % larger
+with the same PSNR. These clips were used while the encoder was developed.
+
 Most photos were a JPEG file before. The encoder recognizes this, because most coefficients are zero
 in their squares of 8x8 samples, and it keeps as many of these zeros as possible. 9 photos that had
 been saved as a JPEG with quality 75 to 92 are smaller than those from libaom at speed 5, and take
@@ -288,34 +293,36 @@ with this size at the same quality:
 
 | Speed | Photos | | Screenshots | | Videos | |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0 | 4.7 times | -2.6 % | 1.5 times | -1.7 % | 4.2 times | -2.8 % |
-| 1 | 2.1 times | -1.5 % | 1.3 times | -1.6 % | 2.0 times | -1.6 % |
+| 0 | 5.0 times | -2.8 % | 1.5 times | -1.0 % | 3.9 times | -3.5 % |
+| 1 | 2.2 times | -1.7 % | 1.2 times | -1.0 % | 2.0 times | -2.1 % |
 | 2 | 1 | | 1 | | 1 | |
-| 3 | 0.59 times | +1.4 % | 0.84 times | +1.1 % | 0.66 times | +2.3 % |
-| 4 | 0.49 times | +2.0 % | 0.68 times | +2.3 % | 0.47 times | +4.4 % |
-| 5 | 0.34 times | +3.7 % | 0.51 times | +4.3 % | 0.35 times | +6.4 % |
-| 6 | 0.27 times | +5.9 % | 0.41 times | +7.3 % | 0.26 times | +8.6 % |
-| 7 | 0.24 times | +7.4 % | 0.32 times | +9.5 % | 0.19 times | +12.4 % |
+| 3 | 0.60 times | +1.3 % | 0.81 times | +0.6 % | 0.66 times | +2.0 % |
+| 4 | 0.50 times | +1.9 % | 0.62 times | +1.9 % | 0.47 times | +4.0 % |
+| 5 | 0.31 times | +4.0 % | 0.41 times | +4.1 % | 0.35 times | +6.1 % |
+| 6 | 0.25 times | +6.1 % | 0.28 times | +9.7 % | 0.25 times | +9.0 % |
+| 7 | 0.23 times | +7.4 % | 0.21 times | +11.0 % | 0.20 times | +12.4 % |
+| 8 | 0.18 times | +10.0 % | 0.21 times | +12.4 % | 0.13 times | +15.4 % |
+| 9 | 0.16 times | +10.4 % | 0.20 times | +12.4 % | 0.10 times | +20.7 % |
 
 The sizes are averages for the three scores from above. The images are 9 other photos with 0.25 to
-0.4 megapixels, at qualities from 60 to 90, and 10 other screenshots, at qualities from 40 to 90. The
+0.4 megapixels, at qualities from 60 to 90, and 12 other screenshots, at qualities from 40 to 90. The
 videos are 13 other clips with 10 to 33 frames and 0.1 to 0.23 megapixels, at quantizers 60 and 130.
-These numbers are newer than those in the first table. Since then, photos with a quality of 80 or
-more need less time, for example 0.36 times as much at 100 with the default speed. Their files are
-about as large as before at the same quality, and 2 % larger if it is above 96. Screenshots have
-become 2 to 3 % smaller at the fast levels.
+These numbers are newer than those in the first table. Since then, the encoder has become faster,
+and the files are about as large as before at the same quality. The default speed needs 0.78 times as
+long for videos, 0.89 times for screenshots, and 0.90, 0.61 and 0.32 times for photos with a quality
+of 60, 80 and 100.
 
 The higher the quality is, the more there is to encode. For the same 9 photos, one thread of a server
 needs this many seconds per megapixel:
 
-| Quality | Speed 2 | Speed 5 | Speed 7 |
-| ---: | ---: | ---: | ---: |
-| 40 | 0.90 | 0.34 | 0.24 |
-| 60 | 1.37 | 0.43 | 0.30 |
-| 80 | 1.36 | 0.54 | 0.37 |
-| 90 | 1.42 | 0.59 | 0.43 |
-| 96 | 1.51 | 0.63 | 0.49 |
-| 100 | 1.49 | 0.64 | 0.55 |
+| Quality | Speed 2 | Speed 5 | Speed 7 | Speed 9 |
+| ---: | ---: | ---: | ---: | ---: |
+| 40 | 0.82 | 0.27 | 0.19 | 0.12 |
+| 60 | 1.19 | 0.36 | 0.24 | 0.16 |
+| 80 | 1.25 | 0.43 | 0.30 | 0.21 |
+| 90 | 1.27 | 0.47 | 0.34 | 0.28 |
+| 96 | 1.35 | 0.50 | 0.40 | 0.34 |
+| 100 | 1.29 | 0.55 | 0.48 | 0.38 |
 
 ## Tests
 

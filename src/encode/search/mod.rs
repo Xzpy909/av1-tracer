@@ -334,17 +334,25 @@ impl<'a> Search<'a> {
         let tile_end = (self.tile_rows.end, self.columns.end);
         self.known.start((square.row, square.column), SUPERBLOCK, tile_end);
         self.inter.clear();
-        self.costs.restart(&self.cdfs);
+        if self.effort.adapts || self.finished == 0 {
+            self.costs.restart(&self.cdfs);
+            if self.frame.inter.is_some() {
+                self.vector_costs.update(&self.cdfs.modes.mv[0], self.frame.header);
+            }
+        }
         let luma = &self.frame.source[0];
         self.contrasts.start((luma.tail(square.row * 4, square.column * 4), luma.stride()));
-        if self.frame.inter.is_some() {
-            self.vector_costs.update(&self.cdfs.modes.mv[0], self.frame.header);
+        if self.effort.intra_differences > 0.0 {
+            self.contrasts.find_deviations();
         }
         if self.frame.inter.is_none() {
             self.draft = Draft::default();
             self.draw_draft(square);
         }
         self.search_square(square, f32::INFINITY);
+        if !self.effort.adapts {
+            return;
+        }
 
         // Lets the probabilities adapt to what has been decided.
         let after = std::mem::replace(&mut self.edges, edges);

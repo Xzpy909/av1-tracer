@@ -4,7 +4,6 @@
 //! is enough to see where large blocks are of no use, and it helps to guess where small ones are.
 
 use super::{Search, Square, SUPERBLOCK, SUPERBLOCK_LOG2};
-use crate::block::mode;
 use crate::encode::estimate::estimate;
 use crate::predict::intra::{IntraMode, IntraPredictor};
 
@@ -60,7 +59,7 @@ impl Search<'_> {
         }
     }
 
-    /// Predicts a square from the source samples around it in all usual ways, and gives the lowest
+    /// Predicts a square from the source samples around it in some ways, and gives the lowest
     /// estimate.
     fn draw_square(&mut self, square: Square) -> f32 {
         let bit_depth = self.frame.sequence.info.bit_depth;
@@ -75,7 +74,7 @@ impl Search<'_> {
         predictor.load_edges(source, (y, x), above, left);
         let samples = (source.tail(y, x), source.stride());
         let mut lowest = f32::INFINITY;
-        for mode in mode::DC..=mode::PAETH {
+        for &mode in self.effort.drafted_modes {
             let mode = IntraMode { mode, ..IntraMode::default() };
             predictor.run(mode, || None, &mut self.prediction[..], length);
             let predicted = (&self.prediction[..], length);

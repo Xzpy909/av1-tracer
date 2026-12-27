@@ -4,7 +4,8 @@
 //! threads can work on several sections at the same time, and wait only for what they really need.
 
 use super::bits::write_obu;
-use super::clean;
+use super::clean::clean;
+use super::effort::Cleaning;
 use super::frame::{encode_frame, Original, Sources};
 use super::grain::Noise;
 use super::group::{self, PlannedFrame, References, Slots, Step, BASE_LEVEL, GROUP_SIZE};
@@ -231,23 +232,24 @@ impl Section {
     /// Removes noise from a frame with the help of those around it, if there are some.
     fn clean(&self, index: usize, quantizer: u8, threads: &Threads) -> Option<Original> {
         let original = &self.frames[index];
+        let Cleaning { reach, rings } = Cleaning::new(self.settings.speed);
         // Only frames from the same scene show the same.
         let mut others: Vec<&Original> = Vec::new();
         let mut is_first = original.starts_scene;
         for other in self.earlier.iter().chain(self.frames.iter().take(index)).rev() {
-            if is_first || others.len() == clean::REACH {
+            if is_first || others.len() == reach {
                 break;
             }
             is_first = other.starts_scene;
             others.push(other);
         }
-        let after = self.frames.iter().skip(index + 1).take(clean::REACH);
+        let after = self.frames.iter().skip(index + 1).take(reach);
         others.extend(after.take_while(|other| !other.starts_scene).map(|other| &**other));
         if others.is_empty() {
             return None;
         }
         let step = step_size(quantizer, original.picture.bit_depth);
-        Some(clean::clean(original, &others, step, threads))
+        Some(clean(original, &others, step, rings, threads))
     }
 
     /// Whether a frame should use the tools for screen recordings. This looks at the frame as it was

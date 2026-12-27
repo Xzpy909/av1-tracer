@@ -98,14 +98,16 @@ impl Search<'_> {
         let place = (block.row >> shift_y, block.column >> shift_x);
         let size = block.uv_size.max_tx_size();
         let around = [1, 2].map(|plane| self.predictor(block, plane, place, size));
-        for mode in mode::DC..=mode::PAETH {
+        let modes = self.effort.compared_color_modes;
+        let luma_mode = Some(block.luma.mode).filter(|mode| !modes.contains(mode));
+        for mode in modes.iter().copied().chain(luma_mode) {
             let mode = IntraMode { mode, ..IntraMode::default() };
             candidates.push(self.estimate_chroma_mode(block, mode, &around));
         }
         if self.effort.color_rounds > 0 && has_angles(block.size) {
-            let directions = &candidates[usize::from(mode::V)..=usize::from(mode::D67)];
-            let best = directions.iter().min_by(|a, b| a.estimate.total_cmp(&b.estimate));
-            let best = *best.expect("there are 8 of them");
+            let directions = candidates.iter().filter(|a| mode::is_directional(a.mode.mode));
+            let best = directions.min_by(|a, b| a.estimate.total_cmp(&b.estimate));
+            let best = *best.expect("there are some");
             add_close_directions(candidates, best, |mode| {
                 self.estimate_chroma_mode(block, mode, &around)
             });

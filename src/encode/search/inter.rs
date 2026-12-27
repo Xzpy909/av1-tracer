@@ -1,9 +1,10 @@
 //! Choosing how to predict a block from other frames.
 
 use super::memory::{self, Memory};
+use super::motion::FoundMotion;
 use super::prediction::{Predictor, Room};
 use super::results::Entry;
-use super::transform::Task;
+use super::transform::{Coded, Task};
 use super::{Search, Square, SUPERBLOCK_LOG2, WHOLE};
 use crate::block::{mode, BlockInfo, BlockSize, Mv, TxSize};
 use crate::encode::costs::PART_PRICE;
@@ -153,6 +154,11 @@ impl ModeContexts {
     }
 }
 
+/// Whether two vectors are almost the same.
+fn is_close(a: Mv, b: Mv) -> bool {
+    a.row.abs_diff(b.row).saturating_add(a.col.abs_diff(b.col)) <= 2
+}
+
 impl InterMode {
     /// Takes the motion of the best candidate, and nothing else that needs many bits.
     fn nearest(references: [i8; 2], candidates: &Candidates) -> Self {
@@ -186,10 +192,11 @@ impl Search<'_> {
             return f32::INFINITY;
         }
         let intra_limit = self.effort.intra.limit(0, estimate, samples);
-        let is_intra_likely = self.rank_luma_modes(&block, intra_limit).is_finite();
+        let is_intra_likely = self.has_differences(&block, estimate)
+            && self.rank_luma_modes(&block, intra_limit).is_finite();
         let area = self.block_area(&block, 0..self.planes.len());
         let mut comparison = self.compare(area, WHOLE, limit);
-        if self.frame.allows_skip_mode(block.size) {
+        if self.is_skip_mode_likely(&block, ways[0].estimate) {
             self.attempt(&mut comparison, (), |s, limit| s.encode_without_details(block, limit));
         }
         for (rank, way) in ways.iter().enumerate() {
@@ -307,6 +314,9 @@ impl Search<'_> {
             let mv = references.map(|name| vectors[name as usize]);
             let way = InterMode { mv, ..known };
             ways.push(self.new_way(block, common, &candidates, way, ways));
+            if !self.effort.mixed_pairs {
+                continue;
+            }
             for (mode, new) in [(mode::NEAREST_NEW_MV, 1), (mode::NEW_NEAREST_MV, 0)] {
                 let predicted = candidates.vectors(0);
                 let mut mixed = predicted;
@@ -360,14 +370,25 @@ impl Search<'_> {
             };
             let common = self.count_common_parts(block, &known);
             self.add_way(block, common, known, ways);
+            let all_vectors = self.effort.close_vectors;
+            let is_new = |ways: &[Way], mv: Mv| {
+                all_vectors || ways[first..].iter().all(|way| !is_close(way.mode.mv[0], mv))
+            };
             for index in (1..4).filter(|&i| i == 1 || candidates.count > i) {
                 let mv = candidates.vectors(index);
-                let way = InterMode { mode: mode::NEAR_MV, mv, index: index as u8, ..known };
+                if is_new(ways, mv[0]) {
+                    let way = InterMode { mode: mode::NEAR_MV, mv, index: index as u8, ..known };
+                    self.add_way(block, common, way, ways);
+                }
+            }
+            let motion = self.find_motion(block, name, &candidates);
+            let mv = candidates.global;
+            let is_wrong = !all_vectors && mv[0] == Mv::ZERO && motion.is_moving();
+            if !is_wrong && is_new(ways, mv[0]) {
+                let way = InterMode { mode: mode::GLOBAL_MV, mv, ..known };
                 self.add_way(block, common, way, ways);
             }
-            let way = InterMode { mode: mode::GLOBAL_MV, mv: candidates.global, ..known };
-            self.add_way(block, common, way, ways);
-            let [mv, guess] = self.find_motion(block, name, &candidates);
+            let FoundMotion { mv, guess, .. } = motion;
             let way = InterMode { mv: [mv, Mv::ZERO], ..known };
             let way = self.new_way(block, common, &candidates, way, ways);
             let new = ways.len();
@@ -376,6 +397,36 @@ impl Search<'_> {
             let estimate = estimates.fold(f32::INFINITY, f32::min);
             found.push(Single { candidates, common, known, new, guess, estimate });
         }
+    }
+
+    /// Whether the best estimate for predictions from other frames leaves enough differences for
+    /// predictions from the same frame.
+    fn has_differences(&self, block: &PlannedBlock, estimate: f32) -> bool {
+        let share = self.effort.intra_differences;
+        if share == 0.0 {
+            return true;
+        }
+        let samples = (block.size.width() * block.size.height()) as f32;
+        // There is always some noise.
+        let deviation = self.contrasts.deviation((block.row, block.column), block.size) + 0.5;
+        estimate >= share * samples * deviation * self.quality.estimate_prices[0]
+    }
+
+    /// Whether to try skip mode for a block, after others have had this estimate at best.
+    fn is_skip_mode_likely(&mut self, block: &PlannedBlock, lowest: f32) -> bool {
+        if !self.frame.allows_skip_mode(block.size) {
+            return false;
+        }
+        self.effort.always_skip_mode || {
+            let mode = self.skip_mode(block);
+            self.difference(block, &mode) * self.quality.estimate_prices[0] < lowest
+        }
+    }
+
+    /// How to predict a block with skip mode.
+    fn skip_mode(&mut self, block: &PlannedBlock) -> InterMode {
+        let references = self.frame.header.skip_mode.expect("the frame allows this");
+        InterMode::nearest(references, &self.find_candidates(block, references))
     }
 
     /// The reference frames to compare for a block: the best ones for the square around it, and
@@ -728,9 +779,7 @@ impl Search<'_> {
     /// Encodes a block as the average of the two closest frames, without any further details.
     /// Returns the cost, or infinity if it is more than the limit.
     fn encode_without_details(&mut self, block: PlannedBlock, limit: f32) -> f32 {
-        let references = self.frame.header.skip_mode.expect("the frame allows this");
-        let candidates = self.find_candidates(&block, references);
-        let inter = Some(InterMode::nearest(references, &candidates));
+        let inter = Some(self.skip_mode(&block));
         let block = PlannedBlock { skip: true, skip_mode: true, inter, ..block };
         self.predict_inter(&block);
         let cost = self.count_bits(|writer| writer.skip(&block)) + self.error(&block);
@@ -903,6 +952,10 @@ impl Search<'_> {
         let number = self.choose_levels(&task, Effort::MAX_TYPES, f32::INFINITY);
         self.add_levels(&task, number);
         let Entry { best: coded, errors, .. } = *self.results.entry(number);
+        if !self.effort.exact_errors {
+            let Coded { count, bits, first_error, error, .. } = coded;
+            return (Outcome { bits, first_error, error }, count);
+        }
         let [first_error, error] = errors.unwrap_or_else(|| {
             let area = (size.width4(), size.height4());
             let first_error = self.error_cost(plane, place, area) * coded.visibility[0];

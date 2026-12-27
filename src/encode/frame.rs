@@ -18,8 +18,7 @@ use crate::cdf::Cdfs;
 use crate::frame::{Conversion, Frame, Picture, Reference};
 use crate::grid::Grid;
 use crate::header::{
-    FilmGrain, FrameHeader, FrameSize, Segmentation, SequenceHeader, StreamInfo, ALTREF_FRAME,
-    BWDREF_FRAME, LAST_FRAME,
+    FilmGrain, FrameHeader, FrameSize, Segmentation, SequenceHeader, StreamInfo, BWDREF_FRAME,
 };
 use crate::motion::{project_motion, save_motion, SavedMotion};
 use crate::obu::ObuKind;
@@ -202,19 +201,20 @@ impl FrameContext<'_> {
 }
 
 impl<'a> InterContext<'a> {
-    /// Compares a frame with its reference frames. For some of them, whose numbers are in `known`,
-    /// this has been done before.
+    /// Compares a frame with its reference frames, as far as they have one of the `wanted` names. For
+    /// some of them, whose numbers are in `known`, this has been done before.
     fn new(
         sequence: &SequenceHeader,
         header: &FrameHeader,
         references: &'a References,
+        wanted: &[i8],
         mut known: Vec<(usize, Guesses)>,
         luma: &'a Pyramid,
         threads: &Threads,
     ) -> Self {
         let mut names: Vec<i8> = Vec::new();
         let number = |name: i8| references[name as usize].as_ref().map(|frame| frame.number);
-        for name in LAST_FRAME..=ALTREF_FRAME {
+        for &name in wanted {
             if names.iter().all(|&other| number(other) != number(name)) {
                 names.push(name);
             }
@@ -298,7 +298,8 @@ pub(super) fn encode_frame(
         None => Cdfs::new(header.quantization.base_index),
     };
     let inter = others.map(|(references, motion)| {
-        InterContext::new(sequence, &header, references, motion, &original.luma, threads)
+        let wanted = effort.references;
+        InterContext::new(sequence, &header, references, wanted, motion, &original.luma, threads)
     });
     let copies = repeats.map(|repeats| {
         let superblocks = (size.mi_rows.div_ceil(16), size.mi_cols.div_ceil(16));

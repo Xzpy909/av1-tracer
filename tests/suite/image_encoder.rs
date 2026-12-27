@@ -1,7 +1,7 @@
 //! Encoding AVIF images and decoding them again.
 
 use av1_tracer::avif::{self, EncodeOptions, Image, ImageContent, ImageProgress, Options, Pixels};
-use av1_tracer::{ChromaLayout, ColorInfo, EncodeError};
+use av1_tracer::{ChromaLayout, ColorInfo, EncodeError, EncoderSettings};
 
 /// The first channels of a picture with smooth colors. One or two channels are gray, and alpha.
 pub fn picture(width: u32, height: u32, channels: u32) -> Image {
@@ -240,7 +240,7 @@ fn wrong_input() {
     options.quality = 101;
     assert!(is_invalid(&good, &options));
     options = default.clone();
-    options.speed = 8;
+    options.speed = EncoderSettings::MAX_SPEED + 1;
     assert!(is_invalid(&good, &options));
     options = default.clone();
     options.bit_depth = Some(9);

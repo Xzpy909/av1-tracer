@@ -9,15 +9,33 @@ use crate::header::NONE;
 use crate::tile::candidates::Candidates;
 use crate::tile::MotionMode;
 
+/// Where a block is in another frame.
+pub(super) struct FoundMotion {
+    /// The best vector by whole samples.
+    pub mv: Mv,
+    /// Where the best one between the samples could be.
+    pub guess: Mv,
+    /// What the best vector costs.
+    cost: f32,
+    /// What it costs if nothing moves.
+    cost_at_rest: f32,
+}
+
+impl FoundMotion {
+    /// Whether it is clearly wrong that nothing moves.
+    pub fn is_moving(&self) -> bool {
+        self.cost_at_rest > 1.3 * self.cost
+    }
+}
+
 impl Search<'_> {
-    /// Finds the best motion by whole samples for a block and a reference frame. Returns this
-    /// vector, and a guess for the best one between the samples.
+    /// Finds the best motion by whole samples for a block and a reference frame.
     pub(super) fn find_motion(
         &mut self,
         block: &PlannedBlock,
         name: i8,
         candidates: &Candidates,
-    ) -> [Mv; 2] {
+    ) -> FoundMotion {
         let inter = self.frame.inter.expect("there are reference frames");
         let reference = inter.references[name as usize].as_ref().expect("the frame exists");
         let guesses = inter.guesses[name as usize].as_ref().expect("the frame has been compared");
@@ -31,7 +49,7 @@ impl Search<'_> {
             predicted: candidates.vectors(0)[0],
             prices: (self.quality.estimate_prices[0] * (1 << (bit_depth - 8)) as f32, BIT_PRICE),
         });
-        search.attempt((0, 0));
+        let cost_at_rest = search.attempt((0, 0));
         for i in 0..candidates.count.clamp(1, 3) {
             let mv = candidates.vectors(i)[0];
             search.attempt(((i32::from(mv.row) + 4) >> 3, (i32::from(mv.col) + 4) >> 3));
@@ -57,12 +75,13 @@ impl Search<'_> {
             let first = cell((row, columns.start));
             found[first..first + columns.len().div_ceil(2)].fill(Some(offset));
         }
-        let mv = Mv::new(offset.0 * 8, offset.1 * 8);
-        [mv, guess_best(mv, search.cost, 8, costs, self.frame.vector_step())]
+        let (mv, cost) = (Mv::new(offset.0 * 8, offset.1 * 8), search.cost);
+        let guess = guess_best(mv, cost, 8, costs, self.frame.vector_step());
+        FoundMotion { mv, guess, cost, cost_at_rest }
     }
 
-    /// Looks for a better vector between the samples. `starts` are those from `find_motion`, and
-    /// `rings` the distances for `refine`.
+    /// Looks for a better vector between the samples. `starts` are the vectors from `find_motion`,
+    /// and `rings` the distances for `refine`.
     pub(super) fn refine_motion(
         &mut self,
         block: &PlannedBlock,

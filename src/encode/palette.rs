@@ -524,21 +524,27 @@ fn count_shapes_with(
     squares: usize,
     min_contrast: u16,
 ) -> (usize, usize) {
+    /// So many samples are the same as the one above them in all squares with shapes. Most others
+    /// have less, and this is faster than looking for a background.
+    const MIN_REPEATS: u16 = 32;
     let (mut shapes, mut all) = (0, 0);
     for i in 0..squares {
         let square = Rows::new((&samples[i * SHAPE_SIZE..], stride), SHAPE_SIZE);
         let (mut min, mut max) = (*square.row(0), *square.row(0));
+        let mut repeats = [0; SHAPE_SIZE];
         for y in 1..SHAPE_SIZE {
-            let row = square.row(y);
+            let (above, row) = (square.row(y - 1), square.row(y));
             for x in 0..SHAPE_SIZE {
                 (min[x], max[x]) = (min[x].min(row[x]), max[x].max(row[x]));
+                repeats[x] += u16::from(row[x] == above[x]);
             }
         }
         let (min, max) =
             (min.into_iter().fold(u16::MAX, u16::min), max.into_iter().fold(0, u16::max));
         all += usize::from(min < max);
         // Other samples have to be much brighter or darker than the background.
-        shapes += usize::from(max - min >= min_contrast && has_background(square));
+        let is_likely = max - min >= min_contrast && repeats.iter().sum::<u16>() >= MIN_REPEATS;
+        shapes += usize::from(is_likely && has_background(square));
     }
     (shapes, all)
 }

@@ -1,7 +1,10 @@
 //! How much time the encoder takes to make files small.
 
+use crate::block::mode;
+use crate::header::{ALTREF_FRAME, BWDREF_FRAME, GOLDEN_FRAME, LAST_FRAME};
+
 /// The highest speed. The lowest one is 0.
-pub(super) const FASTEST: u8 = 7;
+pub(super) const FASTEST: u8 = 9;
 
 /// The speed without a choice.
 pub(crate) const DEFAULT_SPEED: u8 = 2;
@@ -38,14 +41,23 @@ pub(super) struct Effort {
     pub whole: f32,
     /// Whether to split a square into three or four parts that are not all squares.
     pub uneven_parts: Rule,
+    /// The modes for a quick look at each square before the search.
+    pub drafted_modes: &'static [u8],
 
     /// Whether to encode a block that will probably cost more than the other ways to split a square
     /// have left for it.
     pub blocks: Rule,
+    /// The names of the reference frames that are used.
+    pub references: &'static [i8],
     /// Which of the reference frames that are good for a square are also likely for its parts.
     pub likely_references: Rule,
     /// Which reference frames are combined with others.
     pub combined_references: Rule,
+    /// Whether these combinations can have a new vector for one frame and a known one for the
+    /// other.
+    pub mixed_pairs: bool,
+    /// Whether to look at all known vectors. Otherwise, those that are close to others are left out.
+    pub close_vectors: bool,
     /// For which reference frames to look for a vector between the samples.
     pub motion: Rule,
     /// How far from the best vector to look for a better one, step by step, in units of 1/8 sample.
@@ -62,19 +74,30 @@ pub(super) struct Effort {
     /// Which ways are measured with a transform, and then used to encode the block.
     pub measured_ways: Rule,
     pub tried_ways: Rule,
+    /// Whether to always try the average of the two closest frames without any further details.
+    /// Otherwise it must have the lowest estimate of all ways.
+    pub always_skip_mode: bool,
     /// Whether to predict a block from the samples around it in frames with reference frames.
     pub intra: Rule,
+    /// This also needs differences after the best prediction from other frames that are at least
+    /// so large compared with the contrast in the block, see `Contrasts::deviation`.
+    pub intra_differences: f32,
 
-    /// For predictions from the same frame: which luma modes are measured after looking at the
-    /// estimates.
+    /// For predictions from the same frame: whether samples can be predicted from others in the same
+    /// block.
+    pub filter_intra: bool,
+    /// Which luma modes are measured after looking at the estimates.
     pub measured_modes: Rule,
     /// Which of these are tried then, and for which of them all sizes of transforms.
     pub tried_modes: Rule,
     pub other_sizes: Rule,
     /// Whether to try transforms that are smaller by one step, and by two.
     pub sizes: [Rule; 2],
-    /// Which color modes are tried after looking at the estimates, besides the prediction from
-    /// luma.
+    /// For how many directions of luma those that are close to them are compared too.
+    pub luma_directions: usize,
+    /// The color modes that are compared besides that of luma.
+    pub compared_color_modes: &'static [u8],
+    /// Which of them are tried after looking at the estimates, besides the prediction from luma.
     pub color_modes: Rule,
     /// How often to improve how strongly color follows luma. If this is not zero, more directions
     /// are looked at too.
@@ -86,9 +109,17 @@ pub(super) struct Effort {
     pub tried_types: Rule,
     /// The number of types that are tried when ways to predict a block are compared.
     pub measured_types: usize,
+    /// Whether there is a choice of types if the block is predicted from other frames.
+    pub inter_types: bool,
     /// Whether to split transforms of blocks that are predicted from other frames, for the first
     /// and the second time.
     pub splits: [Rule; 2],
+    /// Whether to find the errors of these blocks by comparing the samples that the decoder will
+    /// get. Those of the coefficients are close.
+    pub exact_errors: bool,
+    /// Whether the costs of bits follow the probabilities, which adapt to what has been decided.
+    /// Otherwise they stay the same in each row of superblocks.
+    pub adapts: bool,
 
     /// To choose the levels of the deblocking filter, one of so many rows of superblocks is
     /// filtered.
@@ -96,11 +127,19 @@ pub(super) struct Effort {
     /// How close the levels are at the end.
     pub level_step: usize,
     /// To choose the strengths of the directional filter, one of so many blocks is filtered. This
-    /// is 1, 2 or 4.
+    /// is 1, 2, 4 or 8.
     pub direction_blocks: usize,
+    /// Whether these strengths can be different for luma and color.
+    pub color_strengths: bool,
     /// Whether to use the filters that bring the parts of a frame closer to the source.
     pub restoration: bool,
 }
+
+/// All modes that predict a block from the samples around it, from `mode::DC` to `mode::PAETH`.
+const ALL_MODES: [u8; 13] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+
+/// The most important ones of them.
+const COMMON_MODES: [u8; 5] = [mode::DC, mode::V, mode::H, mode::SMOOTH, mode::PAETH];
 
 /// Tells whether something is worth its time.
 ///
@@ -156,6 +195,24 @@ impl Rule {
     }
 }
 
+/// How the noise of a frame is removed with the help of those around it.
+#[derive(Clone, Copy)]
+pub(super) struct Cleaning {
+    /// So many frames before and after it help.
+    pub reach: usize,
+    /// How far from the best vector to look for a better one, step by step, in units of 1/8 sample.
+    pub rings: &'static [i16],
+}
+
+impl Cleaning {
+    pub fn new(speed: u8) -> Self {
+        match speed {
+            0..8 => Cleaning { reach: 3, rings: &[4, 1] },
+            _ => Cleaning { reach: 2, rings: &[2] },
+        }
+    }
+}
+
 /// The base 2 logarithm of a positive number. It is close enough for decisions, and the same on all
 /// systems.
 fn logarithm(value: f32) -> f32 {
@@ -182,7 +239,7 @@ const fn prices(usual: f32, quarters: f32, others: f32, whole: f32) -> Prices {
 }
 
 /// The prices for each kind of frame. The first ones are for the lowest speed.
-const IMAGES: [Prices; 8] = [
+const IMAGES: [Prices; 10] = [
     prices(-4.0, -3.0, -3.0, -4.0),
     prices(-1.3, -2.2, -1.8, -2.0),
     prices(-1.2, -1.9, -0.7, -0.6),
@@ -191,28 +248,34 @@ const IMAGES: [Prices; 8] = [
     prices(0.8, -0.9, 1.8, 0.2),
     prices(1.9, -0.3, 2.0, 0.2),
     prices(3.1, 0.2, 2.4, 0.2),
+    prices(4.0, 0.6, 2.8, 0.2),
+    prices(5.5, 1.0, 3.2, 0.2),
 ];
-const DRAWINGS: [Prices; 8] = [
+const DRAWINGS: [Prices; 10] = [
     prices(-4.0, -6.0, -6.0, -13.0),
     prices(-2.6, -3.5, -4.0, -5.0),
     prices(-2.2, -3.0, -2.3, -4.2),
     prices(-2.0, -3.0, -1.3, -3.5),
     prices(-1.6, -3.0, 0.1, -2.8),
-    prices(-1.0, -3.0, 2.2, -1.8),
-    prices(0.5, -2.8, 2.5, -1.0),
-    prices(1.0, -1.1, 2.5, -0.9),
+    prices(-1.0, -3.0, 2.2, -0.4),
+    prices(0.5, -2.8, 2.5, 0.2),
+    prices(1.0, -1.1, 2.5, 0.7),
+    prices(1.2, -1.0, 2.8, 1.0),
+    prices(1.5, -0.9, 3.2, 1.4),
 ];
-const SCREENSHOTS: [Prices; 8] = [
+const SCREENSHOTS: [Prices; 10] = [
     prices(-4.0, -8.0, -8.0, -13.0),
     prices(-3.0, -6.0, -6.0, -13.0),
     prices(-2.0, -5.0, -5.0, -13.0),
     prices(0.0, -5.0, -5.0, -13.0),
     prices(1.5, -5.0, -2.0, -13.0),
-    prices(3.0, -5.0, -1.0, -13.0),
-    prices(4.0, -5.0, 0.0, -13.0),
-    prices(4.5, -5.0, 1.0, -10.0),
+    prices(3.0, -5.0, -1.0, -4.5),
+    prices(4.0, -5.0, 0.0, -4.0),
+    prices(4.5, -5.0, 1.0, -3.5),
+    prices(4.7, -5.0, 1.2, -3.3),
+    prices(5.0, -5.0, 1.5, -3.0),
 ];
-const KEY_FRAMES: [Prices; 8] = [
+const KEY_FRAMES: [Prices; 10] = [
     prices(-4.0, -3.0, -3.0, -4.0),
     prices(-3.5, -3.0, -3.0, -4.0),
     prices(-2.5, -2.9, -2.5, -2.5),
@@ -221,8 +284,10 @@ const KEY_FRAMES: [Prices; 8] = [
     prices(-1.0, -1.5, 0.3, -1.3),
     prices(-0.5, -1.0, 0.3, -0.5),
     prices(0.3, -1.0, 0.4, 0.0),
+    prices(0.4, -0.8, 0.4, 0.5),
+    prices(1.2, 0.1, 1.3, 0.5),
 ];
-const INTER_FRAMES: [Prices; 8] = [
+const INTER_FRAMES: [Prices; 10] = [
     prices(-8.0, -2.5, -3.0, -5.0),
     prices(-2.5, -1.0, -1.5, -4.0),
     prices(0.3, 0.2, -0.5, -3.5),
@@ -231,6 +296,8 @@ const INTER_FRAMES: [Prices; 8] = [
     prices(2.0, 0.6, 1.4, -3.0),
     prices(2.5, 0.8, 2.2, -2.0),
     prices(3.5, 1.1, 2.5, -0.6),
+    prices(3.5, 1.3, 3.0, -1.0),
+    prices(3.5, 2.0, 3.0, -1.0),
 ];
 
 /// The logarithm of what a sample of a usual photo costs, see `FrameQuality::usual_cost`. This is for
@@ -279,51 +346,88 @@ impl Effort {
             Rule::new(Gain { base, growth, rank, distance }, prices.usual, count)
         };
         let is_inter = matches!(kind, Kind::InterFrame | Kind::LeafFrame);
+        // What is different for the last two speeds in frames with reference frames
+        let is_fast = is_inter && speed >= 8;
+        let fast = |base: f32, change: f32| if is_fast { base + change } else { base };
         Effort {
             quarters: prices.quarters,
             others: prices.others,
             whole: prices.whole,
             uneven_parts: rule(if is_inter { 8.0 } else { 8.5 }, 1.0, 0.0, 1.0, 1),
+            drafted_modes: if speed < 5 { &ALL_MODES } else { &COMMON_MODES },
             blocks: rule(9.5, 1.0, 0.0, 6.0, 1),
+            references: match kind {
+                Kind::LeafFrame if is_fast => &[LAST_FRAME, BWDREF_FRAME],
+                _ if is_fast => &[LAST_FRAME, GOLDEN_FRAME, BWDREF_FRAME, ALTREF_FRAME],
+                _ => &[1, 2, 3, 4, 5, 6, 7],
+            },
             likely_references: rule(8.5, 1.0, 1.5, 2.0, 7),
-            combined_references: rule(11.0, 1.0, 1.5, 2.0, 7),
-            motion: rule(12.0, 1.6, 0.0, 4.0, 7),
+            combined_references: rule(fast(11.0, 1.2), 1.0, 1.5, 2.0, 7),
+            mixed_pairs: !is_fast,
+            close_vectors: !is_fast,
+            motion: rule(fast(12.0, 1.6), 1.6, 0.0, 4.0, 7),
             motion_rings: match speed {
                 0..3 => [&[2, 1], &[2, 1]],
                 3..6 => [&[2, 1], &[]],
                 _ => [&[2], &[]],
             },
-            pair_motion: rule(13.5, 1.8, 0.0, 16.0, 4),
+            pair_motion: rule(13.5, 1.8, 0.0, 16.0, if speed < 9 { 4 } else { 0 }),
             pair_rounds: if speed == 0 { 2 } else { 1 },
             pair_rings: if speed < 6 { &[4, 1] } else { &[4] },
-            filters: rule(8.2, 1.0, 2.2, 12.0, 4),
-            motion_modes: rule(11.0, 1.5, 1.2, 4.0, 4),
-            measured_ways: rule(8.5, 1.0, 0.8, 3.0, if speed == 0 { 8 } else { 4 }),
+            filters: rule(fast(8.2, -0.7), 1.0, 2.2, 12.0, 4),
+            motion_modes: rule(fast(11.0, -1.5), 1.5, 1.2, 4.0, 4),
+            measured_ways: {
+                let count = if is_fast { 1 } else { [8, 4][speed.min(1)] };
+                rule(8.5, 1.0, 0.8, 3.0, count)
+            },
             tried_ways: rule(4.0, 0.6, 1.7, 10.0, 4),
+            always_skip_mode: !is_fast,
             intra: rule(8.5, 1.3, 0.0, 8.0, 1),
+            intra_differences: if is_fast { 0.55 } else { 0.0 },
+            filter_intra: match kind {
+                Kind::KeyFrame => true,
+                Kind::Drawing | Kind::Screenshot => speed < 7,
+                _ => speed < 8,
+            },
             measured_modes: rule(5.0, 0.4, 0.5, 20.0, 13),
             tried_modes: rule(3.0, 0.35, 0.6, 50.0, 6),
             other_sizes: rule(0.5, 0.5, 0.8, 16.0, 6),
             sizes: [rule(9.5, 1.2, 0.0, 1.0, 1), rule(7.0, 1.0, 0.0, 1.0, 1)],
+            luma_directions: if kind == Kind::Image && speed >= 5 { 1 } else { 2 },
+            compared_color_modes: match kind {
+                Kind::Image if speed >= 5 => &[mode::DC, mode::SMOOTH],
+                Kind::Image | Kind::Drawing | Kind::Screenshot if speed >= 2 => &COMMON_MODES,
+                _ => &ALL_MODES,
+            },
             color_modes: rule(3.4, 0.2, 0.9, 20.0, 6),
-            color_rounds: [2, 1, 0, 0, 0, 0, 0, 0][speed],
-            tried_palettes: [8, 5, 3, 2, 2, 2, 1, 1][speed],
+            color_rounds: [2, 1, 0, 0, 0, 0, 0, 0, 0, 0][speed],
+            tried_palettes: [8, 5, 3, 2, 2, 2, 1, 1, 1, 1][speed],
             tried_types: match is_inter {
                 true => rule(7.3, 0.6, 1.0, 16.0, 4),
                 false => rule(4.0, 0.35, 1.0, 14.0, 4),
             },
             measured_types: if speed == 0 { 2 } else { 1 },
+            inter_types: !is_fast,
             splits: [rule(9.5, 1.0, 0.0, 1.0, 1), rule(8.5, 1.0, 0.0, 1.0, 1)],
-            level_rows: if speed < 2 { 1 } else { 4 },
-            level_step: [1, 1, 2, 2, 2, 4, 4, 4][speed],
+            exact_errors: !is_fast,
+            adapts: !is_fast,
+            level_rows: [1, 1, 4, 4, 4, 4, 4, 4, 8, 8][speed],
+            level_step: [1, 1, 2, 2, 2, 4, 4, 4, 8, 8][speed],
             direction_blocks: match kind {
-                Kind::Image | Kind::Drawing | Kind::Screenshot => [1, 1, 2, 2, 2, 4, 4, 4][speed],
+                Kind::Image | Kind::Drawing | Kind::Screenshot => {
+                    [1, 1, 2, 2, 2, 4, 4, 4, 8, 8][speed]
+                }
                 // The more others are predicted from a frame, the more its filters matter.
-                Kind::KeyFrame => 1,
-                Kind::InterFrame => [1, 1, 1, 1, 1, 1, 2, 2][speed],
-                Kind::LeafFrame => [1, 1, 1, 1, 1, 1, 4, 4][speed],
+                Kind::KeyFrame => [1, 1, 1, 1, 1, 1, 1, 1, 4, 4][speed],
+                Kind::InterFrame => [1, 1, 1, 1, 1, 1, 2, 2, 2, 2][speed],
+                Kind::LeafFrame => [1, 1, 1, 1, 1, 1, 4, 4, 4, 4][speed],
             },
-            restoration: speed < 6 || kind != Kind::LeafFrame,
+            color_strengths: !is_fast,
+            restoration: match kind {
+                Kind::KeyFrame => true,
+                Kind::LeafFrame => speed < 6,
+                _ => speed < 8,
+            },
         }
     }
 }
@@ -383,7 +487,8 @@ mod tests {
         }
     }
 
-    /// Each speed tries at most as much as the one before.
+    /// Each speed tries at most as much as the one before. Large blocks are different: if the first
+    /// try is good, it saves time.
     #[test]
     fn higher_speeds_do_less() {
         for (kind, cost) in KINDS.into_iter().flat_map(|kind| [(kind, 0.1), (kind, 4.0)]) {
@@ -393,7 +498,7 @@ mod tests {
                 let [slow, fast] = [pair[0], pair[1]].map(|effort| {
                     let rules = [effort.blocks, effort.tried_modes, effort.tried_types];
                     let [a, b, c] = rules.map(|rule| rule.lowest);
-                    [effort.quarters, effort.others, effort.whole, a, b, c]
+                    [effort.quarters, effort.others, a, b, c]
                 });
                 assert!(slow.iter().zip(fast).all(|(&slow, fast)| slow <= fast), "{pair:?}");
                 assert_ne!(slow, fast);
