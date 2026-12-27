@@ -1,0 +1,122 @@
+# Speed of the decoder
+
+dav1d is the fastest here, and av1-tracer does not reach it: dav1d is 1.95 times as fast on one
+thread, and 1.64 times on four. rav1d, which is dav1d translated to Rust with the same assembly, is
+close behind it. On one thread, av1-tracer is on average about as fast as libaom, and a bit faster
+than libgav1. On four threads, it is faster than both, except for videos with tiles.
+
+All five decoders give exactly the same samples for all of these videos.
+
+## Comparison with other decoders
+
+Frames per second on one thread:
+
+| Video | av1-tracer | dav1d | rav1d | libaom | libgav1 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Baseball at night, 8 bits | 55 | 124 | 115 | 62 | 80 |
+| Animated graphics, 8 bits | 34 | 69 | 61 | 38 | 48 |
+| Strategy game, 4 tiles, 8 bits | 51 | 95 | 91 | 55 | 68 |
+| Baseball at night (av1-tracer file), 10 bits | 52 | 91 | 77 | 49 | 44 |
+| HDR, 10 bits | 77 | 156 | 123 | 71 | 55 |
+| Café, film grain, 10 bits | 31 | 64 | 57 | 27 | 17.2 |
+| Forest floor, a lot of detail, 10 bits | 22 | 38 | 35 | 21 | 17.3 |
+| Sports, 3840x2160, 10 bits | 9.4 | 16.0 | 14.0 | 8.6 | 6.6 |
+| **Speed compared with av1-tracer** | **1** | **1.95 times** | **1.72 times** | **1.00 times** | **0.90 times** |
+
+On four threads:
+
+| Video | av1-tracer | dav1d | rav1d | libaom | libgav1 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Baseball at night, 8 bits | 113 | 183 | 181 | 96 | 79 |
+| Animated graphics, 8 bits | 66 | 110 | 103 | 61 | 47 |
+| Strategy game, 4 tiles, 8 bits | 78 | 303 | 279 | 143 | 147 |
+| Baseball at night (av1-tracer file), 10 bits | 120 | 143 | 146 | 83 | 80 |
+| HDR, 10 bits | 175 | 232 | 238 | 106 | 101 |
+| Café, film grain, 10 bits | 76 | 121 | 107 | 39 | 39 |
+| Forest floor, a lot of detail, 10 bits | 32 | 42 | 44 | 30 | 21 |
+| Sports, 3840x2160, 10 bits | 17.5 | 26 | 27 | 15.0 | 12.8 |
+| **Speed compared with av1-tracer** | **1** | **1.64 times** | **1.61 times** | **0.84 times** | **0.73 times** |
+
+The last row is the geometric mean over the videos. More than 1 means faster than av1-tracer.
+
+What stands out:
+
+- **Tiles:** The largest gap is the video with 4 tiles. On four threads, dav1d becomes 3.2 times as
+  fast there, but av1-tracer only 1.5 times, because it reads the data of a frame on one thread. Even
+  libaom and libgav1 are almost twice as fast as av1-tracer in this case.
+- **10 bits and film grain:** av1-tracer is ahead of libaom and libgav1 in all of these videos.
+- **Assembly:** More than half of dav1d's speed comes from hand-written assembly. Built without it,
+  dav1d has only 0.77 times the speed of av1-tracer on one thread.
+- **AVX-512:** It makes hardly any difference on this processor. If all of them use only AVX2, as on
+  most desktop computers, dav1d is 1.91 times as fast on one thread, and rav1d 1.72 times.
+
+## How this was measured
+
+On a cloud server with 4 cores of an Intel Xeon with 2.1 GHz and AVX-512, in December 2026. Each
+number is the median of 5 runs, or of 3 for those without assembly and without AVX-512. Only one
+decoder ran at a time, in random order. The time is that of the whole program, including the start
+and reading the file, but without writing the frames. Such servers are not quite steady: five of six
+runs were within 10 % of the median, but the worst one was 68 % off. So differences of a few percent
+mean nothing. libgav1 was measured right after the others, together with av1-tracer again, and its
+last row compares with these runs.
+
+| Decoder | Version | Build | Vector instructions |
+| --- | --- | --- | --- |
+| av1-tracer | 0.1.0, commit 67f8d64 | rustc 1.100.1, release profile of this repository | up to AVX-512, no assembly |
+| dav1d | 1.5.5 | GCC 13.3, meson `--buildtype release` | assembly up to AVX-512 |
+| rav1d | 1.1.0 | rustc nightly 2025-05-01, its release profile, with the program of dav1d | assembly up to AVX-512 |
+| libaom | 3.15.3 | GCC 13.3, CMake `Release` | intrinsics and assembly, chosen by libaom |
+| libgav1 | 0.20.0 | GCC 13.3, CMake `Release`, as C++17 | intrinsics up to AVX2 |
+
+The commands, with 1 or 4 threads:
+
+```
+av1dec --threads 4 video.ivf
+dav1d -q -i video.ivf --threads 4 --muxer null -o /dev/null
+aomdec --threads=4 --row-mt=1 --noblit video.ivf
+gav1_decode --threads 4 video.ivf
+```
+
+libgav1 also has `--frame_parallel`. In a short test, it made two videos at most 7 % faster and two
+others 25 to 45 % slower, so it is off.
+
+The videos are the first 120 frames of clips from the public YouTube UGC dataset, or 60 frames for
+the one with 3840x2160 pixels. The others have 1920x1080. They were encoded for this test, with
+SVT-AV1 1.7.0 at preset 6 or 7, libaom 3.15.3 at speed 6 and av1-tracer at speed 7. For the check, all
+samples were written, with film grain, and their MD5 sums compared.
+
+| Video | Encoder | Bits | Mbit/s |
+| --- | --- | ---: | ---: |
+| Baseball at night | SVT-AV1 | 8 | 3.9 |
+| Animated graphics | libaom | 8 | 4.9 |
+| Strategy game, 4 tiles | libaom | 8 | 11.3 |
+| Baseball at night | av1-tracer | 10 | 3.8 |
+| HDR | SVT-AV1 | 10 | 4.6 |
+| Café, film grain | SVT-AV1 | 10 | 3.8 |
+| Forest floor, a lot of detail | SVT-AV1 | 10 | 30.9 |
+| Sports, 3840x2160 | SVT-AV1 | 10 | 44 |
+
+## Older numbers from a desktop computer
+
+These were measured before the comparison above, with other videos in 1920x1080. They are frames per
+second:
+
+| Video | 1 thread | 4 threads | All cores |
+| --- | ---: | ---: | ---: |
+| SVT-AV1, 8 bits | 137 | 302 | 565 |
+| SVT-AV1, 10 bits, film grain | 61 | 148 | 466 |
+| libaom, 8 bits, a lot of noise | 116 | 253 | 441 |
+| libaom, 10 bits, tiles | 167 | 336 | 518 |
+
+dav1d, which has a lot of hand-written assembly, decodes the same videos with 250 to 650 frames per
+second on one thread, and 680 to 1040 on all cores.
+
+## Threads and vector instructions
+
+An AVIF photo with 12 megapixels takes about 0.1 seconds. Reading the data of an image or a frame
+takes one thread, and the others work on the samples. Images that consist of tiles are read with
+several threads.
+
+On x86-64, the decoder uses SSE4.1, AVX2 or AVX-512 for most of its work. It finds out which of these
+the processor has while it runs, so this needs no special build. On other processors, the compiler
+has to find vector instructions by itself. The results are always the same.
