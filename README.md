@@ -14,7 +14,7 @@ It is still in development.
 
 - **Videos:** decodes IVF, OBU and Annex B files with 8, 10 or 12 bits, in all chroma layouts, with
   film grain. Every pixel is the same as with dav1d in 264 test videos. It encodes with 8, 10 and
-  12 bits too.
+  12 bits too, with a constant quality or in two passes for a bitrate.
 - **Images:** decodes and encodes AVIF images with transparency, ICC profile, Exif and XMP, also
   without any loss. It decodes animated ones too.
 - **Damaged files** give errors, and never a panic.

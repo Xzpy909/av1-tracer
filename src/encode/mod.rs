@@ -26,6 +26,7 @@ mod progress;
 mod pyramid;
 mod quality;
 mod quantizer;
+mod rate;
 mod repeats;
 mod restoration;
 mod scenes;
@@ -37,6 +38,7 @@ mod tile;
 mod transform;
 mod visibility;
 mod writer;
+mod zones;
 
 use crate::decoder::default_threads;
 use crate::error::EncodeError;
@@ -60,6 +62,8 @@ pub use progress::{ImageContent, ImageFormat, ImageProgress, Progress};
 pub(crate) use quality::step_size;
 use quality::{image_quantization, matrix_change, quantization, segmentation, FrameQuality};
 use quantizer::Quantizer;
+pub use rate::{Analysis, FirstPass};
+use rate::{Measured, Next, Rate};
 use repeats::Repeats;
 use scenes::is_new_scene;
 use search::SUPERBLOCK_LOG2;
@@ -67,13 +71,15 @@ use section::{Compared, Section, Work};
 use squares::{fine_texture, jpeg_share};
 use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock};
+pub use zones::{Zone, ZoneQuality};
 
 /// Settings for an [`Encoder`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct EncoderSettings {
     /// How much detail may be lost, from 1 to 255. The smaller the number, the better the frames
-    /// look, and the more data they need. The default is 100.
+    /// look, and the more data they need. The default is 100. It has no effect if the video should
+    /// have a certain bitrate, see [`Encoder::with_analysis`].
     pub quantizer: u8,
     /// How many bits each sample has in the video: 8, 10 or 12. By default there are as many as in
     /// the frames, but at least 10. This makes videos about 5 % smaller at the same quality than
@@ -94,6 +100,9 @@ pub struct EncoderSettings {
     /// smeared, and hides steps between similar colors, for about 150 bytes per scene and 3 per
     /// frame. The best scores of measures that compare samples need 0, which is the default.
     pub film_grain: u8,
+    /// Parts of the video that should look better or worse. If a frame is in several of them, the
+    /// last one counts.
+    pub zones: Vec<Zone>,
     /// Largest number of threads to use, by default one per CPU core. The result does not depend
     /// on it.
     pub threads: usize,
@@ -108,6 +117,7 @@ impl Default for EncoderSettings {
             key_distance: 240,
             screen_content: None,
             film_grain: 0,
+            zones: Vec::new(),
             threads: default_threads(),
         }
     }
@@ -190,6 +200,8 @@ pub struct Encoder {
     /// The key frames and groups that threads are working on.
     in_work: VecDeque<Work>,
     progress: Progress,
+    /// How to choose the quality.
+    rate: Rate,
 }
 
 impl Encoder {
@@ -203,6 +215,7 @@ impl Encoder {
             return Err(EncodeError::Invalid("the film grain must be from 0 to 100 percent"));
         }
         check_speed(settings.speed)?;
+        zones::check(&settings.zones)?;
         let threads = Threads::for_jobs(settings.threads);
         Ok(Encoder {
             settings,
@@ -218,7 +231,22 @@ impl Encoder {
             compared: None,
             in_work: VecDeque::new(),
             progress: Progress::default(),
+            rate: Rate::Constant,
         })
+    }
+
+    /// Prepares the second pass for a video that should have a certain bitrate. The frames and the
+    /// settings must be the same as those of the [`FirstPass`], but the speed can be different.
+    ///
+    /// All scenes get about the same quality, so those with a lot of detail and motion get more
+    /// data. Zones have a better or a worse one, and the rest makes up for that.
+    pub fn with_analysis(
+        settings: EncoderSettings,
+        analysis: &Analysis,
+    ) -> Result<Self, EncodeError> {
+        let mut encoder = Encoder::new(settings)?;
+        encoder.rate = Rate::new(&encoder.settings, analysis);
+        Ok(encoder)
     }
 
     /// Counts the frames that are encoded. Another thread can look at it.
@@ -260,7 +288,7 @@ impl Encoder {
         }
         self.waiting.push_back(Arc::new(original));
         while self.waiting.len() > GROUP_SIZE + Cleaning::new(self.settings.speed).reach {
-            self.start_next();
+            self.start_next()?;
         }
         let mut packets = Vec::new();
         self.finish_work(self.most_in_work(), &mut packets);
@@ -272,18 +300,35 @@ impl Encoder {
         let mut packets = Vec::new();
         self.is_complete = true;
         while !self.waiting.is_empty() {
-            self.start_next();
+            self.start_next()?;
             self.finish_work(self.most_in_work(), &mut packets);
         }
         self.finish_work(0, &mut packets);
+        self.rate.check_end(self.next_number)?;
         Ok(packets)
     }
 
     /// So many frames can be in work when packets are returned. More of them keep more threads busy,
     /// but need more memory.
     fn most_in_work(&self) -> usize {
-        let threads = self.settings.threads;
-        let Some(sequence) = self.sequence.as_ref().filter(|_| threads > 1) else { return 0 };
+        match self.settings.threads {
+            1 => 0,
+            threads if self.rate.is_constant() => self.frames_for_threads(threads),
+            threads => self.frames_for_threads(threads).min(self.delay()),
+        }
+    }
+
+    /// The sizes of so many frames before the next one are not known yet when its quality is chosen
+    /// for a bitrate. This does not depend on the number of threads, so that the result does not
+    /// either. It is enough to keep many of them busy.
+    fn delay(&self) -> usize {
+        // At the start, it matters more to find the right quality soon.
+        self.frames_for_threads(32).min((self.next_number / 4).max(GROUP_SIZE))
+    }
+
+    /// The number of frames that keep so many threads busy.
+    fn frames_for_threads(&self, threads: usize) -> usize {
+        let Some(sequence) = &self.sequence else { return 0 };
         let count = |length: u32| (length as usize).div_ceil(1 << SUPERBLOCK_LOG2);
         let (columns, rows) = (count(sequence.info.max_width), count(sequence.info.max_height));
         // In a frame, each row of superblocks stays two of them behind the one above. So only
@@ -294,9 +339,19 @@ impl Encoder {
     }
 
     /// Starts to encode the next key frame or the next group.
-    fn start_next(&mut self) {
+    fn start_next(&mut self) -> Result<(), EncodeError> {
         let sequence = self.sequence.clone().expect("this is known from the first frame on");
-        let count = self.count_until_key(0).min(GROUP_SIZE).min(self.waiting.len());
+        let edge = zones::count_until_edge(&self.settings.zones, self.next_number);
+        let count = self.count_until_key(0).min(GROUP_SIZE).min(self.waiting.len()).min(edge);
+        let next = Next { first: self.next_number, count: count.max(1), is_key: count == 0 };
+        let info = sequence.info;
+        let step = self.rate.choose_step(
+            &self.settings,
+            info.bit_depth,
+            (info.max_width as usize, info.max_height as usize),
+            next,
+            self.next_number.saturating_sub(self.delay()),
+        )?;
         if count == 0 {
             self.next_key = self.next_number + self.settings.key_distance.max(1);
         }
@@ -315,6 +370,8 @@ impl Encoder {
             importance: OnceLock::new(),
             index: self.sections,
             progress: self.progress.clone(),
+            step,
+            skips_leaves: self.rate.skips_leaves(),
         };
         let compared = self.compared.take();
         let work = if count == 0 {
@@ -330,13 +387,16 @@ impl Encoder {
         let reach = Cleaning::new(self.settings.speed).reach;
         self.earlier.drain(..self.earlier.len().saturating_sub(reach));
         self.in_work.push_back(work);
+        Ok(())
     }
 
     /// Waits for the oldest frames in work until there are at most so many.
     fn finish_work(&mut self, limit: usize, packets: &mut Vec<Packet>) {
         while self.in_work.iter().map(|work| work.count).sum::<usize>() > limit {
             let work = self.in_work.pop_front().expect("there are frames in work");
-            work.finish(packets);
+            let (first, count, is_key, step) = (work.first, work.count, work.is_key, work.step);
+            let size = work.finish(packets) as f32;
+            self.rate.add(Measured { first, count, is_key, step, size });
         }
     }
 

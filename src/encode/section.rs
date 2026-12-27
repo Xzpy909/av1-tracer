@@ -12,9 +12,10 @@ use super::group::{self, PlannedFrame, References, Slots, Step, BASE_LEVEL, GROU
 use super::headers;
 use super::importance::{self, Comparison, Importance};
 use super::palette::has_sharp_shapes;
-use super::quality::{segmentation, step_size, FrameQuality, WEIGHT_SIZE};
+use super::quality::{nearest_quantizer, segmentation, step_size, FrameQuality, WEIGHT_SIZE};
 use super::repeats::Repeats;
 use super::visibility;
+use super::zones::count_until_edge;
 use super::{key_frame_header, order_hint, EncodedFrame, EncoderSettings, Packet, Progress};
 use crate::frame::{Frame, Reference};
 use crate::grain::with_grain;
@@ -42,6 +43,10 @@ pub(super) struct Section {
     /// The number of sections before this one.
     pub index: usize,
     pub progress: Progress,
+    /// The usual size of the steps between levels, in samples with 8 bits.
+    pub step: f32,
+    /// Whether to leave out frames that no others depend on, because only the size matters.
+    pub skips_leaves: bool,
 }
 
 /// A frame of a group that should be encoded.
@@ -68,6 +73,8 @@ enum Part {
     Encoded(Job<Encoded>, bool),
     /// A frame from before, and its slot.
     ShownAgain(Arc<PlannedFrame>, usize),
+    /// A frame of this level that is left out.
+    Skipped(usize),
 }
 
 /// What the section of a key frame finds out about the group that follows.
@@ -79,8 +86,12 @@ pub(super) struct Compared {
 
 /// The work on a section.
 pub(super) struct Work {
+    /// The number of the first frame.
+    pub first: usize,
     /// The number of frames.
     pub count: usize,
+    pub is_key: bool,
+    pub step: f32,
     importance: Job<()>,
     parts: Vec<Part>,
 }
@@ -97,7 +108,9 @@ impl Section {
         let job = section.start_frame(0, Vec::new(), threads, move |section, threads| {
             section.encode_key_frame(&planned, threads)
         });
-        (Work { count: 1, importance, parts: vec![Part::Encoded(job, true)] }, compared)
+        let parts = vec![Part::Encoded(job, true)];
+        let (first, step) = (section.first_number, section.step);
+        (Work { first, count: 1, is_key: true, step, importance, parts }, compared)
     }
 
     /// Starts to encode the first frames as a group. `known` comes from the last section if that is
@@ -119,6 +132,10 @@ impl Section {
         let mut parts = Vec::new();
         for step in group::steps(count) {
             parts.push(match step {
+                Step::Encode { level, is_reference: false, .. } if section.skips_leaves => {
+                    section.progress.add_frame();
+                    Part::Skipped(level)
+                }
                 Step::Encode { index, level, is_shown, is_reference } => {
                     let number = section.first_number + index;
                     let ref_slots = slots.choose(number, level, section.first_number);
@@ -147,7 +164,8 @@ impl Section {
                 }
             });
         }
-        Work { count, importance, parts }
+        let (first, step) = (section.first_number, section.step);
+        Work { first, count, is_key: false, step, importance, parts }
     }
 
     /// Starts to encode a frame as soon as those that it needs are there.
@@ -177,7 +195,8 @@ impl Section {
 
     /// The number of frames in the group that starts with the one with this index.
     fn group_length(&self, first: usize) -> usize {
-        (self.scene_length.min(self.frames.len()) - first).min(GROUP_SIZE)
+        let edge = count_until_edge(&self.settings.zones, self.first_number + first);
+        (self.scene_length.min(self.frames.len()) - first).min(GROUP_SIZE).min(edge)
     }
 
     /// Starts to find out how much the frames of a group matter for others, and also the one before
@@ -205,8 +224,7 @@ impl Section {
         let group = self.frames.iter().skip(first).take(self.group_length(first));
         let frames: Vec<&Original> =
             before.into_iter().chain(group).map(|frame| &**frame).collect();
-        let step = step_size(self.settings.quantizer, self.sequence.info.bit_depth);
-        Comparison::new(&frames, step, threads)
+        Comparison::new(&frames, self.step, threads)
     }
 
     /// Chooses how well the parts of a frame should look. `position` is that in the group, and the
@@ -218,7 +236,7 @@ impl Section {
         let importance = self.importance.get().expect("frames wait for this");
         let importance = importance::weights(&importance[position]);
         let bit_depth = self.sequence.info.bit_depth;
-        let step = step_size(self.settings.quantizer, bit_depth) * FACTOR;
+        let step = self.step * FACTOR;
         let mut weights = visibility::weights(&self.frames[index], visibility::VIDEO, threads);
         for row in weights.rows() {
             for (column, weight) in weights.row_mut(row, weights.columns()).iter_mut().enumerate() {
@@ -291,7 +309,7 @@ impl Section {
             disable_frame_end_update_cdf: false,
             order_hint: order_hint(sequence, self.first_number),
             segmentation: segmentation(
-                self.settings.quantizer,
+                nearest_quantizer(self.step, sequence.info.bit_depth),
                 quality.base,
                 sequence.info.bit_depth,
             ),
@@ -354,7 +372,7 @@ impl Section {
             order_hints,
             sign_bias: order_hints.map(is_later),
             segmentation: segmentation(
-                self.settings.quantizer,
+                nearest_quantizer(self.step, sequence.info.bit_depth),
                 quality.base,
                 sequence.info.bit_depth,
             ),
@@ -402,9 +420,15 @@ fn shown_frame(reference: &Reference) -> Frame {
 }
 
 impl Work {
-    /// Waits until everything is encoded, and adds the packets.
-    pub fn finish(self, packets: &mut Vec<Packet>) {
+    /// Waits until everything is encoded, and adds the packets. Gives the number of bytes, with a
+    /// guess for frames that were left out.
+    pub fn finish(self, packets: &mut Vec<Packet>) -> usize {
+        /// How large a frame that no others depend on is, compared with those of the level below.
+        const LEAF_SIZE: f32 = 0.55;
         self.importance.finish();
+        let mut size = 0;
+        // The number of bytes and of frames on each level
+        let mut levels = [(0, 0); 8];
         let (mut data, mut contents) = (Vec::new(), Vec::new());
         for part in self.parts {
             if data.is_empty() {
@@ -413,6 +437,8 @@ impl Work {
             let frame = match part {
                 Part::Encoded(job, is_shown) => {
                     let (new, frame, facts) = job.finish();
+                    let level = &mut levels[facts.layer];
+                    *level = (level.0 + new.len(), level.1 + 1);
                     contents.push(facts);
                     data.extend_from_slice(&new);
                     if !is_shown {
@@ -426,9 +452,17 @@ impl Work {
                     let stored = frame.stored().expect("the frame was encoded before");
                     shown_frame(&stored.reference)
                 }
+                Part::Skipped(level) => {
+                    // Those of the level below have been encoded before.
+                    let (bytes, count) = levels[level - 1];
+                    size += (LEAF_SIZE * bytes as f32 / count.max(1) as f32) as usize;
+                    continue;
+                }
             };
             let (data, contents) = (std::mem::take(&mut data), std::mem::take(&mut contents));
+            size += data.len();
             packets.push(Packet { data, frame, contents });
         }
+        size
     }
 }

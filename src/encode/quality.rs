@@ -248,7 +248,7 @@ pub(crate) fn step_size(quantizer: u8, bit_depth: u8) -> f32 {
 }
 
 /// Finds the quantizer whose steps are the closest to a size, in samples with 8 bits.
-fn nearest_quantizer(step: f32, bit_depth: u8) -> u8 {
+pub(super) fn nearest_quantizer(step: f32, bit_depth: u8) -> u8 {
     let wanted = step * unit(bit_depth);
     let steps = &AC[usize::from(bit_depth - 8) / 2];
     let distance = |index: &u8| (f32::from(steps[usize::from(*index)]) - wanted).abs();

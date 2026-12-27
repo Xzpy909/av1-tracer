@@ -94,6 +94,18 @@ impl Arguments {
             )),
         }
     }
+
+    /// The name of the input, if there is no output. `when` says why.
+    #[allow(dead_code)] // Images always have an output.
+    pub fn input_only(&self, program: &str, when: &str) -> Result<&str, String> {
+        match self.files.as_slice() {
+            [input] => Ok(input),
+            files => Err(format!(
+                "only an input is needed {when}, not {} files. See {program} --help",
+                files.len()
+            )),
+        }
+    }
 }
 
 /// How many letters have to be changed, added or removed to get from one word to another.

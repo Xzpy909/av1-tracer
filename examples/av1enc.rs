@@ -7,14 +7,17 @@
 //! ffmpeg -v error -i input.mp4 -strict -1 -f yuv4mpegpipe - | av1enc - output.ivf
 //! ```
 //!
+//! With `--bitrate`, the video gets a certain size. This reads the input twice, so a video from
+//! another program needs two calls with `--pass 1` and `--pass 2`.
+//!
 //! It shows how far it is, and at the end how large the video is and which frames need the most data.
 //! `--help` explains the options.
 
 mod shared;
 
 use av1_tracer::{
-    ChromaLayout, ChromaPosition, ColorInfo, EncodeError, EncodedFrame, Encoder, EncoderSettings,
-    Frame, IvfWriter, Packet, StreamInfo,
+    Analysis, ChromaLayout, ChromaPosition, ColorInfo, EncodeError, EncodedFrame, Encoder,
+    EncoderSettings, FirstPass, Frame, IvfWriter, Packet, StreamInfo, Zone, ZoneQuality,
 };
 use shared::{clock, count, duration, file_error, layout_name, size, Arguments, Screen, Style};
 use std::fs::File;
@@ -26,12 +29,16 @@ use std::time::Instant;
 const NAME: &str = "av1enc";
 
 /// All options, and whether there is a value behind them.
-const OPTIONS: [(&str, bool); 7] = [
+const OPTIONS: [(&str, bool); 11] = [
     ("--quantizer", true),
     ("--speed", true),
     ("--bits", true),
     ("--screen", true),
     ("--grain", true),
+    ("--zones", true),
+    ("--bitrate", true),
+    ("--pass", true),
+    ("--stats", true),
     ("--frames", true),
     ("--quiet", false),
 ];
@@ -48,6 +55,16 @@ Picture
   --bits 8|10|12      Bits per sample. Default: as the input, at least 10
   --screen on|off     Tools for screen recordings. Default: automatic
   --grain 0-100       Percent of the lost noise that players add. Default: 0
+  --zones LIST        Frames that should look better or worse than the rest:
+                      FIRST,LAST,q=QUANTIZER or FIRST,LAST,b=FACTOR, with a /
+                      between zones. b=1.5 gives about 1.5 times the data
+
+Size
+  --bitrate NUMBER    Kilobits per second, in place of a quantizer. Reads the
+                      input twice, so it has to be a file
+  --pass 1|2          Only one of the two passes, for piped videos. The first
+                      one has no OUTPUT
+  --stats FILE        Where pass 1 stores what pass 2 needs
 
 Output
   --frames NUMBER     Length of a piped video, to show the time left
@@ -81,20 +98,33 @@ fn run(screen: &mut Screen) -> Result<(), String> {
     if let Some(grain) = arguments.number("--grain", 0..=100)? {
         settings.film_grain = grain;
     }
+    if let Some(zones) = arguments.text("--zones") {
+        settings.zones = read_zones(zones)?;
+    }
     let is_quiet = arguments.has("--quiet");
-    let [input, output] = arguments.input_and_output(NAME)?;
-
-    let (reader, file_size): (Box<dyn Read>, u64) = match input {
-        "-" => (Box::new(std::io::stdin().lock()), 0),
-        path => {
-            let file = File::open(path).map_err(|error| file_error("open", path, &error))?;
-            let size = file.metadata().map_or(0, |facts| facts.len());
-            (Box::new(file), size)
+    let passes = Passes::read(&arguments)?;
+    if let Passes::First { bitrate, stats } = passes {
+        let input = arguments.input_only(NAME, "with --pass 1")?;
+        let (mut video, expected) = open_video(input, &arguments)?;
+        if !is_quiet {
+            show_input(screen, &settings, input, &video, expected);
         }
-    };
-    let mut video = RawVideo::open(BufReader::new(reader), input)?;
-    let expected = arguments.number("--frames", 1..=usize::MAX)?;
-    let expected = expected.or(video.count_frames(file_size));
+        let start = Instant::now();
+        let analysis = analyze(screen, &mut video, &settings, bitrate, expected, is_quiet)?;
+        std::fs::write(stats, analysis.to_string())
+            .map_err(|error| file_error("write", stats, &error))?;
+        if is_quiet {
+            let seconds = start.elapsed().as_secs_f64();
+            screen.line(&format!("{} frames in {seconds:.2} seconds", analysis.frames()));
+        }
+        return Ok(());
+    }
+
+    let [input, output] = arguments.input_and_output(NAME)?;
+    if input == "-" && matches!(passes, Passes::Both { .. }) {
+        return Err(PIPE_ERROR.to_string());
+    }
+    let (mut video, mut expected) = open_video(input, &arguments)?;
     let mut encoder = Encoder::new(settings.clone()).map_err(|error| error.to_string())?;
     let writer: Box<dyn Write> = match output {
         "-" => Box::new(std::io::stdout().lock()),
@@ -107,12 +137,33 @@ fn run(screen: &mut Screen) -> Result<(), String> {
     let mut writer =
         IvfWriter::new(writer, video.width, video.height, video.frame_rate).map_err(write_error)?;
 
+    let mut analysis = None;
+    if let Passes::Second { bitrate, stats } = passes {
+        let text = std::fs::read_to_string(stats);
+        let text = text.map_err(|error| file_error("open", stats, &error))?;
+        let mut found: Analysis = text.parse().map_err(|error| format!("{stats}: {error}"))?;
+        if let Some(bitrate) = bitrate {
+            found.set_bits_per_second(1000 * bitrate).map_err(|error| error.to_string())?;
+        }
+        expected = Some(found.frames());
+        analysis = Some(found);
+    }
     if !is_quiet {
-        screen.title(NAME, settings.threads);
-        screen.fact("Input", if input == "-" { "from another program" } else { input });
-        screen.fact("", &video.describe(expected));
+        show_input(screen, &settings, input, &video, expected);
     }
     let start = Instant::now();
+    if let Passes::Both { bitrate } = passes {
+        let found = analyze(screen, &mut video, &settings, bitrate, expected, is_quiet)?;
+        expected = Some(found.frames());
+        analysis = Some(found);
+        (video, _) = open_video(input, &arguments)?;
+    }
+    if let Some(analysis) = &analysis {
+        encoder = Encoder::with_analysis(settings.clone(), analysis)
+            .map_err(|error| error.to_string())?;
+    }
+    let bitrate = analysis.map(|analysis| analysis.bits_per_second() as f64 / 1000.0);
+    let second_start = Instant::now();
     let results = Mutex::new(Results::default());
     let mut frame = video.next_frame()?;
     let mut write = |packets: Vec<Packet>| {
@@ -132,7 +183,7 @@ fn run(screen: &mut Screen) -> Result<(), String> {
         if let Some(info) = encoder.info() {
             screen.fact("", &describe_output(&info));
         }
-        screen.fact("Settings", &describe_settings(&settings));
+        screen.fact("Settings", &describe_settings(&settings, bitrate));
         screen.line("");
     }
 
@@ -144,7 +195,7 @@ fn run(screen: &mut Screen) -> Result<(), String> {
             return;
         }
         let results = *results.lock().unwrap_or_else(PoisonError::into_inner);
-        let seconds = start.elapsed().as_secs_f64();
+        let seconds = second_start.elapsed().as_secs_f64();
         let status = Status { done: progress.frames(), seconds, results, expected, frame_rate };
         if screen.is_terminal {
             screen.live(&status.live(screen));
@@ -169,9 +220,157 @@ fn run(screen: &mut Screen) -> Result<(), String> {
         let Results { frames, bytes, .. } = results;
         screen.line(&format!("{frames} frames, {bytes} bytes in {seconds:.2} seconds"));
     } else {
-        results.show(screen, seconds, &video);
+        results.show(screen, seconds, &video, bitrate);
     }
     Ok(())
+}
+
+/// How often to go through the video, and what is known before.
+enum Passes<'a> {
+    /// Only once, with the same quantizer everywhere.
+    One,
+    /// Twice, to reach a number of kilobits per second.
+    Both {
+        bitrate: u64,
+    },
+    First {
+        bitrate: u64,
+        stats: &'a str,
+    },
+    /// This can have another bitrate than the first pass.
+    Second {
+        bitrate: Option<u64>,
+        stats: &'a str,
+    },
+}
+
+const PIPE_ERROR: &str = "\
+--bitrate reads the video twice, but a pipe can only be read once.
+Use two calls: --pass 1 --stats FILE, and then --pass 2 --stats FILE";
+
+impl<'a> Passes<'a> {
+    fn read(arguments: &'a Arguments) -> Result<Self, String> {
+        let bitrate = arguments.number("--bitrate", 1..=10_000_000)?;
+        let stats = arguments.text("--stats");
+        let need_stats = || stats.ok_or("--pass needs a file, for example --stats video.txt");
+        let passes = match (arguments.number("--pass", 1..=2)?, bitrate) {
+            (Some(1), None) => return Err("--pass 1 needs a --bitrate".to_string()),
+            (Some(1), Some(bitrate)) => Passes::First { bitrate, stats: need_stats()? },
+            (Some(_), bitrate) => Passes::Second { bitrate, stats: need_stats()? },
+            (None, _) if stats.is_some() => {
+                return Err("--stats goes only with --pass 1 or --pass 2".to_string());
+            }
+            (None, Some(bitrate)) => Passes::Both { bitrate },
+            (None, None) => return Ok(Passes::One),
+        };
+        if arguments.has("--quantizer") {
+            return Err("a video has a --bitrate or a --quantizer, not both".to_string());
+        }
+        Ok(passes)
+    }
+}
+
+/// Reads zones like those of x264, for example `0,99,q=60/500,599,b=1.5`.
+fn read_zones(text: &str) -> Result<Vec<Zone>, String> {
+    text.split('/').map(|zone| read_zone(zone).ok_or_else(|| explain_zone(zone))).collect()
+}
+
+fn read_zone(text: &str) -> Option<Zone> {
+    let mut parts = text.split(',').map(str::trim);
+    let (first, last) = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
+    let quality = match parts.next()?.split_once('=')? {
+        ("q", quantizer) => {
+            ZoneQuality::Quantizer(quantizer.parse().ok().filter(|&number| number > 0)?)
+        }
+        ("b", factor) => {
+            let factor: f32 = factor.parse().ok().filter(|f| (0.01..=100.0).contains(f))?;
+            ZoneQuality::Percent((factor * 100.0).round() as u16)
+        }
+        _ => return None,
+    };
+    (first <= last && parts.next().is_none()).then_some(Zone { first, last, quality })
+}
+
+fn explain_zone(zone: &str) -> String {
+    format!(
+        "the zone {zone} is not right. It needs the first and the last frame, and then\n\
+         a quantizer from 1 to 255 or a factor from 0.01 to 100: 0,99,q=60 or 0,99,b=1.5"
+    )
+}
+
+/// A file or the standard input
+type Input = BufReader<Box<dyn Read>>;
+
+/// Opens a file or the standard input. Also gives the number of frames if it is known.
+fn open_video(
+    input: &str,
+    arguments: &Arguments,
+) -> Result<(RawVideo<Input>, Option<usize>), String> {
+    let (reader, file_size): (Box<dyn Read>, u64) = match input {
+        "-" => (Box::new(std::io::stdin().lock()), 0),
+        path => {
+            let file = File::open(path).map_err(|error| file_error("open", path, &error))?;
+            let size = file.metadata().map_or(0, |facts| facts.len());
+            (Box::new(file), size)
+        }
+    };
+    let video = RawVideo::open(BufReader::new(reader), input)?;
+    let expected = arguments.number("--frames", 1..=usize::MAX)?;
+    let expected = expected.or(video.count_frames(file_size));
+    Ok((video, expected))
+}
+
+fn show_input(
+    screen: &mut Screen,
+    settings: &EncoderSettings,
+    input: &str,
+    video: &RawVideo<impl BufRead>,
+    expected: Option<usize>,
+) {
+    screen.title(NAME, settings.threads);
+    screen.fact("Input", if input == "-" { "from another program" } else { input });
+    screen.fact("", &video.describe(expected));
+}
+
+/// Does the first of two passes.
+fn analyze(
+    screen: &mut Screen,
+    video: &mut RawVideo<impl BufRead>,
+    settings: &EncoderSettings,
+    bitrate: u64,
+    expected: Option<usize>,
+    is_quiet: bool,
+) -> Result<Analysis, String> {
+    let start = Instant::now();
+    let frame_rate = match video.frame_rate {
+        (0, _) | (_, 0) => (25, 1),
+        known => known,
+    };
+    let mut pass = FirstPass::new(settings.clone(), 1000 * bitrate, frame_rate)
+        .map_err(|error| error.to_string())?;
+    let progress = pass.progress();
+    let frame_rate = video.frames_per_second();
+    let show = |screen: &mut Screen| {
+        // Without a terminal, the line at the end is enough.
+        if !is_quiet && screen.is_terminal {
+            let seconds = start.elapsed().as_secs_f64();
+            let results = Results::default();
+            let status = Status { done: progress.frames(), seconds, results, expected, frame_rate };
+            screen.live(&status.live(screen));
+        }
+    };
+    let analysis = shared::watch(screen, show, || {
+        while let Some(frame) = video.next_frame()? {
+            pass.add(&frame).map_err(|error| error.to_string())?;
+        }
+        pass.finish().map_err(|error| error.to_string())
+    })?;
+    if !is_quiet {
+        let seconds = start.elapsed().as_secs_f64();
+        let speed = analysis.frames() as f64 / seconds.max(1e-9);
+        screen.fact("Pass 1", &format!("done in {}, {speed:.1} fps", duration(seconds)));
+    }
+    Ok(analysis)
 }
 
 /// For example `AV1 Main profile, level 4.0, 4:2:0, 10 bits`.
@@ -186,8 +385,15 @@ fn describe_output(info: &StreamInfo) -> String {
 }
 
 /// The most important settings, and all others that were changed.
-fn describe_settings(settings: &EncoderSettings) -> String {
-    let mut text = format!("quantizer {}, speed {}", settings.quantizer, settings.speed);
+fn describe_settings(settings: &EncoderSettings, bitrate: Option<f64>) -> String {
+    let quality = match bitrate {
+        Some(bitrate) => format!("{bitrate:.0} kb/s"),
+        None => format!("quantizer {}", settings.quantizer),
+    };
+    let mut text = format!("{quality}, speed {}", settings.speed);
+    if !settings.zones.is_empty() {
+        text += &format!(", {}", count(settings.zones.len(), "zone"));
+    }
     if let Some(is_on) = settings.screen_content {
         text += if is_on { ", screen tools on" } else { ", screen tools off" };
     }
@@ -231,7 +437,14 @@ impl Results {
         self.bytes as f64 * 8.0 / 1000.0 * frame_rate / self.frames.max(1) as f64
     }
 
-    fn show(&self, screen: &mut Screen, seconds: f64, video: &RawVideo<impl BufRead>) {
+    /// `bitrate` is the number of kilobits per second that the video should have.
+    fn show(
+        &self,
+        screen: &mut Screen,
+        seconds: f64,
+        video: &RawVideo<impl BufRead>,
+        bitrate: Option<f64>,
+    ) {
         let frame_rate = video.frames_per_second();
         let speed = self.frames as f64 / seconds.max(1e-9);
         let done = screen.paint(Style::Good, "Done");
@@ -255,6 +468,12 @@ impl Results {
                 raw / bytes
             ),
         );
+        if let Some(bitrate) = bitrate {
+            let change = 100.0 * (self.rate(frame_rate) / bitrate - 1.0);
+            let word = if change < 0.0 { "less" } else { "more" };
+            let text = format!("{bitrate:.0} kb/s, the video has {:.1} % {word}", change.abs());
+            screen.fact("Target", &text);
+        }
         screen.line("");
         let title = "Frames      Count  Quantizer  Each needs  Share of the file";
         screen.line(&screen.paint(Style::Weak, title));
@@ -565,6 +784,44 @@ mod tests {
         assert_eq!(number("12").unwrap_err(), "--speed goes from 0 to 7, not 12");
         assert_eq!(number("fast").unwrap_err(), "--speed goes from 0 to 7, not fast");
         assert!(read(&["a.y4m"]).unwrap().input_and_output(NAME).is_err());
+    }
+
+    #[test]
+    fn zones_are_read() {
+        let zone = |first, last, quality| Zone { first, last, quality };
+        assert_eq!(
+            read_zones("0,99,q=60/500,599,b=1.5").unwrap(),
+            [zone(0, 99, ZoneQuality::Quantizer(60)), zone(500, 599, ZoneQuality::Percent(150))]
+        );
+        let wrong = ["", "5", "5,9", "9,5,q=60", "0,9,q=0", "0,9,q=256", "0,9,b=0", "0,9,b=x"];
+        for text in wrong.into_iter().chain(["0,9,c=1", "0,9,q=60,b=2", "0,9,q=60/", "-1,9,b=2"]) {
+            assert!(read_zones(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn passes_need_the_right_options() {
+        let passes = |arguments: &[&str]| Passes::read(&read(arguments).unwrap()).map(|_| ());
+        for good in [
+            &["--quantizer", "60"][..],
+            &["--bitrate", "900"],
+            &["--bitrate", "900", "--pass", "1", "--stats", "a"],
+            &["--bitrate", "900", "--pass", "2", "--stats", "a"],
+            &["--pass", "2", "--stats", "a"],
+        ] {
+            assert_eq!(passes(good), Ok(()), "{good:?}");
+        }
+        for wrong in [
+            &["--bitrate", "0"][..],
+            &["--bitrate", "900", "--quantizer", "60"],
+            &["--bitrate", "900", "--stats", "a"],
+            &["--bitrate", "900", "--pass", "1"],
+            &["--pass", "1", "--stats", "a"],
+            &["--pass", "3", "--stats", "a"],
+            &["--pass", "2", "--stats", "a", "--quantizer", "60"],
+        ] {
+            assert!(passes(wrong).is_err(), "{wrong:?}");
+        }
     }
 
     #[test]
