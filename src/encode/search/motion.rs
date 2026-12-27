@@ -2,7 +2,7 @@
 
 use super::{Search, SUPERBLOCK};
 use crate::block::{mode, Mv};
-use crate::encode::motion::{guess_best, refine, WholeSamples};
+use crate::encode::motion::{guess_best, refine, MovedBlock, WholeSamples};
 use crate::encode::plan::{InterMode, ModeContexts, PlannedBlock};
 use crate::encode::quality::BIT_PRICE;
 use crate::header::NONE;
@@ -23,16 +23,14 @@ impl Search<'_> {
         let guesses = inter.guesses[name as usize].as_ref().expect("the frame has been compared");
         let size = (block.size.width(), block.size.height());
         let bit_depth = self.frame.sequence.info.bit_depth;
-        let mut search = WholeSamples {
+        let mut search = WholeSamples::new(MovedBlock {
             place: ((block.row * 4) as isize, (block.column * 4) as isize),
             size,
             current: &inter.luma.planes[0],
             reference: &reference.luma.planes[0],
             predicted: candidates.vectors(0)[0],
             prices: (self.quality.estimate_prices[0] * (1 << (bit_depth - 8)) as f32, BIT_PRICE),
-            offset: (0, 0),
-            cost: f32::INFINITY,
-        };
+        });
         search.attempt((0, 0));
         for i in 0..candidates.count.clamp(1, 3) {
             let mv = candidates.vectors(i)[0];

@@ -5,7 +5,7 @@
 //! frames, after following the motion, has much less of it.
 
 use super::frame::Original;
-use super::motion::{guess_motion, refine, Guesses, WholeSamples};
+use super::motion::{guess_motion, refine, Guesses, MovedBlock, WholeSamples};
 use super::quality::squared_error;
 use crate::block::Mv;
 use crate::grid::{split_into_bands, Grid, GridMut};
@@ -100,16 +100,14 @@ impl Cleaner<'_> {
         guesses: &Guesses,
         buffers: &mut Buffers,
     ) -> Mv {
-        let mut search = WholeSamples {
+        let mut search = WholeSamples::new(MovedBlock {
             place: ((row * SIZE) as isize, (column * SIZE) as isize),
             size: (SIZE, SIZE),
             current: &self.original.luma.planes[0],
             reference: &other.luma.planes[0],
             predicted: Mv::ZERO,
             prices: (1.0, 8.0),
-            offset: (0, 0),
-            cost: f32::INFINITY,
-        };
+        });
         search.attempt((0, 0));
         let (last_row, last_column) = (guesses.rows().end - 1, guesses.columns().end - 1);
         for row in [row.saturating_sub(1), row, row + 1] {

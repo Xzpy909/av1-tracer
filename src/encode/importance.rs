@@ -6,7 +6,7 @@
 
 use super::frame::Original;
 use super::group::{steps, Step};
-use super::motion::{guess_motion, Guesses, Offset, WholeSamples};
+use super::motion::{guess_motion, Guesses, MovedBlock, Offset, WholeSamples};
 use super::pyramid::difference;
 use super::quality::geometric_average;
 use crate::block::Mv;
@@ -157,16 +157,14 @@ fn find_motion(
     guesses: &Guesses,
     (row, column): (usize, usize),
 ) -> (Offset, f32) {
-    let mut search = WholeSamples {
+    let mut search = WholeSamples::new(MovedBlock {
         place: ((row * SIZE) as isize, (column * SIZE) as isize),
         size: (SIZE, SIZE),
         current: &frame.luma.planes[0],
         reference: &other.luma.planes[0],
         predicted: Mv::ZERO,
         prices: (1.0, 2.0),
-        offset: (0, 0),
-        cost: f32::INFINITY,
-    };
+    });
     search.attempt((0, 0));
     search.attempt(guesses[(row, column)]);
     search.improve();

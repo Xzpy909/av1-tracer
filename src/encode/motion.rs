@@ -67,8 +67,8 @@ fn compare_copies_with(
 /// The largest number of steps with whole samples.
 const MAX_STEPS: usize = 24;
 
-/// A block, and the best place in another frame so far.
-pub(super) struct WholeSamples<'a> {
+/// A block in a frame, and another frame where it could be.
+pub(super) struct MovedBlock<'a> {
     /// The position and the size of the block in samples.
     pub place: (isize, isize),
     pub size: (usize, usize),
@@ -78,29 +78,48 @@ pub(super) struct WholeSamples<'a> {
     pub predicted: Mv,
     /// The cost of a difference between samples, and of a bit.
     pub prices: (f32, f32),
-    pub offset: Offset,
-    pub cost: f32,
 }
 
-impl WholeSamples<'_> {
-    /// Looks at another place, and keeps it if it is better. Returns its cost, which is infinite if
-    /// it is too far out of the frame.
-    pub fn attempt(&mut self, offset: Offset) -> f32 {
-        let (offset_y, offset_x) = (offset.0 as isize, offset.1 as isize);
-        let (y, x) = (self.place.0 + offset_y, self.place.1 + offset_x);
-        // The filters between samples need some more on each side.
-        if !self.reference.has_block((y, x), self.size, 8) {
-            return f32::INFINITY;
+/// A search for the best place of a block in another frame, by whole samples.
+pub(super) struct WholeSamples<'a> {
+    block: MovedBlock<'a>,
+    /// The best place so far.
+    pub offset: Offset,
+    pub cost: f32,
+    /// The last places, and what they cost. Many searches come to the same place more than once.
+    places: [Offset; LAST_PLACES],
+    costs: [f32; LAST_PLACES],
+    /// The number of all places so far.
+    count: usize,
+}
+
+/// How many places a search remembers. This is enough for all that it starts with.
+const LAST_PLACES: usize = 16;
+
+/// Not a real place.
+const NOWHERE: Offset = (i32::MIN, i32::MIN);
+
+impl<'a> WholeSamples<'a> {
+    pub fn new(block: MovedBlock<'a>) -> Self {
+        WholeSamples {
+            block,
+            offset: (0, 0),
+            cost: f32::INFINITY,
+            places: [NOWHERE; LAST_PLACES],
+            costs: [f32::INFINITY; LAST_PLACES],
+            count: 0,
         }
-        let samples = (self.current.tail(self.place.0, self.place.1), self.current.stride);
-        let other = (self.reference.tail(y, x), self.reference.stride);
-        let bits = |offset: i32, predicted: i16| {
-            let difference = (offset - i32::from(predicted >> 3)).unsigned_abs();
-            (1 + 2 * (difference + 1).ilog2()) as f32
-        };
-        let bits = bits(offset.0, self.predicted.row) + bits(offset.1, self.predicted.col);
-        let cost =
-            difference(samples, other, self.size) as f32 * self.prices.0 + bits * self.prices.1;
+    }
+
+    /// Looks at another place, and keeps it if it is better. Returns its cost.
+    pub fn attempt(&mut self, offset: Offset) -> f32 {
+        if let Some(i) = self.places.iter().position(|&place| place == offset) {
+            return self.costs[i];
+        }
+        let cost = self.block.cost(offset);
+        let i = self.count % LAST_PLACES;
+        (self.places[i], self.costs[i]) = (offset, cost);
+        self.count += 1;
         if cost < self.cost {
             (self.offset, self.cost) = (offset, cost);
         }
@@ -121,6 +140,26 @@ impl WholeSamples<'_> {
             }
         }
         costs
+    }
+}
+
+impl MovedBlock<'_> {
+    /// The cost of a place, which is infinite if it is too far out of the frame.
+    fn cost(&self, offset: Offset) -> f32 {
+        let (offset_y, offset_x) = (offset.0 as isize, offset.1 as isize);
+        let (y, x) = (self.place.0 + offset_y, self.place.1 + offset_x);
+        // The filters between samples need some more on each side.
+        if !self.reference.has_block((y, x), self.size, 8) {
+            return f32::INFINITY;
+        }
+        let samples = (self.current.tail(self.place.0, self.place.1), self.current.stride);
+        let other = (self.reference.tail(y, x), self.reference.stride);
+        let bits = |offset: i32, predicted: i16| {
+            let difference = (offset - i32::from(predicted >> 3)).unsigned_abs();
+            (1 + 2 * (difference + 1).ilog2()) as f32
+        };
+        let bits = bits(offset.0, self.predicted.row) + bits(offset.1, self.predicted.col);
+        difference(samples, other, self.size) as f32 * self.prices.0 + bits * self.prices.1
     }
 }
 

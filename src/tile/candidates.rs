@@ -26,7 +26,7 @@ struct Candidate {
 }
 
 /// Candidates for the motion vectors of a block, starting with the most likely ones.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct Candidates {
     list: [Candidate; MAX_CANDIDATES],
     pub count: usize,

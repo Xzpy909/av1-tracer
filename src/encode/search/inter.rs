@@ -72,6 +72,8 @@ pub(super) struct InterSearch {
     all_ways: Vec<Way>,
     singles: Vec<Single>,
     ranking: Ranking,
+    /// The candidates for vectors of the current block, for each choice of reference frames so far.
+    candidates: Vec<([i8; 2], Candidates)>,
     /// The motion that was found last for each reference frame and each 8x8 luma samples of the
     /// superblock.
     pub found: Box<[[Option<Offset>; 64]; 8]>,
@@ -123,6 +125,7 @@ impl Default for InterSearch {
             all_ways: Vec::new(),
             singles: Vec::new(),
             ranking: Ranking::default(),
+            candidates: Vec::new(),
             found: Box::new([[None; 64]; 8]),
             likely: Default::default(),
             memory: Memory::default(),
@@ -173,6 +176,7 @@ impl Search<'_> {
     /// Finds the best way to encode a block in a frame that has reference frames. Returns the
     /// cost, or infinity if it is more than the limit.
     pub(super) fn search_all_modes(&mut self, block: PlannedBlock, limit: f32) -> f32 {
+        self.inter.candidates.clear();
         let mut ways = std::mem::take(&mut self.inter.ways);
         let samples = block.size.width() * block.size.height();
         let highest = self.effort.blocks.limit(0, limit, samples);
@@ -464,10 +468,17 @@ impl Search<'_> {
         }
     }
 
-    fn find_candidates(&self, block: &PlannedBlock, references: [i8; 2]) -> Candidates {
+    /// Finds candidates for the vectors of the current block, or remembers them.
+    fn find_candidates(&mut self, block: &PlannedBlock, references: [i8; 2]) -> Candidates {
+        let known = self.inter.candidates.iter().find(|(others, _)| *others == references);
+        if let Some((_, candidates)) = known {
+            return *candidates;
+        }
         let info = BlockInfo { size: block.size, references, ..BlockInfo::default() };
         let located = Located { row: block.row, column: block.column, info: &info };
-        self.surroundings().find_candidates(located)
+        let candidates = self.surroundings().find_candidates(located);
+        self.inter.candidates.push((references, candidates));
+        candidates
     }
 
     /// The blocks that are already decided.
