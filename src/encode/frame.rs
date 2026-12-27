@@ -7,6 +7,7 @@ use super::filters::{ChosenFilters, Filters};
 use super::group::References;
 use super::headers;
 use super::motion::{guess_motion, Guesses};
+use super::progress::ImageProgress;
 use super::pyramid::Pyramid;
 use super::quality::{usual_weights, FrameQuality};
 use super::repeats::Repeats;
@@ -42,6 +43,8 @@ pub(super) struct Original {
     pub jpeg_share: Option<f32>,
     /// For an image that can have palettes, but is not made of text.
     pub is_drawing: bool,
+    /// Counts the superblocks that are decided.
+    pub progress: Option<ImageProgress>,
 }
 
 impl Original {
@@ -75,7 +78,14 @@ impl Original {
 
     fn from_picture(picture: Picture, threads: &Threads) -> Self {
         let luma = Pyramid::new(&picture.band(0)[0], &picture.size, picture.bit_depth, threads);
-        Original { picture, luma, starts_scene: false, jpeg_share: None, is_drawing: false }
+        Original {
+            picture,
+            luma,
+            starts_scene: false,
+            jpeg_share: None,
+            is_drawing: false,
+            progress: None,
+        }
     }
 
     pub fn planes(&self) -> &[Grid<u16>] {
@@ -100,6 +110,8 @@ pub(super) struct FrameContext<'a> {
     pub copies: Option<&'a Copies>,
     /// See `Original::jpeg_share`.
     pub jpeg_share: Option<f32>,
+    /// See `Original::progress`.
+    pub progress: Option<&'a ImageProgress>,
     pub effort: &'a Effort,
 }
 
@@ -281,6 +293,7 @@ pub(super) fn encode_frame(
         inter: inter.as_ref(),
         copies: copies.as_ref(),
         jpeg_share: original.jpeg_share,
+        progress: original.progress.as_ref(),
         effort,
     };
     let SearchedFrame { mut planes, grids, tiles } = search_frame(&context, threads);

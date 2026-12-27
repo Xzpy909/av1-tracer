@@ -14,7 +14,7 @@ use super::palette::has_sharp_shapes;
 use super::quality::{segmentation, step_size, FrameQuality, WEIGHT_SIZE};
 use super::repeats::Repeats;
 use super::visibility;
-use super::{key_frame_header, order_hint, EncoderSettings, Packet};
+use super::{key_frame_header, order_hint, EncodedFrame, EncoderSettings, Packet, Progress};
 use crate::frame::{Frame, Reference};
 use crate::grain::with_grain;
 use crate::header::{skip_mode_references, FilmGrain, FrameHeader, FrameType, SequenceHeader};
@@ -38,6 +38,7 @@ pub(super) struct Section {
     pub importance: OnceLock<Vec<Importance>>,
     /// The number of sections before this one.
     pub index: usize,
+    pub progress: Progress,
 }
 
 /// A frame of a group that should be encoded.
@@ -55,8 +56,8 @@ struct InterFrame {
     planned: Arc<PlannedFrame>,
 }
 
-/// The data of a frame, and what a decoder gets from it.
-type Encoded = (Vec<u8>, Frame);
+/// The data of a frame, what a decoder gets from it, and facts about it.
+type Encoded = (Vec<u8>, Frame, EncodedFrame);
 
 /// What a step for a section adds to the video.
 enum Part {
@@ -137,7 +138,11 @@ impl Section {
         let is_ready = move || {
             section.importance.get().is_some() && needed.iter().all(|f| f.stored().is_some())
         };
-        threads.start(self.rank(level), is_ready, move |threads| encode(&same, threads))
+        threads.start(self.rank(level), is_ready, move |threads| {
+            let encoded = encode(&same, threads);
+            same.progress.add_frame();
+            encoded
+        })
     }
 
     /// The rank of the work on a frame. Those that many others wait for go first, even if they
@@ -273,8 +278,9 @@ impl Section {
         );
         data.extend(frame);
         let frame = shown_frame(&reference);
+        let facts = facts(&data, &reference, 0);
         planned.store(reference, threads);
-        (data, frame)
+        (data, frame, facts)
     }
 
     /// Encodes a frame that is predicted from others.
@@ -336,11 +342,17 @@ impl Section {
             threads,
         );
         let output = shown_frame(&reference);
+        let facts = facts(&data, &reference, frame.level);
         if frame.refresh > 0 {
             frame.planned.store(reference, threads);
         }
-        (data, output)
+        (data, output, facts)
     }
+}
+
+fn facts(data: &[u8], reference: &Reference, layer: usize) -> EncodedFrame {
+    let quantizer = reference.header.quantization.base_index;
+    EncodedFrame { layer, quantizer, size: data.len() }
 }
 
 /// What decoders show: a frame with its film grain.
@@ -355,14 +367,15 @@ impl Work {
     /// Waits until everything is encoded, and adds the packets.
     pub fn finish(self, packets: &mut Vec<Packet>) {
         self.importance.finish();
-        let mut data = Vec::new();
+        let (mut data, mut contents) = (Vec::new(), Vec::new());
         for part in self.parts {
             if data.is_empty() {
                 write_obu(ObuKind::TemporalDelimiter, &[], &mut data);
             }
             let frame = match part {
                 Part::Encoded(job, is_shown) => {
-                    let (new, frame) = job.finish();
+                    let (new, frame, facts) = job.finish();
+                    contents.push(facts);
                     data.extend_from_slice(&new);
                     if !is_shown {
                         continue;
@@ -376,7 +389,8 @@ impl Work {
                     shown_frame(&stored.reference)
                 }
             };
-            packets.push(Packet { data: std::mem::take(&mut data), frame });
+            let (data, contents) = (std::mem::take(&mut data), std::mem::take(&mut contents));
+            packets.push(Packet { data, frame, contents });
         }
     }
 }

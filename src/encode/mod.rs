@@ -21,6 +21,7 @@ mod motion;
 mod palette;
 mod places;
 mod plan;
+mod progress;
 mod pyramid;
 mod quality;
 mod quantizer;
@@ -52,6 +53,7 @@ use effort::FASTEST;
 use frame::{encode_frame, Original, Sources};
 use group::{Slots, GROUP_SIZE};
 use palette::few_colors;
+pub use progress::{ImageContent, ImageFormat, ImageProgress, Progress};
 pub(crate) use quality::step_size;
 use quality::{image_quantization, matrix_change, quantization, segmentation, FrameQuality};
 use quantizer::Quantizer;
@@ -108,6 +110,11 @@ impl Default for EncoderSettings {
     }
 }
 
+impl EncoderSettings {
+    /// The largest number for [`speed`](Self::speed), which takes the least time.
+    pub const MAX_SPEED: u8 = FASTEST;
+}
+
 /// A piece of an encoded video, for one frame.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -117,6 +124,23 @@ pub struct Packet {
     /// The frame that every decoder gets from it, for example to compare it with the original. It
     /// can have more bits per sample, see [`EncoderSettings::bit_depth`].
     pub frame: Frame,
+    /// The frames whose data is in here. This is not always one: some frames are needed for others
+    /// before they are shown. They are in an earlier packet then, and their own has only a few
+    /// bytes.
+    pub contents: Vec<EncodedFrame>,
+}
+
+/// Facts about the data of a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EncodedFrame {
+    /// 0 for key frames, and 1 for the last frame of each group. Frames of higher layers lie between
+    /// others, and fewer frames depend on them.
+    pub layer: usize,
+    /// The usual quantizer of the frame, from 1 to 255. It is smaller if other frames depend on it.
+    pub quantizer: u8,
+    /// The number of bytes.
+    pub size: usize,
 }
 
 /// Encodes AV1 video.
@@ -160,6 +184,7 @@ pub struct Encoder {
     sections: usize,
     /// The key frames and groups that threads are working on.
     in_work: VecDeque<Work>,
+    progress: Progress,
 }
 
 impl Encoder {
@@ -186,7 +211,18 @@ impl Encoder {
             threads,
             sections: 0,
             in_work: VecDeque::new(),
+            progress: Progress::default(),
         })
+    }
+
+    /// Counts the frames that are encoded. Another thread can look at it.
+    pub fn progress(&self) -> Progress {
+        self.progress.clone()
+    }
+
+    /// What the start of the video says about it. This is known from the first frame on.
+    pub fn info(&self) -> Option<StreamInfo> {
+        self.sequence.as_ref().map(|sequence| sequence.info)
     }
 
     /// Encodes the next frame. All frames need the same size and format.
@@ -269,6 +305,7 @@ impl Encoder {
             scene_length,
             importance: OnceLock::new(),
             index: self.sections,
+            progress: self.progress.clone(),
         };
         let work = match count {
             0 => section.start_key_frame(&mut self.slots, &self.threads),
@@ -320,6 +357,7 @@ pub(crate) fn encode_image(
     mut step: f32,
     speed: u8,
     threads: &Threads,
+    progress: &ImageProgress,
 ) -> Result<(StreamInfo, Vec<u8>), EncodeError> {
     let size = FrameSize::new(frame.width(), frame.height());
     check_color(frame.layout(), &frame.color())?;
@@ -373,10 +411,22 @@ pub(crate) fn encode_image(
         // Most images with text have several times as much.
         original.is_drawing = header.screen_content && share < 0.04;
     }
+    progress.set_content(match header.screen_content {
+        true if original.is_drawing => ImageContent::Drawing,
+        true => ImageContent::Screenshot,
+        false if original.jpeg_share.is_some() => ImageContent::FormerJpeg,
+        false => ImageContent::Photo,
+    });
+    original.progress = Some(progress.clone());
     let sources = repeats.map_or(Sources::Nowhere, Sources::SameFrame);
     let (frame, _) = encode_frame(&original, &sequence, header, sources, &quality, speed, threads);
     data.extend(frame);
     Ok((sequence.info, data))
+}
+
+/// The number of superblocks in an image.
+pub(crate) fn count_superblocks(width: usize, height: usize) -> usize {
+    [width, height].map(|length| length.div_ceil(1 << SUPERBLOCK_LOG2)).iter().product()
 }
 
 pub(crate) fn check_speed(speed: u8) -> Result<(), EncodeError> {
@@ -898,7 +948,10 @@ pub(crate) mod tests {
         let [aligned, shifted] = [0, 4].map(|start| {
             let part = part(&original.planes()[0], start, start, 256);
             let frame = Frame { picture: Arc::new(part.picture) };
-            encode_image(&frame, step_size(30, 8), 7, threads).unwrap().1.len()
+            encode_image(&frame, step_size(30, 8), 7, threads, &ImageProgress::default())
+                .unwrap()
+                .1
+                .len()
         });
         assert!(aligned * 10 < shifted * 9, "{aligned} of {shifted}");
     }
@@ -1076,7 +1129,9 @@ pub(crate) mod tests {
         assert!(sizes[0] < sizes[1], "{sizes:?} for a video");
         let frame = test_frame(300, 200, 8, ChromaLayout::Yuv444);
         let (step, threads) = (step_size(100, 8), &Threads::new(2));
-        let sizes = [0, 7].map(|speed| encode_image(&frame, step, speed, threads).unwrap().1.len());
+        let sizes = [0, 7].map(|speed| {
+            encode_image(&frame, step, speed, threads, &ImageProgress::default()).unwrap().1.len()
+        });
         assert!(sizes[0] < sizes[1], "{sizes:?} for an image");
     }
 

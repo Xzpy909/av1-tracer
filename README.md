@@ -136,7 +136,8 @@ writer.finish()?;
 ```
 
 `packet.frame` is the frame that a decoder gets from the packet. Most packets come some frames later,
-because the encoder looks at what follows. There is a key frame at the start of each new scene, and
+because the encoder looks at what follows. `encoder.progress()` counts the frames that are ready, and
+`packet.contents` tells how much data each of them needs. There is a key frame at the start of each new scene, and
 at least every `settings.key_distance` frames.
 
 Videos have at least 10 bits per sample. This makes them about 5 % smaller at the same quality, even
@@ -198,6 +199,9 @@ cargo run --release --example avif2ppm -- input.avif output.ppm
 cargo run --release --example ppm2avif -- --quality 70 input.ppm output.avif
 cargo run --release --example av1enc -- --quantizer 60 --speed 4 input.y4m output.ivf
 ```
+
+The programs that encode show how far they are, and how large the result is. With `--quiet`, there is
+only one line at the end, and `--help` explains all options.
 
 ## Speed and size
 

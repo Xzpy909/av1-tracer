@@ -107,6 +107,9 @@ fn search_tile(
             Box::new(Search::new(frame, starts[i], rows.clone(), columns.clone()))
         });
         search.search_next(i.checked_sub(1).map(|above| &ends[above]), &ends[i]);
+        if let Some(progress) = frame.progress {
+            progress.add_superblock();
+        }
         if search.is_finished() {
             let (planes, plan) = search.finish();
             *samples = planes;
