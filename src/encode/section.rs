@@ -9,7 +9,7 @@ use super::frame::{encode_frame, Original, Sources};
 use super::grain::Noise;
 use super::group::{self, PlannedFrame, References, Slots, Step, BASE_LEVEL, GROUP_SIZE};
 use super::headers;
-use super::importance::{self, find_importance, Importance};
+use super::importance::{self, Comparison, Importance};
 use super::palette::has_sharp_shapes;
 use super::quality::{segmentation, step_size, FrameQuality, WEIGHT_SIZE};
 use super::repeats::Repeats;
@@ -34,6 +34,8 @@ pub(super) struct Section {
     pub frames: Vec<Arc<Original>>,
     /// The number of frames until the next key frame. There can be more than are known yet.
     pub scene_length: usize,
+    /// How the frames of the group depend on each other, or those of the group after a key frame.
+    pub comparison: Arc<OnceLock<Comparison>>,
     /// How much the parts of the frames matter for others.
     pub importance: OnceLock<Vec<Importance>>,
     /// The number of sections before this one.
@@ -67,6 +69,13 @@ enum Part {
     ShownAgain(Arc<PlannedFrame>, usize),
 }
 
+/// What the section of a key frame finds out about the group that follows.
+pub(super) struct Compared {
+    /// The number of frames in the group.
+    count: usize,
+    comparison: Arc<OnceLock<Comparison>>,
+}
+
 /// The work on a section.
 pub(super) struct Work {
     /// The number of frames.
@@ -76,22 +85,36 @@ pub(super) struct Work {
 }
 
 impl Section {
-    /// Starts to encode the first frame as a key frame.
-    pub fn start_key_frame(self, slots: &mut Slots, threads: &Threads) -> Work {
+    /// Starts to encode the first frame as a key frame. The next section may need the second result.
+    pub fn start_key_frame(self, slots: &mut Slots, threads: &Threads) -> (Work, Compared) {
+        let compared =
+            Compared { count: self.group_length(1), comparison: self.comparison.clone() };
         let section = Arc::new(self);
-        let importance = section.start_importance(1, threads);
+        let importance = section.start_importance(1, false, threads);
         let planned = PlannedFrame::new(section.first_number, 0);
         slots.store(&planned, 0xff);
         let job = section.start_frame(0, Vec::new(), threads, move |section, threads| {
             section.encode_key_frame(&planned, threads)
         });
-        Work { count: 1, importance, parts: vec![Part::Encoded(job, true)] }
+        (Work { count: 1, importance, parts: vec![Part::Encoded(job, true)] }, compared)
     }
 
-    /// Starts to encode the first frames as a group.
-    pub fn start_group(self, count: usize, slots: &mut Slots, threads: &Threads) -> Work {
+    /// Starts to encode the first frames as a group. `known` comes from the last section if that is
+    /// a key frame.
+    pub fn start_group(
+        mut self,
+        count: usize,
+        known: Option<Compared>,
+        slots: &mut Slots,
+        threads: &Threads,
+    ) -> Work {
+        let known = known.filter(|known| known.count == self.group_length(0));
+        let is_started = known.is_some();
+        if let Some(Compared { comparison, .. }) = known {
+            self.comparison = comparison;
+        }
         let section = Arc::new(self);
-        let importance = section.start_importance(0, threads);
+        let importance = section.start_importance(0, is_started, threads);
         let mut parts = Vec::new();
         for step in group::steps(count) {
             parts.push(match step {
@@ -151,29 +174,38 @@ impl Section {
         self.index + level
     }
 
-    /// Starts to find out how much the frames of a group matter for others, and also the one before
-    /// it. `first` is the index of the first frame of the group.
-    fn start_importance(self: &Arc<Self>, first: usize, threads: &Threads) -> Job<()> {
-        let section = self.clone();
-        threads.start(
-            self.rank(0),
-            || true,
-            move |threads| {
-                let importance = section.find_importance(first, threads);
-                let is_new = section.importance.set(importance).is_ok();
-                debug_assert!(is_new);
-            },
-        )
+    /// The number of frames in the group that starts with the one with this index.
+    fn group_length(&self, first: usize) -> usize {
+        (self.scene_length.min(self.frames.len()) - first).min(GROUP_SIZE)
     }
 
-    fn find_importance(&self, first: usize, threads: &Threads) -> Vec<Importance> {
-        let left = self.scene_length - first;
-        let count = left.min(GROUP_SIZE).min(self.frames.len() - first);
+    /// Starts to find out how much the frames of a group matter for others, and also the one before
+    /// it. `first` is the index of the first frame of the group. If the section before this one has
+    /// already started to compare the frames, this waits for it.
+    fn start_importance(
+        self: &Arc<Self>,
+        first: usize,
+        is_started: bool,
+        threads: &Threads,
+    ) -> Job<()> {
+        let (section, same) = (self.clone(), self.clone());
+        let is_ready = move || !is_started || same.comparison.get().is_some();
+        threads.start(self.rank(0), is_ready, move |threads| {
+            let goes_on = section.scene_length - first > section.group_length(first);
+            let comparison = section.comparison.get_or_init(|| section.compare(first, threads));
+            let is_new = section.importance.set(comparison.importance(goes_on)).is_ok();
+            debug_assert!(is_new);
+        })
+    }
+
+    /// Finds out how the frames of a group depend on each other, and on the one before them.
+    fn compare(&self, first: usize, threads: &Threads) -> Comparison {
         let before = if first > 0 { self.frames.first() } else { self.earlier.last() };
-        let frames = before.into_iter().chain(self.frames.iter().skip(first).take(count));
-        let frames: Vec<&Original> = frames.map(|frame| &**frame).collect();
+        let group = self.frames.iter().skip(first).take(self.group_length(first));
+        let frames: Vec<&Original> =
+            before.into_iter().chain(group).map(|frame| &**frame).collect();
         let step = step_size(self.settings.quantizer, self.sequence.info.bit_depth);
-        find_importance(&frames, step, left > count, threads)
+        Comparison::new(&frames, step, threads)
     }
 
     /// Chooses how well the parts of a frame should look. `position` is that in the group, and the
@@ -331,7 +363,11 @@ impl Section {
             screen_content: self.is_screen(frame.index, threads),
             ..key_frame_header(sequence, original.picture.size, quality.base)
         };
-        let sources = Sources::OtherFrames(&references);
+        // The first frame in the comparison is the one before the group.
+        let motion = self.comparison.get().expect("frames wait for this").motion(frame.index + 1);
+        let number = |index: usize| self.first_number + index - 1;
+        let motion = motion.into_iter().map(|(index, motion)| (number(index), motion)).collect();
+        let sources = Sources::OtherFrames(&references, motion);
         let (data, reference) = encode_frame(
             original,
             sequence,

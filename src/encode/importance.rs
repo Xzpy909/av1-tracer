@@ -7,11 +7,13 @@
 use super::frame::Original;
 use super::group::{steps, Step};
 use super::motion::{guess_motion, Guesses, MovedBlock, Offset, WholeSamples};
-use super::pyramid::difference;
+use super::pyramid::difference_from_average;
 use super::quality::geometric_average;
 use crate::block::Mv;
 use crate::grid::Grid;
+use crate::header::FrameSize;
 use crate::threads::Threads;
+use std::borrow::Cow;
 
 /// How much each 16x16 luma samples of a frame count. This is 1 if no other frame depends on them.
 pub(super) type Importance = Grid<f32>;
@@ -35,44 +37,71 @@ struct Dependence {
     shares: [f32; 2],
 }
 
-/// Finds out how important the parts of the frames in a group are. The first frame is the one
-/// before the group. `step` is the size of the steps between levels, in samples with 8 bits.
-/// `goes_on` tells whether the scene has more frames after the group.
-pub(super) fn find_importance(
-    frames: &[&Original],
-    step: f32,
-    goes_on: bool,
-    threads: &Threads,
-) -> Vec<Importance> {
-    let positions = positions(frames.len() - 1);
-    let compared = threads.in_parallel(positions.clone(), |position| {
-        let others = position.others.map(|other| other.map(|other| frames[other]));
-        compare(frames[position.index], others, step)
-    });
+/// How the frames of a group depend on each other.
+pub(super) struct Comparison {
+    /// The number of blocks in a column and in a row.
+    size: (usize, usize),
+    /// All frames after the one before the group, in the order in which they are encoded.
+    frames: Vec<(Position, Grid<Dependence>)>,
+}
 
-    let size = &frames[0].picture.size;
-    let (rows, columns) = (size.height.div_ceil(SIZE), size.width.div_ceil(SIZE));
-    let mut importance = vec![Grid::new(0..rows, 0..columns, 1.0); frames.len()];
-    // Frames that are encoded late depend on earlier ones.
-    for (i, (position, blocks)) in positions.iter().zip(&compared).enumerate().rev() {
-        let mut own = std::mem::take(&mut importance[position.index]);
-        if i == 0 && goes_on {
-            look_ahead(&mut own, &importance[0], blocks);
+impl Comparison {
+    /// Compares the frames of a group. The first one is that before the group. `step` is the size
+    /// of the steps between levels, in samples with 8 bits.
+    pub fn new(frames: &[&Original], step: f32, threads: &Threads) -> Self {
+        let compare = |position: Position| {
+            let others = position.others.map(|other| {
+                let (frame, other) = (frames[position.index], other?);
+                // This has been needed before, to find new scenes.
+                let known = frame.motion.as_ref().filter(|_| other + 1 == position.index);
+                let find = || Cow::Owned(guess_motion(&frame.luma, &frames[other].luma));
+                Some((frames[other], known.map_or_else(find, Cow::Borrowed)))
+            });
+            (position, compare(frames[position.index], others, step))
+        };
+        let FrameSize { width, height, .. } = frames[0].picture.size;
+        Comparison {
+            size: (height.div_ceil(SIZE), width.div_ceil(SIZE)),
+            frames: threads.in_parallel(positions(frames.len() - 1), compare),
         }
-        for row in 0..rows {
-            for column in 0..columns {
-                let block = &blocks[(row, column)];
+    }
+
+    /// Finds out how important the parts of the frames are. The first ones are those of the frame
+    /// before the group. `goes_on` tells whether the scene has more frames after the group.
+    pub fn importance(&self, goes_on: bool) -> Vec<Importance> {
+        let (rows, columns) = self.size;
+        let mut importance = vec![Grid::new(0..rows, 0..columns, 1.0); self.frames.len() + 1];
+        // Frames that are encoded late depend on earlier ones.
+        for (i, (position, blocks)) in self.frames.iter().enumerate().rev() {
+            let mut own = std::mem::take(&mut importance[position.index]);
+            if i == 0 && goes_on {
+                look_ahead(&mut own, &importance[0], blocks);
+            }
+            for place in (0..rows).flat_map(|row| (0..columns).map(move |column| (row, column))) {
+                let block = &blocks[place];
                 for (list, other) in position.others.iter().enumerate() {
-                    let amount = own[(row, column)] * block.shares[list];
+                    let amount = own[place] * block.shares[list];
                     if let (Some(other), true) = (other, amount > 0.0) {
-                        spread(&mut importance[*other], (row, column), block.offsets[list], amount);
+                        spread(&mut importance[*other], place, block.offsets[list], amount);
                     }
                 }
             }
+            importance[position.index] = own;
         }
-        importance[position.index] = own;
+        importance
     }
-    importance
+
+    /// How things move from other frames to the one with this index. Each of them comes with its
+    /// own index. The frame before the group has the index 0.
+    pub fn motion(&self, index: usize) -> Vec<(usize, Guesses)> {
+        let frame = self.frames.iter().find(|(position, _)| position.index == index);
+        let Some((position, blocks)) = frame else { return Vec::new() };
+        let find = |(i, other): (usize, &Option<usize>)| {
+            let offsets = blocks.data().iter().map(|block| block.offsets[i]).collect();
+            Some(((*other)?, Grid::from_data(blocks.rows(), blocks.columns(), offsets)))
+        };
+        position.others.iter().enumerate().filter_map(find).collect()
+    }
 }
 
 /// The frames of a group in the order in which they are encoded.
@@ -117,10 +146,13 @@ fn spread(output: &mut Importance, (row, column): (usize, usize), offset: Offset
     }
 }
 
-/// Finds out how the blocks of a frame depend on one or two others.
-fn compare(frame: &Original, others: [Option<&Original>; 2], step: f32) -> Grid<Dependence> {
-    let others =
-        others.map(|other| other.map(|other| (other, guess_motion(&frame.luma, &other.luma))));
+/// Finds out how the blocks of a frame depend on one or two others. It is known roughly how things
+/// have moved since these.
+fn compare(
+    frame: &Original,
+    others: [Option<(&Original, Cow<Guesses>)>; 2],
+    step: f32,
+) -> Grid<Dependence> {
     let size = &frame.picture.size;
     let (rows, columns) = (size.height.div_ceil(SIZE), size.width.div_ceil(SIZE));
     let mut output = Grid::new(0..rows, 0..columns, Dependence::default());
@@ -179,19 +211,13 @@ fn compare_average(
     (row, column): (usize, usize),
 ) -> f32 {
     let (y, x) = ((row * SIZE) as isize, (column * SIZE) as isize);
-    let [first, second] = [0, 1].map(|i| {
+    let moved = [0, 1].map(|i| {
         let plane = &others[i].luma.planes[0];
         let (offset_y, offset_x) = (offsets[i].0 as isize, offsets[i].1 as isize);
-        plane.tail(y + offset_y, x + offset_x).chunks(plane.stride)
+        (plane.tail(y + offset_y, x + offset_x), plane.stride)
     });
-    let mut average = [0; SIZE * SIZE];
-    for ((output, a), b) in average.chunks_exact_mut(SIZE).zip(first).zip(second) {
-        for ((output, &a), &b) in output.iter_mut().zip(a).zip(b) {
-            *output = ((u16::from(a) + u16::from(b) + 1) >> 1) as u8;
-        }
-    }
     let plane = &frame.luma.planes[0];
-    difference((plane.tail(y, x), plane.stride), (&average, SIZE), (SIZE, SIZE)) as f32
+    difference_from_average((plane.tail(y, x), plane.stride), moved) as f32
 }
 
 /// How much errors matter in each block, given how important the blocks are.
@@ -224,8 +250,8 @@ mod tests {
         };
         let frames: Vec<Original> = (0..9).map(&mut change).collect();
         let frames: Vec<&Original> = frames.iter().collect();
-        let find = |goes_on| find_importance(&frames, 10.0, goes_on, &Threads::new(2));
-        let importance = find(false);
+        let comparison = Comparison::new(&frames, 10.0, &Threads::new(2));
+        let importance = comparison.importance(false);
         assert_eq!(importance.len(), frames.len());
         // All 8 frames after the first one depend on it, but many also on others.
         let (left, right) = (importance[0][(3, 1)], importance[0][(3, 6)]);
@@ -233,7 +259,7 @@ mod tests {
         // Nothing depends on the frames that are encoded last.
         assert!(importance[1].data().iter().all(|&value| value == 1.0));
         // The last frame of the group matters more if there is another group.
-        assert!(find(true)[8][(3, 1)] > importance[8][(3, 1)] + 3.0);
+        assert!(comparison.importance(true)[8][(3, 1)] > importance[8][(3, 1)] + 3.0);
 
         let weights = weights(&importance[0]);
         assert!(weights[(3, 1)] > 1.8 * weights[(3, 6)] && weights[(3, 6)] > 1.0);

@@ -1,15 +1,14 @@
 //! Finds the frames where a new scene starts.
 
-use super::motion::guess_motion;
+use super::motion::Guesses;
 use super::pyramid::Pyramid;
 
 /// Blocks with so many samples on each side are compared, in copies with half of the size.
 const SIZE: usize = 8;
 
-/// Whether a frame shows something else than another one. Then it is of no use to predict it from
-/// there.
-pub(super) fn is_new_scene(before: &Pyramid, frame: &Pyramid) -> bool {
-    let guesses = guess_motion(frame, before);
+/// Whether a frame shows something else than another one, given how things seem to have moved. Then
+/// it is of no use to predict it from there.
+pub(super) fn is_new_scene(before: &Pyramid, frame: &Pyramid, guesses: &Guesses) -> bool {
     let (plane, other) = (&frame.planes[1], &before.planes[1]);
     // How much the blocks differ from those in the other frame, and from simple predictions with
     // the samples around them
@@ -62,7 +61,13 @@ fn difference(a: (&[u8], usize), b: (&[u8], usize)) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encode::frame::Original;
+    use crate::encode::motion::guess_motion;
     use crate::encode::tests::{part, rectangles, Random};
+
+    fn is_new(before: &Original, frame: &Original) -> bool {
+        is_new_scene(&before.luma, &frame.luma, &guess_motion(&frame.luma, &before.luma))
+    }
 
     #[test]
     fn moving_pictures_are_the_same_scene() {
@@ -74,9 +79,9 @@ mod tests {
         });
         let frame = part(&first, 50, 50, 256);
         for (row, column) in [(50, 50), (53, 48), (41, 70)] {
-            assert!(!is_new_scene(&frame.luma, &part(&first, row, column, 256).luma));
+            assert!(!is_new(&frame, &part(&first, row, column, 256)));
         }
-        assert!(is_new_scene(&frame.luma, &part(&second, 50, 50, 256).luma));
+        assert!(is_new(&frame, &part(&second, 50, 50, 256)));
     }
 
     #[test]
@@ -87,7 +92,6 @@ mod tests {
         let bright = part(&picture, 50, 50, 256);
         picture.data_mut().iter_mut().for_each(|sample| *sample = sample.saturating_sub(40));
         let dark = part(&picture, 50, 50, 256);
-        assert!(!is_new_scene(&bright.luma, &dark.luma));
-        assert!(!is_new_scene(&dark.luma, &bright.luma));
+        assert!(!is_new(&bright, &dark) && !is_new(&dark, &bright));
     }
 }

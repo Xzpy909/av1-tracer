@@ -111,6 +111,12 @@ dispatch! {
         b: Samples,
         size: (usize, usize),
     ) -> u32 = difference_of_any_width;
+
+    /// The same for a block with 16x16 samples and the average of two others.
+    pub(super) fn difference_from_average(
+        samples: Samples,
+        others: [Samples; 2],
+    ) -> u32 = difference_from_average_with;
 }
 
 /// The compiler turns this into vector instructions.
@@ -150,6 +156,19 @@ fn difference_of_any_width<S: Simd>(
 #[inline(always)]
 fn add_up<S: Simd, const W: usize>(simd: S, a: Samples, b: Samples, height: usize) -> u32 {
     simd.add_up_differences(Rows::<_, W>::new(a, height), Rows::new(b, height), height)
+}
+
+#[inline(always)]
+fn difference_from_average_with<S: Simd>(simd: S, samples: Samples, [a, b]: [Samples; 2]) -> u32 {
+    let (a, b) = (Rows::<_, 16>::new(a, 16), Rows::<_, 16>::new(b, 16));
+    let mut average = [[0; 16]; 16];
+    // The compiler finds the instructions for this.
+    for (y, output) in average.iter_mut().enumerate() {
+        for ((output, &a), &b) in output.iter_mut().zip(a.row(y)).zip(b.row(y)) {
+            *output = ((u16::from(a) + u16::from(b) + 1) >> 1) as u8;
+        }
+    }
+    add_up::<S, 16>(simd, samples, (average.as_flattened(), 16), 16)
 }
 
 #[cfg(test)]
@@ -204,5 +223,12 @@ mod tests {
             }
             assert_eq!(difference((&a, 70), (&b, 64), (width, height)), expected);
         }
+        let mut expected = 0;
+        for (y, x) in (0..16).flat_map(|y| (0..16).map(move |x| (y, x))) {
+            let [first, second] = [&a, &b].map(|other| u16::from(other[y * 65 + x + 1]));
+            expected += u32::from(u16::from(a[y * 70 + x]).abs_diff((first + second).div_ceil(2)));
+        }
+        let others = [(&a[1..], 65), (&b[1..], 65)];
+        assert_eq!(difference_from_average((&a, 70), others), expected);
     }
 }

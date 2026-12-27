@@ -39,6 +39,8 @@ pub(super) struct Original {
     pub luma: Pyramid,
     /// Whether this frame shows something else than the one before.
     pub starts_scene: bool,
+    /// How things seem to have moved since the frame before, if there is one.
+    pub motion: Option<Guesses>,
     /// For an image that was a JPEG file before, see `squares::jpeg_share`.
     pub jpeg_share: Option<f32>,
     /// For an image that can have palettes, but is not made of text.
@@ -88,6 +90,7 @@ impl Original {
             picture,
             luma,
             starts_scene: false,
+            motion: None,
             jpeg_share: None,
             is_drawing: false,
             progress: None,
@@ -199,11 +202,13 @@ impl FrameContext<'_> {
 }
 
 impl<'a> InterContext<'a> {
-    /// Compares a frame with its reference frames.
+    /// Compares a frame with its reference frames. For some of them, whose numbers are in `known`,
+    /// this has been done before.
     fn new(
         sequence: &SequenceHeader,
         header: &FrameHeader,
         references: &'a References,
+        mut known: Vec<(usize, Guesses)>,
         luma: &'a Pyramid,
         threads: &Threads,
     ) -> Self {
@@ -214,13 +219,20 @@ impl<'a> InterContext<'a> {
                 names.push(name);
             }
         }
-        let found = threads.in_parallel(names.clone(), |name| {
-            let reference = references[name as usize].as_ref()?;
-            Some(guess_motion(luma, &reference.luma))
-        });
         let mut guesses = [const { None }; 8];
-        for (&name, found) in names.iter().zip(found) {
-            guesses[name as usize] = found;
+        let mut missing = Vec::new();
+        for &name in &names {
+            match known.iter().position(|(other, _)| Some(*other) == number(name)) {
+                Some(i) => guesses[name as usize] = Some(known.swap_remove(i).1),
+                None => missing.push(name),
+            }
+        }
+        let found = threads.in_parallel(missing, |name| {
+            let reference = references[name as usize].as_ref()?;
+            Some((name, guess_motion(luma, &reference.luma)))
+        });
+        for (name, found) in found.into_iter().flatten() {
+            guesses[name as usize] = Some(found);
         }
         let mut pairs = Vec::new();
         for &first in names.iter().filter(|&&name| name < BWDREF_FRAME) {
@@ -240,7 +252,8 @@ impl<'a> InterContext<'a> {
 /// Where blocks can come from, apart from the samples next to them.
 pub(super) enum Sources<'a> {
     Nowhere,
-    OtherFrames(&'a References),
+    /// How things have moved can be known for some of the frames, which are given by their numbers.
+    OtherFrames(&'a References, Vec<(usize, Guesses)>),
     SameFrame(Repeats),
 }
 
@@ -257,8 +270,8 @@ pub(super) fn encode_frame(
     let size = header.size;
     let source = original.planes();
     let kind = match sources {
-        Sources::OtherFrames(_) if header.refresh == 0 => Kind::LeafFrame,
-        Sources::OtherFrames(_) => Kind::InterFrame,
+        Sources::OtherFrames(..) if header.refresh == 0 => Kind::LeafFrame,
+        Sources::OtherFrames(..) => Kind::InterFrame,
         _ if original.is_drawing => Kind::Drawing,
         _ if header.screen_content => Kind::Screenshot,
         _ if sequence.info.still_picture => Kind::Image,
@@ -273,18 +286,19 @@ pub(super) fn encode_frame(
         _ => 0.0,
     };
     let effort = &Effort::new(speed, kind, cost);
-    let (references, repeats) = match sources {
+    let (others, repeats) = match sources {
         Sources::Nowhere => (None, None),
-        Sources::OtherFrames(references) => (Some(references), None),
+        Sources::OtherFrames(references, motion) => (Some((references, motion)), None),
         Sources::SameFrame(repeats) => (None, Some(repeats)),
     };
+    let references = others.as_ref().map(|&(references, _)| references);
     let primary = header.primary_ref.and_then(|i| references?[i + 1].as_ref());
     let mut cdfs = match primary {
         Some(primary) => primary.reference.cdfs.clone(),
         None => Cdfs::new(header.quantization.base_index),
     };
-    let inter = references.map(|references| {
-        InterContext::new(sequence, &header, references, &original.luma, threads)
+    let inter = others.map(|(references, motion)| {
+        InterContext::new(sequence, &header, references, motion, &original.luma, threads)
     });
     let copies = repeats.map(|repeats| {
         let superblocks = (size.mi_rows.div_ceil(16), size.mi_cols.div_ceil(16));

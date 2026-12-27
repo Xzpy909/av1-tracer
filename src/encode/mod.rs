@@ -53,6 +53,7 @@ pub(crate) use effort::DEFAULT_SPEED;
 use effort::FASTEST;
 use frame::{encode_frame, Original, Sources};
 use group::{Slots, GROUP_SIZE};
+use motion::guess_motion;
 use palette::few_colors;
 pub use progress::{ImageContent, ImageFormat, ImageProgress, Progress};
 pub(crate) use quality::step_size;
@@ -61,7 +62,7 @@ use quantizer::Quantizer;
 use repeats::Repeats;
 use scenes::is_new_scene;
 use search::SUPERBLOCK_LOG2;
-use section::{Section, Work};
+use section::{Compared, Section, Work};
 use squares::{fine_texture, jpeg_share};
 use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock};
@@ -183,6 +184,8 @@ pub struct Encoder {
     threads: Threads,
     /// The number of key frames and groups so far.
     sections: usize,
+    /// What the last section has found out about the next one.
+    compared: Option<Compared>,
     /// The key frames and groups that threads are working on.
     in_work: VecDeque<Work>,
     progress: Progress,
@@ -211,6 +214,7 @@ impl Encoder {
             is_complete: false,
             threads,
             sections: 0,
+            compared: None,
             in_work: VecDeque::new(),
             progress: Progress::default(),
         })
@@ -249,7 +253,9 @@ impl Encoder {
         self.sequence = Some(sequence);
         let mut original = Original::converted(frame, &conversion, &self.threads);
         if let Some(last) = self.waiting.back().or(self.earlier.last()) {
-            original.starts_scene = is_new_scene(&last.luma, &original.luma);
+            let motion = guess_motion(&original.luma, &last.luma);
+            original.starts_scene = is_new_scene(&last.luma, &original.luma, &motion);
+            original.motion = Some(motion);
         }
         self.waiting.push_back(Arc::new(original));
         while self.waiting.len() > GROUP_SIZE + clean::REACH {
@@ -304,13 +310,18 @@ impl Encoder {
             earlier: self.earlier.clone(),
             frames: self.waiting.iter().cloned().collect(),
             scene_length,
+            comparison: Arc::default(),
             importance: OnceLock::new(),
             index: self.sections,
             progress: self.progress.clone(),
         };
-        let work = match count {
-            0 => section.start_key_frame(&mut self.slots, &self.threads),
-            _ => section.start_group(count, &mut self.slots, &self.threads),
+        let compared = self.compared.take();
+        let work = if count == 0 {
+            let (work, compared) = section.start_key_frame(&mut self.slots, &self.threads);
+            self.compared = Some(compared);
+            work
+        } else {
+            section.start_group(count, compared, &mut self.slots, &self.threads)
         };
         self.sections += 1;
         self.next_number += work.count;
@@ -338,10 +349,11 @@ impl Encoder {
     /// Whether a frame is different from the one before, but the next one is not.
     fn is_flash(&self, index: usize) -> bool {
         let before = index.checked_sub(1).map_or(self.earlier.last(), |i| self.waiting.get(i));
-        match (before, self.waiting.get(index + 1)) {
-            (Some(before), Some(after)) => !is_new_scene(&before.luma, &after.luma),
-            _ => false,
-        }
+        let (Some(before), Some(after)) = (before, self.waiting.get(index + 1)) else {
+            return false;
+        };
+        let motion = guess_motion(&after.luma, &before.luma);
+        !is_new_scene(&before.luma, &after.luma, &motion)
     }
 }
 
