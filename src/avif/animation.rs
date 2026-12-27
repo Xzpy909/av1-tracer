@@ -136,6 +136,7 @@ impl<'a> Animation<'a> {
             bit_depth: u32::from(bit_depth),
             has_alpha: self.has_alpha(),
             is_animated: self.frame_count() > 1,
+            has_gain_map: false,
             color,
             icc_profile,
         }

@@ -2,7 +2,7 @@
 
 use super::from_rgb::{alpha_plane, exact_color, is_gray, stored_color, to_planes, Format};
 use super::write::{write_file, NewItem, NewProperty};
-use super::{Image, Pixels};
+use super::{GainMap, Image, Pixels};
 use crate::decoder::default_threads;
 use crate::encode::{
     check_speed, count_superblocks, encode_image, step_size, ImageFormat, ImageProgress,
@@ -15,7 +15,7 @@ use crate::header::{ChromaLayout, ColorInfo, FrameSize, StreamInfo};
 use crate::threads::Threads;
 
 /// Settings for [`encode`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct EncodeOptions {
     /// From 0 for the smallest file to 100 for the best picture. The default is 80.
@@ -44,6 +44,10 @@ pub struct EncodeOptions {
     /// How fast to encode, from 0 to 9. With 0, files get as small as possible, and each step needs
     /// less time and a bit more data for the same quality. The default is 2.
     pub speed: u8,
+    /// How to turn the image into another version, usually for HDR screens. Programs that do not know
+    /// gain maps show the image itself. Below a quality of 100, the map gets a lower quality than the
+    /// image, because its errors are much harder to see.
+    pub gain_map: Option<GainMap>,
     /// Exif data, such as the settings of the camera. It begins with the letters `II` or `MM`,
     /// like the data from [`read_exif`](super::read_exif).
     ///
@@ -64,6 +68,7 @@ impl Default for EncodeOptions {
             layout: None,
             bit_depth: None,
             speed: DEFAULT_SPEED,
+            gain_map: None,
             exif: None,
             xmp: None,
             threads: default_threads(),
@@ -111,6 +116,22 @@ pub fn encode_with_progress(
 
 /// Makes sure that everything has a size that is possible.
 fn check(image: &Image, options: &EncodeOptions) -> Result<(), EncodeError> {
+    check_image(image)?;
+    if let Some(gain_map) = &options.gain_map {
+        gain_map.check().map_err(EncodeError::Invalid)?;
+    }
+    if options.quality > 100 {
+        return Err(EncodeError::Invalid("the quality must be from 0 to 100"));
+    }
+    check_speed(options.speed)?;
+    if options.bit_depth.is_some_and(|bit_depth| ![8, 10, 12].contains(&bit_depth)) {
+        return Err(EncodeError::Invalid("a file must have 8, 10 or 12 bits per sample"));
+    }
+    Ok(())
+}
+
+/// Makes sure that an image has all of its samples, and that each has a possible value.
+pub(super) fn check_image(image: &Image) -> Result<(), EncodeError> {
     let (count, depths) = match &image.pixels {
         Pixels::U8(samples) => (samples.len(), 8..=8),
         Pixels::U16(samples) => (samples.len(), 8..=16),
@@ -133,13 +154,6 @@ fn check(image: &Image, options: &EncodeOptions) -> Result<(), EncodeError> {
             return Err(EncodeError::Invalid("a sample is too large for the bit depth"));
         }
     }
-    if options.quality > 100 {
-        return Err(EncodeError::Invalid("the quality must be from 0 to 100"));
-    }
-    check_speed(options.speed)?;
-    if options.bit_depth.is_some_and(|bit_depth| ![8, 10, 12].contains(&bit_depth)) {
-        return Err(EncodeError::Invalid("a file must have 8, 10 or 12 bits per sample"));
-    }
     Ok(())
 }
 
@@ -151,12 +165,7 @@ fn encode_samples<T: Copy + PartialEq + Into<f32> + Sync>(
 ) -> Result<Vec<u8>, EncodeError> {
     let Image { width, height, .. } = *image;
     let exif = options.exif.as_deref().map(find_exif).transpose()?;
-    // The bits of the image, as far as a file can store them
-    let own_depth = match image.bit_depth {
-        ..=8 => 8,
-        9 | 10 => 10,
-        _ => 12,
-    };
+    let own_depth = stored_depth(image);
     let bit_depth = options.bit_depth.unwrap_or(own_depth);
     let icc_profile = image.icc_profile.as_deref().filter(|profile| !profile.is_empty());
     let is_gray = is_gray(samples, image.channels as usize);
@@ -169,7 +178,7 @@ fn encode_samples<T: Copy + PartialEq + Into<f32> + Sync>(
             (false, _) => ChromaLayout::Yuv444,
         }
     });
-    let is_exact = is_exact(image, options, is_gray);
+    let is_exact = is_exact(image, options, options.layout, options.bit_depth, is_gray);
     if options.lossless && !is_exact {
         return Err(EncodeError::Unsupported(match image.bit_depth {
             13.. => "more than 12 bits per sample without any loss",
@@ -186,12 +195,9 @@ fn encode_samples<T: Copy + PartialEq + Into<f32> + Sync>(
     };
     let threads = &Threads::new(options.threads);
     let encode_planes = |planes: Vec<Grid<u16>>, format: &Format, quality: u8| {
-        let size = FrameSize::new(width as usize, height as usize);
-        let Format { layout, bit_depth, color } = *format;
-        let frame = Frame::from_planes(size, bit_depth, layout, color, planes);
         // The quality means the same if there are more bits in the file than in the image.
         let step = (!is_exact).then(|| step(quality, own_depth.min(bit_depth)));
-        encode_image(&frame, step, options.speed, threads, progress)
+        encode_planes(image, planes, format, step, options.speed, threads, progress)
     };
 
     let color = ColorInfo { full_range: true, ..ColorInfo::default() };
@@ -199,8 +205,12 @@ fn encode_samples<T: Copy + PartialEq + Into<f32> + Sync>(
     let alpha = alpha_plane(samples, image, &alpha_format, threads);
     let has_alpha = alpha.is_some();
     let superblocks = count_superblocks(width as usize, height as usize);
-    let format = ImageFormat { layout, bit_depth, has_alpha, is_lossless: is_exact };
-    progress.start(format, superblocks * (1 + usize::from(has_alpha)));
+    let map_superblocks = options.gain_map.as_ref().map_or(0, |GainMap { image, .. }| {
+        count_superblocks(image.width as usize, image.height as usize)
+    });
+    let has_gain_map = options.gain_map.is_some();
+    let format = ImageFormat { layout, bit_depth, has_alpha, has_gain_map, is_lossless: is_exact };
+    progress.start(format, superblocks * (1 + usize::from(has_alpha)) + map_superblocks);
 
     let color = match is_exact {
         true => exact_color(&image.color, is_gray),
@@ -209,25 +219,43 @@ fn encode_samples<T: Copy + PartialEq + Into<f32> + Sync>(
     let format = Format { layout, bit_depth, color };
     let planes = to_planes(samples, image, &format, threads);
     let (info, data) = encode_planes(planes, &format, options.quality)?;
-    let mut properties = image_properties(width, height, &info);
+    let mut properties = image_properties(image, &info);
     properties.extend(icc_profile.map(NewProperty::icc_profile));
     properties.push(NewProperty::color(&format.color));
     let mut items = vec![NewItem::new(b"av01", data, properties)];
 
     if let Some(alpha) = alpha {
         let (info, data) = encode_planes(vec![alpha], &alpha_format, (options.quality + 100) / 2)?;
-        let mut properties = image_properties(width, height, &info);
+        let mut properties = image_properties(image, &info);
         properties.push(NewProperty::is_alpha());
         if image.premultiplied_alpha {
-            items[0].references.push((*b"prem", 1));
+            items[0].references.push((*b"prem", vec![1]));
         }
         items.push(NewItem {
-            references: vec![(*b"auxl", 0)],
+            references: vec![(*b"auxl", vec![0])],
             ..NewItem::new(b"av01", data, properties)
         });
     }
 
-    let references = vec![(*b"cdsc", 0)];
+    if let Some(gain_map) = &options.gain_map {
+        // This item stands for the other version of the image. It is made of the image and the map.
+        let mut properties = vec![
+            NewProperty::size(width, height),
+            NewProperty::channels(3, gain_map.bit_depth as u8),
+        ];
+        let icc_profile = gain_map.icc_profile.as_deref().filter(|profile| !profile.is_empty());
+        properties.extend(icc_profile.map(NewProperty::icc_profile));
+        properties.push(NewProperty::color(&gain_map.color));
+        let references = vec![(*b"dimg", vec![0, items.len() + 1])];
+        let item = NewItem::new(b"tmap", gain_map.to_bytes(), properties);
+        items.push(NewItem { references, ..item });
+        items.push(match &gain_map.image.pixels {
+            Pixels::U8(samples) => encode_map(samples, gain_map, options, threads, progress)?,
+            Pixels::U16(samples) => encode_map(samples, gain_map, options, threads, progress)?,
+        });
+    }
+
+    let references = vec![(*b"cdsc", vec![0])];
     if let Some(exif) = exif {
         // The number in front is how many bytes to skip before the Exif data begins.
         let data = [&[0; 4], exif].concat();
@@ -242,14 +270,76 @@ fn encode_samples<T: Copy + PartialEq + Into<f32> + Sync>(
     write_file(&items, &info)
 }
 
-/// Whether the file will have exactly the same pixels as the image.
-fn is_exact(image: &Image, options: &EncodeOptions, is_gray: bool) -> bool {
-    let has_all_colors = match options.layout {
+/// Encodes the image of a gain map. It has its own number of bits.
+fn encode_map<T: Copy + PartialEq + Into<f32> + Sync>(
+    samples: &[T],
+    gain_map: &GainMap,
+    options: &EncodeOptions,
+    threads: &Threads,
+    progress: &ImageProgress,
+) -> Result<NewItem, EncodeError> {
+    let image = &gain_map.image;
+    let is_gray = is_gray(samples, image.channels as usize);
+    let layout = match options.layout {
+        _ if is_gray => ChromaLayout::Monochrome,
+        None | Some(ChromaLayout::Monochrome) => ChromaLayout::Yuv444,
+        Some(layout) => layout,
+    };
+    let is_exact = is_exact(image, options, Some(layout), None, is_gray);
+    let bit_depth = stored_depth(image);
+    // The file must not say anything about the primaries and the transfer function of a map.
+    let color = ColorInfo { matrix: image.color.matrix, ..ColorInfo::default() };
+    let color = if is_exact { exact_color(&color, is_gray) } else { stored_color(&color) };
+    let format = Format { layout, bit_depth, color };
+    let planes = to_planes(samples, image, &format, threads);
+    // Beyond this, more data for the map brings much less than more data for the image.
+    let quality = (u32::from(options.quality) * 3 / 4) as u8;
+    let step = (!is_exact).then(|| step(quality, bit_depth));
+    let (info, data) =
+        encode_planes(image, planes, &format, step, options.speed, threads, progress)?;
+    let mut properties = image_properties(image, &info);
+    properties.push(NewProperty::color(&color));
+    Ok(NewItem { is_hidden: true, ..NewItem::new(b"av01", data, properties) })
+}
+
+fn encode_planes(
+    image: &Image,
+    planes: Vec<Grid<u16>>,
+    &Format { layout, bit_depth, color }: &Format,
+    step: Option<f32>,
+    speed: u8,
+    threads: &Threads,
+    progress: &ImageProgress,
+) -> Result<(StreamInfo, Vec<u8>), EncodeError> {
+    let size = FrameSize::new(image.width as usize, image.height as usize);
+    let frame = Frame::from_planes(size, bit_depth, layout, color, planes);
+    encode_image(&frame, step, speed, threads, progress)
+}
+
+/// The bits per sample of an image, as far as a file can store them.
+fn stored_depth(image: &Image) -> u8 {
+    match image.bit_depth {
+        ..=8 => 8,
+        9 | 10 => 10,
+        _ => 12,
+    }
+}
+
+/// Whether the file will have exactly the same pixels as an image that is stored with this layout and
+/// bit depth.
+fn is_exact(
+    image: &Image,
+    options: &EncodeOptions,
+    layout: Option<ChromaLayout>,
+    bit_depth: Option<u8>,
+    is_gray: bool,
+) -> bool {
+    let has_all_colors = match layout {
         None | Some(ChromaLayout::Yuv444) => true,
         Some(ChromaLayout::Monochrome) => is_gray,
         Some(_) => false,
     };
-    let has_all_bits = image.bit_depth <= options.bit_depth.unwrap_or(12).into();
+    let has_all_bits = image.bit_depth <= bit_depth.unwrap_or(12).into();
     (options.lossless || options.quality == 100) && has_all_colors && has_all_bits
 }
 
@@ -264,10 +354,10 @@ fn find_exif(data: &[u8]) -> Result<&[u8], EncodeError> {
 }
 
 /// What a file says about each image.
-fn image_properties(width: u32, height: u32, info: &StreamInfo) -> Vec<NewProperty> {
+fn image_properties(image: &Image, info: &StreamInfo) -> Vec<NewProperty> {
     vec![
-        NewProperty::size(width, height),
-        NewProperty::channels(info),
+        NewProperty::size(image.width, image.height),
+        NewProperty::channels(info.layout.planes(), info.bit_depth),
         NewProperty::av1_config(info),
     ]
 }

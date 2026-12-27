@@ -53,6 +53,8 @@ pub struct ImageFormat {
     pub bit_depth: u8,
     /// Whether the file has transparency.
     pub has_alpha: bool,
+    /// Whether the file has a gain map, which leads to a version for HDR screens.
+    pub has_gain_map: bool,
     /// Whether the file has exactly the same pixels as the image.
     pub is_lossless: bool,
 }
@@ -90,7 +92,8 @@ impl ImageProgress {
         self.state.content.get().copied()
     }
 
-    /// Prepares for the superblocks of all planes with colors, and of those with transparency.
+    /// Prepares for the superblocks of all planes with colors, of those with transparency, and
+    /// of the gain map.
     pub(crate) fn start(&self, format: ImageFormat, count: usize) {
         self.state.count.store(count, Ordering::Relaxed);
         // If it is used for a second image, the facts about the first one stay.

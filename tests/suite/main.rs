@@ -4,6 +4,7 @@
 mod damage;
 mod encoder;
 mod formats;
+mod gain_maps;
 mod image_encoder;
 mod images;
 mod pixels;

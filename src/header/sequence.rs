@@ -75,6 +75,9 @@ impl ColorInfo {
         full_range: true,
         chroma_position: ChromaPosition::Unknown,
     };
+
+    /// Usual colors for HDR images: BT.2020 with PQ, and the full range of values.
+    pub const HDR: ColorInfo = ColorInfo { primaries: 9, transfer: 16, matrix: 9, ..Self::SRGB };
 }
 
 impl Default for ColorInfo {

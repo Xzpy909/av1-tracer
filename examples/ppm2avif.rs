@@ -10,8 +10,10 @@
 
 mod shared;
 
-use av1_tracer::avif::{self, EncodeOptions, Image, ImageContent, ImageProgress, Pixels};
-use av1_tracer::{ChromaLayout, EncoderSettings};
+use av1_tracer::avif::{
+    self, EncodeOptions, GainMap, GainMapOptions, Image, ImageContent, ImageProgress, Pixels,
+};
+use av1_tracer::{ChromaLayout, ColorInfo, EncoderSettings};
 use shared::{duration, file_error, layout_name, size, Arguments, Screen, Style};
 use std::process::ExitCode;
 use std::time::Instant;
@@ -19,12 +21,14 @@ use std::time::Instant;
 const NAME: &str = "ppm2avif";
 
 /// All options, and whether there is a value behind them.
-const OPTIONS: [(&str, bool); 6] = [
+const OPTIONS: [(&str, bool); 8] = [
     ("--quality", true),
     ("--lossless", false),
     ("--speed", true),
     ("--420", false),
     ("--bits", true),
+    ("--hdr", true),
+    ("--hdr-color", true),
     ("--quiet", false),
 ];
 
@@ -40,12 +44,20 @@ Picture
   --420               Smaller files, but colored edges get blurry
   --bits 8|10|12      Bits per sample. Default: as the input
 
+HDR screens
+  --hdr FILE          The same picture for HDR screens. The file gets a gain map
+                      from it, and other screens still show INPUT.
+                      Chrome ignores the map if INPUT is stored with 10 bits
+  --hdr-color NAME    The colors of that file: bt2020, p3 or srgb, then -pq or
+                      -hlg. Default: bt2020-pq
+
 Output
   --quiet             Only one line at the end
   --help, --version
 
 Any image:
-  ffmpeg -v error -i in.png image.pam";
+  ffmpeg -v error -i in.png image.pam
+  ffmpeg -v error -i hdr.avif -pix_fmt rgb48 hdr.ppm";
 
 fn main() -> ExitCode {
     let help = HELP.replace("MAX_SPEED", &EncoderSettings::MAX_SPEED.to_string());
@@ -69,13 +81,9 @@ fn run(screen: &mut Screen) -> Result<(), String> {
     let is_quiet = arguments.has("--quiet");
     let [input, output] = arguments.input_and_output(NAME)?;
 
-    let data = std::fs::read(input).map_err(|error| file_error("open", input, &error))?;
-    let image = read_image(&data).ok_or_else(|| {
-        format!(
-            "{input} is not a PPM, PGM or PAM file. FFmpeg can turn it into one:\n\n  \
-             ffmpeg -v error -i {input} image.pam"
-        )
-    })?;
+    let hdr_color = hdr_color(arguments.text("--hdr-color"))?;
+
+    let image = open_image(input)?;
     if !is_quiet {
         let (width, height, bits) = (image.width, image.height, image.bit_depth);
         let channels = ["gray", "gray with alpha", "RGB", "RGB with alpha"];
@@ -85,6 +93,11 @@ fn run(screen: &mut Screen) -> Result<(), String> {
     }
 
     let start = Instant::now();
+    if let Some(hdr) = arguments.text("--hdr") {
+        let hdr = Image { color: hdr_color, ..open_image(hdr)? };
+        let gain_map = GainMap::new(&image, &hdr, &GainMapOptions::default());
+        options.gain_map = Some(gain_map.map_err(|error| error.to_string())?);
+    }
     let progress = ImageProgress::default();
     let mut has_facts = is_quiet;
     let mut show = |screen: &mut Screen| {
@@ -161,8 +174,45 @@ fn show_facts(
         _ => "other",
     };
     screen.fact("Content", content);
+    if let Some(gain_map) = &options.gain_map {
+        // For example, twice as bright as white
+        let times = gain_map.alternate_headroom.exp2();
+        screen.fact("Gain map", &format!("for HDR screens, up to {times:.1} times as bright"));
+    }
     screen.line("");
     true
+}
+
+/// The colors that a name like `bt2020-pq` stands for.
+fn hdr_color(name: Option<&str>) -> Result<ColorInfo, String> {
+    let name = name.unwrap_or("bt2020-pq");
+    let find = || {
+        let (primaries, transfer) = name.split_once('-')?;
+        let (primaries, matrix) = match primaries {
+            "bt2020" => (9, 9),
+            "p3" => (12, 6),
+            "srgb" => (1, 6),
+            _ => return None,
+        };
+        let transfer = match transfer {
+            "pq" => 16,
+            "hlg" => 18,
+            _ => return None,
+        };
+        Some(ColorInfo { primaries, transfer, matrix, ..ColorInfo::HDR })
+    };
+    let error = || format!("--hdr-color is bt2020, p3 or srgb, then -pq or -hlg, not {name}");
+    find().ok_or_else(error)
+}
+
+fn open_image(name: &str) -> Result<Image, String> {
+    let data = std::fs::read(name).map_err(|error| file_error("open", name, &error))?;
+    read_image(&data).ok_or_else(|| {
+        format!(
+            "{name} is not a PPM, PGM or PAM file. FFmpeg can turn it into one:\n\n  \
+             ffmpeg -v error -i {name} image.pam"
+        )
+    })
 }
 
 fn read_image(file: &[u8]) -> Option<Image> {
