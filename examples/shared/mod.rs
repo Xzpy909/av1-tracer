@@ -121,7 +121,8 @@ pub enum Style {
 
 /// Shows text on the standard error output, because the standard output can be a video.
 pub struct Screen {
-    /// Whether a person sees it. Otherwise it goes to a file or another program.
+    /// Whether a person sees it. Otherwise it goes to a file, or to a program that does not say that
+    /// it shows the text like a terminal.
     pub is_terminal: bool,
     has_colors: bool,
     /// The number of characters in the line that is replaced again and again.
@@ -130,9 +131,11 @@ pub struct Screen {
 
 impl Screen {
     pub fn new() -> Self {
-        let is_terminal = std::io::stderr().is_terminal();
-        let is_plain = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
-        Screen { is_terminal, has_colors: is_terminal && !is_plain && allow_colors(), live: 0 }
+        let is_set = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+        let is_replaced = is_set("AV1_TRACER_TERMINAL");
+        let is_terminal = is_replaced || std::io::stderr().is_terminal();
+        let has_colors = is_terminal && !is_set("NO_COLOR") && (is_replaced || allow_colors());
+        Screen { is_terminal, has_colors, live: 0 }
     }
 
     pub fn paint(&self, style: Style, text: &str) -> String {
