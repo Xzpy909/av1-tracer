@@ -110,17 +110,158 @@ fn all_formats() {
 #[test]
 fn quality() {
     let image = picture(120, 90, 3);
-    let (mut last, mut largest) = ((0, u32::MAX), 0);
-    for quality in [0, 30, 60, 90, 100] {
+    let mut last = (0, u32::MAX);
+    let mut largest = [0; 2];
+    for quality in [0, 30, 60, 90, 99, 100] {
         let file = avif::encode(&image, &options(quality)).unwrap();
         let errors = errors(&file, &image);
         let squares = errors.iter().map(|&error| u32::from(error).pow(2)).sum();
-        assert!(file.len() > last.0 && squares < last.1, "quality {quality}: {squares}");
+        // Without any loss, such simple images can get even smaller.
+        let is_larger = file.len() > last.0 || quality == 100;
+        assert!(is_larger && squares < last.1, "quality {quality}: {squares}");
         last = (file.len(), squares);
-        largest = errors.into_iter().max().unwrap();
+        largest = [largest[1], errors.into_iter().max().unwrap()];
     }
-    // This comes mostly from rounding while the colors are converted.
-    assert!(largest <= 3, "{largest}");
+    // Below 100, this comes mostly from rounding while the colors are converted.
+    assert!((1..=3).contains(&largest[0]) && largest[1] == 0, "{largest:?}");
+}
+
+/// Samples without any pattern
+fn noise(width: u32, height: u32, channels: u32, bit_depth: u32) -> Image {
+    let mut state = 1u32;
+    let mut sample = || {
+        state = state.wrapping_mul(0x915f_77f5).wrapping_add(1);
+        (state >> (32 - bit_depth)) as u16
+    };
+    let samples = (0..width * height * channels).map(|_| sample()).collect();
+    let image = Image::srgb(width, height, channels, Vec::new());
+    Image { bit_depth, pixels: Pixels::U16(samples), ..image }
+}
+
+/// The samples with any number of bits, and with three colors for gray images.
+fn all_samples(image: &Image) -> Vec<u16> {
+    let samples: Vec<u16> = match &image.pixels {
+        Pixels::U8(samples) => samples.iter().map(|&sample| sample.into()).collect(),
+        Pixels::U16(samples) => samples.clone(),
+    };
+    let pixels = samples.chunks_exact(image.channels as usize);
+    let colors = pixels.flat_map(|pixel| match *pixel {
+        [gray] => vec![gray; 3],
+        [gray, alpha] => vec![gray, gray, gray, alpha],
+        _ => pixel.to_vec(),
+    });
+    colors.collect()
+}
+
+/// Encodes an image without any loss, and checks each sample.
+fn check_lossless(image: &Image, options: &EncodeOptions, name: &str) -> Vec<u8> {
+    let progress = ImageProgress::default();
+    let file = avif::encode_with_progress(image, options, &progress).unwrap();
+    assert!(progress.format().unwrap().is_lossless, "{name}");
+    assert_eq!(progress.share(), 1.0, "{name}");
+    let decoded = avif::decode(&file).unwrap();
+    assert_eq!((decoded.width, decoded.height), (image.width, image.height), "{name}");
+    // With more bits in the file, each value has another one that belongs only to it.
+    let max = |depth: u32| (1u32 << depth) - 1;
+    let (from, to) = (max(image.bit_depth), max(decoded.bit_depth));
+    let expected = all_samples(image).into_iter();
+    let expected = expected.map(|sample| ((u32::from(sample) * to + from / 2) / from) as u16);
+    assert!(all_samples(&decoded) == expected.collect::<Vec<_>>(), "{name}");
+    file
+}
+
+fn lossless() -> EncodeOptions {
+    let mut options = EncodeOptions::default();
+    options.lossless = true;
+    options
+}
+
+#[test]
+fn lossless_in_all_formats() {
+    for channels in 1..=4 {
+        for (width, height) in [(1, 1), (7, 50), (96, 65), (130, 3)] {
+            let name = format!("{width}x{height}, {channels} channels");
+            for bit_depth in [None, Some(10), Some(12)] {
+                let mut options = lossless();
+                options.bit_depth = bit_depth;
+                let name = format!("{name}, stored with {bit_depth:?}");
+                check_lossless(&picture(width, height, channels), &options, &name);
+            }
+            for bit_depth in 8..=12 {
+                let mut image = noise(width, height, channels, bit_depth);
+                if bit_depth == 8 {
+                    let samples = all_samples(&noise(width, height, 3, 8));
+                    image.channels = 3;
+                    image.pixels = Pixels::U8(samples.into_iter().map(|s| s as u8).collect());
+                }
+                check_lossless(&image, &lossless(), &format!("{name}, {bit_depth} bits"));
+            }
+        }
+    }
+}
+
+#[test]
+fn lossless_at_all_speeds() {
+    let mut images = vec![picture(150, 90, 4), text(400, 130, 12), text(200, 150, 1000)];
+    // Two very different halves
+    let mut mixed = text(256, 100, 30);
+    let (Pixels::U8(samples), Pixels::U16(noise)) =
+        (&mut mixed.pixels, noise(256, 100, 3, 8).pixels)
+    else {
+        panic!("there should be 8 bits")
+    };
+    let half = samples.len() / 2;
+    samples[half..].iter_mut().zip(noise).for_each(|(sample, noise)| *sample = noise as u8);
+    images.push(mixed);
+    for speed in 0..=EncoderSettings::MAX_SPEED {
+        for (i, image) in images.iter().enumerate() {
+            let mut options = options(100);
+            options.speed = speed;
+            let files = [1, 3].map(|threads| {
+                options.threads = threads;
+                check_lossless(image, &options, &format!("image {i}, speed {speed}"))
+            });
+            assert!(files[0] == files[1], "image {i}, speed {speed}");
+        }
+    }
+}
+
+/// A gray image with a profile for RGB has color planes, but there is nothing in them.
+#[test]
+fn lossless_gray_with_profile() {
+    let mut image = picture(90, 70, 1);
+    let small = check_lossless(&image, &lossless(), "without a profile");
+    image.icc_profile = Some(b"................RGB ".to_vec());
+    let file = check_lossless(&image, &lossless(), "with a profile");
+    assert!(is_monochrome(&small) && !is_monochrome(&file));
+    assert!(file.len() < small.len() * 11 / 10 + 100, "{} and {}", small.len(), file.len());
+}
+
+/// Some options do not go together with an exact copy. A quality of 100 is still allowed then.
+#[test]
+fn impossible_lossless() {
+    let image = picture(40, 30, 3);
+    let deep = |bit_depth| noise(40, 30, 3, bit_depth);
+    let cases = [
+        (image.clone(), Some(ChromaLayout::Yuv420), None),
+        (image.clone(), Some(ChromaLayout::Monochrome), None),
+        (deep(10), None, Some(8)),
+        (deep(16), None, None),
+    ];
+    for (i, (image, layout, bit_depth)) in cases.into_iter().enumerate() {
+        let mut options = lossless();
+        (options.layout, options.bit_depth) = (layout, bit_depth);
+        let result = avif::encode(&image, &options);
+        assert!(matches!(result, Err(EncodeError::Unsupported(_))), "case {i}: {result:?}");
+        (options.lossless, options.quality) = (false, 100);
+        let progress = ImageProgress::default();
+        let result = avif::encode_with_progress(&image, &options, &progress);
+        // There is no gray version of an image with color.
+        if layout != Some(ChromaLayout::Monochrome) {
+            result.unwrap();
+            assert!(!progress.format().unwrap().is_lossless, "case {i}");
+        }
+    }
 }
 
 /// Letters that come again are copied.

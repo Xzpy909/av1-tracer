@@ -114,6 +114,8 @@ pub(super) enum TypeContext {
     /// The mode of a block that is predicted from the samples around it.
     Intra(u8),
     Inter,
+    /// Without any loss, there is only one type.
+    Lossless,
 }
 
 impl TypeContext {
@@ -122,6 +124,7 @@ impl TypeContext {
 
     pub fn new(block: &PlannedBlock) -> Self {
         match block.inter {
+            _ if block.is_lossless => TypeContext::Lossless,
             Some(_) => TypeContext::Inter,
             None => TypeContext::Intra(mode_for_type(block.luma.mode, block.luma.filter)),
         }
@@ -132,12 +135,16 @@ impl TypeContext {
         match self {
             TypeContext::Intra(mode) => usize::from(mode),
             TypeContext::Inter => 13,
+            TypeContext::Lossless => unreachable!("there is nothing to choose"),
         }
     }
 
     /// The types that luma transforms of a size can have.
     pub fn types(self, size: TxSize) -> &'static [TxType] {
-        type_set(size, matches!(self, TypeContext::Inter), false)
+        match self {
+            TypeContext::Lossless => &[TxType::DctDct],
+            _ => type_set(size, matches!(self, TypeContext::Inter), false),
+        }
     }
 }
 
@@ -288,7 +295,7 @@ pub(super) fn tx_type_cdf(
     let square = size.shorter();
     let modes = &mut cdfs.modes;
     Some(match (context, context.types(size).len()) {
-        (_, 1) => return None,
+        (_, 1) | (TypeContext::Lossless, _) => return None,
         (TypeContext::Intra(mode), 7) => &mut modes.intra_tx_type_1[square][usize::from(mode)],
         (TypeContext::Intra(mode), _) => &mut modes.intra_tx_type_2[square][usize::from(mode)],
         (TypeContext::Inter, 16) => &mut modes.inter_tx_type_1[square],

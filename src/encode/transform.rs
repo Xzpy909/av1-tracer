@@ -436,6 +436,36 @@ fn apply<F: Floats, const N: usize>(kernel: Kernel, values: &mut [F; N]) {
     }
 }
 
+/// The transform without any loss, for 4x4 differences in rows. The coefficients are in columns, like
+/// those of the other transforms, but they are not multiplied by anything.
+#[inline(always)]
+pub(super) fn walsh_hadamard(values: [i32; 16]) -> [i32; 16] {
+    // The compiler turns loops over the four columns into vector instructions.
+    let each = |a: [i32; 4], b: [i32; 4], work: fn(i32, i32) -> i32| {
+        let mut output = [0; 4];
+        for x in 0..4 {
+            output[x] = work(a[x], b[x]);
+        }
+        output
+    };
+    // The opposite of what the decoder does
+    let columns = |[a, b, c, d]: [[i32; 4]; 4]| {
+        let (a, d) = (each(a, b, |a, b| a + b), each(d, c, |d, c| d - c));
+        let half = each(a, d, |a, d| (a - d) >> 1);
+        let (b, c) = (each(half, b, |half, b| half - b), each(half, c, |half, c| half - c));
+        [each(a, c, |a, c| a - c), c, each(d, b, |d, b| d + b), b]
+    };
+    let turn = |v: [[i32; 4]; 4]| {
+        let row = |x: usize| [v[0][x], v[1][x], v[2][x], v[3][x]];
+        [row(0), row(1), row(2), row(3)]
+    };
+    let row = |y: usize| [values[4 * y], values[4 * y + 1], values[4 * y + 2], values[4 * y + 3]];
+    let output = columns(turn(columns([row(0), row(1), row(2), row(3)])));
+    let mut levels = [0; 16];
+    levels.copy_from_slice(output.as_flattened());
+    levels
+}
+
 /// The cosine and sine for an angle from 0 to 128, where 128 is half a turn.
 #[inline(always)]
 fn cos_sin(angle: usize) -> (f32, f32) {

@@ -103,7 +103,7 @@ use av1_tracer::avif::{self, EncodeOptions, Image};
 
 let image = Image::srgb(width, height, 4, samples);
 let mut options = EncodeOptions::default();
-options.quality = 70; // From 0 to 100
+options.quality = 70; // From 0 to 100, which loses nothing
 options.exif = exif;
 let file = avif::encode(&image, &options)?;
 ```
@@ -112,6 +112,12 @@ For other colors and for more than 8 bits, fill in the fields of `Image` yoursel
 have XMP, the size of the color planes, and the number of bits to store. With 10 bits, photos are
 about 5 % smaller at the same quality if this library decodes them, even if the image has only 8.
 Many other programs round such colors down, and lose most of that again.
+
+With a quality of 100, decoders get exactly the same pixels, and the same transparency. This was
+checked with libavif, dav1d and Chrome. The file has planes for green, blue and red then. Such photos
+are about twice as large as with a quality of 99, so 99 is the better choice if tiny errors are fine.
+If the image has more than 12 bits, or if the options ask for smaller color planes or fewer bits,
+something still gets lost. `options.lossless` gives an error instead.
 
 A video needs frames that consist of planes:
 
@@ -323,7 +329,15 @@ needs this many seconds per megapixel:
 | 80 | 1.25 | 0.43 | 0.30 | 0.21 |
 | 90 | 1.27 | 0.47 | 0.34 | 0.28 |
 | 96 | 1.35 | 0.50 | 0.40 | 0.34 |
-| 100 | 1.29 | 0.55 | 0.48 | 0.38 |
+| 100 | 1.45 | 0.66 | 0.64 | 0.50 |
+
+Nothing gets lost with a quality of 100. This was measured later than the others, on 7 of the
+photos, as a ratio to an earlier version of the encoder. At the default speed, these photos are 2 %
+smaller then than those from libaom at speed 6 without any loss, and 16 % smaller than PNG files. It
+takes 1.16 times as long as libaom. 8 screenshots are 7 % smaller than those from libaom, and take
+0.88 times as long. Lossless WebP is better at this: its files are 14 % smaller for the photos, and
+less than half as large for the screenshots. Some of these images were used while the encoder was
+developed.
 
 ## Tests
 

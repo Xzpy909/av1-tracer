@@ -1,6 +1,6 @@
 //! Encodes AVIF images.
 
-use super::from_rgb::{alpha_plane, is_gray, stored_color, to_planes, Format};
+use super::from_rgb::{alpha_plane, exact_color, is_gray, stored_color, to_planes, Format};
 use super::write::{write_file, NewItem, NewProperty};
 use super::{Image, Pixels};
 use crate::decoder::default_threads;
@@ -20,9 +20,18 @@ use crate::threads::Threads;
 pub struct EncodeOptions {
     /// From 0 for the smallest file to 100 for the best picture. The default is 80.
     ///
+    /// With 100, the file has exactly the same pixels as the image. Most photos are much larger then
+    /// than with 99.
+    /// Something can still get lost if the image has more than 12 bits per sample, or if
+    /// [`bit_depth`](Self::bit_depth) or [`layout`](Self::layout) ask for less than it has.
+    /// [`ImageFormat::is_lossless`](super::ImageFormat::is_lossless) tells which it is.
+    ///
     /// Transparency is stored with a higher quality, because errors at the edges of objects are
-    /// easy to see. 100 is not entirely without loss yet.
+    /// easy to see.
     pub quality: u8,
+    /// Whether the file must have exactly the same pixels as the image. This is the same as a quality
+    /// of 100, but it is an error if the image or the other options do not allow it.
+    pub lossless: bool,
     /// How to store the colors. Without a choice, gray images are stored without color, and all
     /// others with [`ChromaLayout::Yuv444`]. [`ChromaLayout::Yuv420`] gives smaller files, but it
     /// blurs the edges of colored areas.
@@ -51,6 +60,7 @@ impl Default for EncodeOptions {
     fn default() -> Self {
         EncodeOptions {
             quality: 80,
+            lossless: false,
             layout: None,
             bit_depth: None,
             speed: DEFAULT_SPEED,
@@ -149,22 +159,38 @@ fn encode_samples<T: Copy + PartialEq + Into<f32> + Sync>(
     };
     let bit_depth = options.bit_depth.unwrap_or(own_depth);
     let icc_profile = image.icc_profile.as_deref().filter(|profile| !profile.is_empty());
+    let is_gray = is_gray(samples, image.channels as usize);
     let layout = options.layout.unwrap_or_else(|| {
         // Not all programs accept a profile for RGB if there is no color.
         let has_gray_profile = icc_profile.is_none_or(|p| p.get(16..20) == Some(b"GRAY"));
-        match (is_gray(samples, image.channels as usize), has_gray_profile) {
+        match (is_gray, has_gray_profile) {
             (true, true) => ChromaLayout::Monochrome,
             (true, false) => ChromaLayout::Yuv420,
             (false, _) => ChromaLayout::Yuv444,
         }
     });
+    let is_exact = is_exact(image, options, is_gray);
+    if options.lossless && !is_exact {
+        return Err(EncodeError::Unsupported(match image.bit_depth {
+            13.. => "more than 12 bits per sample without any loss",
+            _ if u32::from(bit_depth) < image.bit_depth => {
+                "fewer bits than in the image without any loss"
+            }
+            _ => "smaller color planes without any loss",
+        }));
+    }
+    // Gray images with a profile for RGB get empty color planes.
+    let layout = match layout {
+        ChromaLayout::Yuv420 if is_exact => ChromaLayout::Yuv444,
+        layout => layout,
+    };
     let threads = &Threads::new(options.threads);
     let encode_planes = |planes: Vec<Grid<u16>>, format: &Format, quality: u8| {
         let size = FrameSize::new(width as usize, height as usize);
         let Format { layout, bit_depth, color } = *format;
         let frame = Frame::from_planes(size, bit_depth, layout, color, planes);
         // The quality means the same if there are more bits in the file than in the image.
-        let step = step(quality, own_depth.min(bit_depth));
+        let step = (!is_exact).then(|| step(quality, own_depth.min(bit_depth)));
         encode_image(&frame, step, options.speed, threads, progress)
     };
 
@@ -173,10 +199,14 @@ fn encode_samples<T: Copy + PartialEq + Into<f32> + Sync>(
     let alpha = alpha_plane(samples, image, &alpha_format, threads);
     let has_alpha = alpha.is_some();
     let superblocks = count_superblocks(width as usize, height as usize);
-    let format = ImageFormat { layout, bit_depth, has_alpha };
+    let format = ImageFormat { layout, bit_depth, has_alpha, is_lossless: is_exact };
     progress.start(format, superblocks * (1 + usize::from(has_alpha)));
 
-    let format = Format { layout, bit_depth, color: stored_color(&image.color) };
+    let color = match is_exact {
+        true => exact_color(&image.color, is_gray),
+        false => stored_color(&image.color),
+    };
+    let format = Format { layout, bit_depth, color };
     let planes = to_planes(samples, image, &format, threads);
     let (info, data) = encode_planes(planes, &format, options.quality)?;
     let mut properties = image_properties(width, height, &info);
@@ -210,6 +240,17 @@ fn encode_samples<T: Copy + PartialEq + Into<f32> + Sync>(
         items.push(NewItem { references, content_type, ..item });
     }
     write_file(&items, &info)
+}
+
+/// Whether the file will have exactly the same pixels as the image.
+fn is_exact(image: &Image, options: &EncodeOptions, is_gray: bool) -> bool {
+    let has_all_colors = match options.layout {
+        None | Some(ChromaLayout::Yuv444) => true,
+        Some(ChromaLayout::Monochrome) => is_gray,
+        Some(_) => false,
+    };
+    let has_all_bits = image.bit_depth <= options.bit_depth.unwrap_or(12).into();
+    (options.lossless || options.quality == 100) && has_all_colors && has_all_bits
 }
 
 /// Checks how Exif data begins, and leaves out the letters that JPEG files have in front of it.

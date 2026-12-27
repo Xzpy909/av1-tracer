@@ -117,6 +117,9 @@ impl Filters<'_> {
         cdfs: &Cdfs,
         mut planes: Vec<Grid<u16>>,
     ) -> (ChosenFilters, Vec<Grid<u16>>) {
+        if header.coded_lossless {
+            return (ChosenFilters::none(&header.size), planes);
+        }
         if header.intrabc {
             let chosen = ChosenFilters::none(&header.size);
             let copies = self.filter_directions(header, &chosen.cdef, &planes);

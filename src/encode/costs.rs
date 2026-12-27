@@ -230,6 +230,8 @@ pub(super) struct LevelCosts {
     /// `size_context`) and the context.
     all_zero: [[[i32; 2]; 13]; 5],
     signs: [[[i32; 2]; 3]; 2],
+    /// How strongly color follows luma, for both color planes in the same direction.
+    pub alphas: [u32; 17],
     /// By the size of the transform (see `size_context`) and color.
     tables: Box<[[LevelTables; 2]; 5]>,
     /// How many levels there are: by the number of all places and the size of the transform (see
@@ -360,6 +362,9 @@ impl LevelCosts {
         for (cost, cdf) in signs.zip(cdfs.coeffs.dc_sign.iter().flatten()) {
             *cost = costs(cdf).map(i32::from);
         }
+        for (alpha, cost) in self.alphas.iter_mut().enumerate().skip(1) {
+            *cost = size(alpha - 1, &cdfs.modes.cfl_alpha[5]);
+        }
     }
 
     /// Works out the costs for the transforms of a size if they are not known yet. `types` is for
@@ -420,7 +425,12 @@ impl LevelCosts {
 
     /// What it costs to say whether all levels of a transform are zero, with the price of a bit.
     pub fn all_zero(&self, size: TxSize, context: usize, is_empty: bool) -> f32 {
-        self.all_zero[size_context(size)][context][usize::from(is_empty)] as f32 * PART_PRICE
+        self.all_zero_parts(size, context, is_empty) as f32 * PART_PRICE
+    }
+
+    /// The same in units of 1 / `PARTS` bits.
+    pub fn all_zero_parts(&self, size: TxSize, context: usize, is_empty: bool) -> u32 {
+        self.all_zero[size_context(size)][context][usize::from(is_empty)] as u32
     }
 }
 

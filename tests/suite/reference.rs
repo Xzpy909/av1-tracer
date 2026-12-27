@@ -178,12 +178,19 @@ fn encoder_with_tiles() {
 /// own decoder.
 fn compare_image(name: &str, image: &Image) {
     use ChromaLayout::*;
-    let layouts =
-        [(Monochrome, "gray"), (Yuv420, "yuv420p"), (Yuv422, "yuv422p"), (Yuv444, "yuv444p")];
-    for (layout, format) in layouts {
+    // Without any loss, the planes are green, blue and red.
+    let layouts = [
+        (Monochrome, "gray", false),
+        (Yuv420, "yuv420p", false),
+        (Yuv422, "yuv422p", false),
+        (Yuv444, "yuv444p", false),
+        (Yuv444, "gbrp", true),
+    ];
+    for (layout, format, lossless) in layouts {
         for (bit_depth, ending) in [(8, ""), (10, "10le"), (12, "12le")] {
             let mut options = EncodeOptions::default();
             (options.layout, options.bit_depth) = (Some(layout), Some(bit_depth));
+            options.lossless = lossless;
             options.speed = image.width as u8 % (EncoderSettings::MAX_SPEED + 1);
             let file = avif::encode(image, &options).unwrap();
             let name = format!("{name}-{}x{}-{format}{ending}.avif", image.width, image.height);

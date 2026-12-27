@@ -12,6 +12,7 @@ mod copy;
 mod draft;
 mod inter;
 mod keys;
+mod lossless;
 mod luma;
 mod memory;
 mod motion;
@@ -30,7 +31,7 @@ use super::palette::PartErrors;
 use super::plan::{Mark, Plan, PlannedBlock, Square};
 use super::quality::Quality;
 use super::writer::BlockWriter;
-use crate::block::{BlockInfo, BlockSize};
+use crate::block::{BlockInfo, BlockSize, TxSize};
 use crate::cdf::Cdfs;
 use crate::grid::{Grid, GridMut};
 use crate::pool::lock;
@@ -42,6 +43,7 @@ use crate::tile::Partition;
 use contrast::Contrasts;
 use draft::Draft;
 use inter::InterSearch;
+use lossless::AreaCosts;
 use luma::Candidate;
 use results::Results;
 use std::ops::Range;
@@ -113,6 +115,8 @@ pub(super) struct Search<'a> {
     whole_cost: f32,
     draft: Draft,
     contrasts: Contrasts,
+    /// What small areas cost if nothing gets lost.
+    areas: AreaCosts,
 }
 
 /// The samples of an area, and the edges after it.
@@ -194,6 +198,7 @@ impl<'a> Search<'a> {
             whole_cost: 0.0,
             draft: Draft::default(),
             contrasts: Contrasts::default(),
+            areas: AreaCosts::default(),
             effort: *frame.effort,
             frame,
             row,
@@ -214,6 +219,11 @@ impl<'a> Search<'a> {
             let start = (row * 4) >> shift_y;
             let rows = start.saturating_sub(1)..start + (64 >> shift_y);
             samples.reuse(rows, (columns.start * 4) >> shift_x..(columns.end * 4) >> shift_x, 0);
+            if self.frame.header.coded_lossless {
+                // The decoder will get the same samples.
+                let source = &self.frame.source[plane];
+                samples.rows().for_each(|row| samples.copy_row(source, row, samples.columns()));
+            }
         }
         if self.frame.has_vectors() {
             let rows = row.saturating_sub(ROWS_ABOVE)..row + SUPERBLOCK;
@@ -340,16 +350,25 @@ impl<'a> Search<'a> {
                 self.vector_costs.update(&self.cdfs.modes.mv[0], self.frame.header);
             }
         }
+        let is_lossless = self.frame.header.coded_lossless;
+        if is_lossless {
+            self.find_area_costs(square);
+        }
         let luma = &self.frame.source[0];
         self.contrasts.start((luma.tail(square.row * 4, square.column * 4), luma.stride()));
         if self.effort.intra_differences > 0.0 {
             self.contrasts.find_deviations();
         }
-        if self.frame.inter.is_none() {
+        if self.frame.inter.is_none() && !is_lossless {
             self.draft = Draft::default();
             self.draw_draft(square);
         }
         self.search_square(square, f32::INFINITY);
+        if is_lossless {
+            self.edges = edges;
+            self.known.start((square.row, square.column), SUPERBLOCK, tile_end);
+            self.add_transforms(start);
+        }
         if !self.effort.adapts {
             return;
         }
@@ -366,7 +385,8 @@ impl<'a> Search<'a> {
             needs_filter: false,
         };
         writer.square(square, &mut self.plan.read_from(start));
-        debug_assert_eq!(self.edges, after);
+        // Without any loss, `after` knows nothing about the coefficients.
+        debug_assert!(is_lossless || self.edges == after);
     }
 
     /// Finds the best way to split a square. Returns its cost, or infinity if all ways cost more
@@ -400,6 +420,9 @@ impl<'a> Search<'a> {
     fn split(&mut self, tries: &mut Tries) {
         use Partition::{Horizontal, None, Split, Vertical};
         let square = tries.square;
+        if self.frame.header.coded_lossless {
+            return self.split_lossless(tries);
+        }
         let is_inter = self.frame.inter.is_some();
         if is_inter {
             self.expect_all_references(square);
@@ -551,13 +574,15 @@ impl<'a> Search<'a> {
         let weight =
             self.frame.quality.average_weight((row, column), (size.width4(), size.height4()));
         self.quality.start_block(weight);
+        let is_lossless = self.frame.header.coded_lossless;
         let mut block = PlannedBlock {
             row,
             column,
             size,
             has_chroma: self.planes.len() > 1 && is_last,
             uv_size: size.subsampled(shift_x, shift_y).unwrap_or(size),
-            tx_size: size.max_tx_size(),
+            tx_size: if is_lossless { TxSize::T4x4 } else { size.max_tx_size() },
+            is_lossless,
             luma: IntraMode::default(),
             chroma: IntraMode::default(),
             cfl_alpha: [0; 2],
@@ -571,6 +596,9 @@ impl<'a> Search<'a> {
         // Images have so many levels that the bits for the segments do not matter
         if !self.frame.sequence.info.still_picture {
             self.choose_segment(&mut block);
+        }
+        if is_lossless {
+            return self.search_lossless(block, limit);
         }
         if !self.frame.has_vectors() {
             self.rank_luma_modes(&block, f32::INFINITY);
@@ -684,8 +712,10 @@ impl<'a> Search<'a> {
     fn square_area(&self, square: Square) -> Area {
         let (shift_x, shift_y) = self.frame.shifts(1);
         let length = square.length4();
+        // Without any loss, there are no samples to save.
+        let planes = if self.frame.header.coded_lossless { 0 } else { self.planes.len() };
         Area {
-            planes: 0..self.planes.len(),
+            planes: 0..planes,
             places: [
                 (square.row, square.column),
                 (square.row >> shift_y, square.column >> shift_x),

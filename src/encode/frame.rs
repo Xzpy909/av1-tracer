@@ -170,6 +170,13 @@ impl FrameContext<'_> {
         self.sequence.filter_intra && size.width().max(size.height()) <= 32
     }
 
+    /// Whether color can be predicted from luma. Without any loss, this needs blocks that are as
+    /// small as their transforms.
+    pub fn allows_cfl(&self, size: BlockSize) -> bool {
+        let largest = if self.header.coded_lossless { 4 } else { 32 };
+        size.width().max(size.height()) <= largest
+    }
+
     /// Whether blocks of a size can have palettes.
     pub fn allows_palettes(&self, size: BlockSize) -> bool {
         let largest_side = size.width().max(size.height());
@@ -278,11 +285,12 @@ pub(super) fn encode_frame(
         _ => Kind::KeyFrame,
     };
     let cost = match kind {
-        Kind::Image | Kind::Drawing => {
+        Kind::Image | Kind::Drawing if !header.coded_lossless => {
             let weight = usual_weights(sequence, &header)[0];
             quality.usual_cost(&source[0], weight, sequence.info.bit_depth)
         }
-        // The effort for other frames does not depend on this.
+        // The effort for other frames does not depend on this, and neither does the search without
+        // any loss.
         _ => 0.0,
     };
     let effort = &Effort::new(speed, kind, cost);

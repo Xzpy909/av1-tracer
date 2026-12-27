@@ -33,7 +33,7 @@ impl Search<'_> {
     }
 
     /// Finds the best place to copy a block from.
-    fn find_copy(&mut self, block: &PlannedBlock) -> Option<Way> {
+    pub(super) fn find_copy(&mut self, block: &PlannedBlock) -> Option<Way> {
         let copies = self.frame.copies.expect("blocks can be copied");
         let info = BlockInfo { size: block.size, ..BlockInfo::default() };
         let located = Located { row: block.row, column: block.column, info: &info };
@@ -94,7 +94,7 @@ impl Search<'_> {
             writer.is_inter(&block);
             writer.inter_mode(&block, &mode);
         });
-        self.predict_inter_apart(&block);
+        self.predict_inter_apart(&block, 0);
         let difference = self.estimate_apart(&block);
         let estimate = bits + difference * self.quality.estimate_prices[0];
         Way { mode, bits, difference, estimate }

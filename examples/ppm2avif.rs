@@ -19,8 +19,9 @@ use std::time::Instant;
 const NAME: &str = "ppm2avif";
 
 /// All options, and whether there is a value behind them.
-const OPTIONS: [(&str, bool); 5] = [
+const OPTIONS: [(&str, bool); 6] = [
     ("--quality", true),
+    ("--lossless", false),
     ("--speed", true),
     ("--420", false),
     ("--bits", true),
@@ -33,7 +34,8 @@ Encodes a PPM, PGM or PAM image as an AVIF file.
 ppm2avif [OPTIONS] INPUT OUTPUT
 
 Picture
-  --quality 0-100     100 is the best. Default: 80
+  --quality 0-100     100 loses nothing, but needs much more data. Default: 80
+  --lossless          The same as --quality 100
   --speed 0-MAX_SPEED         0 makes the smallest files, MAX_SPEED is the fastest. Default: 2
   --420               Smaller files, but colored edges get blurry
   --bits 8|10|12      Bits per sample. Default: as the input
@@ -56,6 +58,7 @@ fn run(screen: &mut Screen) -> Result<(), String> {
     if let Some(quality) = arguments.number("--quality", 0..=100)? {
         options.quality = quality;
     }
+    options.lossless = arguments.has("--lossless");
     if let Some(speed) = arguments.number("--speed", 0..=EncoderSettings::MAX_SPEED)? {
         options.speed = speed;
     }
@@ -144,7 +147,12 @@ fn show_facts(
     let (layout, bits) = (layout_name(format.layout), format.bit_depth);
     let alpha = if format.has_alpha { ", transparency" } else { "" };
     screen.fact("Output", &format!("{output}, {layout}, {bits} bits{alpha}"));
-    screen.fact("Settings", &format!("quality {}, speed {}", options.quality, options.speed));
+    let quality = match (format.is_lossless, options.quality) {
+        (true, _) => "lossless".to_string(),
+        (false, 100) => "quality 100 (not lossless)".to_string(),
+        (false, quality) => format!("quality {quality}"),
+    };
+    screen.fact("Settings", &format!("{quality}, speed {}", options.speed));
     let content = match content {
         ImageContent::Photo => "photo",
         ImageContent::FormerJpeg => "photo that was a JPEG before",
