@@ -33,6 +33,13 @@ pub(super) fn stored_color(color: &ColorInfo) -> ColorInfo {
     ColorInfo { primaries: color.primaries, transfer: color.transfer, matrix, ..ColorInfo::SRGB }
 }
 
+/// The colors to store an image with if nothing may get lost. Then the planes are green, blue and
+/// red, unless there is only gray, which is the same as luma.
+pub(super) fn exact_color(color: &ColorInfo, is_gray: bool) -> ColorInfo {
+    let matrix = if is_gray { ColorInfo::SRGB.matrix } else { 0 };
+    ColorInfo { matrix, ..stored_color(color) }
+}
+
 /// Whether all pixels are gray.
 pub(super) fn is_gray<T: Copy + PartialEq>(samples: &[T], channels: usize) -> bool {
     let is_same = |pixel: &[T]| pixel[0] == pixel[1] && pixel[1] == pixel[2];
@@ -50,6 +57,9 @@ pub(super) fn to_planes<T: Copy + Into<f32> + Sync>(
     format: &Format,
     threads: &Threads,
 ) -> Vec<Grid<u16>> {
+    if format.color.matrix == 0 {
+        return copy_planes(samples, image, format, threads);
+    }
     let (width, height) = (image.width as usize, image.height as usize);
     let channels = image.channels as usize;
     let (red, blue) = luma_weights(&format.color).unwrap_or((0.299, 0.114));
@@ -95,6 +105,29 @@ pub(super) fn to_planes<T: Copy + Into<f32> + Sync>(
         }
     });
     planes
+}
+
+/// Makes planes with green, blue and red. No two values of a sample become the same if the format has
+/// as many bits as the image, or more.
+fn copy_planes<T: Copy + Into<f32> + Sync>(
+    samples: &[T],
+    image: &Image,
+    format: &Format,
+    threads: &Threads,
+) -> Vec<Grid<u16>> {
+    let (width, channels) = (image.width as usize, image.channels as usize);
+    let (scale, max) = (format.scale(image), format.max());
+    let plane = |channel: usize| {
+        let mut plane = Grid::new(0..image.height as usize, 0..width, 0);
+        threads.fill_rows(plane.data_mut(), width, ROWS, |y, line| {
+            let pixels = samples[y * width * channels..].chunks_exact(channels);
+            for (output, pixel) in line.iter_mut().zip(pixels) {
+                *output = round(pixel[channel].into() * scale, max);
+            }
+        });
+        plane
+    };
+    [1, 2, 0].map(plane).into()
 }
 
 /// How to turn pixels into samples.

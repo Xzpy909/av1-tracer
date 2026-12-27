@@ -157,7 +157,7 @@ impl<S: SymbolSink> BlockWriter<'_, S> {
     pub fn chroma_mode(&mut self, block: &PlannedBlock) {
         let (luma, mode) = (usize::from(block.luma.mode), usize::from(block.chroma.mode));
         let modes = &mut self.cdfs.modes;
-        if allows_cfl(block.size) {
+        if self.frame.allows_cfl(block.size) {
             self.symbols.symbol(mode, &mut modes.uv_mode_with_cfl[luma]);
         } else {
             self.symbols.symbol(mode, &mut modes.uv_mode_without_cfl[luma]);
@@ -289,9 +289,4 @@ impl<S: SymbolSink> BlockWriter<'_, S> {
 /// Whether the angles of directional modes can be changed.
 pub(super) fn has_angles(size: BlockSize) -> bool {
     size >= BlockSize::B8x8
-}
-
-/// Whether color can be predicted from luma.
-pub(super) fn allows_cfl(size: BlockSize) -> bool {
-    size.width().max(size.height()) <= 32
 }

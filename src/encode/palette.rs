@@ -426,6 +426,29 @@ impl Palette {
         count_places(&self.indices, self.width, visible)
     }
 
+    /// Makes a palette with exactly the colors of a block. Gives nothing if there are too many, or only
+    /// one.
+    pub fn exact(samples: impl Iterator<Item = Color> + Clone, width: usize) -> Option<Self> {
+        let mut colors: Vec<Color> = Vec::with_capacity(MAX_COLORS);
+        for sample in samples.clone() {
+            // Most often, a color comes several times in a row.
+            if colors.last() == Some(&sample) || colors.contains(&sample) {
+                continue;
+            }
+            if colors.len() == MAX_COLORS {
+                return None;
+            }
+            colors.push(sample);
+        }
+        if colors.len() < 2 {
+            return None;
+        }
+        colors.sort_unstable();
+        let place = |sample| colors.iter().position(|&color| color == sample).unwrap_or(0) as u8;
+        let indices = samples.map(place).collect();
+        Some(Palette { colors, indices, width })
+    }
+
     /// Lets the samples outside of the frame repeat the last ones inside, as the decoder does it.
     /// `visible` is the size of the part inside.
     pub fn repeat_edges(&mut self, visible: (usize, usize)) {

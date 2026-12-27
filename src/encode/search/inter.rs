@@ -249,7 +249,7 @@ impl Search<'_> {
                 self.choose_motion_mode(block, way);
             }
             let block = PlannedBlock { inter: Some(way.mode), ..*block };
-            self.predict_inter_apart(&block);
+            self.predict_inter_apart(&block, 0);
             way.estimate = way.bits + self.measure_transforms(&block);
         }
         ways.sort_by(|a, b| a.estimate.total_cmp(&b.estimate));
@@ -582,7 +582,7 @@ impl Search<'_> {
                 writer.is_inter(&block);
                 writer.inter_mode(&block, &mode);
             });
-            self.predict_inter_apart(&block);
+            self.predict_inter_apart(&block, 0);
             let difference = self.estimate_apart(&block);
             let estimate = bits + difference * self.quality.estimate_prices[0];
             if estimate < way.estimate {
@@ -661,7 +661,7 @@ impl Search<'_> {
     pub(super) fn difference(&mut self, block: &PlannedBlock, mode: &InterMode) -> f32 {
         if block.size.width().min(block.size.height()) < 8 {
             let block = PlannedBlock { inter: Some(*mode), ..*block };
-            self.predict_inter_apart(&block);
+            self.predict_inter_apart(&block, 0);
             return self.estimate_apart(&block);
         }
         let motion = (mode.references, mode.mv, mode.filters);
@@ -719,14 +719,15 @@ impl Search<'_> {
         [(samples, source.stride()), (&self.prediction[..], block.size.width())]
     }
 
-    /// Predicts the luma samples of a block into `self.prediction`.
-    pub(super) fn predict_inter_apart(&mut self, block: &PlannedBlock) {
+    /// Predicts the samples of a block in a plane into `self.prediction`.
+    pub(super) fn predict_inter_apart(&mut self, block: &PlannedBlock, plane: usize) {
         let mut predictor = Predictor {
             frame: self.frame,
             surroundings: self.frame.surroundings(&self.tile_rows, &self.columns, &self.blocks),
             room: &mut self.inter.room,
         };
-        predictor.predict_plane(block, 0, &mut self.prediction[..], block.size.width());
+        let width = block.plane_size(plane).width();
+        predictor.predict_plane(block, plane, &mut self.prediction[..], width);
     }
 
     /// Encodes a block that is predicted from other frames. `mode_bits` is the cost of the mode.

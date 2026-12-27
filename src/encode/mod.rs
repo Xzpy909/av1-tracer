@@ -41,10 +41,11 @@ mod writer;
 use crate::decoder::default_threads;
 use crate::error::EncodeError;
 use crate::frame::{check_bit_depth, Frame};
+use crate::grid::Grid;
 use crate::header::{
     BlockDeltas, Cdef, Choice, ChromaLayout, ColorInfo, FilmGrain, FrameHeader, FrameSize,
-    FrameType, LoopFilter, OperatingPoint, Segmentation, SequenceHeader, StreamInfo, TileInfo,
-    TxMode, MAX_SEGMENTS,
+    FrameType, LoopFilter, OperatingPoint, Quantization, Segmentation, SequenceHeader, StreamInfo,
+    TileInfo, TxMode, MAX_SEGMENTS,
 };
 use crate::obu::ObuKind;
 use crate::threads::Threads;
@@ -364,11 +365,12 @@ fn order_hint(sequence: &SequenceHeader, number: usize) -> u32 {
 }
 
 /// Encodes a frame as a single image, like those in AVIF files. The steps between levels usually
-/// have about the size `step`, see `step_size`. Gives the facts about the image that a file has to
+/// have about the size `step`, see `step_size`. Without it, nothing gets lost. This is not possible
+/// if the color planes are smaller than luma. Gives the facts about the image that a file has to
 /// repeat, and the data.
 pub(crate) fn encode_image(
     frame: &Frame,
-    mut step: f32,
+    step: Option<f32>,
     speed: u8,
     threads: &Threads,
     progress: &ImageProgress,
@@ -389,6 +391,10 @@ pub(crate) fn encode_image(
     write_obu(ObuKind::SequenceHeader, &headers::write_sequence(&sequence), &mut data);
     let mut original = Original::new(frame, threads);
     let bit_depth = frame.bit_depth();
+    let Some(mut step) = step else {
+        data.extend(lossless_frame(original, &sequence, size, speed, threads, progress)?);
+        return Ok((sequence.info, data));
+    };
     let repeats = Repeats::find(&original, threads);
     // Repeated parts are most often letters and symbols, and texture hides less there.
     let masking = if repeats.is_some() { visibility::TEXT } else { visibility::PHOTO };
@@ -436,6 +442,61 @@ pub(crate) fn encode_image(
     let (frame, _) = encode_frame(&original, &sequence, header, sources, &quality, speed, threads);
     data.extend(frame);
     Ok((sequence.info, data))
+}
+
+/// Encodes the frame of an image without any loss.
+fn lossless_frame(
+    mut original: Original,
+    sequence: &SequenceHeader,
+    size: FrameSize,
+    speed: u8,
+    threads: &Threads,
+    progress: &ImageProgress,
+) -> Result<Vec<u8>, EncodeError> {
+    if !matches!(original.picture.layout, ChromaLayout::Monochrome | ChromaLayout::Yuv444) {
+        return Err(EncodeError::Unsupported("smaller color planes without any loss"));
+    }
+    let (rows, columns) = (size.mi_rows.div_ceil(2), size.mi_cols.div_ceil(2));
+    let repeats = Repeats::find_lossless(&original, threads);
+    let share = few_colors(&original, threads);
+    let content = match share {
+        0.04.. => ImageContent::Screenshot,
+        0.01.. => ImageContent::Drawing,
+        _ => ImageContent::Photo,
+    };
+    let has_palettes = content != ImageContent::Photo;
+    let header = lossless_header(sequence, size, has_palettes, repeats.is_some());
+    original.is_drawing = content == ImageContent::Drawing;
+    progress.set_content(content);
+    original.progress = Some(progress.clone());
+    let weights = Grid::new(0..rows, 0..columns, 1.0);
+    let quality = FrameQuality { base: 0, weights, noise: None };
+    let sources = repeats.map_or(Sources::Nowhere, Sources::SameFrame);
+    Ok(encode_frame(&original, sequence, header, sources, &quality, speed, threads).0)
+}
+
+/// The header of an image that loses nothing. Its steps are so small that all levels are exact, and
+/// it has no filters.
+fn lossless_header(
+    sequence: &SequenceHeader,
+    size: FrameSize,
+    has_few_colors: bool,
+    has_repeats: bool,
+) -> FrameHeader {
+    FrameHeader {
+        quantization: Quantization {
+            base_index: 0,
+            dc_delta: [0; 3],
+            ac_delta: [0; 3],
+            matrix_levels: None,
+        },
+        lossless: [true; MAX_SEGMENTS],
+        coded_lossless: true,
+        tx_mode: TxMode::Only4x4,
+        screen_content: has_few_colors || has_repeats,
+        intrabc: has_repeats,
+        ..key_frame_header(sequence, size, 1)
+    }
 }
 
 /// The number of superblocks in an image.
@@ -962,7 +1023,7 @@ pub(crate) mod tests {
         let [aligned, shifted] = [0, 4].map(|start| {
             let part = part(&original.planes()[0], start, start, 256);
             let frame = Frame { picture: Arc::new(part.picture) };
-            encode_image(&frame, step_size(30, 8), 7, threads, &ImageProgress::default())
+            encode_image(&frame, Some(step_size(30, 8)), 7, threads, &ImageProgress::default())
                 .unwrap()
                 .1
                 .len()
@@ -1144,7 +1205,10 @@ pub(crate) mod tests {
         let frame = test_frame(300, 200, 8, ChromaLayout::Yuv444);
         let (step, threads) = (step_size(100, 8), &Threads::new(2));
         let sizes = [0, FASTEST].map(|speed| {
-            encode_image(&frame, step, speed, threads, &ImageProgress::default()).unwrap().1.len()
+            encode_image(&frame, Some(step), speed, threads, &ImageProgress::default())
+                .unwrap()
+                .1
+                .len()
         });
         assert!(sizes[0] < sizes[1], "{sizes:?} for an image");
     }

@@ -37,6 +37,8 @@ pub(super) struct PlannedBlock {
     pub uv_size: BlockSize,
     /// The size of the luma transforms, if the block is predicted from samples around it.
     pub tx_size: TxSize,
+    /// Whether nothing gets lost. Then all transforms have 4x4 samples.
+    pub is_lossless: bool,
     pub luma: IntraMode,
     pub chroma: IntraMode,
     /// How strongly the color planes follow luma, in units of 1/8.
@@ -201,6 +203,7 @@ impl PlannedBlock {
         let mut areas = Areas::default();
         let is_luma = plane == 0;
         match self.inter {
+            _ if self.is_lossless => {}
             Some(_) if is_luma => areas.add_tree((0, 0), self.size.max_tx_size(), self.tx_splits),
             _ => {
                 let size = self.plane_size(plane);
@@ -209,7 +212,13 @@ impl PlannedBlock {
         }
         let (first_row, first_column) = (self.row >> shift_y, self.column >> shift_x);
         let end = (frame_size.mi_rows >> shift_y, frame_size.mi_cols >> shift_x);
-        areas.list.into_iter().take(areas.count).filter_map(move |(row, column, size)| {
+        // There can be too many small ones for a list.
+        let size = self.plane_size(plane);
+        let rows = 0..if self.is_lossless { size.height4() } else { 0 };
+        let small = rows.flat_map(move |row| (0..size.width4()).map(move |column| (row, column)));
+        let small = small.map(|(row, column)| (row as u8, column as u8, TxSize::T4x4));
+        let list = areas.list.into_iter().take(areas.count);
+        list.chain(small).filter_map(move |(row, column, size)| {
             let place = (first_row + usize::from(row), first_column + usize::from(column));
             (place.0 < end.0 && place.1 < end.1).then_some((place, size))
         })
@@ -295,6 +304,11 @@ impl Plan {
     /// The blocks behind a mark.
     pub fn blocks_from(&self, mark: Mark) -> &[PlannedBlock] {
         &self.blocks[mark.blocks..]
+    }
+
+    /// The numbers of the blocks behind a mark.
+    pub fn block_numbers_from(&self, mark: Mark) -> Range<usize> {
+        mark.blocks..self.blocks.len()
     }
 
     /// Goes through the plan, from a mark on.

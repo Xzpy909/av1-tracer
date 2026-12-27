@@ -102,6 +102,14 @@ pub(super) struct Effort {
     /// How often to improve how strongly color follows luma. If this is not zero, more directions
     /// are looked at too.
     pub color_rounds: usize,
+    /// Without any loss: the other angles of directional modes that are compared, and how far from
+    /// the likely strength to look for a better one when color follows luma.
+    pub lossless_angles: &'static [i8],
+    pub lossless_alphas: i8,
+    /// Up to which size to split squares into halves, as a logarithm, and whether to split them into
+    /// parts that are not all squares.
+    pub lossless_halves: usize,
+    pub lossless_uneven: bool,
     /// The number of palettes that are tried.
     pub tried_palettes: usize,
 
@@ -401,6 +409,14 @@ impl Effort {
             },
             color_modes: rule(3.4, 0.2, 0.9, 20.0, 6),
             color_rounds: [2, 1, 0, 0, 0, 0, 0, 0, 0, 0][speed],
+            lossless_angles: match speed {
+                0 => &[-3, -2, -1, 1, 2, 3],
+                1..3 => &[-2, 2],
+                _ => &[],
+            },
+            lossless_alphas: [2, 1, 1, 1, 1, 0, 0, 0, 0, 0][speed],
+            lossless_halves: [6, 6, 6, 5, 5, 4, 4, 3, 3, 0][speed],
+            lossless_uneven: speed < 3,
             tried_palettes: [8, 5, 3, 2, 2, 2, 1, 1, 1, 1][speed],
             tried_types: match is_inter {
                 true => rule(7.3, 0.6, 1.0, 16.0, 4),

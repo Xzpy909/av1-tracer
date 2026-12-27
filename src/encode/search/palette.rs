@@ -2,6 +2,7 @@
 
 use super::Search;
 use crate::block::TxSize;
+use crate::encode::costs::PART_PRICE;
 use crate::encode::palette::{Color, Colors, Palette};
 use crate::encode::plan::PlannedBlock;
 use crate::encode::quality::BIT_PRICE;
@@ -61,7 +62,7 @@ impl Search<'_> {
             }
             let (mut palette, errors) = found.apply(colors, size.width());
             palette.repeat_edges(visible);
-            let bits = self.count_palette_bits(block, plane, &palette);
+            let bits = self.count_palette_bits(block, plane, &palette) as f32 * PART_PRICE;
             // Luma has no second error.
             let weights = &self.quality.weights;
             let error = errors[0] * weights[plane] + errors[1] * weights[2 * plane];
@@ -103,10 +104,15 @@ impl Search<'_> {
         palette.draw(plane.max(1) - 1, place, (size.width(), size.height()), output, stride);
     }
 
-    /// The cost of everything about a palette, and of the mode that goes with it.
-    fn count_palette_bits(&mut self, block: &PlannedBlock, plane: usize, palette: &Palette) -> f32 {
+    /// Everything about a palette and the mode that goes with it, in units of 1/1024 bits.
+    pub(super) fn count_palette_bits(
+        &mut self,
+        block: &PlannedBlock,
+        plane: usize,
+        palette: &Palette,
+    ) -> u32 {
         let block = block.with_palette(plane, palette);
-        self.count_bits(|writer| {
+        self.count_parts(|writer| {
             if plane == 0 {
                 writer.luma_mode(&block, IntraMode::default());
                 writer.luma_palette(&block, Some(palette));

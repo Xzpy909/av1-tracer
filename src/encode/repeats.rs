@@ -27,6 +27,8 @@ const MAX_OFFSET: usize = 2048;
 /// Copies are only worth it if they save a certain share of the data. To find this out, it is enough
 /// to look at one of so many rows and columns of squares. Most images fail already with a few.
 const MIN_SHARES: [(usize, f32); 2] = [(8, 0.02), (4, 0.045)];
+/// Without any loss there are no filters to go without, so that copies only cost time.
+const MIN_SHARES_LOSSLESS: [(usize, f32); 2] = [(8, 0.001), (4, 0.001)];
 /// There can be even fewer in large images, but not less than so many squares.
 const MIN_COUNT: usize = 500;
 
@@ -48,13 +50,26 @@ impl Repeats {
     /// Looks for repeated parts. Gives nothing if there are only a few, because images with copies
     /// have to go without all filters.
     pub fn find(original: &Original, threads: &Threads) -> Option<Self> {
+        Self::find_enough(original, &MIN_SHARES, threads)
+    }
+
+    /// Looks for repeated parts of an image that is stored without any loss. Even a few are enough.
+    pub fn find_lossless(original: &Original, threads: &Threads) -> Option<Self> {
+        Self::find_enough(original, &MIN_SHARES_LOSSLESS, threads)
+    }
+
+    fn find_enough(
+        original: &Original,
+        min_shares: &[(usize, f32); 2],
+        threads: &Threads,
+    ) -> Option<Self> {
         let plane = &original.luma.planes[0];
         let find =
             |step: usize| (find_similar(plane, step, threads), find_equal(plane, step, threads));
         let count =
             (plane.width / SIZE / MIN_SHARES[0].0) * (plane.height / SIZE / MIN_SHARES[0].0);
         let factor = 1 << ((count / MIN_COUNT).max(1).ilog2() / 2);
-        for (step, min_share) in MIN_SHARES.map(|(step, share)| (step * factor, share)) {
+        for (step, min_share) in min_shares.iter().map(|&(step, share)| (step * factor, share)) {
             let (similar, equal) = find(step);
             if share_of_repeats(original, [&similar, &equal], step) < min_share {
                 return None;

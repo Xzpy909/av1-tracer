@@ -53,6 +53,8 @@ pub struct ImageFormat {
     pub bit_depth: u8,
     /// Whether the file has transparency.
     pub has_alpha: bool,
+    /// Whether the file has exactly the same pixels as the image.
+    pub is_lossless: bool,
 }
 
 /// What the encoder takes an image for. It uses different tools for each of them.

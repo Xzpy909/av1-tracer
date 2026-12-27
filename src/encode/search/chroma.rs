@@ -6,7 +6,7 @@ use super::{Around, Candidate, Comparison, Search, CHROMA};
 use crate::block::mode;
 use crate::encode::palette::Palette;
 use crate::encode::plan::PlannedBlock;
-use crate::encode::writer::{allows_cfl, has_angles};
+use crate::encode::writer::has_angles;
 use crate::predict::intra::IntraMode;
 
 /// How strongly the color planes can follow luma at most, in units of 1/8.
@@ -21,7 +21,7 @@ impl Search<'_> {
         let palettes = self.find_palettes(block, 1, candidates[0].estimate);
 
         let mut comparison = self.compare(self.block_area(block, 1..3), CHROMA, limit);
-        if allows_cfl(block.size) {
+        if self.frame.allows_cfl(block.size) {
             if let Some(cfl_alpha) = self.find_cfl_alphas(block) {
                 self.try_cfl(&mut comparison, block, cfl_alpha);
                 for _ in 0..self.effort.color_rounds {
