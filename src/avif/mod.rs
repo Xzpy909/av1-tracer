@@ -38,8 +38,9 @@ use std::sync::Arc;
 /// A plane of an image.
 type Samples = crate::grid::Grid<u16>;
 
+pub use crate::encode::{ImageContent, ImageFormat, ImageProgress};
 pub use animation::{Animation, AnimationFrame, Frames};
-pub use encode::{encode, EncodeOptions};
+pub use encode::{encode, encode_with_progress, EncodeOptions};
 
 /// Settings for [`decode_with`].
 #[derive(Clone, Debug, PartialEq, Eq)]

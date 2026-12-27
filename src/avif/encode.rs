@@ -4,7 +4,10 @@ use super::from_rgb::{alpha_plane, is_gray, stored_color, to_planes, Format};
 use super::write::{write_file, NewItem, NewProperty};
 use super::{Image, Pixels};
 use crate::decoder::default_threads;
-use crate::encode::{check_speed, encode_image, step_size, DEFAULT_SPEED};
+use crate::encode::{
+    check_speed, count_superblocks, encode_image, step_size, ImageFormat, ImageProgress,
+    DEFAULT_SPEED,
+};
 use crate::error::EncodeError;
 use crate::frame::{all_bits, Frame};
 use crate::grid::Grid;
@@ -79,10 +82,20 @@ impl Default for EncodeOptions {
 /// # Ok::<(), av1_tracer::EncodeError>(())
 /// ```
 pub fn encode(image: &Image, options: &EncodeOptions) -> Result<Vec<u8>, EncodeError> {
+    encode_with_progress(image, options, &ImageProgress::default())
+}
+
+/// The same as [`encode`], but another thread can see how far it is. Each image needs a new
+/// [`ImageProgress`].
+pub fn encode_with_progress(
+    image: &Image,
+    options: &EncodeOptions,
+    progress: &ImageProgress,
+) -> Result<Vec<u8>, EncodeError> {
     check(image, options)?;
     match &image.pixels {
-        Pixels::U8(samples) => encode_samples(samples, image, options),
-        Pixels::U16(samples) => encode_samples(samples, image, options),
+        Pixels::U8(samples) => encode_samples(samples, image, options, progress),
+        Pixels::U16(samples) => encode_samples(samples, image, options, progress),
     }
 }
 
@@ -124,6 +137,7 @@ fn encode_samples<T: Copy + PartialEq + Into<f32> + Sync>(
     samples: &[T],
     image: &Image,
     options: &EncodeOptions,
+    progress: &ImageProgress,
 ) -> Result<Vec<u8>, EncodeError> {
     let Image { width, height, .. } = *image;
     let exif = options.exif.as_deref().map(find_exif).transpose()?;
@@ -151,8 +165,16 @@ fn encode_samples<T: Copy + PartialEq + Into<f32> + Sync>(
         let frame = Frame::from_planes(size, bit_depth, layout, color, planes);
         // The quality means the same if there are more bits in the file than in the image.
         let step = step(quality, own_depth.min(bit_depth));
-        encode_image(&frame, step, options.speed, threads)
+        encode_image(&frame, step, options.speed, threads, progress)
     };
+
+    let color = ColorInfo { full_range: true, ..ColorInfo::default() };
+    let alpha_format = Format { layout: ChromaLayout::Monochrome, bit_depth, color };
+    let alpha = alpha_plane(samples, image, &alpha_format, threads);
+    let has_alpha = alpha.is_some();
+    let superblocks = count_superblocks(width as usize, height as usize);
+    let format = ImageFormat { layout, bit_depth, has_alpha };
+    progress.start(format, superblocks * (1 + usize::from(has_alpha)));
 
     let format = Format { layout, bit_depth, color: stored_color(&image.color) };
     let planes = to_planes(samples, image, &format, threads);
@@ -162,10 +184,8 @@ fn encode_samples<T: Copy + PartialEq + Into<f32> + Sync>(
     properties.push(NewProperty::color(&format.color));
     let mut items = vec![NewItem::new(b"av01", data, properties)];
 
-    let color = ColorInfo { full_range: true, ..ColorInfo::default() };
-    let format = Format { layout: ChromaLayout::Monochrome, bit_depth, color };
-    if let Some(alpha) = alpha_plane(samples, image, &format, threads) {
-        let (info, data) = encode_planes(vec![alpha], &format, (options.quality + 100) / 2)?;
+    if let Some(alpha) = alpha {
+        let (info, data) = encode_planes(vec![alpha], &alpha_format, (options.quality + 100) / 2)?;
         let mut properties = image_properties(width, height, &info);
         properties.push(NewProperty::is_alpha());
         if image.premultiplied_alpha {
