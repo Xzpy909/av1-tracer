@@ -90,19 +90,28 @@ pub(crate) struct Located<'a> {
     pub info: &'a BlockInfo,
 }
 
-impl Surroundings<'_> {
+/// The last motion of an earlier frame that was used for a block. Most often, the next one is the
+/// same.
+struct EarlierMotion {
+    /// How far away the reference frames of the block are.
+    distances: [i32; 2],
+    motion: SavedMotion,
+    vectors: Vectors,
+}
+
+impl<'a> Surroundings<'a> {
     /// The block at a position, if it is in this tile.
-    pub fn block_at(&self, row: Option<usize>, column: Option<usize>) -> Option<BlockInfo> {
+    pub fn block_at(&self, row: Option<usize>, column: Option<usize>) -> Option<&'a BlockInfo> {
         let (row, column) = (row?, column?);
         let inside = self.rows.contains(&row) && self.columns.contains(&column);
-        inside.then(|| self.blocks[(row, column)])
+        inside.then(|| &self.blocks[(row, column)])
     }
 
     /// The blocks next to the upper left corner of the one at a position.
     pub fn neighbors(&self, row: usize, column: usize) -> Neighbors {
         Neighbors {
-            above: self.block_at(row.checked_sub(1), Some(column)),
-            left: self.block_at(Some(row), column.checked_sub(1)),
+            above: self.block_at(row.checked_sub(1), Some(column)).copied(),
+            left: self.block_at(Some(row), column.checked_sub(1)).copied(),
         }
     }
 
@@ -112,14 +121,14 @@ impl Surroundings<'_> {
         let (width, height) = (size.width4(), size.height4());
         let (row, column) = (block.row, block.column);
         let references = block.info.references;
-        let mut candidates = Candidates {
+        let mut found = Candidates {
             global: [self.global_vector(block, references[0]), Mv::ZERO],
             ..Candidates::default()
         };
         if block.info.is_compound() {
-            candidates.global[1] = self.global_vector(block, references[1]);
+            found.global[1] = self.global_vector(block, references[1]);
         }
-        let candidates = &mut candidates;
+        let candidates = &mut found;
 
         let mut found_above = self.scan_row(block, candidates, 1);
         let mut found_left = self.scan_column(block, candidates, 1);
@@ -177,7 +186,7 @@ impl Surroundings<'_> {
                 *mv = Mv::new(row, i32::from(mv.col).clamp(min_col, max_col));
             }
         }
-        std::mem::take(candidates)
+        found
     }
 
     /// The motion of the whole frame at the center of a block.
@@ -250,7 +259,7 @@ impl Surroundings<'_> {
         while i < end {
             let Some(other) = self.block_at(row, Some(column + i)) else { break };
             let length = width.min(other.size.width4()).max(min_length);
-            found |= self.add_candidate(block, candidates, &other, length as u32 * 2);
+            found |= self.add_candidate(block, candidates, other, length as u32 * 2);
             i += length;
         }
         found
@@ -276,7 +285,7 @@ impl Surroundings<'_> {
         while i < end {
             let Some(other) = self.block_at(Some(row + i), column) else { break };
             let length = height.min(other.size.height4()).max(min_length);
-            found |= self.add_candidate(block, candidates, &other, length as u32 * 2);
+            found |= self.add_candidate(block, candidates, other, length as u32 * 2);
             i += length;
         }
         found
@@ -291,7 +300,7 @@ impl Surroundings<'_> {
         column: Option<usize>,
     ) -> bool {
         match self.block_at(row, column) {
-            Some(other) if other.is_decoded => self.add_candidate(block, candidates, &other, 4),
+            Some(other) if other.is_decoded => self.add_candidate(block, candidates, other, 4),
             _ => false,
         }
     }
@@ -339,12 +348,23 @@ impl Surroundings<'_> {
 
     /// Uses the motion of earlier frames, at places in the block and just behind it.
     fn scan_earlier_motion(&self, block: Located, candidates: &mut Candidates) {
+        let distances = block.info.references.map(|reference| {
+            // This makes the vector zero.
+            if reference <= INTRA_FRAME {
+                return 0;
+            }
+            let hint = self.header.order_hints[reference as usize];
+            self.sequence.relative_distance(self.header.order_hint, hint)
+        });
+        let mut earlier =
+            EarlierMotion { distances, motion: SavedMotion::default(), vectors: [Mv::ZERO; 2] };
         let size = block.info.size;
         let (width, height) = (size.width4(), size.height4());
         let step = |length: usize| if length >= 16 { 4 } else { 2 };
         for y in (0..height.min(16)).step_by(step(height)) {
             for x in (0..width.min(16)).step_by(step(width)) {
-                self.add_earlier_motion(block, candidates, block.row + y, block.column + x);
+                let place = (block.row + y, block.column + x);
+                self.add_earlier_motion(block, candidates, &mut earlier, place);
             }
         }
         if (2..16).contains(&width) && (2..16).contains(&height) {
@@ -357,7 +377,7 @@ impl Surroundings<'_> {
             for (y, x) in places {
                 // Only inside of the same 64x64 samples
                 if y / 16 == row / 16 && x / 16 == column / 16 {
-                    self.add_earlier_motion(block, candidates, y, x);
+                    self.add_earlier_motion(block, candidates, &mut earlier, (y, x));
                 }
             }
         }
@@ -367,8 +387,8 @@ impl Surroundings<'_> {
         &self,
         block: Located,
         candidates: &mut Candidates,
-        row: usize,
-        column: usize,
+        earlier: &mut EarlierMotion,
+        (row, column): (usize, usize),
     ) {
         let is_first = (row, column) == (block.row, block.column);
         let (row, column) = (row | 1, column | 1);
@@ -383,16 +403,12 @@ impl Surroundings<'_> {
         if motion.distance == 0 {
             return;
         }
-        let header = self.header;
-        let vector = |reference: i8| {
-            if reference <= INTRA_FRAME {
-                return Mv::ZERO;
-            }
-            let hint = header.order_hints[reference as usize];
-            let distance = self.sequence.relative_distance(header.order_hint, hint);
-            self.lower_precision(motion.over(distance))
-        };
-        let vectors = block.info.references.map(vector);
+        if motion != earlier.motion {
+            earlier.motion = motion;
+            earlier.vectors =
+                earlier.distances.map(|distance| self.lower_precision(motion.over(distance)));
+        }
+        let vectors = earlier.vectors;
         if is_first {
             let is_far = vectors.iter().zip(&candidates.global).any(|(mv, global)| {
                 mv.row.abs_diff(global.row) >= 16 || mv.col.abs_diff(global.col) >= 16
@@ -485,7 +501,7 @@ impl Surroundings<'_> {
     pub fn has_inter_neighbors(&self, block: Located) -> bool {
         let size = block.info.size;
         let frame_size = &self.header.size;
-        let is_inter = |other: Option<BlockInfo>| other.is_some_and(|b| !b.is_intra());
+        let is_inter = |other: Option<&BlockInfo>| other.is_some_and(|b| !b.is_intra());
         let columns = block.column..(block.column + size.width4()).min(frame_size.mi_cols);
         let rows = block.row..(block.row + size.height4()).min(frame_size.mi_rows);
         let (above, left) = (block.row.checked_sub(1), block.column.checked_sub(1));
@@ -530,7 +546,7 @@ impl Surroundings<'_> {
         let mut visit = |row: Option<usize>, column: Option<usize>| {
             let other = self.block_at(row, column)?;
             if other.is_decoded {
-                visit(row?, column?, &other);
+                visit(row?, column?, other);
             }
             Some(other.size)
         };

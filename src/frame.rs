@@ -220,14 +220,15 @@ impl Frame {
     ///
     /// `planes` are Y, U and V, or only Y if there is no color. For RGB they are G, B and R. Each
     /// one has the samples of all rows, one after the other and without gaps. If the layout says
-    /// that color planes have half the width or height, that is rounded up.
-    pub fn new(
+    /// that color planes have half the width or height, that is rounded up. Samples with 8 bits can
+    /// be `u8` or `u16`.
+    pub fn new<S: Copy + Into<u16>>(
         width: usize,
         height: usize,
         bit_depth: u8,
         layout: ChromaLayout,
         color: ColorInfo,
-        planes: &[&[u16]],
+        planes: &[&[S]],
     ) -> Result<Frame, EncodeError> {
         if !(1..=65536).contains(&width) || !(1..=65536).contains(&height) {
             return Err(EncodeError::Invalid("the width and height must be from 1 to 65536"));
@@ -245,10 +246,11 @@ impl Frame {
             if samples.len() != width * height {
                 return Err(EncodeError::Invalid("a plane has the wrong number of samples"));
             }
-            if all_bits(samples) > max {
+            let (samples, bits) = copy_samples(samples);
+            if bits > max {
                 return Err(EncodeError::Invalid("a sample is too large for the bit depth"));
             }
-            grids.push(Grid::from_data(0..height, 0..width, samples.to_vec()));
+            grids.push(Grid::from_data(0..height, 0..width, samples));
         }
         Ok(Self::from_planes(size, bit_depth, layout, color, grids))
     }
@@ -344,6 +346,19 @@ impl Frame {
             Plane { picture: &self.picture, index, shift_y, width, height }
         })
     }
+}
+
+/// Copies samples. Also gives the bits that are set in any of them, see `all_bits`.
+fn copy_samples<S: Copy + Into<u16>>(samples: &[S]) -> (Vec<u16>, u16) {
+    let mut output = Vec::with_capacity(samples.len());
+    let mut bits = 0;
+    // Each part is still in the fastest memory for the second step.
+    for part in samples.chunks(1 << 12) {
+        let start = output.len();
+        output.extend(part.iter().map(|&sample| sample.into()));
+        bits |= all_bits(&output[start..]);
+    }
+    (output, bits)
 }
 
 /// The bits that are set in any of the samples. This finds values that are too large faster than

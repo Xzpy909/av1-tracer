@@ -86,9 +86,10 @@ pub(super) struct WholeSamples<'a> {
     /// The best place so far.
     pub offset: Offset,
     pub cost: f32,
-    /// The last places, and what they cost. Many searches come to the same place more than once.
-    places: [Offset; LAST_PLACES],
-    costs: [f32; LAST_PLACES],
+    /// The last places, and the bits of what they cost. Many searches come to the same place more
+    /// than once.
+    places: [u32; LAST_PLACES],
+    costs: [u32; LAST_PLACES],
     /// The number of all places so far.
     count: usize,
 }
@@ -97,7 +98,7 @@ pub(super) struct WholeSamples<'a> {
 const LAST_PLACES: usize = 16;
 
 /// Not a real place.
-const NOWHERE: Offset = (i32::MIN, i32::MIN);
+const NOWHERE: u32 = 0x8000_8000;
 
 impl<'a> WholeSamples<'a> {
     pub fn new(block: MovedBlock<'a>) -> Self {
@@ -106,19 +107,27 @@ impl<'a> WholeSamples<'a> {
             offset: (0, 0),
             cost: f32::INFINITY,
             places: [NOWHERE; LAST_PLACES],
-            costs: [f32::INFINITY; LAST_PLACES],
+            costs: [0; LAST_PLACES],
             count: 0,
         }
     }
 
     /// Looks at another place, and keeps it if it is better. Returns its cost.
     pub fn attempt(&mut self, offset: Offset) -> f32 {
-        if let Some(i) = self.places.iter().position(|&place| place == offset) {
-            return self.costs[i];
+        // No vector is longer than 16 bits.
+        let place = (offset.0 as u32) << 16 | offset.1 as u32 & 0xffff;
+        // The compiler turns this into vector instructions, because it always looks at all places.
+        let mut known = 0;
+        for (&other, &cost) in self.places.iter().zip(&self.costs) {
+            known |= if other == place { cost } else { 0 };
+        }
+        // Everything costs something.
+        if known != 0 {
+            return f32::from_bits(known);
         }
         let cost = self.block.cost(offset);
         let i = self.count % LAST_PLACES;
-        (self.places[i], self.costs[i]) = (offset, cost);
+        (self.places[i], self.costs[i]) = (place, cost.to_bits());
         self.count += 1;
         if cost < self.cost {
             (self.offset, self.cost) = (offset, cost);

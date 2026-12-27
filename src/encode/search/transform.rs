@@ -285,7 +285,7 @@ impl Search<'_> {
         let quantizer = &self.quality.quantizers()[plane];
         let matrices = self.quality.matrices(plane);
         if ranks.start == 0 {
-            entry.ranking = coder.rank_types(task, quantizer, matrices, &self.costs);
+            coder.rank_types(task, quantizer, matrices, &self.costs, &mut entry.ranking);
         }
         let empty = self.costs.all_zero(size, zero_context, true);
         let error = coder.energy;
@@ -472,9 +472,10 @@ impl TransformCoder {
         quantizer: &Quantizer,
         matrices: &Matrices,
         costs: &LevelCosts,
-    ) -> Ranking {
+        ranking: &mut Ranking,
+    ) {
         let (size, types) = (task.size, task.types());
-        let mut ranking = Ranking::default();
+        *ranking = Ranking::default();
         if types.len() == 1 || size.longer() == 3 {
             for (number, &kind) in types.iter().enumerate() {
                 self.run(task, kind, matrices, number);
@@ -485,7 +486,7 @@ impl TransformCoder {
             // There is no choice.
             let (columns, rows) = types[0].kernels();
             ranking.add(0, columns as usize, rows as usize);
-            return ranking;
+            return;
         }
         let TypeCosts { costs, allowed } = costs.for_types(size, task.type_context);
         if size.longer() == 3 {
@@ -506,7 +507,6 @@ impl TransformCoder {
             self.transformed = Transformed::Together;
             ranking.add_all(*allowed, &estimates, costs);
         }
-        ranking
     }
 
     /// Transforms the differences with a type if this has not been done yet. Returns the number of

@@ -154,7 +154,7 @@ pub struct EncodedFrame {
 /// use av1_tracer::{ChromaLayout, ColorInfo, Encoder, EncoderSettings, Frame};
 ///
 /// // A gray frame with 64x48 samples, and color planes of half the size
-/// let (luma, color) = ([128; 64 * 48], [128; 32 * 24]);
+/// let (luma, color) = ([128_u8; 64 * 48], [128; 32 * 24]);
 /// let layout = ChromaLayout::Yuv420;
 /// let frame = Frame::new(64, 48, 8, layout, ColorInfo::default(), &[&luma, &color, &color])?;
 ///

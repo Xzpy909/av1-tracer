@@ -281,7 +281,7 @@ impl<'a> Tile<'a> {
 
     /// The block at a position, if it is in this tile.
     fn block_at(&self, row: Option<usize>, column: Option<usize>) -> Option<BlockInfo> {
-        self.surroundings().block_at(row, column)
+        self.surroundings().block_at(row, column).copied()
     }
 
     /// Decodes a square of `1 << log2` samples, which may be split into smaller blocks.

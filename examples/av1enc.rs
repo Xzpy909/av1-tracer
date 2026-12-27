@@ -13,8 +13,8 @@
 mod shared;
 
 use av1_tracer::{
-    ChromaLayout, ChromaPosition, ColorInfo, EncodedFrame, Encoder, EncoderSettings, Frame,
-    IvfWriter, Packet, StreamInfo,
+    ChromaLayout, ChromaPosition, ColorInfo, EncodeError, EncodedFrame, Encoder, EncoderSettings,
+    Frame, IvfWriter, Packet, StreamInfo,
 };
 use shared::{clock, count, duration, file_error, layout_name, size, Arguments, Screen, Style};
 use std::fs::File;
@@ -365,9 +365,10 @@ struct RawVideo<R> {
     start: usize,
     /// The number of frames so far.
     count: usize,
-    /// The bytes of the last plane, and the samples of the last frame. Their memory is used again.
+    /// The bytes of the last frame, and its samples if they have more than 8 bits. Their memory is
+    /// used again.
     bytes: Vec<u8>,
-    samples: [Vec<u16>; 3],
+    samples: Vec<u16>,
 }
 
 impl<R: BufRead> RawVideo<R> {
@@ -431,7 +432,7 @@ impl<R: BufRead> RawVideo<R> {
             start,
             count: 0,
             bytes: Vec::new(),
-            samples: Default::default(),
+            samples: Vec::new(),
         })
     }
 
@@ -493,26 +494,29 @@ impl<R: BufRead> RawVideo<R> {
         if !line.starts_with("FRAME") {
             return Err(format!("the input is damaged at frame {number}"));
         }
-        for plane in 0..self.layout.planes() {
-            let (width, height) = self.plane_size(plane);
-            let size = if self.bit_depth > 8 { 2 } else { 1 };
-            self.bytes.resize(width * height * size, 0);
-            self.input.read_exact(&mut self.bytes).map_err(read_error)?;
-            let samples = &mut self.samples[plane];
-            samples.clear();
-            if size == 1 {
-                samples.extend(self.bytes.iter().map(|&byte| u16::from(byte)));
-            } else {
-                let pairs = self.bytes.chunks_exact(2);
-                samples.extend(pairs.map(|pair| u16::from_le_bytes([pair[0], pair[1]])));
-            }
-        }
-        let planes = &self.samples[..self.layout.planes()];
-        let planes: Vec<&[u16]> = planes.iter().map(Vec::as_slice).collect();
-        let (width, height, layout) = (self.width, self.height, self.layout);
-        let frame = Frame::new(width, height, self.bit_depth, layout, self.color, &planes);
+        self.bytes.resize(self.frame_size(), 0);
+        self.input.read_exact(&mut self.bytes).map_err(read_error)?;
+        let frame = if self.bit_depth > 8 {
+            let (pairs, _) = self.bytes.as_chunks();
+            self.samples.clear();
+            self.samples.extend(pairs.iter().copied().map(u16::from_le_bytes));
+            self.make_frame(&self.samples)
+        } else {
+            self.make_frame(&self.bytes)
+        };
         self.count += 1;
         frame.map(Some).map_err(|error| error.to_string())
+    }
+
+    /// Makes a frame from the samples of all planes, one plane after the other.
+    fn make_frame<S: Copy + Into<u16>>(&self, mut samples: &[S]) -> Result<Frame, EncodeError> {
+        let planes: Vec<&[S]> = (0..self.layout.planes())
+            .filter_map(|plane| {
+                let (width, height) = self.plane_size(plane);
+                samples.split_off(..width * height)
+            })
+            .collect();
+        Frame::new(self.width, self.height, self.bit_depth, self.layout, self.color, &planes)
     }
 }
 

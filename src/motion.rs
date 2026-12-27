@@ -15,7 +15,7 @@ use crate::header::{
 const MAX_FRAME_DISTANCE: i32 = 31;
 
 /// A motion vector, and how many frames it spans. Zero stands for no vector.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct SavedMotion {
     pub mv: Mv,
     pub distance: u8,

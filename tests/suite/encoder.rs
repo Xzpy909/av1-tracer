@@ -202,6 +202,9 @@ fn wrong_input() {
     assert!(is_invalid(new(3, 1, 9, gray, &[&[0, 9, 255]])));
     assert!(is_invalid(new(0, 1, 8, gray, &[&[]])));
     assert!(is_invalid(new(1 << 17, 1, 8, gray, &[&[0; 1 << 17]])));
+    let from_bytes = Frame::new(3, 1, 8, gray, color, &[&[0_u8, 9, 255]]).unwrap();
+    let same = new(3, 1, 8, gray, &[&[0, 9, 255]]).unwrap();
+    assert!(raw_samples(&from_bytes) == raw_samples(&same));
 
     assert!(matches!(Encoder::new(settings(0)), Err(EncodeError::Unsupported(_))));
     let mut with_9_bits = settings(100);
@@ -221,7 +224,7 @@ fn wrong_input() {
     encoder.encode(&new(3, 1, 8, gray, &[&[9, 9, 9]]).unwrap()).unwrap();
 
     let rgb = ColorInfo { matrix: 0, ..color };
-    let frame = Frame::new(1, 1, 8, yuv, rgb, &[&[0], &[0], &[0]]).unwrap();
+    let frame = Frame::new::<u16>(1, 1, 8, yuv, rgb, &[&[0], &[0], &[0]]).unwrap();
     assert!(Encoder::new(settings(100)).unwrap().encode(&frame).is_err());
 }
 

@@ -202,7 +202,7 @@ impl Predictor<'_> {
                 true => block.info(),
                 false => {
                     let place = (Some(first_row + row), Some(first_column + column));
-                    self.surroundings.block_at(place.0, place.1)?
+                    *self.surroundings.block_at(place.0, place.1)?
                 }
             };
             if info.is_intra() {
@@ -214,6 +214,8 @@ impl Predictor<'_> {
     }
 
     /// Predicts an area with the reference frames and vectors of a block.
+    // Otherwise the processor has to wait until the area is in its memory.
+    #[inline(always)]
     fn predict_area(
         &mut self,
         info: &BlockInfo,
