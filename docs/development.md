@@ -33,7 +33,8 @@ a new version when enough has changed to be worth it, not on a schedule.
 
 Each version comes with the programs for Windows, Linux and macOS. To make them, start "Release" by hand
 on the Actions page of GitHub. It builds and tests everything, and makes a draft of a release with the
-files, the codename and the lines of the changelog. Publishing the draft also makes the tag.
+files, the codename and the lines of the changelog. Publishing the draft also makes the tag. If GitHub
+has no Mac free, the draft comes without the file for macOS.
 
 There are extra files for processors with AVX-512, which encode 1 to 4 % faster. There are none for
 `x86-64-v3` (AVX2), because they are not faster: the usual ones choose vector instructions by

@@ -9,5 +9,6 @@
 - **arm64** files are for Macs since the M1, and for computers with an ARM processor. They are slower
   for now, because this project has no vector instructions for ARM yet.
 
-The Linux files need glibc 2.35 or later. macOS blocks downloaded programs that are not signed until you
-run `xattr -d com.apple.quarantine` on them.
+The Linux files need glibc 2.35 or later.
+
+macOS blocks downloaded programs that are not signed, until you run `xattr -d com.apple.quarantine` on them.
