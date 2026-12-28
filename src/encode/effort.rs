@@ -50,6 +50,10 @@ pub(super) struct Effort {
     pub whole: f32,
     pub quarters: f32,
     pub halves: f32,
+    /// If the first parts of a square leave less than this of what the others will probably cost,
+    /// the search gives up on this way to split the square. With 0, it only does so if nothing is
+    /// left at all.
+    pub reserve: f32,
     /// Whether to split a square into three or four parts that are not all squares.
     pub uneven_parts: Rule,
     /// The modes for a quick look at each square before the search.
@@ -381,6 +385,7 @@ impl Effort {
             whole: prices.whole,
             quarters: prices.quarters,
             halves: prices.halves,
+            reserve: if is_inter { 0.9 } else { 0.0 },
             uneven_parts: rule(if is_inter { 8.0 } else { 8.5 }, 1.0, 0.0, 1.0, 1),
             drafted_modes: if speed < 5 { &ALL_MODES } else { &COMMON_MODES },
             blocks: rule(9.5, 1.0, 0.0, 6.0, 1),

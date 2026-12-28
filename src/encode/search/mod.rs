@@ -20,6 +20,7 @@ mod motion;
 mod palette;
 mod prediction;
 mod results;
+mod shares;
 mod transform;
 mod worth;
 
@@ -47,6 +48,7 @@ use inter::InterSearch;
 use lossless::AreaCosts;
 use luma::Candidate;
 use results::Results;
+use shares::{shares_after, Shares};
 use std::ops::Range;
 use std::sync::Mutex;
 use transform::TransformCoder;
@@ -167,6 +169,8 @@ struct Tries {
     /// The costs of the parts as single blocks: for the whole square, the horizontal and vertical
     /// halves, and the quarters. Those that are not known are infinite.
     parts: [[f32; 4]; 4],
+    /// How the cost is shared between the quarters, if this has been of use yet.
+    shares: Option<Shares>,
 }
 
 impl<'a> Search<'a> {
@@ -399,7 +403,8 @@ impl<'a> Search<'a> {
         }
         let slot = SUPERBLOCK_LOG2 - square.log2;
         let comparison = self.compare(self.square_area(square), slot, limit);
-        let mut tries = Tries { square, comparison, parts: [[f32::INFINITY; 4]; 4] };
+        let parts = [[f32::INFINITY; 4]; 4];
+        let mut tries = Tries { square, comparison, parts, shares: None };
         self.split(&mut tries);
         self.whole_cost = tries.parts[Partition::None as usize][0];
         let cost = self.settle(&tries.comparison);
@@ -498,9 +503,13 @@ impl<'a> Search<'a> {
     /// Splits a square in a certain way if this is possible, and keeps the result if it costs less
     /// than the best way so far.
     fn try_partition(&mut self, tries: &mut Tries, partition: Partition) {
-        let Tries { square, comparison, parts } = tries;
+        let Tries { square, comparison, parts, shares } = tries;
         if !self.allows(*square, partition) {
             return;
+        }
+        let has_parts = partition != Partition::None && square.log2 > 3;
+        if self.effort.reserve > 0.0 && has_parts && comparison.cost < f32::INFINITY {
+            shares.get_or_insert_with(|| self.guess_shares(*square));
         }
         let mut ignored = [0.0; 4];
         let parts = parts.get_mut(partition as usize).unwrap_or(&mut ignored);
@@ -512,7 +521,7 @@ impl<'a> Search<'a> {
             self.blocks.fill(rows, columns, BlockInfo::default());
         }
         self.attempt(comparison, partition, |s, limit| {
-            s.encode_partition(*square, partition, limit, parts)
+            s.encode_partition(*square, partition, limit, parts, shares)
         });
     }
 
@@ -536,33 +545,49 @@ impl<'a> Search<'a> {
     }
 
     /// Splits a square in a certain way, and encodes all parts. Returns the cost, or infinity if it
-    /// is more than the limit. `parts` gets the costs of the parts as single blocks.
+    /// is more than the limit. `parts` gets the costs of the parts as single blocks. If `shares`
+    /// tells how the cost is shared between the quarters, this gives up as soon as the parts that
+    /// are left will probably cost too much.
     fn encode_partition(
         &mut self,
         square: Square,
         partition: Partition,
         limit: f32,
         parts: &mut [f32; 4],
+        shares: &mut Option<Shares>,
     ) -> f32 {
         let mut cost = self.count_bits(|writer| writer.partition(square, partition));
         self.plan.partitions.push(partition);
+        // What must be left of the limit after each part.
+        let reserves = match shares {
+            Some(shares) => {
+                shares_after(partition, shares).map(|share| self.effort.reserve * share * limit)
+            }
+            None => [0.0; 4],
+        };
+        if cost >= limit {
+            return f32::INFINITY;
+        }
         if partition == Partition::Split && square.log2 > 3 {
-            for (quarter, part) in square.quarters().into_iter().zip(parts) {
-                if cost >= limit {
+            let mut costs = [0.0; 4];
+            for (i, quarter) in square.quarters().into_iter().enumerate() {
+                costs[i] = self.search_square(quarter, limit - cost);
+                parts[i] = self.whole_cost;
+                cost += costs[i];
+                if cost + reserves[i] >= limit {
                     return f32::INFINITY;
                 }
-                cost += self.search_square(quarter, limit - cost);
-                *part = self.whole_cost;
             }
+            *shares = Some(costs.map(|part| part / cost));
             return cost;
         }
         let blocks = square.blocks(partition, &self.frame.header.size);
-        for ((row, column, size), part) in blocks.zip(parts) {
-            if cost >= limit {
-                return f32::INFINITY;
-            }
+        for (((row, column, size), part), reserve) in blocks.zip(parts).zip(reserves) {
             *part = self.search_block(row, column, size, limit - cost);
             cost += *part;
+            if cost + reserve >= limit {
+                return f32::INFINITY;
+            }
         }
         cost
     }
