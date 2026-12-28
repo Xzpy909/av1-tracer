@@ -7,10 +7,16 @@
 //! `--headroom` is for images with a gain map. It gives the version for a screen that can show white
 //! 2^NUMBER times as bright as usual. `--headroom inf` gives all that is there.
 
+#[path = "shared/version.rs"]
+mod version;
+
 use av1_tracer::avif::{self, Animation, Image, Options, Pixels};
 use std::error::Error;
 
 fn main() -> Result<(), Box<dyn Error>> {
+    if version::is_asked("avif2ppm") {
+        return Ok(());
+    }
     let mut options = Options::default();
     let mut arguments = std::env::args().skip(1).peekable();
     options.eight_bit = arguments.next_if_eq("--8-bits").is_some();
