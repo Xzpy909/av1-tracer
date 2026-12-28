@@ -329,16 +329,19 @@ impl<'a> Search<'a> {
 
     fn leave_row_end(&self, end: &mut RowEnd) {
         let i = self.finished;
+        let left = self.count() - i;
         end.lines.resize(self.planes.len(), Vec::new());
         for (plane, (samples, line)) in self.planes.iter().zip(&mut end.lines).enumerate() {
             let width = 64 >> self.frame.shifts(plane).0;
             let start = samples.columns().start + i * width;
+            line.reserve_exact(left * width);
             line.extend_from_slice(samples.row(samples.rows().end - 1, start..start + width));
         }
         end.edges.push(self.edges.above);
         if self.frame.has_vectors() {
             let start = self.columns.start + i * SUPERBLOCK;
             let row_end = self.row + SUPERBLOCK;
+            end.blocks.reserve_exact(left * ROWS_ABOVE * SUPERBLOCK);
             for row in row_end - ROWS_ABOVE..row_end {
                 let blocks = self.blocks.row(row, start..start + SUPERBLOCK);
                 end.blocks.extend_from_slice(blocks);

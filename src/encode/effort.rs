@@ -62,7 +62,7 @@ pub(super) struct Effort {
     /// Whether to encode a block that will probably cost more than the other ways to split a square
     /// have left for it.
     pub blocks: Rule,
-    /// The names of the reference frames that are used.
+    /// The names of the reference frames that are used, if some of them come after the frame.
     pub references: &'static [i8],
     /// Which of the reference frames that are good for a square are also likely for its parts.
     pub likely_references: Rule,
@@ -164,6 +164,9 @@ pub(super) struct Effort {
     pub restoration: bool,
 }
 
+/// The names of all reference frames that a frame can have.
+pub(super) const ALL_REFERENCES: [i8; 7] = [1, 2, 3, 4, 5, 6, 7];
+
 /// All modes that predict a block from the samples around it, from `mode::DC` to `mode::PAETH`.
 const ALL_MODES: [u8; 13] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
 
@@ -241,7 +244,8 @@ impl Cleaning {
     pub fn new(speed: u8) -> Self {
         match speed {
             0..8 => Cleaning { reach: 3, rings: &[4, 1] },
-            _ => Cleaning { reach: 2, rings: &[2] },
+            8 => Cleaning { reach: 2, rings: &[2] },
+            _ => Cleaning { reach: 1, rings: &[2] },
         }
     }
 }
@@ -399,10 +403,13 @@ impl Effort {
             uneven_parts: rule(if is_inter { 8.0 } else { 8.5 }, 1.0, 0.0, 1.0, 1),
             drafted_modes: if speed < 5 { &ALL_MODES } else { &COMMON_MODES },
             blocks: rule(9.5, 1.0, 0.0, 6.0, 1),
-            references: match kind {
-                Kind::LeafFrame if is_fast => &[LAST_FRAME, BWDREF_FRAME],
-                _ if is_fast => &[LAST_FRAME, GOLDEN_FRAME, BWDREF_FRAME, ALTREF_FRAME],
-                _ => &[1, 2, 3, 4, 5, 6, 7],
+            references: match speed {
+                0..2 => &ALL_REFERENCES,
+                2..6 if kind != Kind::LeafFrame => {
+                    &[LAST_FRAME, GOLDEN_FRAME, BWDREF_FRAME, ALTREF_FRAME]
+                }
+                // The closest ones before and after the frame
+                _ => &[LAST_FRAME, BWDREF_FRAME],
             },
             likely_references: rule(8.5, 1.0, 1.5, 2.0, 7),
             combined_references: rule(fast(11.0, 1.2), 1.0, 1.5, 2.0, 7),
@@ -416,7 +423,7 @@ impl Effort {
             },
             pair_motion: rule(13.5, 1.8, 0.0, 16.0, if speed < 9 { 4 } else { 0 }),
             pair_rounds: if speed == 0 { 2 } else { 1 },
-            pair_rings: if speed < 6 { &[4, 1] } else { &[4] },
+            pair_rings: if speed < 4 { &[4, 1] } else { &[4] },
             filters: rule(fast(8.2, -0.7), 1.0, 2.2, 12.0, 4),
             motion_modes: rule(fast(11.0, -1.5), 1.5, 1.2, 4.0, 4),
             measured_ways: {
@@ -468,7 +475,7 @@ impl Effort {
             },
             measured_types: if speed == 0 { 2 } else { 1 },
             inter_types: !is_fast,
-            splits: [rule(9.5, 1.0, 0.0, 1.0, 1), rule(8.5, 1.0, 0.0, 1.0, 1)],
+            splits: [rule(fast(9.5, 1.0), 1.0, 0.0, 1.0, 1), rule(8.5, 1.0, 0.0, 1.0, 1)],
             exact_errors: !is_fast,
             adapts: !is_fast,
             level_rows: [1, 1, 4, 4, 4, 4, 4, 4, 8, 8][speed],
@@ -479,13 +486,14 @@ impl Effort {
                 }
                 // The more others are predicted from a frame, the more its filters matter.
                 Kind::KeyFrame => [1, 1, 1, 1, 1, 1, 1, 1, 4, 4][speed],
-                Kind::InterFrame => [1, 1, 1, 1, 1, 1, 2, 2, 2, 2][speed],
-                Kind::LeafFrame => [1, 1, 1, 1, 1, 1, 4, 4, 4, 4][speed],
+                Kind::InterFrame => [1, 1, 1, 1, 1, 2, 2, 2, 2, 2][speed],
+                Kind::LeafFrame => [1, 1, 1, 1, 1, 2, 4, 4, 4, 4][speed],
             },
             color_strengths: !is_fast,
             restoration: match kind {
                 Kind::KeyFrame => true,
-                Kind::LeafFrame => speed < 6,
+                // This hardly ever helps there.
+                Kind::LeafFrame => speed < 2,
                 _ => speed < 8,
             },
         }

@@ -3,9 +3,9 @@
 use super::bits::{write_obu, BitWriter};
 use super::camera::{find_camera_motion, OtherFrame};
 use super::copies::{Copies, Finished};
-use super::effort::{Effort, Kind};
+use super::effort::{Effort, Kind, ALL_REFERENCES};
 use super::filters::Filters;
-use super::group::References;
+use super::group::{References, StoredFrame};
 use super::headers;
 use super::motion::{guess_motion, Guesses};
 use super::plan::PlannedBlock;
@@ -239,6 +239,12 @@ impl<'a> InterContext<'a> {
         luma: &'a Pyramid,
         threads: &Threads,
     ) -> Self {
+        let distance = |frame: &StoredFrame| {
+            sequence.relative_distance(header.order_hint, frame.reference.header.order_hint)
+        };
+        // The last frame of a group has no later ones to help, so it needs all of the others.
+        let is_last = references.iter().flatten().all(|frame| distance(frame) > 0);
+        let wanted = if is_last { &ALL_REFERENCES } else { wanted };
         let mut names: Vec<i8> = Vec::new();
         let number = |name: i8| references[name as usize].as_ref().map(|frame| frame.number);
         for &name in wanted {
@@ -263,9 +269,8 @@ impl<'a> InterContext<'a> {
         }
         let others = names.iter().filter_map(|&name| {
             let (frame, guesses) = (references[name as usize].as_ref()?, &guesses[name as usize]);
-            let hints = (header.order_hint, frame.reference.header.order_hint);
-            let distance = sequence.relative_distance(hints.0, hints.1);
-            Some(OtherFrame { name, distance, luma: &frame.luma, guesses: guesses.as_ref()? })
+            let (distance, guesses) = (distance(frame), guesses.as_ref()?);
+            Some(OtherFrame { name, distance, luma: &frame.luma, guesses })
         });
         let step = step_size(header.quantization.base_index, sequence.info.bit_depth);
         let previous = header.primary_ref.and_then(|i| references[i + 1].as_ref());
