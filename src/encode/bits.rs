@@ -46,6 +46,22 @@ impl BitWriter {
         self.free = 0;
     }
 
+    /// A number below `limit`. The first ones need one bit less.
+    pub fn below(&mut self, value: u32, limit: u32) {
+        let width = 32 - limit.leading_zeros();
+        let short = (1 << width) - limit;
+        if value < short {
+            self.bits(value, width - 1);
+        } else {
+            self.bits(value + short, width);
+        }
+    }
+
+    /// How many bits there are.
+    pub fn count(&self) -> usize {
+        8 * self.bytes.len() - self.free as usize
+    }
+
     /// The bytes. The last one is filled up with zeros.
     pub fn finish(self) -> Vec<u8> {
         self.bytes

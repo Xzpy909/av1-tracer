@@ -3,8 +3,9 @@
 use super::bits::BitWriter;
 use crate::header::{
     skip_mode_references, Cdef, Choice, ChromaLayout, ChromaPosition, Feature, FrameHeader,
-    FrameType, LoopFilter, MotionKind, Quantization, Restoration, RestorationKind, ScalingCurve,
-    Segmentation, SequenceHeader, StreamInfo, TileInfo, TileLimits, TxMode, MAX_SEGMENTS,
+    FrameType, GlobalMotion, LoopFilter, MotionKind, Quantization, Restoration, RestorationKind,
+    ScalingCurve, Segmentation, SequenceHeader, StreamInfo, TileInfo, TileLimits, TxMode,
+    MAX_SEGMENTS, WARP_PRECISION,
 };
 
 /// Primaries, transfer function and matrix of sRGB without a conversion. With these numbers, the
@@ -121,12 +122,12 @@ fn write_color(w: &mut BitWriter, info: &StreamInfo) {
 }
 
 /// Writes the header of a key frame that is shown right away, or of an inter frame that depends on
-/// the ones before. `previous` are the segments of the primary reference frame, if there is one.
+/// the ones before. `previous` is the header of the primary reference frame, if there is one.
 pub(super) fn write_frame(
     w: &mut BitWriter,
     header: &FrameHeader,
     sequence: &SequenceHeader,
-    previous: Option<&Segmentation>,
+    previous: Option<&FrameHeader>,
 ) {
     let is_key = header.frame_type == FrameType::Key;
     debug_assert!(is_key && header.show_frame || header.frame_type == FrameType::Inter);
@@ -178,7 +179,7 @@ pub(super) fn write_frame(
 
     write_tiles(w, header, sequence);
     write_quantization(w, &header.quantization, sequence);
-    write_segmentation(w, &header.segmentation, previous);
+    write_segmentation(w, &header.segmentation, previous.map(|frame| &frame.segmentation));
     if header.quantization.base_index > 0 {
         w.flag(false); // delta_q_present
     }
@@ -206,13 +207,82 @@ pub(super) fn write_frame(
     }
     w.flag(header.reduced_tx_set);
     if !is_key {
-        for motion in &header.global_motion[1..] {
-            debug_assert!(motion.kind == MotionKind::Identity);
-            w.flag(false); // is_global
+        for (name, motion) in header.global_motion.iter().enumerate().skip(1) {
+            let previous =
+                previous.map_or(GlobalMotion::default(), |frame| frame.global_motion[name]);
+            write_global_motion(w, motion, &previous);
         }
     }
     if sequence.info.film_grain {
         write_film_grain(w, header, sequence);
+    }
+}
+
+/// Writes the motion of a whole frame relative to one reference frame. `previous` is the same for
+/// the primary reference frame.
+fn write_global_motion(w: &mut BitWriter, motion: &GlobalMotion, previous: &GlobalMotion) {
+    w.flag(motion.kind != MotionKind::Identity);
+    if motion.kind == MotionKind::Identity {
+        return;
+    }
+    assert!(motion.kind == MotionKind::RotationZoom);
+    w.flag(true); // is_rot_zoom
+    for (index, precision) in [(2, 15), (3, 15), (0, 6), (1, 6)] {
+        let shift = WARP_PRECISION - precision;
+        let middle = if index == 2 { 1 << precision } else { 0 };
+        let [value, previous] =
+            [motion, previous].map(|motion| (motion.params[index] >> shift) - middle);
+        write_signed_near(w, value, 1 << 12, previous);
+    }
+}
+
+/// How many bits it takes to write the motion of a frame.
+pub(super) fn count_motion_bits(motion: &GlobalMotion, previous: &GlobalMotion) -> usize {
+    let mut writer = BitWriter::default();
+    write_global_motion(&mut writer, motion, previous);
+    writer.count()
+}
+
+/// Writes a number from `-most` to `most` that is likely to be close to `reference`.
+fn write_signed_near(w: &mut BitWriter, value: i32, most: i32, reference: i32) {
+    let count = 2 * most + 1;
+    let (value, reference) = (value + most, reference + most);
+    let value = if reference << 1 <= count {
+        recenter(reference, value)
+    } else {
+        recenter(count - 1 - reference, count - 1 - value)
+    };
+    write_subexponential(w, value as u32, count as u32);
+}
+
+/// Orders numbers so that those around `reference` come first.
+fn recenter(reference: i32, value: i32) -> i32 {
+    if value > 2 * reference {
+        value
+    } else if value >= reference {
+        2 * (value - reference)
+    } else {
+        2 * (reference - value) - 1
+    }
+}
+
+/// Writes a number below `count`. Small ones need fewer bits.
+fn write_subexponential(w: &mut BitWriter, value: u32, count: u32) {
+    let mut start = 0;
+    let mut bits = 3;
+    for i in 0.. {
+        if i > 1 {
+            bits += 1;
+        }
+        let size = 1 << bits;
+        if count <= start + 3 * size {
+            return w.below(value - start, count - start);
+        }
+        w.flag(value >= start + size);
+        if value < start + size {
+            return w.bits(value - start, bits);
+        }
+        start += size;
     }
 }
 
@@ -468,6 +538,32 @@ mod tests {
         let parsed = FrameHeader::parse(&mut reader, sequence, &[None; 8], (0, 0), &mut 0);
         assert_eq!(parsed, Ok(ParsedHeader::New(Box::new(header.clone()))));
         assert!(reader.remaining_bytes().is_empty());
+    }
+
+    #[test]
+    fn camera_motion_can_be_read_again() {
+        let mut motions = vec![GlobalMotion::default()];
+        let values = [-4096, -4095, -300, -7, -1, 0, 1, 8, 1000, 4096];
+        for (i, value) in values.into_iter().enumerate() {
+            let [right, down, turn] = [3, 5, 8].map(|step| values[(i + step) % values.len()] * 2);
+            let scale = (1 << WARP_PRECISION) + 2 * value;
+            let params = [right * 512, down * 512, scale, turn, -turn, scale];
+            motions.push(GlobalMotion { kind: MotionKind::RotationZoom, params });
+        }
+        for motion in &motions {
+            for previous in &motions {
+                let mut writer = BitWriter::default();
+                write_global_motion(&mut writer, motion, previous);
+                let count = writer.count();
+                assert_eq!(count_motion_bits(motion, previous), count);
+                writer.bits(0b101, 3);
+                let data = writer.finish();
+                assert_eq!(data.len(), (count + 3).div_ceil(8));
+                let mut reader = BitReader::new(&data);
+                assert_eq!(GlobalMotion::parse(&mut reader, previous, true), Ok(*motion));
+                assert_eq!(reader.bits(3), Ok(0b101));
+            }
+        }
     }
 
     #[test]

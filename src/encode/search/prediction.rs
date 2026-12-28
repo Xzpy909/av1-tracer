@@ -2,7 +2,7 @@
 
 use super::keys::mix;
 use super::memory;
-use crate::block::{BlockInfo, BlockSize, Mv};
+use crate::block::{mode, BlockInfo, BlockSize, Mv};
 use crate::encode::frame::FrameContext;
 use crate::encode::plan::PlannedBlock;
 use crate::header::{INTRA_FRAME, NONE};
@@ -165,7 +165,8 @@ impl Predictor<'_> {
         size: BlockSize,
         output: &mut [u16],
     ) {
-        let info = BlockInfo { references, mv, filters, ..BlockInfo::default() };
+        let mode = if filters[0] == memory::CAMERA { mode::GLOBAL_MV } else { mode::NEAREST_MV };
+        let info = BlockInfo { mode, references, mv, filters, ..BlockInfo::default() };
         let (width, height) = (size.width(), size.height());
         let area = Area { plane: 0, row: row * 4, column: column * 4, width, height };
         self.predict_area(&info, None, area, output, width);
@@ -230,6 +231,7 @@ impl Predictor<'_> {
         if info.references[1] == NONE {
             let source = source(self.frame, info.references[0], area.plane);
             let rounding = ToSamples::new(bit_depth);
+            let warp = warp.or_else(|| self.frame.camera_warp(info.mode, info.references[0]));
             match warp {
                 Some(warp) if size.0 >= 8 && size.1 >= 8 => {
                     let place = (area.row, area.column);
@@ -254,8 +256,13 @@ impl Predictor<'_> {
     /// result in `Parts::samples`.
     fn predict_part(&mut self, info: &BlockInfo, list: usize, area: Area) -> usize {
         let (name, mv) = (info.references[list], info.mv[list]);
+        let is_large = area.width >= 8 && area.height >= 8;
+        let warp = self.frame.camera_warp(info.mode, name).filter(|_| is_large);
         let Room { buffers, parts, .. } = &mut *self.room;
-        let key = key(name, mv, info.filters, area);
+        let key = match warp {
+            Some(_) => key(name, Mv::ZERO, [memory::CAMERA; 2], area),
+            None => key(name, mv, info.filters, area),
+        };
         if let Some(start) = parts.find(key) {
             return start;
         }
@@ -265,6 +272,21 @@ impl Predictor<'_> {
         let motion = motion(self.frame, area, mv, info.filters);
         let bit_depth = self.frame.sequence.info.bit_depth;
         let samples = &mut parts.samples[start..][..length];
+        if let Some(warp) = warp {
+            let (place, size) = ((area.row, area.column), (area.width, area.height));
+            let shifts = self.frame.shifts(area.plane);
+            warp.predict(
+                &source,
+                place,
+                size,
+                shifts,
+                bit_depth,
+                ToPrediction,
+                samples,
+                area.width,
+            );
+            return start;
+        }
         predict(&source, &motion, bit_depth, buffers, ToPrediction, samples, area.width);
         start
     }

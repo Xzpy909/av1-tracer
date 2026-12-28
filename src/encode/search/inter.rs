@@ -311,6 +311,11 @@ impl Search<'_> {
                 let way = InterMode { mode: mode::NEAR_NEAR_MV, mv, index: index as u8, ..known };
                 self.add_way(block, common, way, ways);
             }
+            if references.iter().any(|&name| inter.warps[name as usize].is_some()) {
+                let mv = candidates.global;
+                let way = InterMode { mode: mode::GLOBAL_GLOBAL_MV, mv, ..known };
+                self.add_way(block, common, way, ways);
+            }
             let mv = references.map(|name| vectors[name as usize]);
             let way = InterMode { mv, ..known };
             ways.push(self.new_way(block, common, &candidates, way, ways));
@@ -383,10 +388,17 @@ impl Search<'_> {
             }
             let motion = self.find_motion(block, name, &candidates);
             let mv = candidates.global;
-            let is_wrong = !all_vectors && mv[0] == Mv::ZERO && motion.is_moving();
-            if !is_wrong && is_new(ways, mv[0]) {
-                let way = InterMode { mode: mode::GLOBAL_MV, mv, ..known };
+            let is_large = block.size.width().min(block.size.height()) >= 8;
+            if is_large && inter.warps[name as usize].is_some() {
+                let way = InterMode { mode: mode::GLOBAL_MV, mv, motion_modes: 1, ..known };
+                let common = self.count_common_parts(block, &way);
                 self.add_way(block, common, way, ways);
+            } else {
+                let is_wrong = !all_vectors && mv[0] == Mv::ZERO && motion.is_moving();
+                if !is_wrong && is_new(ways, mv[0]) {
+                    let way = InterMode { mode: mode::GLOBAL_MV, mv, ..known };
+                    self.add_way(block, common, way, ways);
+                }
             }
             let FoundMotion { mv, guess, .. } = motion;
             let way = InterMode { mv: [mv, Mv::ZERO], ..known };
@@ -649,11 +661,22 @@ impl Search<'_> {
         let filters = if mode.has_filters(block.size) { common.filters } else { 0 };
         let motion = self.count_parts(|writer| writer.motion(&mode));
         let bits = (common.references + motion + filters) as f32 * PART_PRICE;
-        let is_same = |way: &&Way| way.mode.references == mode.references && way.mode.mv == mode.mv;
+        let is_warped = |mode: &InterMode| self.follows_camera(mode);
+        let is_same = |way: &&Way| {
+            way.mode.references == mode.references
+                && way.mode.mv == mode.mv
+                && is_warped(&way.mode) == is_warped(&mode)
+        };
         let known = ways.iter().find(is_same).map(|way| way.difference);
         let difference = known.unwrap_or_else(|| self.difference(block, &mode));
         let estimate = bits + difference * self.quality.estimate_prices[0];
         Way { mode, bits, difference, estimate }
+    }
+
+    /// Whether a block is distorted like the whole frame.
+    fn follows_camera(&self, mode: &InterMode) -> bool {
+        let mut names = mode.references.iter().filter(|&&name| name > 0);
+        names.any(|&name| self.frame.camera_warp(mode.mode, name).is_some())
     }
 
     /// Estimates how much the luma samples are off if a block is predicted in a certain way. The
@@ -664,7 +687,10 @@ impl Search<'_> {
             self.predict_inter_apart(&block, 0);
             return self.estimate_apart(&block);
         }
-        let motion = (mode.references, mode.mv, mode.filters);
+        let motion = match self.follows_camera(mode) {
+            true => (mode.references, [Mv::ZERO; 2], [memory::CAMERA; 2]),
+            false => (mode.references, mode.mv, mode.filters),
+        };
         let ((rows, columns), size) = memory::parts(block.size);
         let mut sum = 0.0;
         for row in 0..rows {

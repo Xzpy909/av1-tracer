@@ -1,6 +1,7 @@
 //! Encodes frames: takes them one after the other, and gives packets.
 
 mod bits;
+mod camera;
 mod cells;
 mod clean;
 mod coefficients;
@@ -923,6 +924,14 @@ pub(crate) mod tests {
         Frame::new(width, height, bit_depth, layout, ColorInfo::default(), &planes).unwrap()
     }
 
+    /// The brightness from 0 to 1 at a place in a picture with waves in many directions, which is
+    /// known between the samples too.
+    pub(super) fn waves(x: f64, y: f64, plane: usize) -> f64 {
+        let waves = [(0.31, 0.12), (-0.17, 0.41), (0.05, -0.23), (0.43, -0.29), (0.11, 0.07)];
+        let waves = waves.iter().zip(plane..);
+        0.5 + waves.map(|((a, b), i)| (a * x + b * y + i as f64).sin()).sum::<f64>() / 10.0
+    }
+
     /// Something like letters and windows with few colors on a background that changes slowly.
     fn text_frame(size: (usize, usize), bit_depth: u8, layout: ChromaLayout) -> Frame {
         let mut random = Random::new((size.0 + size.1) as u64);
@@ -1050,6 +1059,37 @@ pub(crate) mod tests {
                     for quantizer in [1, 90, 200] {
                         check_image(&frame, quantizer, random.below(10) as u8, Tools::Palettes);
                     }
+                }
+            }
+        }
+    }
+
+    /// The camera zooms and turns, and something in front of it stays in its place.
+    #[test]
+    fn decoder_gets_the_same_camera_motion() {
+        let mut random = Random::new(1);
+        for (size, layout) in
+            [(130, 100), (97, 210), (64, 66), (200, 200)].into_iter().zip(ALL_LAYOUTS)
+        {
+            for bit_depth in [8, 10, 12] {
+                let max = (1 << bit_depth) - 1;
+                let frames: Vec<Frame> = (0..6)
+                    .map(|i| {
+                        let zoom = 1.01f64.powi(i);
+                        let (sin, cos) = (f64::from(i) * 0.008).sin_cos();
+                        draw(size, bit_depth, layout, |plane, x, y| {
+                            if x.abs_diff(70) < 16 && y.abs_diff(40) < 9 {
+                                return max / 2 + (x * 7 + y * 5) % 11 * max / 40;
+                            }
+                            let (x, y) = (x as f64 * zoom, y as f64 * zoom);
+                            let value = waves(x * cos - y * sin, x * sin + y * cos, plane);
+                            (value * max as f64) as usize
+                        })
+                    })
+                    .collect();
+                for quantizer in [20, 100] {
+                    let speed = random.below(10) as u8;
+                    check(&frames, EncoderSettings { speed, ..settings(quantizer) });
                 }
             }
         }

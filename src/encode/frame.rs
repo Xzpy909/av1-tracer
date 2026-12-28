@@ -1,6 +1,7 @@
 //! Encoding a single frame.
 
 use super::bits::{write_obu, BitWriter};
+use super::camera::{find_camera_motion, OtherFrame};
 use super::copies::{Copies, Finished};
 use super::effort::{Effort, Kind};
 use super::filters::Filters;
@@ -10,19 +11,21 @@ use super::motion::{guess_motion, Guesses};
 use super::plan::PlannedBlock;
 use super::progress::ImageProgress;
 use super::pyramid::Pyramid;
-use super::quality::{guess_cost, usual_weights, FrameQuality};
+use super::quality::{guess_cost, step_size, usual_weights, FrameQuality};
 use super::repeats::Repeats;
 use super::search::SUPERBLOCK_LOG2;
 use super::tile::{search_frame, SearchedFrame};
-use crate::block::{BlockInfo, BlockSize};
+use crate::block::{mode, BlockInfo, BlockSize};
 use crate::cdf::Cdfs;
 use crate::frame::{Conversion, Frame, Picture, Reference};
 use crate::grid::Grid;
 use crate::header::{
-    FilmGrain, FrameHeader, FrameSize, Segmentation, SequenceHeader, StreamInfo, BWDREF_FRAME,
+    FilmGrain, FrameHeader, FrameSize, GlobalMotion, MotionKind, SequenceHeader, StreamInfo,
+    BWDREF_FRAME,
 };
 use crate::motion::{project_motion, save_motion, SavedMotion};
 use crate::obu::ObuKind;
+use crate::predict::warp::Warp;
 use crate::threads::Threads;
 use crate::tile::candidates::Surroundings;
 use std::ops::Range;
@@ -138,6 +141,10 @@ pub(super) struct InterContext<'a> {
     pub luma: &'a Pyramid,
     /// How things have moved, for each name.
     pub guesses: [Option<Guesses>; 8],
+    /// How the camera has moved, for each name.
+    pub camera: [GlobalMotion; 8],
+    /// The same, ready for predictions.
+    pub warps: [Option<Warp>; 8],
 }
 
 impl FrameContext<'_> {
@@ -155,6 +162,12 @@ impl FrameContext<'_> {
     pub fn plane_end4(&self, plane: usize) -> (usize, usize) {
         let (shift_x, shift_y) = self.shifts(plane);
         (self.header.size.mi_rows >> shift_y, self.header.size.mi_cols >> shift_x)
+    }
+
+    /// How a block is distorted if its mode follows the camera.
+    pub fn camera_warp(&self, mode: u8, name: i8) -> Option<&Warp> {
+        let is_global = matches!(mode, mode::GLOBAL_MV | mode::GLOBAL_GLOBAL_MV);
+        self.inter.filter(|_| is_global)?.warps[name as usize].as_ref()
     }
 
     /// Whether blocks can have motion vectors.
@@ -248,6 +261,21 @@ impl<'a> InterContext<'a> {
         for (name, found) in found.into_iter().flatten() {
             guesses[name as usize] = Some(found);
         }
+        let others = names.iter().filter_map(|&name| {
+            let (frame, guesses) = (references[name as usize].as_ref()?, &guesses[name as usize]);
+            let hints = (header.order_hint, frame.reference.header.order_hint);
+            let distance = sequence.relative_distance(hints.0, hints.1);
+            Some(OtherFrame { name, distance, luma: &frame.luma, guesses: guesses.as_ref()? })
+        });
+        let step = step_size(header.quantization.base_index, sequence.info.bit_depth);
+        let previous = header.primary_ref.and_then(|i| references[i + 1].as_ref());
+        let previous =
+            previous.map_or_else(Default::default, |frame| frame.reference.header.global_motion);
+        let camera = find_camera_motion(luma, others.collect(), step, &previous);
+        let warps = camera.map(|motion| match motion.kind {
+            MotionKind::Identity => None,
+            _ => Warp::new(motion.params),
+        });
         let mut pairs = Vec::new();
         for &first in names.iter().filter(|&&name| name < BWDREF_FRAME) {
             for &second in names.iter().filter(|&&name| name >= BWDREF_FRAME) {
@@ -259,7 +287,7 @@ impl<'a> InterContext<'a> {
                 references.each_ref().map(|frame| frame.as_ref().map(|frame| &frame.reference));
             project_motion(sequence, header, &references)
         });
-        InterContext { references, names, pairs, motion_field, luma, guesses }
+        InterContext { references, names, pairs, motion_field, luma, guesses, camera, warps }
     }
 }
 
@@ -316,6 +344,9 @@ pub(super) fn encode_frame(
         let wanted = effort.references;
         InterContext::new(sequence, &header, references, wanted, motion, &original.luma, threads)
     });
+    if let Some(inter) = &inter {
+        header.global_motion = inter.camera;
+    }
     let copies = repeats.map(|repeats| {
         let superblocks = (size.mi_rows.div_ceil(16), size.mi_cols.div_ceil(16));
         Copies { repeats, finished: Finished::new(superblocks, sequence.shifts(1)) }
@@ -353,8 +384,8 @@ pub(super) fn encode_frame(
             ..noise.missing_in(&planes, &original.picture)
         };
     }
-    let segmentation = primary.map(|frame| &frame.reference.header.segmentation);
-    let content = join_tiles(sequence, &mut header, segmentation, &tiles);
+    let previous = primary.map(|frame| &*frame.reference.header);
+    let content = join_tiles(sequence, &mut header, previous, &tiles);
     let mut data = Vec::new();
     write_obu(ObuKind::Frame, &content, &mut data);
     let motion = save_motion(sequence, &header, &blocks);
@@ -363,12 +394,12 @@ pub(super) fn encode_frame(
     (data, Reference { header: Arc::new(header), picture, cdfs, segments: None, motion })
 }
 
-/// Puts the header and the tiles of a frame together. `segmentation` is that of the primary
+/// Puts the header and the tiles of a frame together. `previous` is the header of the primary
 /// reference frame, if there is one.
 fn join_tiles(
     sequence: &SequenceHeader,
     header: &mut FrameHeader,
-    segmentation: Option<&Segmentation>,
+    previous: Option<&FrameHeader>,
     tiles: &[Vec<u8>],
 ) -> Vec<u8> {
     let (last, others) = tiles.split_last().expect("a frame has tiles");
@@ -377,7 +408,7 @@ fn join_tiles(
         header.tiles.size_bytes = (largest - 1).max(1).ilog2() as usize / 8 + 1;
     }
     let mut writer = BitWriter::default();
-    headers::write_frame(&mut writer, header, sequence, segmentation);
+    headers::write_frame(&mut writer, header, sequence, previous);
     let mut data = writer.finish();
     if largest.is_some() {
         // tile_start_and_end_present_flag, which is not set

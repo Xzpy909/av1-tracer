@@ -14,8 +14,11 @@ const SIZE: usize = 1 << (SIZE_LOG2 - 2);
 /// The number of squares of 8x8 samples next to each other in that size.
 const COLUMNS: usize = SIZE / 2;
 
-/// Reference frames, vectors and filters.
+/// Reference frames, vectors and filters. Blocks that move with the camera have no vectors, and
+/// `CAMERA` instead of the filters.
 pub(super) type Motion = ([i8; 2], [Mv; 2], [u8; 2]);
+
+pub(super) const CAMERA: u8 = 255;
 
 /// How much the luma samples of a superblock are off, for all kinds of motion that have been tried.
 pub(super) struct Memory {
