@@ -196,7 +196,9 @@ impl Drawing {
             self.take_tail(row, planes);
             deblock.smooth_horizontal_edges(&frame, planes, step..step + 1);
         }
-        self.picture.finish_band(row, filter::finish_band(self, row, planes, filters));
+        let mut band = self.picture.fill(row);
+        filter::finish_band(self, row, planes, &mut band.planes(), filters);
+        self.picture.finish(band);
     }
 
     /// Prepares the planes for a row.

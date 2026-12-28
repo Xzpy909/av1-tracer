@@ -1,6 +1,7 @@
 //! Threads that share the work on the samples.
 
 use crate::block::{BlockInfo, TxSize};
+use crate::canvas::{new_samples, SharedSamples};
 use crate::draw::Scratch;
 use crate::grid::Grid;
 use crate::tile::Plan;
@@ -26,7 +27,7 @@ pub(crate) struct Queue {
     /// Memory for threads that help out.
     spare: Mutex<Vec<Scratch>>,
     /// Memory of pictures that nobody uses any longer.
-    buffers: Mutex<VecDeque<Vec<u16>>>,
+    buffers: Mutex<VecDeque<SharedSamples>>,
     /// The same for what is known about the blocks of frames.
     frames: Mutex<Vec<BlockGrids>>,
     /// The same for tiles that are read on their own.
@@ -188,16 +189,16 @@ impl Queue {
 
     /// Gives memory for samples, which can still have old ones. New memory from the system is
     /// slower, because it has to be cleared.
-    pub fn buffer(&self, length: usize) -> Vec<u16> {
+    pub fn samples(&self, length: usize) -> SharedSamples {
         let mut buffers = lock(&self.buffers);
         let found = buffers.iter().position(|buffer| buffer.len() == length);
         let buffer = found.and_then(|index| buffers.swap_remove_back(index));
         drop(buffers);
-        buffer.unwrap_or_else(|| vec![0; length])
+        buffer.unwrap_or_else(|| new_samples(length))
     }
 
     /// Keeps memory for later, but not more than `limit` buffers.
-    pub fn keep(&self, unused: impl Iterator<Item = Vec<u16>>, limit: usize) {
+    pub fn keep(&self, unused: impl Iterator<Item = SharedSamples>, limit: usize) {
         let mut buffers = lock(&self.buffers);
         buffers.extend(unused);
         let excess = buffers.len().saturating_sub(limit);

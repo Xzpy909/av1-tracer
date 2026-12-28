@@ -4,6 +4,7 @@
 use crate::simd::split_four;
 
 /// Reads symbols whose probabilities adapt to the values read so far.
+#[derive(Clone)]
 pub(crate) struct SymbolDecoder<'a> {
     data: &'a [u8],
     position: usize,
@@ -34,7 +35,7 @@ impl<'a> SymbolDecoder<'a> {
     }
 
     /// Fills the window. Behind the end of the data, zeros follow.
-    #[inline]
+    #[inline(always)]
     fn refill(&mut self) {
         let mut shift = REFILL_SHIFT - self.ahead;
         while shift >= 0 {

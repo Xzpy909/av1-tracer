@@ -88,7 +88,7 @@ impl Original {
     }
 
     fn from_picture(picture: Picture, threads: &Threads) -> Self {
-        let luma = Pyramid::new(&picture.band(0)[0], &picture.size, picture.bit_depth, threads);
+        let luma = Pyramid::new(&picture.planes()[0], &picture.size, picture.bit_depth, threads);
         Original {
             picture,
             luma,
@@ -101,7 +101,7 @@ impl Original {
     }
 
     pub fn planes(&self) -> &[Grid<u16>] {
-        self.picture.band(0)
+        self.picture.planes()
     }
 }
 

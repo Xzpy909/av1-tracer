@@ -3,6 +3,7 @@
 use super::plan::Coefficient;
 use super::{Block, Tile};
 use crate::block::{mode, BlockSize, TxSize};
+use crate::simd::{dispatch, Simd};
 use crate::symbol::SymbolDecoder;
 use crate::tables::qmatrix;
 use crate::transform::TxType;
@@ -265,11 +266,38 @@ struct LevelReader<'a, 'b> {
     height_log2: usize,
 }
 
+dispatch! {
+    /// Reads the levels of all coefficients before the last one.
+    fn read_levels(
+        reader: &mut LevelReader,
+        class: Class,
+        scan: &[u16],
+        count: usize,
+    ) = read_levels_with;
+}
+
+#[inline(always)]
+fn read_levels_with<S: Simd>(
+    _: S,
+    reader: &mut LevelReader,
+    class: Class,
+    scan: &[u16],
+    count: usize,
+) {
+    match class {
+        Class::Both => reader.read(Class::Both, scan, count),
+        Class::Rows => reader.read(Class::Rows, scan, count),
+        Class::Columns => reader.read(Class::Columns, scan, count),
+    }
+}
+
 impl LevelReader<'_, '_> {
     /// Reads the levels of all coefficients before the last one, from the end to the start.
     #[inline(always)]
     fn read(&mut self, class: Class, scan: &[u16], count: usize) {
         let stride = (1 << self.height_log2) + BORDER;
+        // The compiler keeps a copy in registers.
+        let mut symbols = self.symbols.clone();
         for i in (0..count).rev() {
             let (x, y, base_offset, range_offset);
             match class {
@@ -299,29 +327,30 @@ impl LevelReader<'_, '_> {
                 Class::Both if i == 0 => 0,
                 _ => ((all + 1) >> 1).min(4) + base_offset,
             };
-            let mut level = self.symbols.symbol(&mut self.base[context]);
+            let mut level = symbols.symbol(&mut self.base[context]);
             if level == 3 {
                 let context = ((near + 1) >> 1).min(6) + if i == 0 { 0 } else { range_offset };
-                level += self.read_range(context);
+                level += read_range(&mut symbols, &mut self.range[context]);
             }
             self.levels.set(index, level);
             self.found.add(i, x, y, level);
         }
+        *self.symbols = symbols;
     }
+}
 
-    /// Reads by how much a level is above 3, up to 12.
-    #[inline(always)]
-    fn read_range(&mut self, context: usize) -> usize {
-        let mut total = 0;
-        for _ in 0..4 {
-            let part = self.symbols.symbol(&mut self.range[context]);
-            total += part;
-            if part < 3 {
-                break;
-            }
+/// Reads by how much a level is above 3, up to 12.
+#[inline(always)]
+fn read_range(symbols: &mut SymbolDecoder, cdf: &mut [u16; 5]) -> usize {
+    let mut total = 0;
+    for _ in 0..4 {
+        let part = symbols.symbol(cdf);
+        total += part;
+        if part < 3 {
+            break;
         }
-        total
     }
+    total
 }
 
 /// What is known about the coefficients of a transform block.
@@ -408,21 +437,18 @@ impl Tile<'_> {
                 Class::Rows => x == 0,
                 Class::Columns => y == 0,
             };
-            level += reader.read_range(match (last, is_near) {
+            let context = match (last, is_near) {
                 (0, _) => 0,
                 (_, true) => 7,
                 (_, false) => 14,
-            });
+            };
+            level += read_range(reader.symbols, &mut reader.range[context]);
         }
         let stride = (1 << height_log2) + BORDER;
         reader.levels.set(x * stride + y, level);
         reader.found.count = 0;
         reader.found.add(last, x, y, level);
-        match class {
-            Class::Both => reader.read(Class::Both, scan, last),
-            Class::Rows => reader.read(Class::Rows, scan, last),
-            Class::Columns => reader.read(Class::Columns, scan, last),
-        }
+        read_levels(&mut reader, class, scan, last);
 
         let (columns, rows) = match class {
             Class::Both => ((x + y + 1).min(1 << width_log2), (x + y + 1).min(1 << height_log2)),

@@ -5,7 +5,7 @@
 //! frames without it.
 
 use crate::frame::Picture;
-use crate::grid::Grid;
+use crate::grid::{Grid, GridMut};
 use crate::header::{ChromaMix, FilmGrain, ScalingCurve};
 use crate::pool::Pool;
 use crate::predict::inter::to_i16;
@@ -40,10 +40,10 @@ pub(crate) fn add_grain(picture: &Arc<Picture>, grain: &FilmGrain, pool: &Pool) 
 
 /// Gives a copy of a picture that has only one band, with film grain.
 pub(crate) fn with_grain(picture: &Picture, grain: &FilmGrain) -> Picture {
-    let mut planes = picture.band(0).to_vec();
+    let mut planes = picture.planes().to_vec();
     for (plane, noise) in make_noise(picture, grain).iter().enumerate() {
         if let Some(noise) = noise {
-            noise.add_to_rows(picture, grain, (plane, 0), &mut planes[plane]);
+            noise.add_to_rows(picture, grain, (plane, 0), &mut planes[plane].view_mut());
         }
     }
     let &Picture { size, bit_depth, layout, color, .. } = picture;
@@ -154,19 +154,17 @@ fn make_noise(source: &Picture, grain: &FilmGrain) -> Vec<Option<PlaneNoise>> {
 impl Job {
     fn fill_band(&self, band: usize) {
         let Job { source, output, grain, .. } = self;
-        let input = source.band(band);
         let planes = self.planes.get_or_init(|| make_noise(source, grain));
-        let mut outputs = Vec::with_capacity(input.len());
-        for (plane, noise) in planes.iter().enumerate() {
-            let rows = source.band_rows(band, source.shifts(plane).1);
-            let mut samples = output.band_buffer(rows, input[plane].columns());
+        let mut result = output.fill(band);
+        for (plane, (noise, samples)) in planes.iter().zip(&mut result.planes()).enumerate() {
             match noise {
-                Some(noise) => noise.add_to_rows(source, grain, (plane, band), &mut samples),
-                None => samples.data_mut().copy_from_slice(input[plane].data()),
+                Some(noise) => noise.add_to_rows(source, grain, (plane, band), samples),
+                None => {
+                    samples.data_mut().copy_from_slice(source.bands(plane, band, band).data());
+                }
             }
-            outputs.push(samples);
         }
-        output.finish_band(band, outputs);
+        output.finish(result);
     }
 }
 
@@ -177,10 +175,10 @@ impl PlaneNoise {
         source: &Picture,
         grain: &FilmGrain,
         (plane, band): (usize, usize),
-        samples: &mut Grid<u16>,
+        samples: &mut GridMut<u16>,
     ) {
         let PlaneNoise { noise, scaling, max } = self;
-        let input = source.band(band);
+        let [input, luma] = [plane, 0].map(|plane| source.bands(plane, band, band));
         let min = if grain.limited_range { 16 << (source.bit_depth - 8) } else { 0 };
         let shift = u32::from(grain.scaling_shift);
         let (shift_x, shift_y) = source.shifts(plane);
@@ -190,9 +188,9 @@ impl PlaneNoise {
         let mut brightness = vec![0; width];
         for y in rows.start..rows.end.min(height) {
             noise.fill_row(y, &mut noise_row);
-            let row = input[plane].row(y, 0..width);
+            let row = input.row(y, 0..width);
             if plane > 0 {
-                let luma = input[0].row(y << shift_y, 0..source.size.upscaled_width);
+                let luma = luma.row(y << shift_y, 0..source.size.upscaled_width);
                 average_luma(luma, shift_x, &mut brightness);
                 if !grain.chroma_from_luma {
                     let mix = &grain.chroma_mix[plane - 1];

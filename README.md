@@ -8,7 +8,7 @@
 # av1-tracer
 
 An AV1 video and AVIF image decoder and encoder in pure Rust, with no dependencies. Unsafe code is
-only used for vector instructions, in `src/simd`, and in one place for threads.
+only used for vector instructions, in `src/simd`, and in two places for threads.
 
 It is still in development.
 

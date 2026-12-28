@@ -34,13 +34,6 @@ impl<T: Copy> Grid<T> {
         Grid { data, stride, first_row: 0, first_column, values: PhantomData }
     }
 
-    /// Makes an array from its values.
-    pub fn from_data(rows: Range<usize>, columns: Range<usize>, data: Vec<T>) -> Self {
-        debug_assert_eq!(data.len(), rows.len() * columns.len());
-        let (first_row, first_column) = (rows.start, columns.start);
-        Grid { data, stride: columns.len(), first_row, first_column, values: PhantomData }
-    }
-
     /// The same for an array with a border on all sides. The first row behind it is `row`.
     pub fn from_data_with_border(data: Vec<T>, stride: usize, row: usize, border: usize) -> Self {
         let [first_row, first_column] = [row, 0].map(|first| first.wrapping_sub(border));
@@ -60,9 +53,24 @@ impl<T: Copy> Grid<T> {
 }
 
 impl<T: Copy, D: Deref<Target = [T]>> Grid<T, D> {
+    /// Makes an array from its values.
+    #[inline]
+    pub fn from_data(rows: Range<usize>, columns: Range<usize>, data: D) -> Self {
+        debug_assert_eq!(data.len(), rows.len() * columns.len());
+        let (first_row, first_column) = (rows.start, columns.start);
+        Grid { data, stride: columns.len(), first_row, first_column, values: PhantomData }
+    }
+
     /// Uses the array for other rows, which start `border` rows before `row`.
     pub fn move_to(&mut self, row: usize, border: usize) {
         self.first_row = row.wrapping_sub(border);
+    }
+
+    /// The whole array, without a copy.
+    #[inline]
+    pub fn view(&self) -> Grid<T, &[T]> {
+        let Grid { ref data, stride, first_row, first_column, values } = *self;
+        Grid { data, stride, first_row, first_column, values }
     }
 
     /// The place of a value in `data`. The position may lie in the border.
@@ -101,6 +109,20 @@ impl<T: Copy, D: Deref<Target = [T]>> Grid<T, D> {
     pub fn row(&self, row: usize, columns: Range<usize>) -> &[T] {
         let index = self.index(row, columns.start);
         &self.data[index..index + columns.len()]
+    }
+}
+
+impl<'a, T: Copy> Grid<T, &'a [T]> {
+    /// Everything from a position to the end of the array, for as long as the values are there.
+    #[inline]
+    pub fn into_tail(self, row: usize, column: usize) -> &'a [T] {
+        &self.data[self.index(row, column)..]
+    }
+
+    /// The same for a part of a row.
+    #[inline]
+    pub fn into_row(self, row: usize, columns: Range<usize>) -> &'a [T] {
+        &self.into_tail(row, columns.start)[..columns.len()]
     }
 }
 
