@@ -206,7 +206,7 @@ impl Screen {
 
     /// The first line of all.
     pub fn title(&mut self, program: &str, threads: usize) {
-        let name = self.paint(Style::Strong, &format!("{program} {}", env!("CARGO_PKG_VERSION")));
+        let name = self.paint(Style::Strong, &format!("{program} {}", version::version()));
         let vectors = av1_tracer::vector_instructions();
         let vectors = vectors.map(|name| format!(", {name}")).unwrap_or_default();
         self.line(&format!("{name}{}, {}{vectors}", version::commit(), count(threads, "thread")));
