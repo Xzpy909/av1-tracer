@@ -12,7 +12,7 @@ exclude = [".github", "assets", "docs", "CLAUDE.md"]
 
 [package.metadata]
 # Each version has a new one, also if only the last number changes. The programs show it.
-codename = "First Light"
+codename = "Uninvited Guest"
 
 [[example]]
 name = "av1enc"
