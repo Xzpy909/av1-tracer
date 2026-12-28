@@ -10,6 +10,7 @@ use crate::header::{
     FrameHeader, SequenceHeader, ALTREF2_FRAME, ALTREF_FRAME, BWDREF_FRAME, GOLDEN_FRAME,
     INTRA_FRAME, LAST2_FRAME, LAST_FRAME,
 };
+use std::ops::Range;
 
 /// The largest number of frames that a motion vector is stretched over.
 const MAX_FRAME_DISTANCE: i32 = 31;
@@ -149,29 +150,34 @@ fn project_frame(
         return true;
     }
     let sign = if is_future { 1 } else { -1 };
-    // Moves a position, but only so far out of its group of 8
-    let shift = |position: usize, motion: i16, count: usize, limit: isize| {
-        let position = position as isize;
-        let start = position & !7;
-        let position = position + sign * isize::from(motion / 64);
-        let allowed = (start - limit).max(0)..(start + 8 + limit).min(count as isize);
-        allowed.contains(&position).then_some(position as usize)
+    // Moves positions in a group of 8, and leaves out those that end up too far away from it.
+    let shift = |positions: Range<usize>, motion: i16, count: usize, limit: usize| {
+        let group = positions.start & !7;
+        let allowed = group.saturating_sub(limit)..(group + 8 + limit).min(count);
+        let shift = |position: usize| {
+            let position = position as isize + sign * isize::from(motion / 64);
+            position.clamp(allowed.start as isize, allowed.end as isize) as usize
+        };
+        shift(positions.start)..shift(positions.end)
     };
     // The last vector and where it leads. Most often, the next one is the same.
     let mut last = (SavedMotion::default(), Mv::ZERO);
     for row in 0..rows {
-        for (column, &saved) in motion.row(row, 0..columns).iter().enumerate() {
-            if saved.distance == 0 {
-                continue;
-            }
-            if saved != last.0 {
-                last = (saved, saved.over(distance * sign as i32));
-            }
-            let mv = last.1;
-            let row = shift(row, mv.row, rows, 0);
-            let column = shift(column, mv.col, columns, 8);
-            if let (Some(row), Some(column)) = (row, column) {
-                field[(row, column)] = saved;
+        for (group, vectors) in motion.row(row, 0..columns).chunks(8).enumerate() {
+            let mut start = 8 * group;
+            for same in vectors.chunk_by(|a, b| a == b) {
+                let (from, saved) = (start..start + same.len(), same[0]);
+                start = from.end;
+                if saved.distance == 0 {
+                    continue;
+                }
+                if saved != last.0 {
+                    last = (saved, saved.over(distance * sign as i32));
+                }
+                let columns = shift(from, last.1.col, columns, 8);
+                for row in shift(row..row + 1, last.1.row, rows, 0) {
+                    field.row_mut(row, columns.clone()).fill(saved);
+                }
             }
         }
     }

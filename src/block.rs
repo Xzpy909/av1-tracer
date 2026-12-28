@@ -289,10 +289,20 @@ pub(crate) mod mode {
 }
 
 /// A motion vector in units of 1/8 sample.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Eq)]
+#[repr(align(4))]
 pub(crate) struct Mv {
     pub row: i16,
     pub col: i16,
+}
+
+impl PartialEq for Mv {
+    /// Compares both numbers in one go. Vectors are compared very often, and whether they are the
+    /// same is hard to predict.
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        (self.row ^ other.row) | (self.col ^ other.col) == 0
+    }
 }
 
 impl Mv {

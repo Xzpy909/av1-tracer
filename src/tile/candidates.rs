@@ -47,7 +47,8 @@ impl Candidates {
     }
 
     fn add(&mut self, vectors: Vectors, weight: u32) {
-        let known = self.list[..self.count].iter_mut().find(|c| c.vectors == vectors);
+        let is_same = |[first, second]: Vectors| (first == vectors[0]) & (second == vectors[1]);
+        let known = self.list[..self.count].iter_mut().find(|c| is_same(c.vectors));
         if let Some(candidate) = known {
             candidate.weight += weight;
         } else if self.count < MAX_CANDIDATES {
@@ -321,31 +322,33 @@ impl<'a> Surroundings<'a> {
         let references = block.info.references;
         let is_large = other.size.width().min(other.size.height()) >= 8;
         let is_global = is_large && matches!(other.mode, mode::GLOBAL_MV | mode::GLOBAL_GLOBAL_MV);
+        let global = candidates.global;
         let vector = |list: usize, other_list: usize| {
             let motion = &self.header.global_motion[references[list] as usize];
             if is_global && motion.kind > MotionKind::Translation {
-                candidates.global[list]
+                global[list]
             } else {
                 self.lower_precision(other.mv[other_list])
             }
         };
-        let mut found = [None; 2];
+        let mut found = false;
         if block.info.is_compound() {
             if other.references == references {
-                found[0] = Some([vector(0, 0), vector(1, 1)]);
+                let vectors = [vector(0, 0), vector(1, 1)];
+                candidates.add(vectors, weight);
+                found = true;
             }
         } else {
-            for (i, found) in found.iter_mut().enumerate() {
-                if other.references[i] == references[0] {
-                    *found = Some([vector(0, i), Mv::ZERO]);
+            for list in 0..2 {
+                if other.references[list] == references[0] {
+                    let vectors = [vector(0, list), Mv::ZERO];
+                    candidates.add(vectors, weight);
+                    found = true;
                 }
             }
         }
-        for vectors in found.into_iter().flatten() {
-            candidates.add(vectors, weight);
-            candidates.found_new_mv |= mode::has_new_mv(other.mode);
-        }
-        found != [None; 2]
+        candidates.found_new_mv |= found && mode::has_new_mv(other.mode);
+        found
     }
 
     /// Uses the motion of earlier frames, at places in the block and just behind it.

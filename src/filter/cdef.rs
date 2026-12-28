@@ -170,14 +170,12 @@ impl Block {
     pub fn find_direction(&mut self, luma: &Grid<u16>, bit_depth: u8) {
         let samples = (luma.tail(self.row * 4, self.column * 4), luma.stride());
         let costs = compare_directions(Rows::new(samples, 8), bit_depth - 8);
-        let mut best = 0;
-        for (direction, &cost) in costs.iter().enumerate() {
-            if cost > best {
-                best = cost;
-                self.direction = direction;
-            }
-        }
-        self.variance = (best - costs[(self.direction + 4) & 7]) >> 10;
+        // The first one of the highest costs. The direction is put below the cost, so that this
+        // needs no branches, which would be hard to predict.
+        let numbers: [i64; 8] = std::array::from_fn(|i| i64::from(costs[i]) << 3 | (7 - i as i64));
+        let best = numbers.into_iter().fold(i64::MIN, i64::max);
+        self.direction = 7 - (best & 7) as usize;
+        self.variance = (costs[self.direction] - costs[(self.direction + 4) & 7]) >> 10;
     }
 }
 
