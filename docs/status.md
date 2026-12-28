@@ -8,6 +8,8 @@ av1-tracer is still in development. It supports:
 - Videos with layers for several sizes or frame rates
 - AVIF images as RGB with 8, 10 or 12 bits, with transparency, ICC profile, Exif and XMP. They can
   consist of tiles or layers, and can be rotated, flipped and cropped.
+- AVIF images that are put together from others in any order: overlays, grids inside of grids, and
+  grids of rotated images
 - Animated AVIF images
 - Gain maps of AVIF images (ISO 21496-1), which lead to a version for HDR screens
 - JPEG photos as input for AVIF files, with their gain map, ICC profile, Exif and XMP. The gain map
@@ -23,9 +25,11 @@ The other three give errors: two of them in libavif too, and the third is damage
 Not supported:
 
 - Large scale tile decoding, a special mode of AV1 for light field pictures
-- AVIF images that are put together from others in other ways than a grid
-- Making or using a gain map with an ICC profile, unless it is for sRGB, Display P3 or BT.2020 with
-  the transfer function of sRGB. Such maps can still be read, and stored in a file.
+- AVIF images that are put together from parts with different colors, or from more than five levels of
+  other images. Files that use the same parts so often that the result would take a lot of time or
+  memory give an error too.
+- Making or using a gain map with an ICC profile that has tables for whole colors, which is usual for
+  printers, but not for photos and screens. Such maps can still be read, and stored in a file.
 - JPEG files for printing (CMYK), with more than 8 bits, arithmetic coding or lossless coding.
   Damaged ones give an error, even where other programs show a part of the picture. If the XMP data
   has several parts, only the first one is kept.

@@ -110,6 +110,9 @@ if let Some(gain_map) = avif::decode_gain_map(&file)? {
 }
 ```
 
+Both versions can have an ICC profile, such as that of a camera. The result can have one too, so use
+its `icc_profile` if there is one, and its `color` otherwise.
+
 This was checked with libavif 1.4.2, which gives the same colors except for rounding, and with Chrome
 159. Chrome showed the HDR version if the normal picture had 8 bits. If it had 10 bits, Chrome ignored
 the map, also in files from libavif. So do not set `options.bit_depth` for such files, and use the

@@ -1,6 +1,7 @@
-//! Recognizes ICC color profiles that say the same as a few numbers.
+//! Reads ICC color profiles that consist of three colors and three curves, or of a few numbers.
 
 use super::boxes::Reader;
+use super::light::{inverse, Curve};
 use crate::header::ColorInfo;
 
 /// Red, green and blue in the color space of profiles (XYZ), for sRGB, Display P3 and BT.2020.
@@ -10,37 +11,50 @@ const PRIMARIES: [(u8, [[f64; 3]; 3]); 3] = [
     (9, [[0.6735, 0.2790, -0.0019], [0.1657, 0.6753, 0.0300], [0.1251, 0.0456, 0.7969]]),
 ];
 
-/// The colors of a profile, if it has known primaries and the transfer function of sRGB. This covers
-/// the profiles of most photos.
+/// Changes colors for the white of profiles (D50) to those for the usual white of screens (D65),
+/// with the method that profiles use for this (Bradford).
+const TO_D65: [[f64; 3]; 3] = [
+    [0.9555766, -0.0230393, 0.0631636],
+    [-0.0282895, 1.0099416, 0.0210077],
+    [0.0122982, -0.0204830, 1.3299098],
+];
+
+/// A profile for red, green and blue without any tables for whole colors.
+#[derive(Clone, Debug)]
+pub(super) struct Profile {
+    /// The matrix that turns light into the colors of the CIE (XYZ), for the usual white (D65).
+    pub to_xyz: [[f64; 3]; 3],
+    pub curves: [Curve; 3],
+}
+
+impl Profile {
+    /// Gives nothing for other kinds of profiles, and for damaged ones.
+    pub fn parse(profile: &[u8]) -> Option<Self> {
+        let (colors, curves) = colors_and_curves(profile)?;
+        let to_xyz = TO_D65
+            .map(|row| colors.map(|color| row.iter().zip(color).map(|(a, b)| a * b).sum::<f64>()));
+        // Without a usable inverse, there is no way back from other colors.
+        let factors = inverse(&to_xyz);
+        let is_usable = factors.as_flattened().iter().all(|factor| factor.abs() < 1000.0);
+        is_usable.then_some(Profile { to_xyz, curves })
+    }
+}
+
+/// The colors of a profile, if a few numbers say the same. These can be in the profile itself, which
+/// is usual for HDR. Otherwise, it needs known primaries and the transfer function of sRGB. This
+/// covers the profiles of most photos.
 pub(super) fn find_color(profile: &[u8]) -> Option<ColorInfo> {
-    if profile.get(16..24)? != b"RGB XYZ " {
+    if let Some(&[primaries, transfer, ..]) =
+        find_tag(profile, b"cicp").and_then(|tag| tag.strip_prefix(b"cicp\0\0\0\0"))
+    {
+        // 2 stands for something unknown.
+        if profile.get(16..20)? == b"RGB " && primaries != 2 && transfer != 2 {
+            return Some(ColorInfo { primaries, transfer, ..ColorInfo::SRGB });
+        }
+    }
+    let (colors, curves) = colors_and_curves(profile)?;
+    if !curves.iter().all(is_srgb) {
         return None;
-    }
-    let tag = |name: &[u8; 4]| {
-        let mut r = Reader::new(profile.get(128..)?);
-        for _ in 0..r.u32().ok()?.min(100) {
-            let (kind, start, size) = (r.kind().ok()?, r.u32().ok()?, r.u32().ok()?);
-            if &kind == name {
-                return profile.get(start as usize..)?.get(..size as usize);
-            }
-        }
-        None
-    };
-    if tag(b"A2B0").is_some() || tag(b"A2B1").is_some() {
-        // Tables count more than the numbers here.
-        return None;
-    }
-    let mut colors = [[0.0; 3]; 3];
-    for (color, name) in colors.iter_mut().zip([b"rXYZ", b"gXYZ", b"bXYZ"]) {
-        let mut r = Reader::new(tag(name)?.strip_prefix(b"XYZ \0\0\0\0")?);
-        for value in color {
-            *value = fixed(&mut r)?;
-        }
-    }
-    for name in [b"rTRC", b"gTRC", b"bTRC"] {
-        if !is_srgb(tag(name)?)? {
-            return None;
-        }
     }
     let is_close = |expected: &[[f64; 3]; 3]| {
         let pairs = colors.as_flattened().iter().zip(expected.as_flattened());
@@ -50,59 +64,90 @@ pub(super) fn find_color(profile: &[u8]) -> Option<ColorInfo> {
     Some(ColorInfo { primaries: *primaries, ..ColorInfo::SRGB })
 }
 
+fn find_tag<'a>(profile: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
+    let mut r = Reader::new(profile.get(128..)?);
+    for _ in 0..r.u32().ok()?.min(100) {
+        let (kind, start, size) = (r.kind().ok()?, r.u32().ok()?, r.u32().ok()?);
+        if &kind == name {
+            return profile.get(start as usize..)?.get(..size as usize);
+        }
+    }
+    None
+}
+
+/// Red, green and blue in the color space of profiles, and their curves.
+fn colors_and_curves(profile: &[u8]) -> Option<([[f64; 3]; 3], [Curve; 3])> {
+    if profile.get(16..24)? != b"RGB XYZ " {
+        return None;
+    }
+    if find_tag(profile, b"A2B0").is_some() || find_tag(profile, b"A2B1").is_some() {
+        // Tables count more than the numbers here.
+        return None;
+    }
+    let color = |name| {
+        let mut r = Reader::new(find_tag(profile, name)?.strip_prefix(b"XYZ \0\0\0\0")?);
+        Some([fixed(&mut r)?, fixed(&mut r)?, fixed(&mut r)?])
+    };
+    let curve = |name| parse_curve(find_tag(profile, name)?);
+    Some((
+        [color(b"rXYZ")?, color(b"gXYZ")?, color(b"bXYZ")?],
+        [curve(b"rTRC")?, curve(b"gTRC")?, curve(b"bTRC")?],
+    ))
+}
+
 /// A number with 16 bits after the point.
 fn fixed(r: &mut Reader) -> Option<f64> {
     Some(f64::from(r.u32().ok()? as i32) / 65536.0)
 }
 
-/// Whether a curve is close to that of sRGB.
-fn is_srgb(curve: &[u8]) -> Option<bool> {
-    let mut r = Reader::new(curve.get(8..)?);
-    let is_close = |light: &dyn Fn(f64) -> Option<f64>| {
-        (0..=32).try_fold(true, |is_close, i| {
-            let sample = f64::from(i) / 32.0;
-            let expected = match sample <= 0.04045 {
-                true => sample / 12.92,
-                false => ((sample + 0.055) / 1.055).powf(2.4),
-            };
-            Some(is_close && (light(sample)? - expected).abs() < 0.002)
-        })
-    };
-    match &curve[..4] {
+fn parse_curve(data: &[u8]) -> Option<Curve> {
+    let mut r = Reader::new(data.get(8..)?);
+    // The names of the numbers are those of the standard.
+    let [gamma, a, b, c, d, e, f] = match &data[..4] {
         b"para" => {
             let kind = r.u16().ok()?;
             r.u16().ok()?;
-            if kind != 3 {
-                return Some(false);
-            }
-            let mut values = [0.0; 5];
-            for value in &mut values {
+            let count = *[1, 3, 4, 5, 7].get(usize::from(kind))?;
+            let mut values = [0.0; 7];
+            for value in &mut values[..count] {
                 *value = fixed(&mut r)?;
             }
-            let [gamma, a, b, c, d] = values;
-            is_close(&|sample| {
-                Some(if sample >= d { (a * sample + b).powf(gamma) } else { c * sample })
-            })
-        }
-        b"curv" => {
-            let count = r.u32().ok()? as usize;
-            if count < 16 {
-                // Nothing, or a single power
-                return Some(false);
+            let [gamma, a, b, c, ..] = values;
+            match kind {
+                0 => [gamma, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                1 | 2 if a > 0.0 => [gamma, a, b, 0.0, -b / a, c, c],
+                _ => values,
             }
-            let values = r.rest().get(..count.checked_mul(2)?)?;
-            is_close(&|sample| {
-                let place = sample * (count - 1) as f64;
-                let value = |i: usize| {
-                    let bytes = values.get(2 * i..2 * i + 2)?;
-                    Some(f64::from(u16::from_be_bytes([bytes[0], bytes[1]])) / 65535.0)
-                };
-                let (low, high) = (value(place as usize)?, value(place.ceil() as usize)?);
-                Some(low + (high - low) * place.fract())
-            })
         }
-        _ => Some(false),
-    }
+        b"curv" => match r.u32().ok()? as usize {
+            0 => [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            1 => [f64::from(r.u16().ok()?) / 256.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            count => {
+                let values = r.rest().get(..count.checked_mul(2)?)?.chunks_exact(2);
+                let table: Vec<_> = values
+                    .map(|bytes| f32::from(u16::from_be_bytes([bytes[0], bytes[1]])) / 65535.0)
+                    .collect();
+                return table.is_sorted().then_some(Curve::Table(table));
+            }
+        },
+        _ => return None,
+    };
+    let is_rising = gamma > 0.0 && a > 0.0 && c >= 0.0;
+    let [gamma, scale, offset, slope, start, high, low] =
+        [gamma, a, b, c, d, e, f].map(|value| value as f32);
+    is_rising.then_some(Curve::Power { gamma, scale, offset, high, start, slope, low })
+}
+
+/// Whether a curve is close to that of sRGB.
+fn is_srgb(curve: &Curve) -> bool {
+    (0..=32).all(|i| {
+        let sample = i as f32 / 32.0;
+        let expected = match sample <= 0.04045 {
+            true => sample / 12.92,
+            false => ((sample + 0.055) / 1.055).powf(2.4),
+        };
+        (curve.decode(sample) - expected).abs() < 0.002
+    })
 }
 
 #[cfg(test)]

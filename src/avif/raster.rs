@@ -5,7 +5,7 @@ use crate::error::{DecodeError, Result};
 use std::ops::Range;
 
 /// The type of a sample: `u8` or `u16`.
-pub(super) trait Sample: Copy + Default + Send + Sync {
+pub(super) trait Sample: Copy + Default + Send + Sync + Into<u16> {
     fn from_u16(value: u16) -> Self;
 }
 
