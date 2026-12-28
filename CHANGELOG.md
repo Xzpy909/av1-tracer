@@ -22,6 +22,7 @@ them apart. New since the encoder got speed levels:
 - `av1enc` and `ppm2avif` show progress and a summary, and have `--quiet`, `--help` and `--version`
 - `av1dec`, `av1info` and `avif2ppm` have `--version`
 - Each version has a codename, which all programs show next to the number
+- `NOTICE` says whom to give credit if you pass on av1-tracer
 - Programs for Windows, Linux and macOS to download with each version
 - `Plane::rows_of_bytes` gives the samples of decoded videos with 8 bits as bytes
 - Faster decoding of videos, most of all with 8 bits, which also need less memory

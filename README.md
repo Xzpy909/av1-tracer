@@ -85,3 +85,6 @@ tables in `src/tables` are taken from it. The part for images follows the
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
 [MIT license](LICENSE-MIT), at your option.
+
+If you pass on av1-tracer or a program that contains it, please give credit: keep the copyright line and
+the text of the license that you chose. With the Apache License, [NOTICE](NOTICE) belongs to it too.
