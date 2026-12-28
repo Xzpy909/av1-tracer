@@ -41,3 +41,6 @@ everything in them, also gain maps. If all encoders get about the same time, vid
 are 5 to 10 % smaller than those from SVT-AV1 and libaom, photos are 2 to 7 % smaller than those
 from libaom with `tune=iq`, and screenshots 12 to 18 %. Videos with the same PSNR are larger, see
 [Speed and size of the encoder](encoder-benchmarks.md).
+
+Videos can have the metadata of HDR10, HDR10+ and Dolby Vision. The encoder does not convert it from
+one Dolby Vision profile to another, and the decoder skips it.

@@ -36,6 +36,16 @@ impl BitWriter {
         self.bits(value as u32 & ((1 << count) - 1), count);
     }
 
+    /// Whether the last byte is full.
+    pub fn is_aligned(&self) -> bool {
+        self.free == 0
+    }
+
+    /// Fills up the last byte with zeros.
+    pub fn align(&mut self) {
+        self.free = 0;
+    }
+
     /// The bytes. The last one is filled up with zeros.
     pub fn finish(self) -> Vec<u8> {
         self.bytes
@@ -55,6 +65,7 @@ pub(super) fn write_obu(kind: ObuKind, payload: &[u8], output: &mut Vec<u8>) {
         ObuKind::TemporalDelimiter => 2,
         ObuKind::FrameHeader => 3,
         ObuKind::TileGroup => 4,
+        ObuKind::Metadata => 5,
         ObuKind::Frame => 6,
         ObuKind::RedundantFrameHeader => 7,
         ObuKind::TileList => 8,

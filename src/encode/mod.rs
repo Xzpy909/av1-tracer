@@ -13,6 +13,7 @@ mod filters;
 mod frame;
 mod grain;
 mod group;
+mod hdr;
 mod headers;
 mod importance;
 mod levels;
@@ -56,6 +57,7 @@ pub(crate) use effort::DEFAULT_SPEED;
 use effort::{Cleaning, FASTEST};
 use frame::{encode_frame, Original, Sources};
 use group::{Slots, GROUP_SIZE};
+pub use hdr::{ContentLight, DolbyVision, Hdr10Plus, MasteringDisplay};
 use motion::guess_motion;
 use palette::few_colors;
 pub use progress::{ImageContent, ImageFormat, ImageProgress, Progress};
@@ -103,6 +105,15 @@ pub struct EncoderSettings {
     /// Parts of the video that should look better or worse. If a frame is in several of them, the
     /// last one counts.
     pub zones: Vec<Zone>,
+    /// The screen that an HDR video was made on. Players use this and the next three to show the
+    /// video on other screens. They change nothing about the frames.
+    pub mastering_display: Option<MasteringDisplay>,
+    /// How bright an HDR video gets.
+    pub content_light: Option<ContentLight>,
+    /// HDR10+ metadata for each frame.
+    pub hdr10_plus: Option<Hdr10Plus>,
+    /// Dolby Vision metadata for each frame. A video can have this and HDR10+ at the same time.
+    pub dolby_vision: Option<DolbyVision>,
     /// Largest number of threads to use, by default one per CPU core. The result does not depend
     /// on it.
     pub threads: usize,
@@ -118,6 +129,10 @@ impl Default for EncoderSettings {
             screen_content: None,
             film_grain: 0,
             zones: Vec::new(),
+            mastering_display: None,
+            content_light: None,
+            hdr10_plus: None,
+            dolby_vision: None,
             threads: default_threads(),
         }
     }

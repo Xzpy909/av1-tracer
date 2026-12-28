@@ -9,6 +9,7 @@ use super::effort::Cleaning;
 use super::frame::{encode_frame, Original, Sources};
 use super::grain::Noise;
 use super::group::{self, PlannedFrame, References, Slots, Step, BASE_LEVEL, GROUP_SIZE};
+use super::hdr;
 use super::headers;
 use super::importance::{self, Comparison, Importance};
 use super::palette::has_sharp_shapes;
@@ -92,6 +93,10 @@ pub(super) struct Work {
     pub count: usize,
     pub is_key: bool,
     pub step: f32,
+    /// What goes in front of everything else: the sequence header and facts about the whole video.
+    start: Vec<u8>,
+    /// What goes right before each frame when it is shown.
+    metadata: Vec<Vec<u8>>,
     importance: Job<()>,
     parts: Vec<Part>,
 }
@@ -110,7 +115,13 @@ impl Section {
         });
         let parts = vec![Part::Encoded(job, true)];
         let (first, step) = (section.first_number, section.step);
-        (Work { first, count: 1, is_key: true, step, importance, parts }, compared)
+        let mut start = Vec::new();
+        let header = headers::write_sequence(&section.sequence);
+        write_obu(ObuKind::SequenceHeader, &header, &mut start);
+        hdr::write_static(&section.settings, &mut start);
+        let metadata = section.metadata(1);
+        let work = Work { first, count: 1, is_key: true, step, start, metadata, importance, parts };
+        (work, compared)
     }
 
     /// Starts to encode the first frames as a group. `known` comes from the last section if that is
@@ -165,7 +176,14 @@ impl Section {
             });
         }
         let (first, step) = (section.first_number, section.step);
-        Work { first, count, is_key: false, step, importance, parts }
+        let (start, metadata) = (Vec::new(), section.metadata(count));
+        Work { first, count, is_key: false, step, start, metadata, importance, parts }
+    }
+
+    /// The metadata of the first frames.
+    fn metadata(&self, count: usize) -> Vec<Vec<u8>> {
+        let numbers = self.first_number..self.first_number + count;
+        numbers.map(|number| hdr::frame_units(&self.settings, number)).collect()
     }
 
     /// Starts to encode a frame as soon as those that it needs are there.
@@ -299,8 +317,6 @@ impl Section {
         let sequence = &self.sequence;
         let mut quality = self.choose_quality(0, 0, threads);
         quality.noise = self.find_noise(threads);
-        let mut data = Vec::new();
-        write_obu(ObuKind::SequenceHeader, &headers::write_sequence(sequence), &mut data);
         let cleaned = self.clean(0, quality.base, threads);
         let original = cleaned.as_ref().unwrap_or(&self.frames[0]);
         let is_screen = self.is_screen(0, threads);
@@ -319,7 +335,7 @@ impl Section {
             ..key_frame_header(sequence, original.picture.size, quality.base)
         };
         let sources = repeats.map_or(Sources::Nowhere, Sources::SameFrame);
-        let (frame, reference) = encode_frame(
+        let (data, reference) = encode_frame(
             original,
             sequence,
             header,
@@ -328,7 +344,6 @@ impl Section {
             self.settings.speed,
             threads,
         );
-        data.extend(frame);
         let frame = shown_frame(&reference);
         let facts = facts(&data, &reference, 0);
         planned.store(reference, threads);
@@ -420,8 +435,8 @@ fn shown_frame(reference: &Reference) -> Frame {
 }
 
 impl Work {
-    /// Waits until everything is encoded, and adds the packets. Gives the number of bytes, with a
-    /// guess for frames that were left out.
+    /// Waits until everything is encoded, and adds the packets. Gives the number of bytes without
+    /// metadata, and with a guess for frames that were left out.
     pub fn finish(self, packets: &mut Vec<Packet>) -> usize {
         /// How large a frame that no others depend on is, compared with those of the level below.
         const LEAF_SIZE: f32 = 0.55;
@@ -430,16 +445,21 @@ impl Work {
         // The number of bytes and of frames on each level
         let mut levels = [(0, 0); 8];
         let (mut data, mut contents) = (Vec::new(), Vec::new());
+        let mut metadata = self.metadata.into_iter();
         for part in self.parts {
             if data.is_empty() {
                 write_obu(ObuKind::TemporalDelimiter, &[], &mut data);
+                data.extend_from_slice(&self.start);
             }
+            let is_shown = !matches!(part, Part::Encoded(_, false));
+            let metadata = if is_shown { metadata.next() } else { None }.unwrap_or_default();
             let frame = match part {
                 Part::Encoded(job, is_shown) => {
                     let (new, frame, facts) = job.finish();
                     let level = &mut levels[facts.layer];
                     *level = (level.0 + new.len(), level.1 + 1);
                     contents.push(facts);
+                    data.extend_from_slice(&metadata);
                     data.extend_from_slice(&new);
                     if !is_shown {
                         continue;
@@ -447,6 +467,7 @@ impl Work {
                     frame
                 }
                 Part::ShownAgain(frame, slot) => {
+                    data.extend_from_slice(&metadata);
                     let header = headers::write_shown_again(slot);
                     write_obu(ObuKind::FrameHeader, &header, &mut data);
                     let stored = frame.stored().expect("the frame was encoded before");
@@ -460,7 +481,7 @@ impl Work {
                 }
             };
             let (data, contents) = (std::mem::take(&mut data), std::mem::take(&mut contents));
-            size += data.len();
+            size += data.len() - metadata.len();
             packets.push(Packet { data, frame, contents });
         }
         size

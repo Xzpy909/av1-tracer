@@ -245,6 +245,46 @@ factors in place of percents:
 av1enc --zones 0,239,b=1.5/5000,5999,q=160 input.y4m output.ivf
 ```
 
+### HDR videos
+
+A video says with a few numbers what its colors mean. `Frame::new` gets them as a `ColorInfo`. Facts
+about the screen that the video was made on, HDR10+ and Dolby Vision are in the settings:
+
+```rust
+use av1_tracer::{ChromaPosition, ColorInfo, ContentLight, DolbyVision, Hdr10Plus};
+
+let color = ColorInfo {
+    full_range: false,
+    chroma_position: ChromaPosition::Colocated,
+    ..ColorInfo::HDR // BT.2020 with PQ
+};
+let display = "G(0.265,0.69)B(0.15,0.06)R(0.68,0.32)WP(0.3127,0.329)L(1000,0.0001)";
+settings.mastering_display = Some(display.parse()?);
+settings.content_light = Some(ContentLight { max_pixel: 1000, max_frame_average: 400 });
+settings.hdr10_plus = Some(Hdr10Plus::from_json(&json)?);
+settings.dolby_vision = Some(DolbyVision::from_rpu(&rpu)?);
+```
+
+`hdr10plus_tool extract` and `dovi_tool extract-rpu` make the two files from another video. They have
+an entry for each frame. If the new video is longer, the last entry counts for the rest. Nothing in
+the Dolby Vision metadata is changed. AV1 has no second layer, so metadata with profile 7, which most
+discs have, should become profile 8.1 first: `dovi_tool -m 2 extract-rpu`.
+
+With `av1enc`:
+
+```text
+av1enc --primaries bt2020 --transfer pq --matrix bt2020nc --chroma topleft
+       --master-display "G(0.265,0.69)B(0.15,0.06)R(0.68,0.32)WP(0.3127,0.329)L(1000,0.0001)"
+       --max-cll 1000,400 --hdr10plus video.json --dolby-vision video.rpu input.y4m output.ivf
+```
+
+Always set the colors, because `.y4m` files do not have them. The names are those of FFmpeg, and the
+numbers of ITU-T H.273 work too. The metadata counts for `--bitrate`, and it stays with its frame if
+there are zones or two passes. `mkvmerge` 79 or later turns the file into a Matroska file that says
+that it has Dolby Vision.
+
+This was checked with FFmpeg and dav1d, which find the right metadata at each frame, but not on a TV.
+
 ## Speed
 
 `EncoderSettings::speed` and `avif::EncodeOptions::speed` are numbers from 0 to 9. With 0, files get
