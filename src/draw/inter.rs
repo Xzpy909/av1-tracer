@@ -12,25 +12,26 @@ use crate::predict::inter::{
 };
 use crate::predict::intra::IntraMode;
 use crate::predict::warp::Warp;
+use crate::sample::Sample;
 use crate::tile::{Compound, MotionMode, PlannedBlock, WarpSamples};
 
 /// Space for predictions that will be combined.
-pub(super) struct Predictions {
-    buffers: Buffers,
+pub(super) struct Predictions<T> {
+    buffers: Buffers<T>,
     /// Two predictions with more precision than samples.
     parts: [Vec<i16>; 2],
     /// A prediction that is mixed with what is already in the frame.
-    other: Vec<u16>,
+    other: Vec<T>,
     mask: Box<Mask>,
 }
 
-impl Default for Predictions {
+impl<T: Sample> Default for Predictions<T> {
     fn default() -> Self {
         const AREA: usize = MAX_SIZE * MAX_SIZE;
         Predictions {
             buffers: Buffers::default(),
             parts: [vec![0; AREA], vec![0; AREA]],
-            other: vec![0; AREA],
+            other: vec![T::default(); AREA],
             mask: Box::new([0; AREA]),
         }
     }
@@ -46,7 +47,7 @@ struct Area {
     height: usize,
 }
 
-impl Painter<'_> {
+impl<T: Sample> Painter<'_, T> {
     /// Predicts all planes of a block. If it is warped, this takes the next samples.
     pub fn predict_inter<'s>(
         &mut self,
@@ -285,7 +286,7 @@ impl Painter<'_> {
         let picture = &self.drawing.picture;
         let grid = &mut self.planes[area.plane];
         let copy = &mut self.predictions.other;
-        copy.resize(MAX_SIZE * MAX_SIZE + 2 * MAX_SIZE + 1, 0);
+        copy.resize(MAX_SIZE * MAX_SIZE + 2 * MAX_SIZE + 1, T::default());
         for (row, copy) in source.rows().zip(copy.chunks_exact_mut(source.columns().len())) {
             let band = picture.band_of(row, shifts.1);
             let samples = match row >= first_line {
@@ -300,8 +301,8 @@ impl Painter<'_> {
 }
 
 /// Predicts an area from one of the reference frames of a block.
-struct Predictor<'a, 'b> {
-    drawing: &'a Drawing,
+struct Predictor<'a, 'b, T> {
+    drawing: &'a Drawing<T>,
     block: &'b PlannedBlock,
     /// The block whose vectors are used.
     source: &'b BlockInfo,
@@ -310,7 +311,7 @@ struct Predictor<'a, 'b> {
     warp: Option<&'b Warp>,
 }
 
-impl<'a> Predictor<'a, '_> {
+impl<'a, T: Sample> Predictor<'a, '_, T> {
     fn reference(&self, list: usize) -> Option<(usize, &'a Picture)> {
         let reference = self.source.references[list];
         let index = usize::try_from(reference).ok()?;
@@ -325,7 +326,7 @@ impl<'a> Predictor<'a, '_> {
     fn predict<R: Rounding>(
         &self,
         list: usize,
-        buffers: &mut Buffers,
+        buffers: &mut Buffers<T>,
         rounding: R,
         output: &mut [R::Sample],
         stride: usize,
@@ -343,7 +344,7 @@ impl<'a> Predictor<'a, '_> {
             None
         };
         match warp {
-            Some(warp) => warp.predict(
+            Some(warp) => warp.predict::<T, R>(
                 &self.plane(reference),
                 (area.row, area.column),
                 (area.width, area.height),
@@ -361,7 +362,7 @@ impl<'a> Predictor<'a, '_> {
     fn predict_block<R: Rounding>(
         &self,
         list: usize,
-        buffers: &mut Buffers,
+        buffers: &mut Buffers<T>,
         rounding: R,
         output: &mut [R::Sample],
         stride: usize,
@@ -384,7 +385,7 @@ impl<'a> Predictor<'a, '_> {
     }
 }
 
-impl Drawing {
+impl<T> Drawing<T> {
     /// Weights for two predictions, depending on how far away their frames are. The sum is 16.
     fn distance_weights(&self, references: [i8; 2]) -> [i32; 2] {
         const WEIGHTS: [[i32; 2]; 4] = [[9, 7], [11, 5], [12, 4], [13, 3]];

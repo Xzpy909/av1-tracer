@@ -1,6 +1,7 @@
 //! Prediction along a direction from the samples above and to the left of a block.
 
 use super::intra::{with_width, Edge, EdgeFilter, IntraPredictor, MAX_LENGTH, START};
+use crate::sample::Sample;
 use crate::simd::{dispatch, Aligned, Ints, RowsMut, Shorts, Simd};
 
 /// How far to move along the edge for each step away from it, in units of 1/64 sample. The index
@@ -36,22 +37,22 @@ struct Preparation {
 
 dispatch! {
     /// Predicts a block. The angle is 90 for straight down, and 180 for to the right.
-    pub(super) fn predict(
+    pub(super) fn predict[T: Sample](
         predictor: &IntraPredictor,
         angle: usize,
         filter: Option<EdgeFilter>,
-        output: &mut [u16],
+        output: &mut [T],
         stride: usize,
     ) = predict_any;
 }
 
 #[inline(always)]
-fn predict_any<S: Simd>(
+fn predict_any<S: Simd, T: Sample>(
     simd: S,
     predictor: &IntraPredictor,
     angle: usize,
     filter: Option<EdgeFilter>,
-    output: &mut [u16],
+    output: &mut [T],
     stride: usize,
 ) {
     let width = predictor.width();
@@ -76,11 +77,11 @@ fn predict_any<S: Simd>(
 
 /// Copies the samples above or to the left.
 #[inline(always)]
-fn straight<S: Simd, const W: usize, const N: usize, const COUNT: usize>(
+fn straight<S: Simd, T: Sample, const W: usize, const N: usize, const COUNT: usize>(
     simd: S,
     predictor: &IntraPredictor,
     is_down: bool,
-    output: &mut [u16],
+    output: &mut [T],
     stride: usize,
 ) {
     let mut output = RowsMut::<_, W>::new((output, stride), predictor.height());
@@ -279,12 +280,12 @@ fn follow<S: Simd, const N: usize>(simd: S, side: &Side, position: i32) -> S::Sh
 
 /// Predicts from the samples above. The angle is below 90.
 #[inline(always)]
-fn from_above<S: Simd, const W: usize, const N: usize, const COUNT: usize>(
+fn from_above<S: Simd, T: Sample, const W: usize, const N: usize, const COUNT: usize>(
     simd: S,
     height: usize,
     angle: usize,
     side: &mut Side,
-    output: &mut [u16],
+    output: &mut [T],
     stride: usize,
 ) {
     let mut output = RowsMut::<_, W>::new((output, stride), height);
@@ -306,12 +307,12 @@ fn from_above<S: Simd, const W: usize, const N: usize, const COUNT: usize>(
 /// Predicts from the samples to the left. The angle is above 90. If it is below 180, the upper
 /// right part of the result does not count.
 #[inline(always)]
-fn from_left<S: Simd, const W: usize, const N: usize, const COUNT: usize>(
+fn from_left<S: Simd, T: Sample, const W: usize, const N: usize, const COUNT: usize>(
     simd: S,
     height: usize,
     angle: usize,
     side: &Side,
-    output: &mut [u16],
+    output: &mut [T],
     stride: usize,
 ) {
     let simd = simd.four();
@@ -355,12 +356,12 @@ fn from_left<S: Simd, const W: usize, const N: usize, const COUNT: usize>(
 /// Predicts the upper right part of a block from the samples above. The angle is between 90 and
 /// 180. The rest is already there.
 #[inline(always)]
-fn mix_above<S: Simd, const W: usize, const N: usize, const COUNT: usize>(
+fn mix_above<S: Simd, T: Sample, const W: usize, const N: usize, const COUNT: usize>(
     simd: S,
     height: usize,
     angle: usize,
     side: &Side,
-    output: &mut [u16],
+    output: &mut [T],
     stride: usize,
 ) {
     let mut output = RowsMut::<_, W>::new((output, stride), height);

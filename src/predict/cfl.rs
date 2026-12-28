@@ -3,6 +3,7 @@
 use crate::block::{BlockSize, TxSize};
 use crate::grid::Grid;
 use crate::header::FrameSize;
+use crate::sample::Sample;
 
 /// By how much luma samples differ from their average, for the area of a color transform.
 pub(crate) struct LumaChanges {
@@ -38,9 +39,9 @@ pub(crate) fn luma_end(
 impl LumaChanges {
     /// Looks at the luma samples for an area of a color plane, whose place is in units of 4
     /// samples of that plane. `end` is where the luma samples end.
-    pub fn update(
+    pub fn update<T: Sample>(
         &mut self,
-        luma: &Grid<u16>,
+        luma: &Grid<T>,
         (row, column): (usize, usize),
         size: TxSize,
         (shift_x, shift_y): (usize, usize),
@@ -66,11 +67,12 @@ impl LumaChanges {
             if shift_x > 0 {
                 let pairs = upper.chunks_exact(2).zip(lower.chunks_exact(2));
                 for (value, (upper, lower)) in output.iter_mut().zip(pairs) {
-                    *value = ((upper[0] + upper[1] + lower[0] + lower[1]) << 1) as i16;
+                    let samples = [upper[0], upper[1], lower[0], lower[1]].map(T::to_i16);
+                    *value = samples.iter().sum::<i16>() << 1;
                 }
             } else {
                 for (value, (upper, lower)) in output.iter_mut().zip(upper.iter().zip(lower)) {
-                    *value = ((upper + lower) << 2) as i16;
+                    *value = (upper.to_i16() + lower.to_i16()) << 2;
                 }
             }
             // Behind the end, the last one is repeated.
@@ -96,7 +98,7 @@ impl LumaChanges {
     }
 
     /// Changes color samples by `alpha` / 8 times the difference.
-    pub fn add(&self, alpha: i8, output: &mut [u16], stride: usize, bit_depth: u8) {
+    pub fn add<T: Sample>(&self, alpha: i8, output: &mut [T], stride: usize, bit_depth: u8) {
         let alpha = i32::from(alpha);
         let max = (1 << bit_depth) - 1;
         let rows = output.chunks_mut(stride).zip(self.values().chunks_exact(self.width));
@@ -105,7 +107,7 @@ impl LumaChanges {
                 let change = alpha * i32::from(value);
                 // Rounded to the nearest number, and away from zero in the middle
                 let change = ((change.abs() + 32) >> 6) * change.signum();
-                *sample = (i32::from(*sample) + change).clamp(0, max) as u16;
+                *sample = T::new((sample.to_i32() + change).clamp(0, max));
             }
         }
     }

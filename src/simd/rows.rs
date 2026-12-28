@@ -70,6 +70,71 @@ impl<'a, T, const W: usize> RowsMut<'a, T, W> {
         // another row, because that would still borrow `self`.
         unsafe { &mut *self.start.add(y * self.stride).cast() }
     }
+
+    /// The block for reading.
+    #[inline(always)]
+    pub fn as_rows(&self) -> Rows<'_, T, W> {
+        Rows { start: self.start, stride: self.stride, height: self.height, values: PhantomData }
+    }
+}
+
+/// A block with the 2 rows and columns around it on each side.
+pub(crate) struct Surroundings<'a, T, const W: usize> {
+    block: Rows<'a, T, W>,
+}
+
+/// A distance of up to 2 rows and 2 columns.
+#[derive(Clone, Copy)]
+pub(crate) struct Offset {
+    y: isize,
+    x: isize,
+}
+
+impl Offset {
+    pub const fn new(y: isize, x: isize) -> Self {
+        assert!(-2 <= y && y <= 2 && -2 <= x && x <= 2);
+        Offset { y, x }
+    }
+
+    /// The same distance in the opposite direction.
+    pub const fn turned(self) -> Self {
+        Offset { y: -self.y, x: -self.x }
+    }
+
+    #[cfg(test)]
+    pub fn position(self) -> (isize, isize) {
+        (self.y, self.x)
+    }
+}
+
+impl<'a, T: Copy, const W: usize> Surroundings<'a, T, W> {
+    /// `place` is where the block starts in the array.
+    #[inline(always)]
+    pub fn new((values, stride): (&'a [T], usize), place: usize, height: usize) -> Self {
+        let is_inside = (stride.checked_mul(2))
+            .and_then(|rows| Some((rows.checked_add(2)?, rows.checked_add(W + 2)?)))
+            .is_some_and(|(before, behind)| {
+                place >= before
+                    && place <= values.len()
+                    && is_large_enough(values.len() - place, stride, behind, height)
+            });
+        assert!(is_inside);
+        Surroundings { block: Rows::new((&values[place..], stride), height) }
+    }
+
+    /// The block itself.
+    #[inline(always)]
+    pub fn block(&self) -> Rows<'a, T, W> {
+        self.block
+    }
+
+    /// The samples at a distance from those of the block.
+    #[inline(always)]
+    pub fn at(&self, offset: Offset) -> Rows<'a, T, W> {
+        let distance = (offset.y * self.block.stride as isize).wrapping_add(offset.x);
+        // `new` checked that these rows are in the array too, for all distances there are.
+        Rows { start: self.block.start.wrapping_offset(distance), ..self.block }
+    }
 }
 
 /// Lines of values at even distances in an array. Their length does not have to be a constant like

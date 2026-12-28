@@ -178,6 +178,8 @@ struct Upsampler {
     middle: u16,
     /// A row between two rows of color samples, with one more sample at both ends.
     row: Vec<u16>,
+    /// The rows of color samples, if they have to be converted.
+    buffers: [Vec<u16>; 2],
 }
 
 impl Upsampler {
@@ -195,6 +197,7 @@ impl Upsampler {
             upsampling,
             middle: 1 << (u32::from(frame.bit_depth()) - 1 + CHROMA_FRACTION),
             row: Vec::new(),
+            buffers: Default::default(),
         }
     }
 
@@ -204,8 +207,10 @@ impl Upsampler {
         // The results fit into 16 bits, even if there is an overflow on the way.
         let center = |value: u16| value.wrapping_sub(middle) as i16;
         let (shift_x, shift_y) = self.layout.shifts();
+        let [first_buffer, second_buffer] = &mut self.buffers;
         if shift_x == 0 {
-            for (output, &sample) in output.iter_mut().zip(plane.row(y)) {
+            let row = plane.read_row(y, first_buffer);
+            for (output, &sample) in output.iter_mut().zip(row) {
                 *output = center(sample << CHROMA_FRACTION);
             }
             return;
@@ -214,8 +219,8 @@ impl Upsampler {
         let (first, weight) =
             if shift_y == 0 { (y as isize, 0) } else { neighbors(y, self.down, self.upsampling) };
         let last = plane.height() - 1;
-        let above = plane.row(first.max(0) as usize);
-        let below = plane.row(((first + 1) as usize).min(last));
+        let above = plane.read_row(first.max(0) as usize, first_buffer);
+        let below = plane.read_row(((first + 1) as usize).min(last), second_buffer);
         self.row.clear();
         self.row.push(0);
         let mix = |(&above, &below): (&u16, &u16)| above * (4 - weight) + below * weight;
@@ -265,7 +270,8 @@ impl<'a> Alpha<'a> {
 
     /// Fills one of `height` rows, and changes the size if it is different.
     pub fn fill<T: Sample>(&self, y: usize, height: usize, output_depth: u8, output: &mut [T]) {
-        let row = self.plane.row(y * self.plane.height() / height);
+        let mut buffer = Vec::new();
+        let row = self.plane.read_row(y * self.plane.height() / height, &mut buffer);
         let max = (1 << output_depth) - 1;
         let (offset, range) = if self.full_range {
             (0, (1 << self.bit_depth) - 1)
@@ -317,12 +323,20 @@ pub(super) fn to_rgb<T: Sample>(
     let planes: Vec<Plane> = frame.planes().collect();
     let channels = if alpha.is_some() { 4 } else { 3 };
     let mut samples = vec![T::default(); width * height * channels];
+    // The others go through the upsampler.
+    let direct_planes = if let Conversion::Weights(_) = conversion { 1 } else { 3 };
     let convert = |(first, output): (usize, &mut [T])| {
         let mut upsampler = Upsampler::new(frame, format.upsampling);
         let mut chroma = [vec![0; width], vec![0; width]];
+        let mut buffers = [const { Vec::new() }; 3];
         let mut opacity = vec![T::default(); if alpha.is_some() { width } else { 0 }];
         for (y, output) in (first..).zip(output.chunks_exact_mut(width * channels)) {
-            let luma = planes[0].row(y);
+            let mut rows = [&[][..]; 3];
+            let sources = planes.iter().zip(&mut buffers).take(direct_planes);
+            for (row, (plane, buffer)) in rows.iter_mut().zip(sources) {
+                *row = plane.read_row(y, buffer);
+            }
+            let luma = rows[0];
             if let Some(alpha) = &alpha {
                 alpha.fill(y, height, output_depth, &mut opacity);
             }
@@ -337,13 +351,13 @@ pub(super) fn to_rgb<T: Sample>(
                         let [cb, cr] = &chroma;
                         matrix.convert(&luma, [&block(cb, start), &block(cr, start)])
                     }
-                    (Conversion::Planes, [_, blue, red]) => {
-                        [block(red.row(y), start), luma, block(blue.row(y), start)]
+                    (Conversion::Planes, [_, _, _]) => {
+                        [block(rows[2], start), luma, block(rows[1], start)]
                             .map(|plane: [u16; BLOCK]| plane.map(|sample| matrix.gray(sample)))
                     }
-                    (Conversion::LosslessYCgCo, [_, cg, co]) => lossless_ycgco(
+                    (Conversion::LosslessYCgCo, [_, _, _]) => lossless_ycgco(
                         &luma,
-                        [&block(cg.row(y), start), &block(co.row(y), start)],
+                        [&block(rows[1], start), &block(rows[2], start)],
                         frame.bit_depth(),
                         output_depth,
                     ),

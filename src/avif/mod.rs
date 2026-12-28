@@ -527,11 +527,16 @@ impl<'m, 'a> MainImage<'m, 'a> {
                 let size = FrameSize::new(grid.width, grid.height);
                 let whole = whole.get_or_insert_with(|| empty_planes(size, first.layout()));
                 let (row, column) = (i / grid.columns, i % grid.columns);
+                let mut buffer = Vec::new();
                 for (plane, output) in tile.planes().zip(whole) {
                     let (top, left) = (row * plane.height(), column * plane.width());
                     let width = plane.width().min(output.columns().end - left);
-                    for (y, samples) in (top..output.rows().end).zip(plane.rows()) {
-                        output.row_mut(y, left..left + width).copy_from_slice(&samples[..width]);
+                    let rows = plane.height().min(output.rows().end - top);
+                    for y in 0..rows {
+                        let samples = plane.read_row(y, &mut buffer);
+                        output
+                            .row_mut(top + y, left..left + width)
+                            .copy_from_slice(&samples[..width]);
                     }
                 }
             }

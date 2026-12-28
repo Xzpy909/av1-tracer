@@ -73,6 +73,24 @@ fn missing_key_frame() {
     assert_eq!(checksum(&frames), checksum(&decode(video("inter.ivf")).unwrap()));
 }
 
+/// Frames cannot be predicted from others with more bits per sample.
+#[test]
+fn other_kind_of_reference() {
+    let (first, second) = (packets(video("inter.ivf")), packets(video("inter-10-bits-grain.ivf")));
+    for (first, second) in [(&first, &second), (&second, &first)] {
+        // The new sequence header starts behind the two bytes of a temporal delimiter.
+        let start = &second[0][..4 + usize::from(second[0][3])];
+        assert_eq!((start[0], start[2]), (0x12, 0x0a));
+        for threads in [1, 4] {
+            let mut decoder = Decoder::new();
+            decoder.set_threads(threads);
+            decoder.decode(&first[0]).unwrap();
+            let result = decoder.decode(&[start, &second[1][2..]].concat());
+            assert!(matches!(result, Err(DecodeError::MissingReference)));
+        }
+    }
+}
+
 #[test]
 fn large_frames_can_be_refused() {
     let mut decoder = Decoder::new();

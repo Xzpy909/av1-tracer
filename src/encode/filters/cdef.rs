@@ -9,7 +9,7 @@ use crate::filter::cdef::{
 use crate::filter::CodedFrame;
 use crate::grid::Grid;
 use crate::header::{Cdef, CdefStrength, FrameHeader};
-use crate::simd::{dispatch, Ints, Rows, Shorts, Simd};
+use crate::simd::{dispatch, Ints, Rows, Shorts, Simd, Surroundings};
 
 /// The strengths to choose from: along the lines in a block, and across them. Others are rarely
 /// better than these. `try_rows` depends on their order.
@@ -250,12 +250,12 @@ fn try_rows<S: Simd, const W: usize>(
     height: usize,
 ) -> Results {
     let zero = simd.shorts(0);
-    let samples = Rows::<_, W>::new((&input.0[place..], input.1), height);
+    let input = Surroundings::<_, W>::new(input, place, height);
+    let samples = input.block();
     // Without a filter along the lines, their direction does not matter.
     let directions = [0, direction];
-    let along = neighbors::<W>(input, place, height, directions[1]);
-    let across = directions
-        .map(|direction| [2, 6].map(|turn| neighbors::<W>(input, place, height, direction + turn)));
+    let along = neighbors(&input, directions[1]);
+    let across = directions.map(|direction| [2, 6].map(|turn| neighbors(&input, direction + turn)));
     let mut source_sums = [simd.ints(0); 3];
     let mut sums = [[simd.ints(0); 3]; STRENGTHS.len()];
     for y in (0..height).step_by(2 * S::LANES / W) {

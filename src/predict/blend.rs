@@ -2,6 +2,7 @@
 
 use super::inter::{first_shift, to_i16, BIAS, MAX_SIZE};
 use crate::block::{mode, BlockSize};
+use crate::sample::Sample;
 use crate::simd::{dispatch, Ints, Rows, RowsMut, Shorts, Simd};
 
 /// Weights for the samples of a block, from 0 to 64, in rows of `MAX_SIZE`.
@@ -180,46 +181,46 @@ fn prediction_shift(bit_depth: u8) -> u32 {
 dispatch! {
     /// Combines two predictions with the same weights for all samples. The sum of the weights is
     /// 16.
-    pub(crate) fn mix(
+    pub(crate) fn mix[T: Sample](
         predictions: [&[i16]; 2],
         weights: [i32; 2],
         bit_depth: u8,
-        output: &mut [u16],
+        output: &mut [T],
         stride: usize,
         width: usize,
     ) = mix_any_width;
 }
 
 #[inline(always)]
-fn mix_any_width<S: Simd>(
+fn mix_any_width<S: Simd, T: Sample>(
     simd: S,
     predictions: [&[i16]; 2],
     weights: [i32; 2],
     bit_depth: u8,
-    output: &mut [u16],
+    output: &mut [T],
     stride: usize,
     width: usize,
 ) {
     let (four, eight) = (simd.four(), simd.eight());
     match width {
-        2 => mix_rows::<_, 2>(four, predictions, weights, bit_depth, output, stride, width),
-        4 => mix_rows::<_, 4>(four, predictions, weights, bit_depth, output, stride, width),
-        8 => mix_rows::<_, 8>(four, predictions, weights, bit_depth, output, stride, width),
+        2 => mix_rows::<_, T, 2>(four, predictions, weights, bit_depth, output, stride, width),
+        4 => mix_rows::<_, T, 4>(four, predictions, weights, bit_depth, output, stride, width),
+        8 => mix_rows::<_, T, 8>(four, predictions, weights, bit_depth, output, stride, width),
         17.. if S::LANES == 16 => {
-            mix_rows::<_, 32>(simd, predictions, weights, bit_depth, output, stride, width);
+            mix_rows::<_, T, 32>(simd, predictions, weights, bit_depth, output, stride, width);
         }
-        _ => mix_rows::<_, 16>(eight, predictions, weights, bit_depth, output, stride, width),
+        _ => mix_rows::<_, T, 16>(eight, predictions, weights, bit_depth, output, stride, width),
     }
 }
 
 /// Combines `W` samples at a time.
 #[inline(always)]
-fn mix_rows<S: Simd, const W: usize>(
+fn mix_rows<S: Simd, T: Sample, const W: usize>(
     simd: S,
     predictions: [&[i16]; 2],
     weights: [i32; 2],
     bit_depth: u8,
-    output: &mut [u16],
+    output: &mut [T],
     stride: usize,
     width: usize,
 ) {
@@ -243,12 +244,12 @@ fn mix_rows<S: Simd, const W: usize>(
 }
 
 /// Combines two predictions with a mask, which is made for luma samples.
-pub(crate) fn mix_with_mask(
+pub(crate) fn mix_with_mask<T: Sample>(
     predictions: [&[i16]; 2],
     mask: &Mask,
     shifts: (usize, usize),
     bit_depth: u8,
-    output: &mut [u16],
+    output: &mut [T],
     stride: usize,
     width: usize,
 ) {
@@ -264,7 +265,7 @@ pub(crate) fn mix_with_mask(
             let weight = i16::from(weight);
             let sum =
                 i32::from(first) * i32::from(weight) + i32::from(second) * i32::from(64 - weight);
-            *output = to_i16((sum + offset) >> shift).clamp(0, max) as u16;
+            *output = T::from_i16(to_i16((sum + offset) >> shift).clamp(0, max));
         }
     }
 }
@@ -292,11 +293,11 @@ fn weights_for_row(mask: &Mask, y: usize, shifts: (usize, usize), weights: &mut 
 }
 
 /// Mixes an inter prediction into an intra prediction, with a mask that is made for luma samples.
-pub(crate) fn mix_intra_with_mask(
-    inter: &[u16],
+pub(crate) fn mix_intra_with_mask<T: Sample>(
+    inter: &[T],
     mask: &Mask,
     shifts: (usize, usize),
-    output: &mut [u16],
+    output: &mut [T],
     stride: usize,
     width: usize,
 ) {
@@ -312,10 +313,10 @@ pub(crate) fn mix_intra_with_mask(
 
 /// Mixes an inter prediction into an intra prediction, which fades out with the distance from the
 /// edge that it comes from.
-pub(crate) fn mix_intra(
-    inter: &[u16],
+pub(crate) fn mix_intra<T: Sample>(
+    inter: &[T],
     intra_mode: u8,
-    output: &mut [u16],
+    output: &mut [T],
     stride: usize,
     (width, height): (usize, usize),
 ) {
@@ -335,9 +336,9 @@ pub(crate) fn mix_intra(
 }
 
 /// Mixes the prediction with the vector of the block above into the upper part of a block.
-pub(crate) fn mix_from_above(
-    other: &[u16],
-    output: &mut [u16],
+pub(crate) fn mix_from_above<T: Sample>(
+    other: &[T],
+    output: &mut [T],
     stride: usize,
     (width, height): (usize, usize),
 ) {
@@ -351,9 +352,9 @@ pub(crate) fn mix_from_above(
 }
 
 /// Mixes the prediction with the vector of the block to the left into the left part of a block.
-pub(crate) fn mix_from_left(
-    other: &[u16],
-    output: &mut [u16],
+pub(crate) fn mix_from_left<T: Sample>(
+    other: &[T],
+    output: &mut [T],
     stride: usize,
     (width, height): (usize, usize),
 ) {
@@ -367,8 +368,8 @@ pub(crate) fn mix_from_left(
 
 /// Mixes two samples. The weight is that of the first, from 0 to 64.
 #[inline(always)]
-fn mix_samples(first: u16, second: u16, weight: u8) -> u16 {
-    let (first, second, weight) = (first as i16, second as i16, i16::from(weight));
+fn mix_samples<T: Sample>(first: T, second: T, weight: u8) -> T {
+    let (first, second, weight) = (first.to_i16(), second.to_i16(), i16::from(weight));
     let sum = i32::from(first) * i32::from(weight) + i32::from(second) * i32::from(64 - weight);
-    to_i16((sum + 32) >> 6) as u16
+    T::from_i16(to_i16((sum + 32) >> 6))
 }

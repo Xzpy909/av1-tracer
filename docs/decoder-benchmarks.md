@@ -163,6 +163,24 @@ followed for several places at once. Eight of the videos above (without those wi
 1 to 4 % faster. In these runs, dav1d was 2.0 times as fast on one thread, and 1.6 times on four. That
 is the median of 5 runs on one thread, and of 7 runs on four.
 
+### Bytes for samples with 8 bits
+
+Until then, all samples had 16 bits in memory. Those of videos with 8 bits are bytes now, as in dav1d,
+and some filters work on bytes too. Again before and after, as the median of 6 runs on one thread, and
+of 7 runs on four:
+
+| Video | 1 thread, before | After | dav1d | 4 threads, before | After | dav1d |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Sports, SVT-AV1, 8 bits | 1998 ms | 1756 ms | 968 ms | 776 ms | 769 ms | 502 ms |
+| Animated graphics, libaom, 8 bits | 2946 ms | 2629 ms | 1265 ms | 1116 ms | 1094 ms | 618 ms |
+| Game, libaom, 8 bits | 682 ms | 547 ms | 314 ms | 362 ms | 350 ms | 242 ms |
+| Game, 4 tiles, libaom, 8 bits | | | | 258 ms | 220 ms | 132 ms |
+
+That is 1.17 times as fast on one thread. On four threads, the videos without tiles gain only 1 to 3 %,
+because the thread that reads the data is the slowest part there. The gain is about the same without
+AVX-512. The decoder also needs about 40 % less memory for these videos. Photos with 8 bits became 2 to
+6 % faster, and videos with 10 bits stayed as they were.
+
 ## Older numbers from a desktop computer
 
 These were measured before the comparison above, with other videos in 1920x1080. They are frames per

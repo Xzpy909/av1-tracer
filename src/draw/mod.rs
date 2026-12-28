@@ -15,6 +15,7 @@ use crate::header::{FrameHeader, SequenceHeader};
 use crate::pool::{Pool, Queue, Shared};
 use crate::predict::inter::Scale;
 use crate::predict::warp::Warp;
+use crate::sample::Sample;
 use crate::tile::{Decoded, Plan};
 use crate::transform::Coefficients;
 use blocks::Painter;
@@ -29,7 +30,7 @@ const CONTEXT: usize = 2;
 const BORDER: usize = 16;
 
 /// A frame whose samples are being made.
-pub(crate) struct Drawing {
+pub(crate) struct Drawing<T> {
     pub sequence: Arc<SequenceHeader>,
     pub header: Arc<FrameHeader>,
     /// The reference frames by their numbers. The first is not used.
@@ -44,36 +45,42 @@ pub(crate) struct Drawing {
     pub delta_lf: Grid<[i8; 4]>,
     pub filters: FrameFilters,
     /// What each row of superblocks leaves behind for the next one.
-    handovers: Vec<Shared<Handover>>,
+    handovers: Vec<Shared<Handover<T>>>,
     pub picture: Arc<Picture>,
     queue: Arc<Queue>,
 }
 
-/// Memory that a thread uses again for each row.
+/// Memory that a thread uses again for each row, for both kinds of samples.
 #[derive(Default)]
 pub(crate) struct Scratch {
+    pub bytes: Memory<u8>,
+    pub shorts: Memory<u16>,
+}
+
+#[derive(Default)]
+pub(crate) struct Memory<T: Sample> {
     /// The samples of the row, and some lines above.
-    planes: Vec<Grid<u16>>,
-    predictions: Predictions,
+    planes: Vec<Grid<T>>,
+    predictions: Predictions<T>,
     coefficients: Coefficients,
-    filters: FilterBuffers,
+    filters: FilterBuffers<T>,
 }
 
 /// What a row of superblocks leaves behind for the next one.
 #[derive(Default)]
-struct Handover {
+struct Handover<T> {
     /// How much of the last line is there, in units of 4 luma samples.
     ready: usize,
     /// The last line of each plane before the filters.
-    line: Vec<Vec<u16>>,
+    line: Vec<Vec<T>>,
     /// The last lines of each plane, with all edges smoothed except for the one below.
-    tail: Option<Vec<Vec<u16>>>,
+    tail: Option<Vec<Vec<T>>>,
 }
 
 /// Lets the others know if a thread panics, so that they do not wait forever.
-struct FailureGuard<'a>(&'a Drawing, usize);
+struct FailureGuard<'a, T>(&'a Drawing<T>, usize);
 
-impl Drop for FailureGuard<'_> {
+impl<T> Drop for FailureGuard<'_, T> {
     fn drop(&mut self) {
         if std::thread::panicking() {
             self.0.handovers[self.1].fail();
@@ -82,16 +89,17 @@ impl Drop for FailureGuard<'_> {
     }
 }
 
-impl Drop for Drawing {
+impl<T> Drop for Drawing<T> {
     fn drop(&mut self) {
         let grids = (std::mem::take(&mut self.blocks), std::mem::take(&mut self.tx_sizes));
         self.queue.keep_block_grids(grids);
     }
 }
 
-impl Drawing {
+impl<T: Sample> Drawing<T> {
+    /// Adds a task for each row of superblocks.
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    pub fn start(
         sequence: Arc<SequenceHeader>,
         header: Arc<FrameHeader>,
         references: [Option<Arc<Picture>>; 8],
@@ -99,10 +107,10 @@ impl Drawing {
         global_warps: [Option<Warp>; 8],
         decoded: Decoded,
         picture: Arc<Picture>,
-        queue: Arc<Queue>,
-    ) -> (Arc<Self>, Vec<Vec<Plan>>) {
+        pool: &Pool,
+    ) {
         let Decoded { blocks, tx_sizes, cdef, delta_lf, restoration, plans } = decoded;
-        let drawing = Drawing {
+        let drawing = Arc::new(Drawing {
             filters: FrameFilters::new(&sequence, &header, &restoration),
             handovers: plans.iter().map(|_| Shared::default()).collect(),
             sequence,
@@ -115,17 +123,12 @@ impl Drawing {
             cdef,
             delta_lf,
             picture,
-            queue,
-        };
-        (Arc::new(drawing), plans)
-    }
-
-    /// Adds a task for each row of superblocks.
-    pub fn start(self: Arc<Self>, plans: Vec<Vec<Plan>>, pool: &Pool) {
+            queue: pool.queue().clone(),
+        });
         for (row, plans) in plans.into_iter().enumerate() {
-            let drawing = self.clone();
+            let drawing = drawing.clone();
             pool.add(Box::new(move |scratch| {
-                drawing.draw_row(row, &plans, scratch);
+                drawing.draw_row(row, &plans, T::memory(scratch));
                 drawing.queue.keep_plans(plans, drawing.handovers.len());
             }));
         }
@@ -169,9 +172,9 @@ impl Drawing {
         (self.header.size.mi_cols * 4) >> self.shifts(plane).0
     }
 
-    fn draw_row(&self, row: usize, plans: &[Plan], scratch: &mut Scratch) {
+    fn draw_row(&self, row: usize, plans: &[Plan], memory: &mut Memory<T>) {
         let _guard = FailureGuard(self, row);
-        let Scratch { planes, predictions, coefficients, filters } = scratch;
+        let Memory { planes, predictions, coefficients, filters } = memory;
         self.make_room(row, planes);
         let lines = self.lines(row);
         let is_last = row + 1 == self.handovers.len();
@@ -205,7 +208,7 @@ impl Drawing {
     }
 
     /// Prepares the planes for a row.
-    fn make_room(&self, row: usize, planes: &mut Vec<Grid<u16>>) {
+    fn make_room(&self, row: usize, planes: &mut Vec<Grid<T>>) {
         let count = self.sequence.planes();
         let size = self.sequence.superblock_size();
         planes.truncate(count);
@@ -220,14 +223,14 @@ impl Drawing {
             });
             if !is_right {
                 planes.truncate(plane);
-                planes.push(Grid::with_border(height, width, BORDER, 0));
+                planes.push(Grid::with_border(height, width, BORDER, T::default()));
             }
             planes[plane].move_to((row * size) >> shift_y, above);
         }
     }
 
     /// Keeps a part of the last line for the row below. The columns are in units of 4 luma samples.
-    fn hand_over_line(&self, row: usize, planes: &[Grid<u16>], columns: Range<usize>) {
+    fn hand_over_line(&self, row: usize, planes: &[Grid<T>], columns: Range<usize>) {
         let Some(handover) = self.handovers.get(row).filter(|_| row + 1 < self.handovers.len())
         else {
             return;
@@ -235,7 +238,8 @@ impl Drawing {
         let columns = columns.start..columns.end.min(self.header.size.mi_cols);
         handover.change(|handover| {
             if handover.line.is_empty() {
-                handover.line = (0..planes.len()).map(|i| vec![0; self.coded_width(i)]).collect();
+                handover.line =
+                    (0..planes.len()).map(|i| vec![T::default(); self.coded_width(i)]).collect();
             }
             for (plane, (samples, line)) in planes.iter().zip(&mut handover.line).enumerate() {
                 let (shift_x, shift_y) = self.shifts(plane);
@@ -249,7 +253,7 @@ impl Drawing {
 
     /// Copies the last line of the row above, from where it is known to at least `end`. Returns
     /// how much is known now.
-    fn take_line(&self, row: usize, planes: &mut [Grid<u16>], known: usize, end: usize) -> usize {
+    fn take_line(&self, row: usize, planes: &mut [Grid<T>], known: usize, end: usize) -> usize {
         self.handovers[row - 1].wait_for(|handover| {
             if handover.ready < end {
                 return None;
@@ -264,7 +268,7 @@ impl Drawing {
         })
     }
 
-    fn hand_over_tail(&self, row: usize, planes: &[Grid<u16>]) {
+    fn hand_over_tail(&self, row: usize, planes: &[Grid<T>]) {
         let tail = planes.iter().enumerate().map(|(plane, samples)| {
             let shift_y = self.shifts(plane).1;
             let end = self.lines(row).end >> shift_y;
@@ -278,7 +282,7 @@ impl Drawing {
         self.handovers[row].change(|handover| handover.tail = Some(tail));
     }
 
-    fn take_tail(&self, row: usize, planes: &mut [Grid<u16>]) {
+    fn take_tail(&self, row: usize, planes: &mut [Grid<T>]) {
         let tail = self.handovers[row - 1].wait_for(|handover| handover.tail.take());
         for (plane, (samples, tail)) in planes.iter_mut().zip(&tail).enumerate() {
             let shift_y = self.shifts(plane).1;

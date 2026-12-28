@@ -1,6 +1,7 @@
 //! Copying a block from another place in the same frame.
 
 use crate::block::Mv;
+use crate::sample::Sample;
 use std::ops::Range;
 
 /// Where the samples of a block in one plane come from.
@@ -49,7 +50,7 @@ impl CopySource {
 
     /// Gives the samples of the block. `samples` are those of all rows and columns that are
     /// needed.
-    pub fn draw(&self, samples: &[u16], output: &mut [u16], stride: usize) {
+    pub fn draw<T: Sample>(&self, samples: &[T], output: &mut [T], stride: usize) {
         let stride_in = self.width + self.half_x;
         for (y, output) in output.chunks_mut(stride).take(self.height).enumerate() {
             let above = &samples[y * stride_in..][..stride_in];
@@ -57,7 +58,7 @@ impl CopySource {
             for (x, output) in output[..self.width].iter_mut().enumerate() {
                 let right = x + self.half_x;
                 let corners = [above[x], above[right], below[x], below[right]];
-                *output = ((corners.map(u32::from).iter().sum::<u32>() + 2) >> 2) as u16;
+                *output = T::new((corners.map(T::to_i32).iter().sum::<i32>() + 2) >> 2);
             }
         }
     }

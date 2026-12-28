@@ -21,6 +21,9 @@ With several threads, `decode` can return frames whose samples are still in the 
 row waits for it. It is fastest to decode about 8 packets ahead before you look at the first frame,
 because then the threads always have enough to do. The example `av1dec` does this.
 
+Samples with 8 bits are bytes in the decoder. `rows_of_bytes` gives them as they are, without the copy
+that `rows` needs for them.
+
 `StreamReader` reads files that hold nothing but AV1: IVF, OBU and Annex B. For MP4, Matroska and
 WebM, a demuxer gives the packets.
 

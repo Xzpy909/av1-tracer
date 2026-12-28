@@ -99,7 +99,7 @@ impl Cleaner<'_> {
         (row, column): (usize, usize),
         other: &Original,
         guesses: &Guesses,
-        buffers: &mut Buffers,
+        buffers: &mut Buffers<u16>,
     ) -> Mv {
         let mut search = WholeSamples::new(MovedBlock {
             place: ((row * SIZE) as isize, (column * SIZE) as isize),
@@ -135,7 +135,7 @@ impl Cleaner<'_> {
         (row, column): (usize, usize),
         other: &Original,
         mv: Mv,
-        buffers: &mut Buffers,
+        buffers: &mut Buffers<u16>,
         output: &mut [u16],
     ) {
         let (shift_x, shift_y) = other.picture.shifts(plane);
@@ -162,7 +162,7 @@ impl Cleaner<'_> {
         place: (usize, usize),
         other: &Original,
         mv: Mv,
-        buffers: &mut Buffers,
+        buffers: &mut Buffers<u16>,
         sums: &mut [Sums; 3],
     ) {
         let mut luma = Errors { values: [0.0; AREA], average: 0.0, scale: 1.0 / self.tolerance };

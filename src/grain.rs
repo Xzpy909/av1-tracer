@@ -9,6 +9,7 @@ use crate::grid::{Grid, GridMut};
 use crate::header::{ChromaMix, FilmGrain, ScalingCurve};
 use crate::pool::Pool;
 use crate::predict::inter::to_i16;
+use crate::sample::Sample;
 use crate::tables::noise::GAUSSIAN;
 use std::sync::{Arc, OnceLock};
 
@@ -33,7 +34,10 @@ pub(crate) fn add_grain(picture: &Arc<Picture>, grain: &FilmGrain, pool: &Pool) 
     });
     for band in 0..output.band_count() {
         let job = job.clone();
-        pool.add(Box::new(move |_| job.fill_band(band)));
+        pool.add(Box::new(move |_| match job.source.bit_depth {
+            8 => job.fill_band::<u8>(band),
+            _ => job.fill_band::<u16>(band),
+        }));
     }
     output
 }
@@ -152,10 +156,10 @@ fn make_noise(source: &Picture, grain: &FilmGrain) -> Vec<Option<PlaneNoise>> {
 }
 
 impl Job {
-    fn fill_band(&self, band: usize) {
+    fn fill_band<T: Sample>(&self, band: usize) {
         let Job { source, output, grain, .. } = self;
         let planes = self.planes.get_or_init(|| make_noise(source, grain));
-        let mut result = output.fill(band);
+        let mut result = output.fill::<T>(band);
         for (plane, (noise, samples)) in planes.iter().zip(&mut result.planes()).enumerate() {
             match noise {
                 Some(noise) => noise.add_to_rows(source, grain, (plane, band), samples),
@@ -170,15 +174,15 @@ impl Job {
 
 impl PlaneNoise {
     /// Fills the rows of a plane that belong to a band with those of the source and the noise.
-    fn add_to_rows(
+    fn add_to_rows<T: Sample>(
         &self,
         source: &Picture,
         grain: &FilmGrain,
         (plane, band): (usize, usize),
-        samples: &mut GridMut<u16>,
+        samples: &mut GridMut<T>,
     ) {
         let PlaneNoise { noise, scaling, max } = self;
-        let [input, luma] = [plane, 0].map(|plane| source.bands(plane, band, band));
+        let [input, luma] = [plane, 0].map(|plane| source.bands::<T>(plane, band, band));
         let min = if grain.limited_range { 16 << (source.bit_depth - 8) } else { 0 };
         let shift = u32::from(grain.scaling_shift);
         let (shift_x, shift_y) = source.shifts(plane);
@@ -197,7 +201,7 @@ impl PlaneNoise {
                     mix_brightness(&mut brightness, row, mix, source.bit_depth);
                 }
             } else {
-                brightness.copy_from_slice(row);
+                average_luma(row, 0, &mut brightness);
             }
             for value in &mut brightness {
                 *value = u16::from(scaling[usize::from(*value) % MAX_VALUES]);
@@ -436,9 +440,9 @@ fn scaling_table(curve: &ScalingCurve, bit_depth: u8) -> Box<[u8; MAX_VALUES]> {
 }
 
 /// Adds the noise to a row of samples, and limits them.
-fn add_noise(
-    samples: &[u16],
-    output: &mut [u16],
+fn add_noise<T: Sample>(
+    samples: &[T],
+    output: &mut [T],
     noise: &[i16],
     strengths: &[u16],
     shift: u32,
@@ -449,33 +453,40 @@ fn add_noise(
     for ((output, &sample), (&noise, &strength)) in output.iter_mut().zip(samples).zip(noise) {
         let product = i32::from(strength as i16) * i32::from(noise);
         let noise = to_i16((product + half) >> (shift & 15));
-        *output = (sample as i16 + noise).max(min).min(max) as u16;
+        *output = T::from_i16((sample.to_i16() + noise).max(min).min(max));
     }
 }
 
 /// The luma samples at the places of the color samples.
-fn average_luma(luma: &[u16], shift_x: usize, output: &mut [u16]) {
+fn average_luma<T: Sample>(luma: &[T], shift_x: usize, output: &mut [u16]) {
     if shift_x == 0 {
-        output.copy_from_slice(luma);
+        for (output, sample) in output.iter_mut().zip(luma) {
+            *output = sample.to_u16();
+        }
         return;
     }
     let pairs = luma.chunks_exact(2);
     if let ([last], Some(output)) = (pairs.remainder(), output.last_mut()) {
-        *output = *last;
+        *output = last.to_u16();
     }
     for (output, pair) in output.iter_mut().zip(pairs) {
-        *output = (pair[0] + pair[1] + 1) >> 1;
+        *output = (pair[0].to_u16() + pair[1].to_u16() + 1) >> 1;
     }
 }
 
 /// Mixes a row of color samples into the luma samples.
-fn mix_brightness(brightness: &mut [u16], samples: &[u16], mix: &ChromaMix, bit_depth: u8) {
+fn mix_brightness<T: Sample>(
+    brightness: &mut [u16],
+    samples: &[T],
+    mix: &ChromaMix,
+    bit_depth: u8,
+) {
     let max = (1 << bit_depth) - 1;
     let offset = mix.offset << (bit_depth - 8);
     let (luma, chroma) = (mix.luma as i16, mix.chroma as i16);
     for (brightness, &sample) in brightness.iter_mut().zip(samples) {
-        let sum = i32::from(*brightness as i16) * i32::from(luma)
-            + i32::from(sample as i16) * i32::from(chroma);
+        let sum =
+            i32::from(*brightness as i16) * i32::from(luma) + sample.to_i32() * i32::from(chroma);
         *brightness = to_i16((sum >> 6) + offset).clamp(0, max) as u16;
     }
 }

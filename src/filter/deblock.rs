@@ -4,6 +4,7 @@ use super::CodedFrame;
 use crate::block::{flag, mode, BlockInfo, TxSize};
 use crate::grid::{Grid, GridMut};
 use crate::header::{FrameHeader, INTRA_FRAME};
+use crate::sample::Sample;
 use crate::simd::{dispatch, Shorts, Simd};
 use std::ops::{DerefMut, Range};
 
@@ -58,10 +59,10 @@ impl Deblock {
 
     /// Smooths the vertical edges in some rows, given in units of 4 luma samples. No edge has an
     /// influence on another one of the same direction, so the order does not matter.
-    pub fn smooth_vertical_edges<D: DerefMut<Target = [u16]>>(
+    pub fn smooth_vertical_edges<T: Sample, D: DerefMut<Target = [T]>>(
         &self,
         frame: &CodedFrame,
-        planes: &mut [Grid<u16, D>],
+        planes: &mut [Grid<T, D>],
         rows: Range<usize>,
     ) {
         for filter in self.filters(frame, Pass::Vertical) {
@@ -71,10 +72,10 @@ impl Deblock {
 
     /// Smooths the horizontal edges at the top of some rows. Samples on both sides must have gone
     /// through the filter for vertical edges before.
-    pub fn smooth_horizontal_edges<D: DerefMut<Target = [u16]>>(
+    pub fn smooth_horizontal_edges<T: Sample, D: DerefMut<Target = [T]>>(
         &self,
         frame: &CodedFrame,
-        planes: &mut [Grid<u16, D>],
+        planes: &mut [Grid<T, D>],
         rows: Range<usize>,
     ) {
         for filter in self.filters(frame, Pass::Horizontal) {
@@ -84,11 +85,11 @@ impl Deblock {
 
     /// Smooths the vertical edges in some rows of one plane, and then the horizontal edges at the
     /// top of others.
-    pub fn smooth_plane(
+    pub fn smooth_plane<T: Sample>(
         &self,
         frame: &CodedFrame,
         plane: usize,
-        samples: &mut Grid<u16>,
+        samples: &mut Grid<T>,
         [vertical, horizontal]: [Range<usize>; 2],
     ) {
         for filter in self.filters(frame, Pass::Vertical).filter(|filter| filter.plane == plane) {
@@ -202,7 +203,7 @@ impl PlaneFilter<'_> {
         }
     }
 
-    fn filter_vertical_edges(&self, mut samples: GridMut<u16>, rows: Range<usize>) {
+    fn filter_vertical_edges<T: Sample>(&self, mut samples: GridMut<T>, rows: Range<usize>) {
         let stride = samples.stride();
         let step = 1 << self.shifts.1;
         let rows = rows.start..rows.end.min(self.header.size.height.div_ceil(4));
@@ -252,7 +253,7 @@ impl PlaneFilter<'_> {
         None
     }
 
-    fn filter_horizontal_edges(&self, mut samples: GridMut<u16>, rows: Range<usize>) {
+    fn filter_horizontal_edges<T: Sample>(&self, mut samples: GridMut<T>, rows: Range<usize>) {
         let (shift_x, shift_y) = self.shifts;
         let size = &self.header.size;
         let start = rows.start.next_multiple_of(1 << shift_y).max(1 << shift_y);
@@ -302,7 +303,7 @@ impl PlaneFilter<'_> {
     }
 
     /// Smooths a horizontal edge from its place up to an end.
-    fn smooth_run(&self, samples: &mut GridMut<u16>, y: usize, edge: Edge, end: usize) {
+    fn smooth_run<T: Sample>(&self, samples: &mut GridMut<T>, y: usize, edge: Edge, end: usize) {
         let stride = samples.stride();
         let limits = Limits::new(self.header, edge.level, self.bit_depth);
         let samples = samples.tail_mut(y - edge.reach, edge.place);
@@ -393,8 +394,8 @@ impl Limits {
 
 dispatch! {
     /// Smooths a horizontal edge for 4, 8 or 16 columns. The samples start `reach` rows above it.
-    fn smooth_columns(
-        samples: &mut [u16],
+    fn smooth_columns[T: Sample](
+        samples: &mut [T],
         stride: usize,
         count: usize,
         reach: usize,
@@ -403,8 +404,8 @@ dispatch! {
 
     /// Smooths a vertical edge for 4 or 8 rows. The samples start `reach` columns before it, but at
     /// least 4.
-    fn smooth_rows(
-        samples: &mut [u16],
+    fn smooth_rows[T: Sample](
+        samples: &mut [T],
         stride: usize,
         count: usize,
         reach: usize,
@@ -413,42 +414,42 @@ dispatch! {
 }
 
 #[inline(always)]
-fn columns_with_any_reach<S: Simd>(
+fn columns_with_any_reach<S: Simd, T: Sample>(
     simd: S,
-    samples: &mut [u16],
+    samples: &mut [T],
     stride: usize,
     count: usize,
     reach: usize,
     limits: &Limits,
 ) {
     match reach {
-        2 => any_columns::<_, 2, 4>(simd, samples, stride, count, limits),
-        3 => any_columns::<_, 3, 6>(simd, samples, stride, count, limits),
-        4 => any_columns::<_, 4, 8>(simd, samples, stride, count, limits),
-        _ => any_columns::<_, 7, 14>(simd, samples, stride, count, limits),
+        2 => any_columns::<_, T, 2, 4>(simd, samples, stride, count, limits),
+        3 => any_columns::<_, T, 3, 6>(simd, samples, stride, count, limits),
+        4 => any_columns::<_, T, 4, 8>(simd, samples, stride, count, limits),
+        _ => any_columns::<_, T, 7, 14>(simd, samples, stride, count, limits),
     }
 }
 
 #[inline(always)]
-fn any_columns<S: Simd, const N: usize, const BOTH: usize>(
+fn any_columns<S: Simd, T: Sample, const N: usize, const BOTH: usize>(
     simd: S,
-    samples: &mut [u16],
+    samples: &mut [T],
     stride: usize,
     count: usize,
     limits: &Limits,
 ) {
     match count {
-        4 => columns::<_, N, BOTH, 4>(simd.four(), samples, stride, limits),
-        8 => columns::<_, N, BOTH, 8>(simd.four(), samples, stride, limits),
-        _ => columns::<_, N, BOTH, 16>(simd.eight(), samples, stride, limits),
+        4 => columns::<_, T, N, BOTH, 4>(simd.four(), samples, stride, limits),
+        8 => columns::<_, T, N, BOTH, 8>(simd.four(), samples, stride, limits),
+        _ => columns::<_, T, N, BOTH, 16>(simd.eight(), samples, stride, limits),
     }
 }
 
 /// Smooths `COUNT` columns with `N` samples on each side of the edge.
 #[inline(always)]
-fn columns<S: Simd, const N: usize, const BOTH: usize, const COUNT: usize>(
+fn columns<S: Simd, T: Sample, const N: usize, const BOTH: usize, const COUNT: usize>(
     simd: S,
-    samples: &mut [u16],
+    samples: &mut [T],
     stride: usize,
     limits: &Limits,
 ) {
@@ -464,9 +465,9 @@ fn columns<S: Simd, const N: usize, const BOTH: usize, const COUNT: usize>(
 }
 
 #[inline(always)]
-fn rows_with_any_reach<S: Simd>(
+fn rows_with_any_reach<S: Simd, T: Sample>(
     simd: S,
-    samples: &mut [u16],
+    samples: &mut [T],
     stride: usize,
     count: usize,
     reach: usize,
@@ -474,18 +475,18 @@ fn rows_with_any_reach<S: Simd>(
 ) {
     let simd = simd.four();
     match reach {
-        2 => rows::<_, 2, 4>(simd, samples, stride, count, limits),
-        3 => rows::<_, 3, 6>(simd, samples, stride, count, limits),
-        4 => rows::<_, 4, 8>(simd, samples, stride, count, limits),
+        2 => rows::<_, T, 2, 4>(simd, samples, stride, count, limits),
+        3 => rows::<_, T, 3, 6>(simd, samples, stride, count, limits),
+        4 => rows::<_, T, 4, 8>(simd, samples, stride, count, limits),
         _ => long_rows(simd, samples, stride, count, limits),
     }
 }
 
 /// Smooths rows with up to 4 samples on each side of the edge.
 #[inline(always)]
-fn rows<S: Simd, const N: usize, const BOTH: usize>(
+fn rows<S: Simd, T: Sample, const N: usize, const BOTH: usize>(
     simd: S,
-    samples: &mut [u16],
+    samples: &mut [T],
     stride: usize,
     count: usize,
     limits: &Limits,
@@ -496,13 +497,19 @@ fn rows<S: Simd, const N: usize, const BOTH: usize>(
     line.copy_from_slice(&columns[4 - N..4 + N]);
     if smooth::<S, N, BOTH>(simd, &mut line, count, limits) > 0 {
         columns[4 - N..4 + N].copy_from_slice(&line);
-        store_columns::<S>(columns, samples, stride, count);
+        store_columns::<S, T>(columns, samples, stride, count);
     }
 }
 
 /// Smooths rows with 7 samples on each side of the edge.
 #[inline(always)]
-fn long_rows<S: Simd>(simd: S, samples: &mut [u16], stride: usize, count: usize, limits: &Limits) {
+fn long_rows<S: Simd, T: Sample>(
+    simd: S,
+    samples: &mut [T],
+    stride: usize,
+    count: usize,
+    limits: &Limits,
+) {
     let samples = &mut samples[..(count - 1) * stride + 14];
     let mut line = [simd.short_pairs(0, 0); 14];
     let first = load_columns(simd, samples, stride, count);
@@ -513,7 +520,7 @@ fn long_rows<S: Simd>(simd: S, samples: &mut [u16], stride: usize, count: usize,
     let mut store = |first: usize| {
         let mut columns = [line[0]; 8];
         columns.copy_from_slice(&line[first..first + 8]);
-        store_columns::<S>(columns, &mut samples[first..], stride, count);
+        store_columns::<S, T>(columns, &mut samples[first..], stride, count);
     };
     match changed {
         0 => {}
@@ -527,7 +534,12 @@ fn long_rows<S: Simd>(simd: S, samples: &mut [u16], stride: usize, count: usize,
 
 /// Loads 8 columns of 4 or 8 rows.
 #[inline(always)]
-fn load_columns<S: Simd>(simd: S, samples: &[u16], stride: usize, count: usize) -> [S::Shorts; 8] {
+fn load_columns<S: Simd, T: Sample>(
+    simd: S,
+    samples: &[T],
+    stride: usize,
+    count: usize,
+) -> [S::Shorts; 8] {
     let mut rows = [simd.short_pairs(0, 0); 8];
     for i in 0..count {
         rows[i] = simd.load_shorts::<_, 8>(&samples[i * stride..]);
@@ -536,9 +548,9 @@ fn load_columns<S: Simd>(simd: S, samples: &[u16], stride: usize, count: usize) 
 }
 
 #[inline(always)]
-fn store_columns<S: Simd>(
+fn store_columns<S: Simd, T: Sample>(
     columns: [S::Shorts; 8],
-    samples: &mut [u16],
+    samples: &mut [T],
     stride: usize,
     count: usize,
 ) {

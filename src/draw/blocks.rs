@@ -7,6 +7,7 @@ use crate::grid::Grid;
 use crate::predict::cfl::{luma_end, LumaChanges};
 use crate::predict::intra::{EdgeFilter, IntraMode, IntraPredictor};
 use crate::predict::known::KnownParts;
+use crate::sample::Sample;
 use crate::tile::{palette_areas, Plan, PlannedBlock, PlannedTransform};
 use crate::transform::{Coefficients, Transform};
 use std::ops::Range;
@@ -15,12 +16,12 @@ use std::ops::Range;
 ///
 /// Positions called `row` and `column` are in units of 4 luma samples, unless a comment says
 /// something else.
-pub(super) struct Painter<'a> {
-    pub drawing: &'a Drawing,
+pub(super) struct Painter<'a, T> {
+    pub drawing: &'a Drawing<T>,
     /// The number of the row.
     pub index: usize,
-    pub planes: &'a mut [Grid<u16>],
-    pub predictions: &'a mut Predictions,
+    pub planes: &'a mut [Grid<T>],
+    pub predictions: &'a mut Predictions<T>,
     coefficients: &'a mut Coefficients,
     /// Where the current tile is.
     rows: Range<usize>,
@@ -44,12 +45,12 @@ fn take<'a, T>(list: &mut &'a [T], count: usize) -> &'a [T] {
     first
 }
 
-impl<'a> Painter<'a> {
+impl<'a, T: Sample> Painter<'a, T> {
     pub fn new(
-        drawing: &'a Drawing,
+        drawing: &'a Drawing<T>,
         index: usize,
-        planes: &'a mut [Grid<u16>],
-        predictions: &'a mut Predictions,
+        planes: &'a mut [Grid<T>],
+        predictions: &'a mut Predictions<T>,
         coefficients: &'a mut Coefficients,
         is_above_known: bool,
     ) -> Self {
@@ -196,7 +197,7 @@ impl<'a> Painter<'a> {
             let columns = column * 4..column * 4 + size.width();
             let row = self.planes[plane].row_mut(row * 4 + y, columns);
             for (sample, &index) in row.iter_mut().zip(indices) {
-                *sample = colors[usize::from(index % 8)];
+                *sample = T::new(i32::from(colors[usize::from(index % 8)]));
             }
         }
     }

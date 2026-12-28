@@ -3,16 +3,17 @@
 #![allow(unsafe_code)]
 
 use crate::grid::{Grid, GridMut};
+use crate::sample::Sample;
 use std::cell::UnsafeCell;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// Samples that change while other threads can see the memory around them.
-pub(crate) type SharedSamples = Vec<UnsafeCell<u16>>;
+pub(crate) type SharedSamples<T> = Vec<UnsafeCell<T>>;
 
 /// Memory for samples.
-pub(crate) fn new_samples(count: usize) -> SharedSamples {
-    let mut samples = std::mem::ManuallyDrop::new(vec![0u16; count]);
+pub(crate) fn new_samples<T: Sample>(count: usize) -> SharedSamples<T> {
+    let mut samples = std::mem::ManuallyDrop::new(vec![T::default(); count]);
     let (length, capacity) = (samples.len(), samples.capacity());
     // SAFETY: The parts are those of an array that nobody uses any longer, and the types have the
     // same layout. Making them one by one is slower, because the memory would have to be cleared.
@@ -21,8 +22,8 @@ pub(crate) fn new_samples(count: usize) -> SharedSamples {
 
 /// All planes of a picture, divided into bands. Each band is filled once, by a single thread, and
 /// can be read after that.
-pub(crate) struct Canvas {
-    planes: Vec<SharedPlane>,
+pub(crate) struct Canvas<T> {
+    planes: Vec<SharedPlane<T>>,
     /// What happened to each band so far. This only goes up.
     states: Vec<AtomicU8>,
 }
@@ -33,8 +34,8 @@ const TAKEN: u8 = 1;
 const FINISHED: u8 = 2;
 
 /// A plane, whose rows are one after the other and without gaps.
-struct SharedPlane {
-    samples: SharedSamples,
+struct SharedPlane<T> {
+    samples: SharedSamples<T>,
     width: usize,
     /// The first row of each band, and the end of the last one.
     starts: Vec<usize>,
@@ -43,12 +44,12 @@ struct SharedPlane {
 // SAFETY: Threads only get at the samples with `Canvas::fill` and `Canvas::rows`. The state of a
 // band makes sure that there is just one mutable reference to its samples, and that there are only
 // others after this one is gone.
-unsafe impl Sync for Canvas {}
+unsafe impl<T: Sample> Sync for Canvas<T> {}
 
-impl Canvas {
+impl<T: Sample> Canvas<T> {
     /// `planes` are the memory, the width, and the rows of each band. They start where those of the
     /// band before end.
-    pub fn new(planes: Vec<(SharedSamples, usize, Vec<Range<usize>>)>) -> Self {
+    pub fn new(planes: Vec<(SharedSamples<T>, usize, Vec<Range<usize>>)>) -> Self {
         let count = planes.first().map_or(0, |(_, _, bands)| bands.len());
         let planes = planes.into_iter().map(|(samples, width, bands)| {
             let mut starts = vec![0];
@@ -68,7 +69,7 @@ impl Canvas {
     /// # Panics
     ///
     /// If someone else has had it before.
-    pub fn fill(&self, band: usize) -> Band<'_> {
+    pub fn fill(&self, band: usize) -> Band<'_, T> {
         let state = self.states[band].swap(TAKEN, Ordering::Relaxed);
         assert!(state == EMPTY, "each band is filled once");
         Band { canvas: self, band }
@@ -81,7 +82,7 @@ impl Canvas {
 
     /// The samples of a plane in some bands next to each other, which have to be finished.
     #[inline]
-    pub fn rows(&self, plane: usize, first: usize, last: usize) -> Grid<u16, &[u16]> {
+    pub fn rows(&self, plane: usize, first: usize, last: usize) -> Grid<T, &[T]> {
         assert!((first..=last).all(|band| self.is_finished(band)) && first <= last);
         let SharedPlane { samples, width, starts } = &self.planes[plane];
         let rows = starts[first]..starts[last + 1];
@@ -95,20 +96,20 @@ impl Canvas {
     }
 
     /// Gives back the memory of all planes.
-    pub fn into_samples(self) -> impl Iterator<Item = SharedSamples> {
+    pub fn into_samples(self) -> impl Iterator<Item = SharedSamples<T>> {
         self.planes.into_iter().map(|plane| plane.samples)
     }
 }
 
 /// A band that is being filled.
-pub(crate) struct Band<'a> {
-    canvas: &'a Canvas,
+pub(crate) struct Band<'a, T> {
+    canvas: &'a Canvas<T>,
     band: usize,
 }
 
-impl Band<'_> {
+impl<T: Sample> Band<'_, T> {
     /// The samples of all planes.
-    pub fn planes(&mut self) -> Vec<GridMut<'_, u16>> {
+    pub fn planes(&mut self) -> Vec<GridMut<'_, T>> {
         let planes = self.canvas.planes.iter().map(|SharedPlane { samples, width, starts }| {
             let rows = starts[self.band]..starts[self.band + 1];
             let samples = &samples[rows.start * width..rows.end * width];
@@ -134,7 +135,7 @@ impl Band<'_> {
 mod tests {
     use super::*;
 
-    fn canvas() -> Canvas {
+    fn canvas() -> Canvas<u16> {
         let plane = |width, bands: [Range<usize>; 3]| {
             (new_samples(width * bands[2].end), width, bands.to_vec())
         };

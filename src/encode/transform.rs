@@ -817,7 +817,7 @@ mod tests {
                 for (value, result) in coefficients.values.iter_mut().zip(results) {
                     *value = (*result / (1 << shift) as f32).round() as i32;
                 }
-                let mut output = vec![512; width * height];
+                let mut output = vec![512u16; width * height];
                 let transform = Transform {
                     size,
                     kind,

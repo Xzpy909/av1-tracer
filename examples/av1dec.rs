@@ -44,7 +44,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut finish = |frame: Frame| match &mut output {
         Some(output) => write_frame(output, &frame),
         None => {
-            frame.planes().flat_map(|plane| plane.rows()).for_each(|_| ());
+            for plane in frame.planes() {
+                if plane.rows_of_bytes().map(|rows| rows.for_each(|_| ())).is_none() {
+                    plane.rows().for_each(|_| ());
+                }
+            }
             Ok(())
         }
     };
@@ -70,11 +74,12 @@ fn main() -> Result<(), Box<dyn Error>> {
 fn write_frame(output: &mut impl Write, frame: &Frame) -> std::io::Result<()> {
     let mut bytes = Vec::new();
     for plane in frame.planes() {
-        for row in plane.rows() {
-            if frame.bit_depth() == 8 {
-                bytes.extend(row.iter().map(|&sample| sample as u8));
-            } else {
-                bytes.extend(row.iter().flat_map(|sample| sample.to_le_bytes()));
+        match plane.rows_of_bytes() {
+            Some(rows) => rows.for_each(|row| bytes.extend(row)),
+            None => {
+                for row in plane.rows() {
+                    bytes.extend(row.iter().flat_map(|sample| sample.to_le_bytes()));
+                }
             }
         }
     }

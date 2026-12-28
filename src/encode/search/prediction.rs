@@ -20,7 +20,7 @@ const MAX_AREA: usize = MAX_SIZE * MAX_SIZE;
 
 /// Room for predictions that will be combined.
 pub(super) struct Room {
-    buffers: Buffers,
+    buffers: Buffers<u16>,
     parts: Parts,
     /// A prediction that is mixed with another one.
     other: Vec<u16>,
@@ -283,7 +283,9 @@ impl Predictor<'_> {
                 Some(warp) if size.0 >= 8 && size.1 >= 8 => {
                     let place = (area.row, area.column);
                     let shifts = self.frame.shifts(area.plane);
-                    warp.predict(&source, place, size, shifts, bit_depth, rounding, output, stride);
+                    warp.predict::<u16, _>(
+                        &source, place, size, shifts, bit_depth, rounding, output, stride,
+                    );
                 }
                 _ => {
                     let motion = motion(self.frame, area, info.mv[0], info.filters());
@@ -322,7 +324,7 @@ impl Predictor<'_> {
         if let Some(warp) = warp {
             let (place, size) = ((area.row, area.column), (area.width, area.height));
             let shifts = self.frame.shifts(area.plane);
-            warp.predict(
+            warp.predict::<u16, _>(
                 &source,
                 place,
                 size,

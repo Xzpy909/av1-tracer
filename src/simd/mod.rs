@@ -18,7 +18,7 @@ mod twice;
 mod x86;
 
 pub(crate) use portable::Portable;
-pub(crate) use rows::{Lines, LinesMut, Rows, RowsMut};
+pub(crate) use rows::{Lines, LinesMut, Offset, Rows, RowsMut, Surroundings};
 #[cfg(target_arch = "x86_64")]
 pub(crate) use split::split_four;
 use std::ops::{Add, Deref, DerefMut, Mul, Neg, Sub};
@@ -50,6 +50,7 @@ pub(crate) trait Simd: Copy {
     type Floats: Floats<Ints = Self::Ints>;
     type Ints: Ints<Shorts = Self::Shorts, Mask = Self::Mask>;
     type Shorts: Shorts<Ints = Self::Ints>;
+    type Bytes: Bytes<Shorts = Self::Shorts>;
     type Mask: Mask;
     /// A block of 8x8 bytes.
     type Block: Copy;
@@ -71,7 +72,7 @@ pub(crate) trait Simd: Copy {
     fn load_ints(self, values: &[i32]) -> Self::Ints;
     /// Turns numbers with 16 bits into others.
     fn floats_from_shorts(self, values: &[i16]) -> Self::Floats;
-    fn ints_from_samples(self, values: &[u16]) -> Self::Ints;
+    fn ints_from_samples<T: Short>(self, values: &[T]) -> Self::Ints;
 
     /// Repeats two numbers in turns.
     fn short_pairs(self, first: i16, second: i16) -> Self::Shorts;
@@ -83,6 +84,23 @@ pub(crate) trait Simd: Copy {
     /// Loads `N` numbers. If the vector has 128 bits, this can also be 2 or 4 instead of 8, and then
     /// the others are zero.
     fn load_shorts<T: Short, const N: usize>(self, values: &[T]) -> Self::Shorts;
+    /// Multiplies `N` bytes next to each other with factors, and adds up the products. The first result
+    /// is for the first byte and those after it, the second one starts a byte later, and so on. `N`
+    /// is 4, 6 or 8. The factors have 8 bits and are in pairs, whose second one is in the upper bits.
+    /// No sum may need more than 16 bits, not even with only some of the products.
+    fn sum_bytes<T: Short, const N: usize>(
+        self,
+        bytes: &[T],
+        factors: &[Self::Shorts; 4],
+    ) -> Self::Shorts;
+    /// Repeats a number.
+    fn bytes(self, value: u8) -> Self::Bytes;
+    /// The same as [`load_rows`](Self::load_rows) for a vector of bytes, which has twice as many.
+    fn load_rows_of_bytes<T: Short, const W: usize>(
+        self,
+        rows: Rows<T, W>,
+        y: usize,
+    ) -> Self::Bytes;
     /// Loads as many rows as the vector has room for, one after the other. `y` is the first one, and
     /// `W` is 4 or 8.
     fn load_rows<T: Short, const W: usize>(self, rows: Rows<T, W>, y: usize) -> Self::Shorts;
@@ -163,7 +181,10 @@ pub(crate) trait Ints:
     /// the other one.
     fn add_neighbors(self, other: Self) -> Self;
     /// Stores numbers from 0 to 65535.
-    fn store_samples(self, output: &mut [u16]);
+    fn store_samples<T: Short>(self, output: &mut [T]);
+
+    /// Stores numbers. Those that need more than 16 bits become the closest number that does not.
+    fn store_shorts(self, output: &mut [i16]);
 
     /// Compares each number: which ones are larger than the others?
     fn is_above(self, other: Self) -> Self::Mask;
@@ -230,6 +251,32 @@ pub(crate) trait Shorts: Copy + Add<Output = Self> + Sub<Output = Self> {
     fn multiply_high(self, other: Self) -> Self;
 }
 
+/// Four times as many bytes as `Simd::LANES`. They are numbers from 0 to 255, unless something else is
+/// said, and the upper bits of sums that are too large are lost.
+pub(crate) trait Bytes: Copy + Add<Output = Self> {
+    type Shorts: Shorts;
+
+    /// Turns two vectors of numbers from -128 to 127 into one, for those that [`mix`](Self::mix)
+    /// gives.
+    fn pack(values: [Self::Shorts; 2]) -> Self;
+    /// Stores several rows, see [`Simd::load_rows_of_bytes`].
+    fn store_rows<T: Short, const W: usize>(self, rows: &mut RowsMut<T, W>, y: usize);
+    fn min(self, other: Self) -> Self;
+    fn max(self, other: Self) -> Self;
+    /// Subtracts numbers. The result is zero if it would be below.
+    fn reduce(self, other: Self) -> Self;
+    fn or(self, other: Self) -> Self;
+    /// Divides by a power of two, and rounds down.
+    fn shift_right(self, bits: u32) -> Self;
+    /// Negates the numbers where the others are zero.
+    fn negate_where_zero(self, other: Self) -> Self;
+    /// Adds numbers from -128 to 127, and limits the sums.
+    fn add_signed(self, other: Self) -> Self;
+    /// Multiplies the numbers of both vectors with a factor each, and adds the products. These numbers
+    /// are from -128 to 127. The results are in an order that only [`pack`](Self::pack) knows.
+    fn mix(self, other: Self, factors: [u8; 2]) -> [Self::Shorts; 2];
+}
+
 /// The places of bytes for [`Shorts::arrange`]: result `i` is the number at `start + step * i`, or
 /// zero if there is none.
 pub(crate) const fn arrange(start: isize, step: isize) -> [u8; 16] {
@@ -246,20 +293,23 @@ pub(crate) const fn arrange(start: isize, step: isize) -> [u8; 16] {
     places
 }
 
-/// Numbers in memory that vectors treat like `i16`.
+/// Numbers in memory that become `i16` in vectors. Those with 16 bits stay as they are, so `u16` can
+/// also be used for larger numbers. Bytes only work for numbers from 0 to 255.
 ///
 /// # Safety
 ///
-/// They need 16 bits, and every pattern of bits has to be right.
+/// They need 16 bits, or 8 if they are bytes, and every pattern of bits has to be right.
 #[allow(unsafe_code)]
 pub(crate) unsafe trait Short: Copy + Default + Send + Sync + 'static {
+    const IS_BYTE: bool = size_of::<Self>() == 1;
+
     fn from_i16(value: i16) -> Self;
     fn to_i16(self) -> i16;
 }
 
 macro_rules! shorts {
     ($($type:ident)*) => {$(
-        // SAFETY: This is true for whole numbers with 16 bits.
+        // SAFETY: This is true for whole numbers with 8 or 16 bits.
         #[allow(unsafe_code)]
         unsafe impl Short for $type {
             #[inline(always)]
@@ -274,7 +324,7 @@ macro_rules! shorts {
         }
     )*};
 }
-shorts!(i16 u16);
+shorts!(i16 u16 u8);
 
 /// Something in memory that starts at a cache line. Large vectors are faster if each of them is in
 /// a single line.

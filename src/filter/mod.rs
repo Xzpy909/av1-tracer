@@ -12,6 +12,7 @@ use crate::block::{BlockInfo, TxSize};
 use crate::draw::Drawing;
 use crate::grid::{Grid, GridMut};
 use crate::header::{FrameHeader, SequenceHeader};
+use crate::sample::Sample;
 use crate::tile::RestorationUnit;
 use deblock::Deblock;
 use restoration::Units;
@@ -62,32 +63,32 @@ impl FrameFilters {
 
 /// Memory that is used again for each band.
 #[derive(Default)]
-pub(crate) struct FilterBuffers {
+pub(crate) struct FilterBuffers<T> {
     restoration: restoration::Buffers,
     /// Memory for steps between the first and the last filter.
-    steps: Vec<Vec<u16>>,
+    steps: Vec<Vec<T>>,
 }
 
-impl FilterBuffers {
+impl<T: Sample> FilterBuffers<T> {
     /// Gives an array with old content. It can go back to `steps` later.
-    fn grid(&mut self, rows: Range<usize>, columns: Range<usize>) -> Grid<u16> {
+    fn grid(&mut self, rows: Range<usize>, columns: Range<usize>) -> Grid<T> {
         let mut data = self.steps.pop().unwrap_or_default();
-        data.resize(rows.len() * columns.len(), 0);
+        data.resize(rows.len() * columns.len(), T::default());
         Grid::from_data(rows, columns, data)
     }
 
-    fn keep(&mut self, grid: Grid<u16>) {
+    fn keep(&mut self, grid: Grid<T>) {
         self.steps.push(grid.into_data());
     }
 }
 
 /// Runs all filters after deblocking for a band, and writes its final samples to `outputs`.
-pub(crate) fn finish_band(
-    drawing: &Drawing,
+pub(crate) fn finish_band<T: Sample>(
+    drawing: &Drawing<T>,
     band: usize,
-    deblocked: &mut [Grid<u16>],
-    outputs: &mut [GridMut<u16>],
-    buffers: &mut FilterBuffers,
+    deblocked: &mut [Grid<T>],
+    outputs: &mut [GridMut<T>],
+    buffers: &mut FilterBuffers<T>,
 ) {
     let picture = &drawing.picture;
     let size = &drawing.header.size;
@@ -108,7 +109,6 @@ pub(crate) fn finish_band(
     let mut results: Vec<_> = results.collect();
     if filters.has_cdef {
         let rows = picture.band_rows(band, 0);
-        cdef::mark_outside(&drawing.coded(), rows.clone(), deblocked);
         cdef::filter_directions(&drawing.coded(), rows, deblocked, &mut results, false);
     } else {
         for (result, samples) in results.iter_mut().zip(&*deblocked) {
@@ -131,7 +131,7 @@ pub(crate) fn finish_band(
                 buffers.keep(filtered);
                 continue;
             }
-            let mut widen = |input: &Grid<u16>, rows: Range<usize>| {
+            let mut widen = |input: &Grid<T>, rows: Range<usize>| {
                 let mut wide = buffers.grid(rows.clone(), columns.clone());
                 superres::upscale(drawing, plane, input, &mut wide.view_mut(), rows);
                 wide

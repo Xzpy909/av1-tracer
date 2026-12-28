@@ -51,6 +51,7 @@ mod motion;
 mod obu;
 mod pool;
 mod predict;
+mod sample;
 mod simd;
 mod stream;
 mod symbol;

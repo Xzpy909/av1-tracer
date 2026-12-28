@@ -1,6 +1,6 @@
 //! Two vectors that stand for a larger one, for processors without instructions for 256 bits.
 
-use super::{first_mut, Floats, Ints, Mask, Rows, RowsMut, Short, Shorts, Simd};
+use super::{first_mut, Bytes, Floats, Ints, Mask, Rows, RowsMut, Short, Shorts, Simd};
 use std::ops::{Add, Mul, Neg, Sub};
 
 /// Two vectors with 128 bits, or the instructions for them.
@@ -12,6 +12,7 @@ impl<S: Simd> Simd for Twice<S> {
     type Floats = Twice<S::Floats>;
     type Ints = Twice<S::Ints>;
     type Shorts = Twice<S::Shorts>;
+    type Bytes = Twice<S::Bytes>;
     type Mask = Twice<S::Mask>;
     type Block = S::Block;
     type Four = S;
@@ -65,7 +66,7 @@ impl<S: Simd> Simd for Twice<S> {
     }
 
     #[inline(always)]
-    fn ints_from_samples(self, values: &[u16]) -> Self::Ints {
+    fn ints_from_samples<T: Short>(self, values: &[T]) -> Self::Ints {
         let last = &values[S::LANES..];
         Twice(self.0.ints_from_samples(values), self.1.ints_from_samples(last))
     }
@@ -79,6 +80,31 @@ impl<S: Simd> Simd for Twice<S> {
     fn load_shorts<T: Short, const N: usize>(self, values: &[T]) -> Self::Shorts {
         assert!(N == 16);
         Twice(self.0.load_shorts::<T, 8>(values), self.1.load_shorts::<T, 8>(&values[8..]))
+    }
+
+    #[inline(always)]
+    fn sum_bytes<T: Short, const N: usize>(
+        self,
+        bytes: &[T],
+        factors: &[Self::Shorts; 4],
+    ) -> Self::Shorts {
+        let first = self.0.sum_bytes::<T, N>(bytes, &factors.map(|factors| factors.0));
+        Twice(first, self.1.sum_bytes::<T, N>(&bytes[8..], &factors.map(|factors| factors.1)))
+    }
+
+    #[inline(always)]
+    fn bytes(self, value: u8) -> Self::Bytes {
+        Twice(self.0.bytes(value), self.1.bytes(value))
+    }
+
+    #[inline(always)]
+    fn load_rows_of_bytes<T: Short, const W: usize>(
+        self,
+        rows: Rows<T, W>,
+        y: usize,
+    ) -> Self::Bytes {
+        let first = self.0.load_rows_of_bytes(rows, y);
+        Twice(first, self.1.load_rows_of_bytes(rows, y + 16 / W))
     }
 
     #[inline(always)]
@@ -266,9 +292,15 @@ impl<T: Ints> Ints for Twice<T> {
     }
 
     #[inline(always)]
-    fn store_samples(self, output: &mut [u16]) {
+    fn store_samples<S: Short>(self, output: &mut [S]) {
         self.0.store_samples(output);
         self.1.store_samples(&mut output[4..]);
+    }
+
+    #[inline(always)]
+    fn store_shorts(self, output: &mut [i16]) {
+        self.0.store_shorts(output);
+        self.1.store_shorts(&mut output[4..]);
     }
 
     #[inline(always)]
@@ -417,5 +449,61 @@ fn transpose<T: Copy>(rows: &mut [Twice<T>], transpose4: impl Fn(&mut [T])) {
     for i in 0..4 {
         rows[i] = Twice(upper_left[i], lower_left[i]);
         rows[i + 4] = Twice(upper_right[i], lower_right[i]);
+    }
+}
+
+impl<T: Bytes> Bytes for Twice<T> {
+    type Shorts = Twice<T::Shorts>;
+
+    #[inline(always)]
+    fn pack([first, second]: [Self::Shorts; 2]) -> Self {
+        Twice(T::pack([first.0, second.0]), T::pack([first.1, second.1]))
+    }
+
+    #[inline(always)]
+    fn store_rows<S: Short, const W: usize>(self, rows: &mut RowsMut<S, W>, y: usize) {
+        self.0.store_rows(rows, y);
+        self.1.store_rows(rows, y + 16 / W);
+    }
+
+    #[inline(always)]
+    fn min(self, other: Self) -> Self {
+        Twice(self.0.min(other.0), self.1.min(other.1))
+    }
+
+    #[inline(always)]
+    fn max(self, other: Self) -> Self {
+        Twice(self.0.max(other.0), self.1.max(other.1))
+    }
+
+    #[inline(always)]
+    fn reduce(self, other: Self) -> Self {
+        Twice(self.0.reduce(other.0), self.1.reduce(other.1))
+    }
+
+    #[inline(always)]
+    fn or(self, other: Self) -> Self {
+        Twice(self.0.or(other.0), self.1.or(other.1))
+    }
+
+    #[inline(always)]
+    fn shift_right(self, bits: u32) -> Self {
+        Twice(self.0.shift_right(bits), self.1.shift_right(bits))
+    }
+
+    #[inline(always)]
+    fn negate_where_zero(self, other: Self) -> Self {
+        Twice(self.0.negate_where_zero(other.0), self.1.negate_where_zero(other.1))
+    }
+
+    #[inline(always)]
+    fn add_signed(self, other: Self) -> Self {
+        Twice(self.0.add_signed(other.0), self.1.add_signed(other.1))
+    }
+
+    #[inline(always)]
+    fn mix(self, other: Self, factors: [u8; 2]) -> [Self::Shorts; 2] {
+        let ([a, b], [c, d]) = (self.0.mix(other.0, factors), self.1.mix(other.1, factors));
+        [Twice(a, c), Twice(b, d)]
     }
 }

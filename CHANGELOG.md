@@ -4,7 +4,8 @@
 
 ## Unreleased
 
-- Faster decoding of videos
+- Faster decoding of videos, most of all with 8 bits, which also need less memory
+- `Plane::rows_of_bytes` gives the samples of decoded videos with 8 bits as bytes
 
 ## 0.2.0 (2026-12-28)
 

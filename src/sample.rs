@@ -1,0 +1,109 @@
+//! The two kinds of samples in memory. Those with 8 bits are bytes, and all others have 16 bits.
+
+use crate::canvas::{Canvas, SharedSamples};
+use crate::draw::{Memory, Scratch};
+use crate::frame::Samples;
+use crate::grid::Grid;
+use crate::pool::SampleBuffers;
+use crate::simd::Short;
+use std::collections::VecDeque;
+use std::fmt::Debug;
+use std::sync::Mutex;
+
+/// A sample in memory.
+pub(crate) trait Sample: Short + Debug + PartialEq {
+    /// Takes a number that fits. If it does not, its upper bits are lost.
+    fn new(value: i32) -> Self;
+    fn to_u16(self) -> u16;
+
+    #[inline(always)]
+    fn to_i32(self) -> i32 {
+        i32::from(self.to_u16())
+    }
+
+    /// The planes of a picture that was finished from the start.
+    fn finished(samples: &Samples) -> Option<&[Grid<Self>]>;
+    /// The planes of a picture that is made in bands.
+    fn canvas(samples: &Samples) -> Option<&Canvas<Self>>;
+    fn new_planes(canvas: Canvas<Self>) -> Samples;
+    /// Memory of pictures that nobody uses any longer.
+    fn buffers(all: &SampleBuffers) -> &Mutex<VecDeque<SharedSamples<Self>>>;
+    /// The memory of a thread for drawing.
+    fn memory(scratch: &mut Scratch) -> &mut Memory<Self>;
+}
+
+impl Sample for u8 {
+    #[inline(always)]
+    fn new(value: i32) -> Self {
+        value as u8
+    }
+
+    #[inline(always)]
+    fn to_u16(self) -> u16 {
+        self.into()
+    }
+
+    fn finished(_: &Samples) -> Option<&[Grid<Self>]> {
+        None
+    }
+
+    #[inline]
+    fn canvas(samples: &Samples) -> Option<&Canvas<Self>> {
+        match samples {
+            Samples::Bytes(canvas, _) => Some(canvas),
+            _ => None,
+        }
+    }
+
+    fn new_planes(canvas: Canvas<Self>) -> Samples {
+        Samples::Bytes(canvas, Default::default())
+    }
+
+    fn buffers(all: &SampleBuffers) -> &Mutex<VecDeque<SharedSamples<Self>>> {
+        &all.bytes
+    }
+
+    fn memory(scratch: &mut Scratch) -> &mut Memory<Self> {
+        &mut scratch.bytes
+    }
+}
+
+impl Sample for u16 {
+    #[inline(always)]
+    fn new(value: i32) -> Self {
+        value as u16
+    }
+
+    #[inline(always)]
+    fn to_u16(self) -> u16 {
+        self
+    }
+
+    #[inline]
+    fn finished(samples: &Samples) -> Option<&[Grid<Self>]> {
+        match samples {
+            Samples::Finished(planes) => Some(planes),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn canvas(samples: &Samples) -> Option<&Canvas<Self>> {
+        match samples {
+            Samples::Shorts(canvas) => Some(canvas),
+            _ => None,
+        }
+    }
+
+    fn new_planes(canvas: Canvas<Self>) -> Samples {
+        Samples::Shorts(canvas)
+    }
+
+    fn buffers(all: &SampleBuffers) -> &Mutex<VecDeque<SharedSamples<Self>>> {
+        &all.shorts
+    }
+
+    fn memory(scratch: &mut Scratch) -> &mut Memory<Self> {
+        &mut scratch.shorts
+    }
+}

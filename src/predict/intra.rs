@@ -3,6 +3,7 @@
 use super::directional;
 use crate::block::{mode, TxSize};
 use crate::grid::Grid;
+use crate::sample::Sample;
 use crate::simd::{dispatch, Aligned, Ints, Rows, RowsMut, Shorts, Simd};
 
 /// The largest number of samples on each side of a block that matter: its width and height.
@@ -167,9 +168,9 @@ impl IntraPredictor {
     /// Fills in the edges for a block at a position in a plane. `above` and `left` are how many
     /// samples there are on each side, counted from the corner of the block. There can be none, or
     /// more than needed.
-    pub fn load_edges(
+    pub fn load_edges<T: Sample>(
         &mut self,
-        samples: &Grid<u16>,
+        samples: &Grid<T>,
         (y, x): (usize, usize),
         above: usize,
         left: usize,
@@ -183,38 +184,40 @@ impl IntraPredictor {
         if above > 0 {
             let above = above.min(length);
             let row = samples.row(y - 1, x..x + above);
-            edge[..above].copy_from_slice(row);
-            edge[above..].fill(row[above - 1]);
+            for (value, sample) in edge.iter_mut().zip(row) {
+                *value = sample.to_u16();
+            }
+            edge[above..].fill(row[above - 1].to_u16());
         } else {
-            edge.fill(if left > 0 { samples[(y, x - 1)] } else { base - 1 });
+            edge.fill(if left > 0 { samples[(y, x - 1)].to_u16() } else { base - 1 });
         }
         let edge = &mut self.left[START..START + length];
         if left > 0 {
             let left = left.min(length);
             let column = Rows::<_, 1>::new((samples.tail(y, x - 1), samples.stride()), left);
             for (i, value) in edge[..left].iter_mut().enumerate() {
-                *value = column.row(i)[0];
+                *value = column.row(i)[0].to_u16();
             }
             let last = edge[left - 1];
             edge[left..].fill(last);
         } else {
-            edge.fill(if above > 0 { samples[(y - 1, x)] } else { base + 1 });
+            edge.fill(if above > 0 { samples[(y - 1, x)].to_u16() } else { base + 1 });
         }
         self.corner = match (above > 0, left > 0) {
-            (true, true) => samples[(y - 1, x - 1)],
-            (true, false) => samples[(y - 1, x)],
-            (false, true) => samples[(y, x - 1)],
+            (true, true) => samples[(y - 1, x - 1)].to_u16(),
+            (true, false) => samples[(y - 1, x)].to_u16(),
+            (false, true) => samples[(y, x - 1)].to_u16(),
             (false, false) => base,
         };
     }
 
     /// Predicts with any mode. Only directional ones need to know how to smooth the edges, if the
     /// video does that at all. For color that is predicted from luma, this gives the average.
-    pub fn run(
+    pub fn run<T: Sample>(
         &self,
         IntraMode { mode, angle_delta, filter }: IntraMode,
         edge_filter: impl FnOnce() -> Option<EdgeFilter>,
-        output: &mut [u16],
+        output: &mut [T],
         stride: usize,
     ) {
         if let Some(filter) = filter {
@@ -249,18 +252,18 @@ impl IntraPredictor {
 
 dispatch! {
     /// Predicts with a mode that has no direction.
-    fn predict_plain(
+    fn predict_plain[T: Sample](
         predictor: &IntraPredictor,
         mode: u8,
-        output: &mut [u16],
+        output: &mut [T],
         stride: usize,
     ) = plain_of_any_width;
 
     /// Predicts groups of 4x2 samples, each from the ones around it.
-    fn predict_filtered(
+    fn predict_filtered[T: Sample](
         predictor: &IntraPredictor,
         weights: &[[i16; 16]; 4],
-        output: &mut [u16],
+        output: &mut [T],
         stride: usize,
     ) = filtered;
 }
@@ -271,35 +274,35 @@ macro_rules! with_width {
     ($function:ident($simd:ident, $width:expr, $($argument:expr),*)) => {{
         let (four, eight) = ($simd.four(), $simd.eight());
         match $width {
-            4 => $function::<_, 4, 4, 1>(four, $($argument),*),
-            8 => $function::<_, 8, 8, 1>(four, $($argument),*),
-            16 => $function::<_, 16, 16, 1>(eight, $($argument),*),
-            32 if S::LANES == 16 => $function::<_, 32, 32, 1>($simd, $($argument),*),
-            32 => $function::<_, 32, 16, 2>(eight, $($argument),*),
-            _ if S::LANES == 16 => $function::<_, 64, 32, 2>($simd, $($argument),*),
-            _ => $function::<_, 64, 16, 4>(eight, $($argument),*),
+            4 => $function::<_, T, 4, 4, 1>(four, $($argument),*),
+            8 => $function::<_, T, 8, 8, 1>(four, $($argument),*),
+            16 => $function::<_, T, 16, 16, 1>(eight, $($argument),*),
+            32 if S::LANES == 16 => $function::<_, T, 32, 32, 1>($simd, $($argument),*),
+            32 => $function::<_, T, 32, 16, 2>(eight, $($argument),*),
+            _ if S::LANES == 16 => $function::<_, T, 64, 32, 2>($simd, $($argument),*),
+            _ => $function::<_, T, 64, 16, 4>(eight, $($argument),*),
         }
     }};
 }
 pub(super) use with_width;
 
 #[inline(always)]
-fn plain_of_any_width<S: Simd>(
+fn plain_of_any_width<S: Simd, T: Sample>(
     simd: S,
     predictor: &IntraPredictor,
     mode: u8,
-    output: &mut [u16],
+    output: &mut [T],
     stride: usize,
 ) {
     with_width!(plain(simd, predictor.width(), predictor, mode, output, stride))
 }
 
 #[inline(always)]
-fn plain<S: Simd, const W: usize, const N: usize, const COUNT: usize>(
+fn plain<S: Simd, T: Sample, const W: usize, const N: usize, const COUNT: usize>(
     simd: S,
     predictor: &IntraPredictor,
     mode: u8,
-    output: &mut [u16],
+    output: &mut [T],
     stride: usize,
 ) {
     let height = predictor.height();
@@ -365,11 +368,11 @@ fn plain<S: Simd, const W: usize, const N: usize, const COUNT: usize>(
 }
 
 #[inline(always)]
-fn filtered<S: Simd>(
+fn filtered<S: Simd, T: Sample>(
     simd: S,
     predictor: &IntraPredictor,
     weights: &[[i16; 16]; 4],
-    output: &mut [u16],
+    output: &mut [T],
     stride: usize,
 ) {
     let simd = simd.eight();
@@ -404,10 +407,14 @@ fn filtered<S: Simd>(
                 + simd.short_pairs(e, f).multiply_pairs(pairs[2])
                 + simd.short_pairs(g, 0).multiply_pairs(pairs[3]);
             // Rounded away from zero, but negative results become zero anyway.
-            let mut samples = [0; 8];
+            let mut samples = [0u16; 8];
             sum.offset(8).shift_right(4).clamp(0, max).store_samples(&mut samples);
-            output[y * stride + x..][..4].copy_from_slice(&samples[..4]);
-            output[(y + 1) * stride + x..][..4].copy_from_slice(&samples[4..]);
+            let rows = [y, y + 1].map(|y| y * stride + x);
+            for (start, samples) in rows.into_iter().zip(samples.chunks_exact(4)) {
+                for (output, &sample) in output[start..start + 4].iter_mut().zip(samples) {
+                    *output = T::new(i32::from(sample));
+                }
+            }
             left[row] = [samples[3] as i16, samples[7] as i16];
             for i in 0..4 {
                 above[row + 1][x + 1 + i] = samples[4 + i] as i16;

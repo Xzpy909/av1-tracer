@@ -7,9 +7,10 @@ use crate::grid::Grid;
 use crate::header::{ChromaLayout, ColorInfo, FrameHeader, FrameSize};
 use crate::motion::SavedMotion;
 use crate::pool::{lock, wait, Queue};
+use crate::sample::Sample;
 use std::fmt;
 use std::ops::Range;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 /// How far the bands of a frame are shifted up from the superblocks, in luma rows. The filters
 /// for the last rows of a superblock need the ones below it.
@@ -34,12 +35,18 @@ pub(crate) struct Picture {
 }
 
 /// The planes of a picture. They may be wider and higher than the frame.
-enum Samples {
-    /// Those that were there from the start.
+pub(crate) enum Samples {
+    /// Those that were there from the start. They have 16 bits in memory.
     Finished(Vec<Grid<u16>>),
-    /// Those that are made one band after the other.
-    Shared(Canvas),
+    /// Those with 8 bits that are made one band after the other. If someone has asked for them with
+    /// 16 bits, there are copies of all bands of the first plane, then of the second one, and so on.
+    Bytes(Canvas<u8>, OnceLock<Vec<WideBand>>),
+    /// The same for those with more bits.
+    Shorts(Canvas<u16>),
 }
+
+/// The samples of a band with 16 bits, as soon as someone needs them.
+type WideBand = OnceLock<Vec<u16>>;
 
 impl Picture {
     /// A picture without samples, for as many bands as there are superblock rows.
@@ -64,14 +71,22 @@ impl Picture {
             changed: Condvar::new(),
             queue: Some(queue.clone()),
         };
-        let planes = (0..layout.planes()).map(|plane| {
-            let (shift_x, shift_y) = picture.shifts(plane);
-            let bands: Vec<_> = (0..count).map(|band| picture.band_rows(band, shift_y)).collect();
-            let width = picture.band_width(shift_x);
-            (queue.samples(width * bands[count - 1].end), width, bands)
-        });
-        picture.samples = Samples::Shared(Canvas::new(planes.collect()));
+        picture.samples = match bit_depth {
+            8 => picture.new_planes::<u8>(queue),
+            _ => picture.new_planes::<u16>(queue),
+        };
         picture
+    }
+
+    fn new_planes<T: Sample>(&self, queue: &Queue) -> Samples {
+        let planes = (0..self.layout.planes()).map(|plane| {
+            let (shift_x, shift_y) = self.shifts(plane);
+            let bands = (0..self.band_count).map(|band| self.band_rows(band, shift_y));
+            let bands: Vec<_> = bands.collect();
+            let width = self.band_width(shift_x);
+            (queue.samples(width * bands[self.band_count - 1].end), width, bands)
+        });
+        T::new_planes(Canvas::new(planes.collect()))
     }
 
     /// Another picture of the same kind without samples.
@@ -140,30 +155,46 @@ impl Picture {
     pub fn planes(&self) -> &[Grid<u16>] {
         match &self.samples {
             Samples::Finished(planes) => planes,
-            Samples::Shared(_) => panic!("the picture was made in bands"),
+            _ => panic!("the picture was made in bands"),
         }
     }
 
     /// The samples of a plane in some bands next to each other. This waits until they are there.
+    ///
+    /// # Panics
+    ///
+    /// If the picture has the other kind of samples.
     #[inline]
-    pub fn bands(&self, plane: usize, first: usize, last: usize) -> Grid<u16, &[u16]> {
-        match &self.samples {
-            Samples::Finished(planes) => planes[plane].view(),
-            Samples::Shared(canvas) => {
-                for band in first..=last {
-                    if !canvas.is_finished(band) {
-                        self.wait_for(band);
-                    }
+    pub fn bands<T: Sample>(&self, plane: usize, first: usize, last: usize) -> Grid<T, &[T]> {
+        if let Some(canvas) = T::canvas(&self.samples) {
+            for band in first..=last {
+                if !canvas.is_finished(band) {
+                    self.wait_for(band);
                 }
-                canvas.rows(plane, first, last)
             }
+            return canvas.rows(plane, first, last);
         }
+        T::finished(&self.samples).expect("the samples are of this kind")[plane].view()
+    }
+
+    /// The samples of a plane in one band with 16 bits. Bytes are copied for this, but only once.
+    fn wide_band(&self, plane: usize, band: usize) -> Grid<u16, &[u16]> {
+        let Samples::Bytes(_, copies) = &self.samples else {
+            return self.bands(plane, band, band);
+        };
+        let count = self.band_count * self.layout.planes();
+        let copies = copies.get_or_init(|| (0..count).map(|_| OnceLock::new()).collect());
+        let samples = self.bands::<u8>(plane, band, band);
+        let copy = copies[plane * self.band_count + band]
+            .get_or_init(|| samples.data().iter().map(|&sample| sample.into()).collect());
+        Grid::from_data(samples.rows(), samples.columns(), copy)
     }
 
     fn is_finished(&self, band: usize) -> bool {
         match &self.samples {
             Samples::Finished(_) => true,
-            Samples::Shared(canvas) => canvas.is_finished(band),
+            Samples::Bytes(canvas, _) => canvas.is_finished(band),
+            Samples::Shorts(canvas) => canvas.is_finished(band),
         }
     }
 
@@ -184,15 +215,13 @@ impl Picture {
     }
 
     /// Gives a band to fill, which is possible once.
-    pub fn fill(&self, band: usize) -> Band<'_> {
-        match &self.samples {
-            Samples::Finished(_) => panic!("the picture is finished"),
-            Samples::Shared(canvas) => canvas.fill(band),
-        }
+    pub fn fill<T: Sample>(&self, band: usize) -> Band<'_, T> {
+        let canvas = T::canvas(&self.samples);
+        canvas.expect("the picture is made in bands with this kind of samples").fill(band)
     }
 
     /// Hands in the samples of a band.
-    pub fn finish(&self, band: Band) {
+    pub fn finish<T: Sample>(&self, band: Band<T>) {
         band.finish();
         // With the lock, nobody can miss this between looking for the band and waiting.
         drop(lock(&self.has_failed));
@@ -209,9 +238,13 @@ impl Picture {
 impl Drop for Picture {
     fn drop(&mut self) {
         let samples = std::mem::replace(&mut self.samples, Samples::Finished(Vec::new()));
-        if let (Some(queue), Samples::Shared(canvas)) = (&self.queue, samples) {
-            // Enough for two pictures
-            queue.keep(canvas.into_samples(), 2 * self.layout.planes());
+        let Some(queue) = &self.queue else { return };
+        // Enough for two pictures
+        let limit = 2 * self.layout.planes();
+        match samples {
+            Samples::Finished(_) => {}
+            Samples::Bytes(canvas, _) => queue.keep(canvas.into_samples(), limit),
+            Samples::Shorts(canvas) => queue.keep(canvas.into_samples(), limit),
         }
     }
 }
@@ -495,6 +528,37 @@ impl<'a> Plane<'a> {
         assert!(y < self.height, "the plane has only {} rows", self.height);
         let band = self.picture.band_of(y, self.shift_y);
         self.picture.help_with(band);
+        self.picture.wide_band(self.index, band).into_row(y, 0..self.width)
+    }
+
+    /// The same as [`row`](Self::row), but if the samples have to be converted, the result goes into a
+    /// buffer. This needs less memory than keeping all rows.
+    pub(crate) fn read_row<'b>(&self, y: usize, buffer: &'b mut Vec<u16>) -> &'b [u16]
+    where
+        'a: 'b,
+    {
+        if !self.has_bytes() {
+            return self.row(y);
+        }
+        buffer.clear();
+        buffer.extend(self.samples::<u8>(y).iter().map(|&sample| u16::from(sample)));
+        buffer
+    }
+
+    fn has_bytes(&self) -> bool {
+        matches!(self.picture.samples, Samples::Bytes(..))
+    }
+
+    /// The rows with a byte for each sample. This is faster than [`rows`](Self::rows), but frames
+    /// only have it if they come from the decoder and have 8 bits per sample.
+    pub fn rows_of_bytes(&self) -> Option<impl ExactSizeIterator<Item = &'a [u8]>> {
+        let plane = *self;
+        self.has_bytes().then(|| (0..self.height).map(move |y| plane.samples(y)))
+    }
+
+    fn samples<T: Sample>(&self, y: usize) -> &'a [T] {
+        let band = self.picture.band_of(y, self.shift_y);
+        self.picture.help_with(band);
         self.picture.bands(self.index, band, band).into_row(y, 0..self.width)
     }
 }
@@ -503,9 +567,15 @@ impl<'a> Plane<'a> {
 pub(crate) mod tests {
     use super::*;
     use crate::header::ChromaPosition;
+    use crate::pool::Pool;
 
-    /// A finished picture without color.
-    pub fn picture(samples: Grid<u16>, width: usize, height: usize, bit_depth: u8) -> Picture {
+    /// A finished picture without color, whose samples are of this kind in memory.
+    pub fn picture<T: Sample>(
+        samples: Grid<u16>,
+        width: usize,
+        height: usize,
+        bit_depth: u8,
+    ) -> Picture {
         let color = ColorInfo {
             primaries: 1,
             transfer: 1,
@@ -514,7 +584,54 @@ pub(crate) mod tests {
             chroma_position: ChromaPosition::Unknown,
         };
         let size = FrameSize::new(width, height);
-        Picture::from_planes(size, bit_depth, ChromaLayout::Monochrome, color, vec![samples])
+        let layout = ChromaLayout::Monochrome;
+        let mut picture = Picture::from_planes(size, bit_depth, layout, color, vec![samples]);
+        if T::IS_BYTE {
+            let pool = Pool::new(1);
+            let bytes = Picture::new(size, bit_depth, layout, color, 6, pool.queue());
+            for band in 0..bytes.band_count() {
+                let mut output = bytes.fill::<T>(band);
+                for output in &mut output.planes() {
+                    for y in output.rows() {
+                        let row =
+                            picture.bands::<u16>(0, 0, 0).into_row(y.min(height - 1), 0..width);
+                        for (output, &sample) in output.row_mut(y, 0..width).iter_mut().zip(row) {
+                            *output = T::new(sample.into());
+                        }
+                    }
+                }
+                bytes.finish(output);
+            }
+            picture = bytes;
+        }
+        picture
+    }
+
+    #[test]
+    fn bytes_are_the_same_samples() {
+        let (width, height) = (70, 150);
+        let mut samples = Grid::new(0..height, 0..width, 0);
+        for y in 0..height {
+            for (x, sample) in samples.row_mut(y, 0..width).iter_mut().enumerate() {
+                *sample = (x * 7 + y * 3) as u16 % 256;
+            }
+        }
+        let frames = [
+            picture::<u16>(samples.clone(), width, height, 8),
+            picture::<u8>(samples, width, height, 8),
+        ]
+        .map(|picture| Frame { picture: Arc::new(picture) });
+        let [shorts, bytes] = frames.each_ref().map(|frame| frame.planes().next().unwrap());
+        assert!(shorts.rows_of_bytes().is_none());
+        let rows = bytes.rows_of_bytes().unwrap();
+        assert_eq!((rows.len(), bytes.rows().len()), (height, height));
+        let mut buffer = Vec::new();
+        for (y, row) in rows.enumerate() {
+            let row: Vec<_> = row.iter().map(|&sample| u16::from(sample)).collect();
+            assert_eq!(row, shorts.row(y));
+            assert_eq!(row, bytes.row(y));
+            assert_eq!(row, bytes.read_row(y, &mut buffer));
+        }
     }
 
     #[test]
@@ -552,7 +669,7 @@ pub(crate) mod tests {
     #[test]
     fn bands() {
         let queue = crate::pool::Pool::new(1);
-        let color = picture(Grid::default(), 1, 1, 8).color;
+        let color = picture::<u16>(Grid::default(), 1, 1, 8).color;
         let size = FrameSize::new(100, 130);
         let picture = Picture::new(size, 8, ChromaLayout::Yuv420, color, 6, queue.queue());
         assert_eq!(picture.band_count(), 3);

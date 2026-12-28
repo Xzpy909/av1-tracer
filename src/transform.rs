@@ -4,7 +4,8 @@
 //! `N` is how many values each of them has.
 
 use crate::block::TxSize;
-use crate::simd::{dispatch, Aligned, Ints, Simd};
+use crate::sample::Sample;
+use crate::simd::{dispatch, Aligned, Ints, Rows, RowsMut, Shorts, Simd};
 
 /// The transform type of a block. The first part of a name is for columns, the second for rows.
 /// `V` and `H` types transform in one direction only.
@@ -72,6 +73,8 @@ pub(crate) struct Coefficients {
     /// Column after column. Only the first 32 rows and columns can have coefficients.
     pub values: Box<Aligned<[i32; 32 * 32]>>,
     between: Box<Aligned<[i32; 64 * 32]>>,
+    /// What to add to the samples, row after row.
+    differences: Box<Aligned<[i16; 64 * 64]>>,
 }
 
 impl Default for Coefficients {
@@ -79,6 +82,7 @@ impl Default for Coefficients {
         Coefficients {
             values: Box::new(Aligned([0; 32 * 32])),
             between: Box::new(Aligned([0; 64 * 32])),
+            differences: Box::new(Aligned([0; 64 * 64])),
         }
     }
 }
@@ -101,13 +105,12 @@ struct Pass {
     shift: u32,
     /// Values are kept within this many bits, sign included.
     range: u32,
-    bit_depth: u8,
 }
 
 impl Transform {
     /// Adds the transformed coefficients to the samples in `output`, and clears them.
-    pub fn add(&self, coefficients: &mut Coefficients, output: &mut [u16], stride: usize) {
-        let Coefficients { values, between } = coefficients;
+    pub fn add<T: Sample>(&self, coefficients: &mut Coefficients, output: &mut [T], stride: usize) {
+        let Coefficients { values, between, differences } = coefficients;
         let between = &mut between[..];
         let (width, height) = (self.size.width(), self.size.height());
         let coded_height = height.min(32);
@@ -115,7 +118,7 @@ impl Transform {
         if self.kind == TxType::DctDct && self.columns == 1 && self.rows == 1 && !self.lossless {
             let value = self.constant(values[0], column_range);
             values[0] = 0;
-            add_constant(value, output, stride, width, height, self.bit_depth);
+            add_constant(value, output, stride, (width, height), self.bit_depth);
             return;
         }
         let (columns, rows) = if self.lossless {
@@ -127,7 +130,6 @@ impl Transform {
             kernel: rows,
             shift: if self.lossless { 0 } else { row_shift(self.size) },
             range: u32::from(self.bit_depth) + 8,
-            bit_depth: self.bit_depth,
         };
         let input = Input {
             columns: &mut values[..self.columns * coded_height],
@@ -136,14 +138,12 @@ impl Transform {
             scale: self.size.width_log2().abs_diff(self.size.height_log2()) == 1,
         };
         transform_rows(&pass, input, (width, height), column_range, between);
-        let pass = Pass {
-            kernel: columns,
-            shift: if self.lossless { 0 } else { 4 },
-            range: column_range,
-            bit_depth: self.bit_depth,
-        };
+        let pass =
+            Pass { kernel: columns, shift: if self.lossless { 0 } else { 4 }, range: column_range };
         let input = &between[..width * self.rows];
-        transform_columns(&pass, input, (width, height), output, stride);
+        let differences = &mut differences[..width * height];
+        transform_columns(&pass, input, (width, height), differences);
+        add_differences(differences, width, output, stride, self.bit_depth);
     }
 
     /// If only the first coefficient is there, all differences are the same.
@@ -155,22 +155,6 @@ impl Transform {
         }
         value = clamp_bits(round(scale(value), row_shift(self.size)), column_range);
         round(scale(value), 4)
-    }
-}
-
-fn add_constant(
-    value: i32,
-    output: &mut [u16],
-    stride: usize,
-    width: usize,
-    height: usize,
-    bit_depth: u8,
-) {
-    let max = (1 << bit_depth) - 1;
-    for row in output.chunks_mut(stride).take(height) {
-        for sample in &mut row[..width] {
-            *sample = (i32::from(*sample) + value).clamp(0, max) as u16;
-        }
     }
 }
 
@@ -201,10 +185,20 @@ dispatch! {
         pass: &Pass, input: Input, size: (usize, usize), result_range: u32, output: &mut [i32],
     ) = rows_of_any_width;
 
-    /// Transforms the columns of a block, and adds the results to the samples.
+    /// Transforms the columns of a block. The results are stored row after row.
     fn transform_columns(
-        pass: &Pass, input: &[i32], size: (usize, usize), output: &mut [u16], stride: usize,
+        pass: &Pass, input: &[i32], size: (usize, usize), output: &mut [i16],
     ) = columns_of_any_height;
+
+    /// Adds differences to the samples of a block.
+    fn add_differences[T: Sample](
+        differences: &[i16], width: usize, output: &mut [T], stride: usize, bit_depth: u8,
+    ) = add_any_width;
+
+    /// Adds the same number to all samples of a block.
+    fn add_constant[T: Sample](
+        value: i32, output: &mut [T], stride: usize, size: (usize, usize), bit_depth: u8,
+    ) = add_constant_with_vectors;
 }
 
 #[inline(always)]
@@ -236,22 +230,21 @@ fn columns_of_any_height<S: Simd>(
     pass: &Pass,
     input: &[i32],
     (width, height): (usize, usize),
-    output: &mut [u16],
-    stride: usize,
+    output: &mut [i16],
 ) {
     let (four, eight) = (simd.four(), simd.eight());
     match (height, width) {
-        (4, 4) => columns::<_, 4>(four, pass, input, width, output, stride),
-        (4, _) => columns::<_, 4>(eight, pass, input, width, output, stride),
-        (8, 4) => columns::<_, 8>(four, pass, input, width, output, stride),
-        (16, 4) => columns::<_, 16>(four, pass, input, width, output, stride),
-        (8, 8) => columns::<_, 8>(eight, pass, input, width, output, stride),
-        (16, 8) => columns::<_, 16>(eight, pass, input, width, output, stride),
-        (32, 8) => columns::<_, 32>(eight, pass, input, width, output, stride),
-        (8, _) => columns::<_, 8>(simd, pass, input, width, output, stride),
-        (16, _) => columns::<_, 16>(simd, pass, input, width, output, stride),
-        (32, _) => columns::<_, 32>(simd, pass, input, width, output, stride),
-        _ => columns::<_, 64>(simd, pass, input, width, output, stride),
+        (4, 4) => columns::<_, 4>(four, pass, input, width, output),
+        (4, _) => columns::<_, 4>(eight, pass, input, width, output),
+        (8, 4) => columns::<_, 8>(four, pass, input, width, output),
+        (16, 4) => columns::<_, 16>(four, pass, input, width, output),
+        (8, 8) => columns::<_, 8>(eight, pass, input, width, output),
+        (16, 8) => columns::<_, 16>(eight, pass, input, width, output),
+        (32, 8) => columns::<_, 32>(eight, pass, input, width, output),
+        (8, _) => columns::<_, 8>(simd, pass, input, width, output),
+        (16, _) => columns::<_, 16>(simd, pass, input, width, output),
+        (32, _) => columns::<_, 32>(simd, pass, input, width, output),
+        _ => columns::<_, 64>(simd, pass, input, width, output),
     }
 }
 
@@ -295,10 +288,8 @@ fn columns<S: Simd, const N: usize>(
     pass: &Pass,
     input: &[i32],
     width: usize,
-    output: &mut [u16],
-    stride: usize,
+    output: &mut [i16],
 ) {
-    let max = (1 << pass.bit_depth) - 1;
     for x in (0..width).step_by(S::LANES) {
         let mut values = [simd.ints(0); N];
         for (value, row) in values.iter_mut().zip(input.chunks_exact(width)) {
@@ -307,9 +298,75 @@ fn columns<S: Simd, const N: usize>(
         pass.kernel.apply(&mut values, pass.range, 0);
         for (y, &value) in values.iter().enumerate() {
             let y = if pass.kernel == Kernel::FlipAdst { N - 1 - y } else { y };
-            let samples = &mut output[y * stride + x..];
-            let sum = simd.ints_from_samples(samples) + round_all(value, pass.shift);
-            sum.clamp(0, max).store_samples(samples);
+            round_all(value, pass.shift).store_shorts(&mut output[y * width + x..]);
+        }
+    }
+}
+
+#[inline(always)]
+fn add_any_width<S: Simd, T: Sample>(
+    simd: S,
+    differences: &[i16],
+    width: usize,
+    output: &mut [T],
+    stride: usize,
+    bit_depth: u8,
+) {
+    let block = (differences, width);
+    match width {
+        4 => add_columns::<_, T, 4>(simd.eight(), block, output, stride, bit_depth),
+        8 => add_columns::<_, T, 8>(simd.eight(), block, output, stride, bit_depth),
+        32.. if S::LANES == 16 => add_columns::<_, T, 32>(simd, block, output, stride, bit_depth),
+        _ => add_columns::<_, T, 16>(simd.eight(), block, output, stride, bit_depth),
+    }
+}
+
+/// Adds the differences for `W` columns at a time.
+#[inline(always)]
+fn add_columns<S: Simd, T: Sample, const W: usize>(
+    simd: S,
+    (differences, width): (&[i16], usize),
+    output: &mut [T],
+    stride: usize,
+    bit_depth: u8,
+) {
+    let max = (1 << bit_depth) - 1;
+    let height = differences.len() / width;
+    for x in (0..width).step_by(W) {
+        let differences = Rows::<_, W>::new((&differences[x..], width), height);
+        let mut output = RowsMut::<_, W>::new((&mut output[x..], stride), height);
+        if W < 16 {
+            for y in (0..height).step_by(16 / W) {
+                let differences = simd.load_rows(differences, y).clamp(-max, max);
+                let sum = simd.load_rows(output.as_rows(), y) + differences;
+                sum.clamp(0, max).store_rows(&mut output, y);
+            }
+            continue;
+        }
+        for y in 0..height {
+            let differences = simd.load_shorts::<_, W>(differences.row(y)).clamp(-max, max);
+            let sum = simd.load_shorts::<_, W>(output.row(y)) + differences;
+            sum.clamp(0, max).store::<_, W>(output.row(y));
+        }
+    }
+}
+
+#[inline(always)]
+fn add_constant_with_vectors<S: Simd, T: Sample>(
+    simd: S,
+    value: i32,
+    output: &mut [T],
+    stride: usize,
+    (width, height): (usize, usize),
+    bit_depth: u8,
+) {
+    // Vectors are only here for their instructions, which the compiler uses for this loop.
+    let _ = simd;
+    let max = (1 << bit_depth) - 1;
+    let value = value.clamp(-max, max) as i16;
+    for row in output.chunks_mut(stride).take(height) {
+        for sample in &mut row[..width] {
+            *sample = T::from_i16((sample.to_i16() + value).clamp(0, max as i16));
         }
     }
 }
@@ -655,7 +712,7 @@ mod tests {
                     let mut results = [1, 2].map(|columns| {
                         let mut coefficients = Coefficients::default();
                         coefficients.values[0] = value;
-                        let mut output = vec![512; 64 * 64];
+                        let mut output = vec![512u16; 64 * 64];
                         let transform = Transform {
                             size,
                             kind: TxType::DctDct,

@@ -3,6 +3,7 @@
 use super::inter::{first_shift, Rounding, Source};
 use crate::block::Mv;
 use crate::header::WARP_PRECISION;
+use crate::sample::Sample;
 use crate::simd::{dispatch, Aligned, Ints, Rows, RowsMut, Short, Shorts, Simd};
 use crate::tables::interpolation::WARP_FILTERS;
 
@@ -145,7 +146,7 @@ impl Warp {
 
     /// Predicts a block, whose position and size are given in samples of the plane.
     #[allow(clippy::too_many_arguments)]
-    pub fn predict<R: Rounding>(
+    pub fn predict<T: Sample, R: Rounding>(
         &self,
         source: &Source,
         (row, column): (usize, usize),
@@ -161,14 +162,16 @@ impl Warp {
                 let output = &mut output[y * stride + x..];
                 let place = (row + y, column + x);
                 let shifts = (shift_x, shift_y);
-                self.predict_part(source, place, shifts, bit_depth, rounding, output, stride);
+                self.predict_part::<T, R>(
+                    source, place, shifts, bit_depth, rounding, output, stride,
+                );
             }
         }
     }
 
     /// Predicts 8x8 samples.
     #[allow(clippy::too_many_arguments)]
-    fn predict_part<R: Rounding>(
+    fn predict_part<T: Sample, R: Rounding>(
         &self,
         source: &Source,
         (row, column): (usize, usize),
@@ -186,7 +189,7 @@ impl Warp {
         let from_y = (params[4] * x + params[5] * y + params[1]) >> shift_y;
         let whole = |position: i64| (position >> WARP_PRECISION) as isize;
         let part = |position: i64| (position & i64::from(ONE - 1)) as i32;
-        let mut buffer = [0; 15 * 15];
+        let mut buffer = [T::default(); 15 * 15];
         let (rows, columns) = ((whole(from_y) - 7, 15), (whole(from_x) - 7, 15));
         let input = source.fetch(rows, columns, &mut buffer);
         let (part_x, part_y) = (part(from_x), part(from_y));
@@ -205,8 +208,8 @@ type Shear = [i32; 3];
 dispatch! {
     /// Filters 15x15 samples in both directions, so 8x8 are left. `shift` is the number of bits
     /// that are removed in between.
-    fn shear[R: Rounding](
-        input: (&[u16], usize),
+    fn shear[T: Sample, R: Rounding](
+        input: (&[T], usize),
         shears: (Shear, Shear),
         shift: u32,
         rounding: R,
@@ -216,9 +219,9 @@ dispatch! {
 }
 
 #[inline(always)]
-fn shear_twice<S: Simd, R: Rounding>(
+fn shear_twice<S: Simd, T: Sample, R: Rounding>(
     simd: S,
-    input: (&[u16], usize),
+    input: (&[T], usize),
     (across, down): (Shear, Shear),
     shift: u32,
     rounding: R,
@@ -331,10 +334,19 @@ mod tests {
             }
         }
         let warp = Warp::new([0, 0, ONE, 0, 0, ONE]).unwrap();
-        let picture = picture(samples.clone(), 32, 32, 10);
+        let picture = picture::<u16>(samples.clone(), 32, 32, 10);
         let source = Source::new(&picture, 0);
         let mut output = [0; 16 * 8];
-        warp.predict(&source, (8, 8), (16, 8), (0, 0), 10, ToSamples::new(10), &mut output, 16);
+        warp.predict::<u16, _>(
+            &source,
+            (8, 8),
+            (16, 8),
+            (0, 0),
+            10,
+            ToSamples::new(10),
+            &mut output,
+            16,
+        );
         for (i, output) in output.chunks(16).enumerate() {
             assert_eq!(output, samples.row(8 + i, 8..24));
         }
@@ -412,7 +424,7 @@ mod tests {
             };
             let shears = (shear(7, 7), shear(4, 4));
             let shift = first_shift(bit_depth as u8);
-            with_all_vectors!(check(&input, shears, shift, ToSamples::new(bit_depth as u8)));
+            with_all_vectors!(check(&input, shears, shift, ToSamples::<u16>::new(bit_depth as u8)));
             with_all_vectors!(check(&input, shears, shift, ToPrediction));
         }
     }

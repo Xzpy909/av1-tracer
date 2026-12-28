@@ -4,6 +4,7 @@ use crate::block::{BlockInfo, TxSize};
 use crate::canvas::{new_samples, SharedSamples};
 use crate::draw::Scratch;
 use crate::grid::Grid;
+use crate::sample::Sample;
 use crate::tile::Plan;
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -27,7 +28,7 @@ pub(crate) struct Queue {
     /// Memory for threads that help out.
     spare: Mutex<Vec<Scratch>>,
     /// Memory of pictures that nobody uses any longer.
-    buffers: Mutex<VecDeque<SharedSamples>>,
+    buffers: SampleBuffers,
     /// The same for what is known about the blocks of frames.
     frames: Mutex<Vec<BlockGrids>>,
     /// The same for tiles that are read on their own.
@@ -35,6 +36,13 @@ pub(crate) struct Queue {
     plans: Mutex<Vec<Plan>>,
     /// The number of threads, together with the one that adds the tasks.
     threads: usize,
+}
+
+/// Memory for both kinds of samples.
+#[derive(Default)]
+pub(crate) struct SampleBuffers {
+    pub bytes: Mutex<VecDeque<SharedSamples<u8>>>,
+    pub shorts: Mutex<VecDeque<SharedSamples<u16>>>,
 }
 
 struct State {
@@ -117,7 +125,7 @@ impl Pool {
                 state: Mutex::new(state),
                 changed: Condvar::new(),
                 spare: Mutex::default(),
-                buffers: Mutex::default(),
+                buffers: SampleBuffers::default(),
                 frames: Mutex::default(),
                 tiles: Mutex::default(),
                 plans: Mutex::default(),
@@ -189,8 +197,8 @@ impl Queue {
 
     /// Gives memory for samples, which can still have old ones. New memory from the system is
     /// slower, because it has to be cleared.
-    pub fn samples(&self, length: usize) -> SharedSamples {
-        let mut buffers = lock(&self.buffers);
+    pub fn samples<T: Sample>(&self, length: usize) -> SharedSamples<T> {
+        let mut buffers = lock(T::buffers(&self.buffers));
         let found = buffers.iter().position(|buffer| buffer.len() == length);
         let buffer = found.and_then(|index| buffers.swap_remove_back(index));
         drop(buffers);
@@ -198,8 +206,8 @@ impl Queue {
     }
 
     /// Keeps memory for later, but not more than `limit` buffers.
-    pub fn keep(&self, unused: impl Iterator<Item = SharedSamples>, limit: usize) {
-        let mut buffers = lock(&self.buffers);
+    pub fn keep<T: Sample>(&self, unused: impl Iterator<Item = SharedSamples<T>>, limit: usize) {
+        let mut buffers = lock(T::buffers(&self.buffers));
         buffers.extend(unused);
         let excess = buffers.len().saturating_sub(limit);
         buffers.drain(..excess);

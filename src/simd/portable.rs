@@ -1,6 +1,6 @@
 //! Vectors for all processors. The compiler finds the right instructions for the loops.
 
-use super::{first, first_mut, Floats, Ints, Mask, Rows, RowsMut, Short, Shorts, Simd};
+use super::{first, first_mut, Bytes, Floats, Ints, Mask, Rows, RowsMut, Short, Shorts, Simd};
 use std::ops::{Add, Mul, Neg, Sub};
 
 /// Vectors with `L` numbers of 32 bits.
@@ -27,6 +27,7 @@ impl<const L: usize> Simd for Portable<L> {
     type Floats = Vector<f32, L>;
     type Ints = Vector<i32, L>;
     type Shorts = Vector<[i16; 2], L>;
+    type Bytes = Vector<[u8; 4], L>;
     type Mask = Vector<bool, L>;
     type Block = [[u8; 8]; 8];
     type Four = Portable<4>;
@@ -79,9 +80,9 @@ impl<const L: usize> Simd for Portable<L> {
     }
 
     #[inline(always)]
-    fn ints_from_samples(self, values: &[u16]) -> Self::Ints {
-        let values: &[u16; L] = first(values);
-        vector!(|i| i32::from(values[i]))
+    fn ints_from_samples<T: Short>(self, values: &[T]) -> Self::Ints {
+        let values: &[T; L] = first(values);
+        vector!(|i| i32::from(values[i].to_i16() as u16))
     }
 
     #[inline(always)]
@@ -95,6 +96,47 @@ impl<const L: usize> Simd for Portable<L> {
         let mut result = [[0; 2]; L];
         for (pair, values) in result.iter_mut().zip(values.chunks_exact(2)) {
             *pair = [values[0].to_i16(), values[1].to_i16()];
+        }
+        Vector(result)
+    }
+
+    #[inline(always)]
+    fn sum_bytes<T: Short, const N: usize>(
+        self,
+        bytes: &[T],
+        factors: &[Self::Shorts; 4],
+    ) -> Self::Shorts {
+        let mut sums = [[0; 2]; L];
+        for (i, factors) in factors[..N / 2].iter().enumerate() {
+            let [first, second] =
+                factors.0[0][0].to_le_bytes().map(|factor| i16::from(factor as i8));
+            let (one, other) = (&bytes[2 * i..][..2 * L], &bytes[2 * i + 1..][..2 * L]);
+            for (x, sums) in sums.iter_mut().enumerate() {
+                for (j, sum) in sums.iter_mut().enumerate() {
+                    let x = 2 * x + j;
+                    *sum += one[x].to_i16() * first + other[x].to_i16() * second;
+                }
+            }
+        }
+        Vector(sums)
+    }
+
+    #[inline(always)]
+    fn bytes(self, value: u8) -> Self::Bytes {
+        Vector([[value; 4]; L])
+    }
+
+    #[inline(always)]
+    fn load_rows_of_bytes<T: Short, const W: usize>(
+        self,
+        rows: Rows<T, W>,
+        y: usize,
+    ) -> Self::Bytes {
+        let mut result = [[0; 4]; L];
+        for (i, output) in result.as_flattened_mut().chunks_exact_mut(W).enumerate() {
+            for (output, value) in output.iter_mut().zip(rows.row(y + i)) {
+                *output = value.to_i16() as u8;
+            }
         }
         Vector(result)
     }
@@ -352,10 +394,10 @@ impl<const L: usize> Ints for Vector<i32, L> {
     }
 
     #[inline(always)]
-    fn store_samples(self, output: &mut [u16]) {
-        let output: &mut [u16; L] = first_mut(output);
+    fn store_samples<T: Short>(self, output: &mut [T]) {
+        let output: &mut [T; L] = first_mut(output);
         for (output, value) in output.iter_mut().zip(self.0) {
-            *output = value as u16;
+            *output = T::from_i16(value as i16);
         }
     }
 
@@ -367,6 +409,14 @@ impl<const L: usize> Ints for Vector<i32, L> {
     #[inline(always)]
     fn replace(self, mask: Vector<bool, L>, other: Self) -> Self {
         vector!(|i| if mask.0[i] { other.0[i] } else { self.0[i] })
+    }
+
+    #[inline(always)]
+    fn store_shorts(self, output: &mut [i16]) {
+        let output: &mut [i16; L] = first_mut(output);
+        for (output, value) in output.iter_mut().zip(self.0) {
+            *output = value.clamp(-(1 << 15), (1 << 15) - 1) as i16;
+        }
     }
 
     #[inline(always)]
@@ -383,6 +433,106 @@ impl<const L: usize> Ints for Vector<i32, L> {
     #[inline(always)]
     fn shift_and_alternate(self, other: Self, bits: u32) -> Self::Shorts {
         vector!(|i| [(self.0[i] >> bits) as i16, (other.0[i] >> bits) as i16])
+    }
+}
+
+/// Computes each byte of a vector.
+macro_rules! bytes {
+    (|$i:ident, $j:ident| $value:expr) => {{
+        let mut result = [[0u8; 4]; L];
+        for $i in 0..L {
+            for $j in 0..4 {
+                result[$i][$j] = $value;
+            }
+        }
+        Vector(result)
+    }};
+}
+
+impl<const L: usize> Add for Vector<[u8; 4], L> {
+    type Output = Self;
+    #[inline(always)]
+    fn add(self, other: Self) -> Self {
+        bytes!(|i, j| self.0[i][j].wrapping_add(other.0[i][j]))
+    }
+}
+
+impl<const L: usize> Bytes for Vector<[u8; 4], L> {
+    type Shorts = Vector<[i16; 2], L>;
+
+    #[inline(always)]
+    fn pack([first, second]: [Self::Shorts; 2]) -> Self {
+        // The first vector has the upper two bytes of each group.
+        bytes!(|i, j| {
+            let values = if j < 2 { &first } else { &second };
+            values.0[i][j % 2].clamp(-128, 127) as u8
+        })
+    }
+
+    #[inline(always)]
+    fn store_rows<T: Short, const W: usize>(self, rows: &mut RowsMut<T, W>, y: usize) {
+        for (i, values) in self.0.as_flattened().chunks_exact(W).enumerate() {
+            for (output, &value) in rows.row(y + i).iter_mut().zip(values) {
+                *output = T::from_i16(value.into());
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn min(self, other: Self) -> Self {
+        bytes!(|i, j| self.0[i][j].min(other.0[i][j]))
+    }
+
+    #[inline(always)]
+    fn max(self, other: Self) -> Self {
+        bytes!(|i, j| self.0[i][j].max(other.0[i][j]))
+    }
+
+    #[inline(always)]
+    fn reduce(self, other: Self) -> Self {
+        bytes!(|i, j| self.0[i][j].saturating_sub(other.0[i][j]))
+    }
+
+    #[inline(always)]
+    fn or(self, other: Self) -> Self {
+        bytes!(|i, j| self.0[i][j] | other.0[i][j])
+    }
+
+    #[inline(always)]
+    fn shift_right(self, bits: u32) -> Self {
+        bytes!(|i, j| self.0[i][j] >> bits)
+    }
+
+    #[inline(always)]
+    fn negate_where_zero(self, other: Self) -> Self {
+        bytes!(|i, j| {
+            let value = self.0[i][j];
+            if other.0[i][j] == 0 {
+                value.wrapping_neg()
+            } else {
+                value
+            }
+        })
+    }
+
+    #[inline(always)]
+    fn add_signed(self, other: Self) -> Self {
+        bytes!(|i, j| self.0[i][j].saturating_add_signed(other.0[i][j] as i8))
+    }
+
+    #[inline(always)]
+    fn mix(self, other: Self, factors: [u8; 2]) -> [Self::Shorts; 2] {
+        let [first, second] = factors.map(i16::from);
+        let mut results = [Vector([[0; 2]; L]); 2];
+        for (half, result) in results.iter_mut().enumerate() {
+            for i in 0..L {
+                for j in 0..2 {
+                    let [one, other] = [self, other].map(|v| i16::from(v.0[i][2 * half + j] as i8));
+                    result.0[i][j] = one * first + other * second;
+                }
+            }
+        }
+        results
     }
 }
 
@@ -716,5 +866,80 @@ mod tests {
         with_all_vectors!(check_arrange([(); 8]));
         with_all_vectors!(check_arrange([(); 16]));
         with_all_vectors!(check_arrange([(); 32]));
+    }
+
+    /// Bytes have to give the same as numbers with 16 bits.
+    #[inline(always)]
+    fn check_bytes<S: Simd, const L: usize>(simd: S, _: [(); L]) {
+        if L != 2 * S::LANES {
+            return;
+        }
+        let mut random = Random::new(1);
+        let bytes: Vec<_> = (0..400).map(|_| random.below(256) as u8).collect();
+        let shorts: Vec<_> = bytes.iter().map(|&value| u16::from(value)).collect();
+
+        let mut outputs = ([0u8; L], [0u16; L]);
+        simd.load_shorts::<_, L>(&bytes).store::<_, L>(&mut outputs.1);
+        assert_eq!(outputs.1[..], shorts[..L]);
+        simd.load_shorts::<_, L>(&shorts).store::<_, L>(&mut outputs.0);
+        assert_eq!(outputs.0[..], bytes[..L]);
+
+        simd.ints_from_samples(&bytes[7..]).store_samples(&mut outputs.1);
+        assert_eq!(outputs.1[..L / 2], shorts[7..][..L / 2]);
+        simd.ints_from_samples(&shorts[7..]).store_samples(&mut outputs.0);
+        assert_eq!(outputs.0[..L / 2], bytes[7..][..L / 2]);
+
+        check_sums_of_bytes::<S, L, 4>(simd, &bytes);
+        check_sums_of_bytes::<S, L, 6>(simd, &bytes);
+        check_sums_of_bytes::<S, L, 8>(simd, &bytes);
+        check_rows_of_bytes::<S, L, 4>(simd, &bytes, &shorts);
+        check_rows_of_bytes::<S, L, 8>(simd, &bytes, &shorts);
+    }
+
+    #[inline(always)]
+    fn check_sums_of_bytes<S: Simd, const L: usize, const N: usize>(simd: S, bytes: &[u8]) {
+        let numbers = [-3i8, 7, -20, 64, 50, -12, 9, -1];
+        let mut factors = [simd.shorts(0); 4];
+        for (factors, numbers) in factors.iter_mut().zip(numbers[..N].chunks_exact(2)) {
+            *factors = simd.shorts(i16::from_le_bytes([numbers[0] as u8, numbers[1] as u8]));
+        }
+        // There is nothing behind the bytes that are needed.
+        let bytes = &bytes[..L + N - 1];
+        let mut sums = [0i16; L];
+        simd.sum_bytes::<_, N>(bytes, &factors).store::<_, L>(&mut sums);
+        for (bytes, sum) in bytes.windows(N).zip(sums) {
+            let products =
+                bytes.iter().zip(&numbers).map(|(&byte, &n)| i16::from(byte) * i16::from(n));
+            assert_eq!(products.sum::<i16>(), sum);
+        }
+    }
+
+    #[inline(always)]
+    fn check_rows_of_bytes<S: Simd, const L: usize, const W: usize>(
+        simd: S,
+        bytes: &[u8],
+        shorts: &[u16],
+    ) {
+        let (stride, height) = (W + 3, 2 * L / W);
+        let mut outputs = (vec![0u8; height * stride], vec![0u16; height * stride]);
+        let mut rows = RowsMut::<_, W>::new((&mut outputs.1, stride), height);
+        simd.load_rows(Rows::<_, W>::new((bytes, stride), height), L / W).store_rows(&mut rows, 0);
+        let mut rows = RowsMut::<_, W>::new((&mut outputs.0, stride), height);
+        simd.load_rows(Rows::<_, W>::new((shorts, stride), height), L / W).store_rows(&mut rows, 0);
+        for y in 0..height {
+            let expected = if y < L / W { &bytes[(y + L / W) * stride..][..W] } else { &[0; W] };
+            assert_eq!(outputs.0[y * stride..][..W], *expected);
+            assert!(outputs.1[y * stride..][..W]
+                .iter()
+                .zip(expected)
+                .all(|(&a, &b)| a == b.into()));
+        }
+    }
+
+    #[test]
+    fn bytes_are_like_larger_numbers() {
+        with_all_vectors!(check_bytes([(); 8]));
+        with_all_vectors!(check_bytes([(); 16]));
+        with_all_vectors!(check_bytes([(); 32]));
     }
 }

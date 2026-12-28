@@ -2,6 +2,7 @@
 
 use crate::draw::Drawing;
 use crate::grid::{Grid, GridMut};
+use crate::sample::Sample;
 use crate::tables::interpolation::UPSCALE_FILTERS;
 use std::ops::Range;
 
@@ -10,11 +11,11 @@ const SCALE_BITS: u32 = 14;
 const ONE: i32 = 1 << SCALE_BITS;
 
 /// Widens some rows of a plane to the final width of the frame.
-pub(super) fn upscale(
-    drawing: &Drawing,
+pub(super) fn upscale<T: Sample>(
+    drawing: &Drawing<T>,
     plane: usize,
-    input: &Grid<u16>,
-    output: &mut GridMut<u16>,
+    input: &Grid<T>,
+    output: &mut GridMut<T>,
     rows: Range<usize>,
 ) {
     let size = &drawing.header.size;
@@ -34,7 +35,7 @@ pub(super) fn upscale(
     let start = (start & (ONE - 1)) - ONE;
 
     // The row with copies of the first and last sample on both sides
-    let mut padded = vec![0; available + 16];
+    let mut padded = vec![T::default(); available + 16];
     for y in rows {
         let row = input.row(y, 0..available);
         padded[..8].fill(row[0]);
@@ -45,9 +46,8 @@ pub(super) fn upscale(
             let first = ((position >> SCALE_BITS) + 8 - 3).clamp(0, available as i32 + 8);
             let taps = &UPSCALE_FILTERS[((position & (ONE - 1)) >> 8) as usize];
             let samples = &padded[first as usize..][..8];
-            let sum: i32 =
-                samples.iter().zip(taps).map(|(&s, &t)| i32::from(s) * i32::from(t)).sum();
-            *output = ((sum + 64) >> 7).clamp(0, max) as u16;
+            let sum: i32 = samples.iter().zip(taps).map(|(&s, &t)| s.to_i32() * i32::from(t)).sum();
+            *output = T::new(((sum + 64) >> 7).clamp(0, max));
         }
     }
 }

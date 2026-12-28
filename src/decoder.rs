@@ -246,6 +246,7 @@ impl Decoder {
                 if self.operating_point >= sequence.operating_points.len() {
                     return Err(DecodeError::Invalid("the operating point does not exist"));
                 }
+                // Frames can only be predicted from others with the same kind of samples.
                 if self.sequence.as_deref() != Some(&sequence) {
                     self.sequence = Some(Arc::new(sequence));
                     self.references = Default::default();
@@ -388,7 +389,11 @@ impl Decoder {
         ));
         let references = setup.references.each_ref();
         let references = references.map(|r| r.as_ref().map(|r| r.picture.clone()));
-        let (drawing, plans) = Drawing::new(
+        let start = match info.bit_depth {
+            8 => Drawing::<u8>::start,
+            _ => Drawing::<u16>::start,
+        };
+        start(
             sequence,
             header.clone(),
             references,
@@ -396,9 +401,8 @@ impl Decoder {
             setup.global_warps,
             decoded,
             picture.clone(),
-            self.pool.queue().clone(),
+            &self.pool,
         );
-        drawing.start(plans, &self.pool);
         self.pool.catch_up();
         let reference = Arc::new(Reference { header, picture, cdfs, segments, motion });
         if reference.header.show_frame {

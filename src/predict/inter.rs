@@ -2,8 +2,10 @@
 
 use crate::block::Mv;
 use crate::frame::Picture;
+use crate::sample::Sample;
 use crate::simd::{dispatch, Ints, Rows, RowsMut, Short, Shorts, Simd};
 use crate::tables::interpolation::SUBPEL_FILTERS;
+use std::marker::PhantomData;
 
 /// The number of the filter for smooth areas. The usual one has the number 0.
 pub(crate) const SMOOTH: u8 = 1;
@@ -76,6 +78,8 @@ impl Position {
 /// How the results of a filter are rounded and stored.
 pub(crate) trait Rounding: Copy {
     type Sample: Short;
+    /// Whether samples stay the same if they do not go through a filter.
+    const KEEPS_SAMPLES: bool;
 
     /// What is added to the sum after the vertical filter, and by how many bits the result is
     /// shifted. The scale of the sum is `1 << (14 - FIRST)`, where `FIRST` is the number of bits
@@ -92,23 +96,29 @@ pub(crate) trait Rounding: Copy {
 
 /// For blocks with one prediction: results are final samples.
 #[derive(Clone, Copy)]
-pub(crate) struct ToSamples {
+pub(crate) struct ToSamples<T> {
     shift: u32,
     max: i16,
+    samples: PhantomData<T>,
 }
 
 /// For blocks with two predictions: results have a few more bits.
 #[derive(Clone, Copy)]
 pub(crate) struct ToPrediction;
 
-impl ToSamples {
+impl<T: Sample> ToSamples<T> {
     pub fn new(bit_depth: u8) -> Self {
-        ToSamples { shift: 14 - first_shift(bit_depth), max: (1 << bit_depth) - 1 }
+        ToSamples {
+            shift: 14 - first_shift(bit_depth),
+            max: (1 << bit_depth) - 1,
+            samples: PhantomData,
+        }
     }
 }
 
-impl Rounding for ToSamples {
-    type Sample = u16;
+impl<T: Sample> Rounding for ToSamples<T> {
+    type Sample = T;
+    const KEEPS_SAMPLES: bool = true;
 
     #[inline(always)]
     fn steps(self) -> (i32, u32) {
@@ -128,6 +138,7 @@ impl Rounding for ToSamples {
 
 impl Rounding for ToPrediction {
     type Sample = i16;
+    const KEEPS_SAMPLES: bool = false;
 
     #[inline(always)]
     fn steps(self) -> (i32, u32) {
@@ -180,17 +191,17 @@ impl<'a> Source<'a> {
 
     /// Gives samples of a rectangle and the distance between its rows. This needs a copy behind the
     /// edges of the plane, where its outermost samples are repeated.
-    pub fn fetch(
+    pub fn fetch<T: Sample>(
         &self,
         (row, rows): (isize, usize),
         (column, columns): (isize, usize),
-        buffer: &'a mut [u16],
-    ) -> (&'a [u16], usize) {
+        buffer: &'a mut [T],
+    ) -> (&'a [T], usize) {
         let last_row = self.height as isize - 1;
         let clamp = |row: isize| row.clamp(0, last_row) as usize;
         let (first, end) = (clamp(row), clamp(row + rows as isize - 1));
         let band_of = |row: usize| self.picture.band_of(row, self.shift_y);
-        let samples = self.picture.bands(self.plane, band_of(first), band_of(end));
+        let samples = self.picture.bands::<T>(self.plane, band_of(first), band_of(end));
         let is_inside = row >= 0 && row + rows as isize - 1 <= last_row;
         let has_columns = column >= 0 && column as usize + columns <= self.width;
         if is_inside && has_columns {
@@ -216,19 +227,19 @@ impl<'a> Source<'a> {
 }
 
 /// Space for intermediate results.
-pub(crate) struct Buffers {
-    fetched: Vec<u16>,
+pub(crate) struct Buffers<T> {
+    fetched: Vec<T>,
     filtered: Vec<i16>,
 }
 
-impl Default for Buffers {
+impl<T: Sample> Default for Buffers<T> {
     fn default() -> Self {
         // Scaled blocks need up to twice as many samples in each direction.
         Buffers::with_room(2 * MAX_SIZE + 9, MAX_SIZE)
     }
 }
 
-impl Buffers {
+impl<T: Sample> Buffers<T> {
     /// Room for blocks with up to this width and height, if no frame is scaled.
     pub fn for_size(size: usize) -> Self {
         Buffers::with_room(size + 7, size)
@@ -236,7 +247,7 @@ impl Buffers {
 
     /// `needed` is the largest number of samples that are needed in each direction.
     fn with_room(needed: usize, size: usize) -> Self {
-        Buffers { fetched: vec![0; needed * needed], filtered: vec![0; needed * size] }
+        Buffers { fetched: vec![T::default(); needed * needed], filtered: vec![0; needed * size] }
     }
 }
 
@@ -267,11 +278,11 @@ fn filter_kind(filter: u8, length: usize) -> usize {
 }
 
 /// Predicts a block from a plane of another frame.
-pub(crate) fn predict<R: Rounding>(
+pub(crate) fn predict<T: Sample, R: Rounding>(
     source: &Source,
     motion: &Motion,
     bit_depth: u8,
-    buffers: &mut Buffers,
+    buffers: &mut Buffers<T>,
     rounding: R,
     output: &mut [R::Sample],
     stride: usize,
@@ -296,7 +307,7 @@ pub(crate) fn predict<R: Rounding>(
                 let sum: i32 = samples
                     .iter()
                     .zip(&filters_x[phase(position)])
-                    .map(|(&sample, &tap)| i32::from(sample) * i32::from(tap))
+                    .map(|(&sample, &tap)| sample.to_i32() * i32::from(tap))
                     .sum();
                 *value = ((sum + half) >> shift) as i16;
             }
@@ -374,8 +385,8 @@ dispatch! {
     /// Computes a weighted sum of values next to each other for each output. The input starts with
     /// the first one that has to be used, see [`first_tap`]. `steps` says what is added to the sum,
     /// and by how many bits the result is shifted.
-    fn filter_rows[R: Rounding](
-        input: &[u16],
+    fn filter_rows[T: Sample, R: Rounding](
+        input: &[T],
         input_stride: usize,
         taps: &[i16; 8],
         steps: (i32, u32),
@@ -398,8 +409,8 @@ dispatch! {
     ) = columns_of_any_width;
 
     /// Copies samples without a filter. `scale` is how much larger predictions are.
-    fn copy[R: Rounding](
-        input: &[u16],
+    fn copy[T: Sample, R: Rounding](
+        input: &[T],
         input_stride: usize,
         scale: i16,
         rounding: R,
@@ -439,9 +450,9 @@ macro_rules! with_constants {
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn rows_of_any_width<S: Simd, R: Rounding>(
+fn rows_of_any_width<S: Simd, T: Sample, R: Rounding>(
     simd: S,
-    input: &[u16],
+    input: &[T],
     input_stride: usize,
     taps: &[i16; 8],
     steps: (i32, u32),
@@ -451,7 +462,7 @@ fn rows_of_any_width<S: Simd, R: Rounding>(
     size: (usize, usize),
 ) {
     let (input, output) = ((input, input_stride), (output, stride));
-    with_constants!(rows::<u16>, simd, taps, size.0, input, taps, steps, rounding, output, size);
+    with_constants!(rows::<T>, simd, taps, size.0, input, taps, steps, rounding, output, size);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -482,6 +493,19 @@ fn rows<S: Simd, T: Short, R: Rounding, const N: usize, const W: usize>(
     (output, stride): (&mut [R::Sample], usize),
     (width, height): (usize, usize),
 ) {
+    if T::IS_BYTE && W >= 8 {
+        let size = (width, height);
+        let (input, output) = ((input, input_stride), (output, stride));
+        return rows_of_bytes::<S, T, R, N, W>(
+            simd,
+            input,
+            taps,
+            (offset, shift),
+            rounding,
+            output,
+            size,
+        );
+    }
     let factors = factors::<S, N>(simd, taps);
     for x in (0..width).step_by(W) {
         // The samples for each factor
@@ -501,6 +525,37 @@ fn rows<S: Simd, T: Short, R: Rounding, const N: usize, const W: usize>(
             }
             let results = rounding.limit(even.shift_and_alternate(odd, shift));
             results.store::<_, W>(output.row(y));
+        }
+    }
+}
+
+/// The same as [`rows`] for bytes. All factors are even, and with half of them the sums fit into 16
+/// bits.
+#[inline(always)]
+fn rows_of_bytes<S: Simd, T: Short, R: Rounding, const N: usize, const W: usize>(
+    simd: S,
+    (input, input_stride): (&[T], usize),
+    taps: &[i16; 8],
+    (offset, shift): (i32, u32),
+    rounding: R,
+    (output, stride): (&mut [R::Sample], usize),
+    (width, height): (usize, usize),
+) {
+    let mut factors = [simd.shorts(0); 4];
+    for (factors, taps) in factors.iter_mut().zip(taps[4 - N / 2..4 + N / 2].chunks_exact(2)) {
+        let [first, second] = [taps[0], taps[1]].map(|tap| (tap / 2) as u8);
+        *factors = simd.shorts(i16::from_le_bytes([first, second]));
+    }
+    // The upper bits are added after the shift, because there would be no room for them before.
+    let (before, after) = (offset & ((1 << shift) - 1), offset >> shift);
+    let (before, after) = (simd.shorts(before as i16 / 2), simd.shorts(after as i16));
+    for x in (0..width).step_by(W) {
+        let input = &input[x..];
+        let mut output = RowsMut::<_, W>::new((&mut output[x..], stride), height);
+        for y in 0..height {
+            let sums = simd.sum_bytes::<T, N>(&input[y * input_stride..], &factors);
+            let results = (sums + before).shift_right(shift - 1) + after;
+            rounding.limit(results).store::<_, W>(output.row(y));
         }
     }
 }
@@ -555,9 +610,9 @@ fn columns<S: Simd, T: Short, R: Rounding, const N: usize, const W: usize>(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn copy_any_width<S: Simd, R: Rounding>(
+fn copy_any_width<S: Simd, T: Sample, R: Rounding>(
     simd: S,
-    input: &[u16],
+    input: &[T],
     input_stride: usize,
     scale: i16,
     rounding: R,
@@ -567,21 +622,24 @@ fn copy_any_width<S: Simd, R: Rounding>(
 ) {
     let (input, output) = ((input, input_stride), (output, stride));
     match size.0 {
-        2 => copy_columns::<_, R, 2>(simd.four(), input, scale, rounding, output, size),
-        4 => copy_columns::<_, R, 4>(simd.four(), input, scale, rounding, output, size),
-        8 => copy_columns::<_, R, 8>(simd.four(), input, scale, rounding, output, size),
-        32.. if S::LANES == 16 => {
-            copy_columns::<_, R, 32>(simd, input, scale, rounding, output, size);
+        2 => copy_columns::<_, T, R, 2>(simd.four(), input, scale, rounding, output, size),
+        4 => copy_columns::<_, T, R, 4>(simd.four(), input, scale, rounding, output, size),
+        8 => copy_columns::<_, T, R, 8>(simd.four(), input, scale, rounding, output, size),
+        64.. if R::KEEPS_SAMPLES && T::IS_BYTE => {
+            copy_columns::<_, T, R, 64>(simd, input, scale, rounding, output, size);
         }
-        _ => copy_columns::<_, R, 16>(simd.eight(), input, scale, rounding, output, size),
+        32.. if S::LANES == 16 || R::KEEPS_SAMPLES => {
+            copy_columns::<_, T, R, 32>(simd, input, scale, rounding, output, size);
+        }
+        _ => copy_columns::<_, T, R, 16>(simd.eight(), input, scale, rounding, output, size),
     }
 }
 
 /// Copies `W` samples at a time.
 #[inline(always)]
-fn copy_columns<S: Simd, R: Rounding, const W: usize>(
+fn copy_columns<S: Simd, T: Sample, R: Rounding, const W: usize>(
     simd: S,
-    (input, input_stride): (&[u16], usize),
+    (input, input_stride): (&[T], usize),
     scale: i16,
     rounding: R,
     (output, stride): (&mut [R::Sample], usize),
@@ -591,6 +649,10 @@ fn copy_columns<S: Simd, R: Rounding, const W: usize>(
         let input = Rows::<_, W>::new((&input[x..], input_stride), height);
         let mut output = RowsMut::<_, W>::new((&mut output[x..], stride), height);
         for y in 0..height {
+            if R::KEEPS_SAMPLES {
+                *output.row(y) = input.row(y).map(|sample| R::Sample::from_i16(sample.to_i16()));
+                continue;
+            }
             let samples = simd.load_shorts::<_, W>(input.row(y));
             rounding.copy(simd, samples, scale).store::<_, W>(output.row(y));
         }
@@ -656,8 +718,13 @@ mod tests {
 
     #[test]
     fn matches_formula() {
+        check_formula::<u8>(&[8]);
+        check_formula::<u16>(&[8, 10, 12]);
+    }
+
+    fn check_formula<T: Sample>(bit_depths: &[u8]) {
         let (width, height) = (61, 47);
-        for bit_depth in [8, 10, 12] {
+        for &bit_depth in bit_depths {
             let mut samples = Grid::new(0..height + 5, 0..width + 3, 0);
             let mut state = 1u32;
             for row in 0..height {
@@ -672,9 +739,9 @@ mod tests {
                     };
                 }
             }
-            let picture = picture(samples.clone(), width, height, bit_depth);
+            let picture = picture::<T>(samples.clone(), width, height, bit_depth);
             let source = Source::new(&picture, 0);
-            let mut buffers = Buffers::default();
+            let mut buffers = Buffers::<T>::default();
             let half = Scale::new((width, height), (width / 2 + 1, height / 2)).unwrap();
             let larger = Scale::new((width / 2 + 1, height - 7), (width, height)).unwrap();
             for scale in [Scale::NONE, half, larger] {
@@ -696,7 +763,7 @@ mod tests {
                             };
                             let max = (1 << bit_depth) - 1;
                             let rounding = ToSamples::new(bit_depth);
-                            let mut output = vec![0; 40 * h];
+                            let mut output = vec![T::default(); 40 * h];
                             predict(
                                 &source,
                                 &motion,
@@ -711,7 +778,7 @@ mod tests {
                                 slow_prediction(&samples, &source, &motion, bit_depth, shift);
                             for (output, expected) in output.chunks(40).zip(expected.chunks(w)) {
                                 for (&value, &expected) in output.iter().zip(expected) {
-                                    assert_eq!(i32::from(value), expected.clamp(0, max));
+                                    assert_eq!(value.to_i32(), expected.clamp(0, max));
                                 }
                             }
                             let mut output = vec![0; w * h];

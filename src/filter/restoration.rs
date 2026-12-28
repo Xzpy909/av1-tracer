@@ -3,6 +3,7 @@
 
 use crate::grid::{Grid, GridMut};
 use crate::header::{FrameHeader, SequenceHeader};
+use crate::sample::Sample;
 use crate::simd::{dispatch, Ints, Short, Shorts, Simd};
 use crate::tile::{RestorationFilter, RestorationUnit};
 use std::ops::Range;
@@ -74,11 +75,11 @@ impl Units {
 
     /// Filters a band of the plane. The samples around a stripe are taken from `deblocked`, a
     /// version of the frame before the directional filter.
-    pub fn restore(
+    pub fn restore<T: Sample>(
         &self,
-        deblocked: &Grid<u16>,
-        input: &Grid<u16>,
-        output: &mut GridMut<u16>,
+        deblocked: &Grid<T>,
+        input: &Grid<T>,
+        output: &mut GridMut<T>,
         buffers: &mut Buffers,
     ) {
         for part in self.parts(output.rows()) {
@@ -123,11 +124,11 @@ impl Units {
     }
 
     /// Copies the samples of a part and those around it.
-    pub fn load(
+    pub fn load<T: Sample>(
         &self,
         part: &Part,
-        deblocked: &Grid<u16>,
-        input: &Grid<u16>,
+        deblocked: &Grid<T>,
+        input: &Grid<T>,
         buffers: &mut Buffers,
     ) {
         let Part { rows, columns, stripe, .. } = part;
@@ -148,8 +149,8 @@ impl Units {
 
 /// Copies part of a row with `REACH` samples more on each side. The outermost samples of the
 /// plane are repeated.
-fn copy_row(
-    source: &Grid<u16>,
+fn copy_row<T: Sample>(
+    source: &Grid<T>,
     row: usize,
     columns: Range<usize>,
     width: usize,
@@ -160,9 +161,11 @@ fn copy_row(
     let end = (columns.end + REACH).min(width);
     let before = REACH - (columns.start - start);
     let output = &mut output[..columns.len() + 2 * REACH];
-    output[..before].fill(row[0]);
-    output[before..before + end - start].copy_from_slice(&row[start..end]);
-    output[before + end - start..].fill(row[width - 1]);
+    output[..before].fill(row[0].to_u16());
+    for (output, sample) in output[before..].iter_mut().zip(&row[start..end]) {
+        *output = sample.to_u16();
+    }
+    output[before + end - start..].fill(row[width - 1].to_u16());
 }
 
 pub(crate) struct Buffers {
@@ -188,7 +191,13 @@ impl Buffers {
     }
 
     /// Runs a filter for the samples that have been loaded.
-    fn filter(&mut self, area: Area, filter: RestorationFilter, output: &mut [u16], stride: usize) {
+    fn filter<T: Sample>(
+        &mut self,
+        area: Area,
+        filter: RestorationFilter,
+        output: &mut [T],
+        stride: usize,
+    ) {
         match filter {
             RestorationFilter::Wiener(factors) => wiener(self, area, factors, output, stride),
             RestorationFilter::SelfGuided(set, weights) => {
@@ -208,49 +217,49 @@ struct Area {
 
 dispatch! {
     /// The Wiener filter: a horizontal and a vertical filter that make the average error small.
-    fn wiener(
+    fn wiener[T: Sample](
         buffers: &mut Buffers,
         area: Area,
         factors: [[i8; 3]; 2],
-        output: &mut [u16],
+        output: &mut [T],
         stride: usize,
     ) = wiener_with_vectors;
 
     /// The self-guided filter: mixes two smoothed versions with the samples.
-    fn self_guided(
+    fn self_guided[T: Sample](
         buffers: &mut Buffers,
         area: Area,
         set: u8,
         weights: [i8; 2],
-        output: &mut [u16],
+        output: &mut [T],
         stride: usize,
     ) = self_guided_with_vectors;
 }
 
 #[inline(always)]
-fn wiener_with_vectors<S: Simd>(
+fn wiener_with_vectors<S: Simd, T: Sample>(
     simd: S,
     buffers: &mut Buffers,
     area: Area,
     factors: [[i8; 3]; 2],
-    output: &mut [u16],
+    output: &mut [T],
     stride: usize,
 ) {
     match S::LANES {
-        16 => wiener_steps::<S, 32>(simd, buffers, area, factors, output, stride),
-        8 => wiener_steps::<S, 16>(simd, buffers, area, factors, output, stride),
-        _ => wiener_steps::<S, 8>(simd, buffers, area, factors, output, stride),
+        16 => wiener_steps::<S, T, 32>(simd, buffers, area, factors, output, stride),
+        8 => wiener_steps::<S, T, 16>(simd, buffers, area, factors, output, stride),
+        _ => wiener_steps::<S, T, 8>(simd, buffers, area, factors, output, stride),
     }
 }
 
 /// Runs both filters. `N` is the number of samples in a vector.
 #[inline(always)]
-fn wiener_steps<S: Simd, const N: usize>(
+fn wiener_steps<S: Simd, T: Sample, const N: usize>(
     simd: S,
     buffers: &mut Buffers,
     Area { rows, columns, bit_depth }: Area,
     [vertical, horizontal]: [[i8; 3]; 2],
-    output: &mut [u16],
+    output: &mut [T],
     stride: usize,
 ) {
     let first_shift = if bit_depth == 12 { 5 } else { 3 };
@@ -367,13 +376,13 @@ const STRENGTHS: [[u32; 2]; 16] = [
 ];
 
 #[inline(always)]
-fn self_guided_with_vectors<S: Simd>(
+fn self_guided_with_vectors<S: Simd, T: Sample>(
     _: S,
     buffers: &mut Buffers,
     area: Area,
     set: u8,
     weights: [i8; 2],
-    output: &mut [u16],
+    output: &mut [T],
     stride: usize,
 ) {
     let [first, second] = STRENGTHS[usize::from(set)];
@@ -399,7 +408,7 @@ fn self_guided_with_vectors<S: Simd>(
             let mut sum = weights[1] * sample;
             sum += weights[0] * if first > 0 { smoothed[0][x] } else { sample };
             sum += rest * if second > 0 { smoothed[1][x] } else { sample };
-            *output = ((sum + (1 << 10)) >> 11).clamp(0, max) as u16;
+            *output = T::new(((sum + (1 << 10)) >> 11).clamp(0, max));
         }
     }
 }
