@@ -287,9 +287,10 @@ impl Painter<'_> {
         let copy = &mut self.predictions.other;
         copy.resize(MAX_SIZE * MAX_SIZE + 2 * MAX_SIZE + 1, 0);
         for (row, copy) in source.rows().zip(copy.chunks_exact_mut(source.columns().len())) {
+            let band = picture.band_of(row, shifts.1);
             let samples = match row >= first_line {
-                true => &*grid,
-                false => &picture.band(picture.band_of(row, shifts.1))[area.plane],
+                true => grid.view(),
+                false => picture.bands(area.plane, band, band),
             };
             copy.copy_from_slice(samples.row(row, source.columns()));
         }

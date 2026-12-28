@@ -1,7 +1,7 @@
 //! Super-resolution: widens frames that were coded with fewer columns.
 
 use crate::draw::Drawing;
-use crate::grid::Grid;
+use crate::grid::{Grid, GridMut};
 use crate::tables::interpolation::UPSCALE_FILTERS;
 use std::ops::Range;
 
@@ -14,7 +14,7 @@ pub(super) fn upscale(
     drawing: &Drawing,
     plane: usize,
     input: &Grid<u16>,
-    output: &mut Grid<u16>,
+    output: &mut GridMut<u16>,
     rows: Range<usize>,
 ) {
     let size = &drawing.header.size;

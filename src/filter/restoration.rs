@@ -1,7 +1,7 @@
 //! Loop restoration: brings a frame closer to the original, with filters that the encoder has
 //! chosen for each part.
 
-use crate::grid::Grid;
+use crate::grid::{Grid, GridMut};
 use crate::header::{FrameHeader, SequenceHeader};
 use crate::simd::{dispatch, Ints, Short, Shorts, Simd};
 use crate::tile::{RestorationFilter, RestorationUnit};
@@ -78,7 +78,7 @@ impl Units {
         &self,
         deblocked: &Grid<u16>,
         input: &Grid<u16>,
-        output: &mut Grid<u16>,
+        output: &mut GridMut<u16>,
         buffers: &mut Buffers,
     ) {
         for part in self.parts(output.rows()) {

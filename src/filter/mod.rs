@@ -10,7 +10,7 @@ mod superres;
 
 use crate::block::{BlockInfo, TxSize};
 use crate::draw::Drawing;
-use crate::grid::Grid;
+use crate::grid::{Grid, GridMut};
 use crate::header::{FrameHeader, SequenceHeader};
 use crate::tile::RestorationUnit;
 use deblock::Deblock;
@@ -79,67 +79,72 @@ impl FilterBuffers {
     }
 }
 
-/// Runs all filters after deblocking for a band, and gives its final samples.
+/// Runs all filters after deblocking for a band, and writes its final samples to `outputs`.
 pub(crate) fn finish_band(
     drawing: &Drawing,
     band: usize,
     deblocked: &mut [Grid<u16>],
+    outputs: &mut [GridMut<u16>],
     buffers: &mut FilterBuffers,
-) -> Vec<Grid<u16>> {
+) {
     let picture = &drawing.picture;
     let size = &drawing.header.size;
     let filters = &drawing.filters;
     let has_superres = size.uses_superres();
-    let mut outputs = Vec::with_capacity(deblocked.len());
-    for (plane, samples) in deblocked.iter().enumerate() {
-        let (shift_x, shift_y) = drawing.shifts(plane);
-        let rows = picture.band_rows(band, shift_y);
-        let columns = 0..(size.mi_cols * 4) >> shift_x;
+    // Planes with other filters behind the directional one need memory for the step between them.
+    let mut steps = Vec::with_capacity(outputs.len());
+    for (plane, output) in outputs.iter().enumerate() {
+        let columns = 0..(size.mi_cols * 4) >> drawing.shifts(plane).0;
         let is_final = !has_superres && filters.units[plane].is_none();
-        let mut output = match is_final {
-            true => picture.band_buffer(rows.clone(), columns.clone()),
-            false => buffers.grid(rows.clone(), columns.clone()),
-        };
-        for row in rows {
-            output.row_mut(row, columns.clone()).copy_from_slice(samples.row(row, columns.clone()));
+        steps.push((!is_final).then(|| buffers.grid(output.rows(), columns)));
+    }
+    let results = steps.iter_mut().zip(outputs.iter_mut());
+    let results = results.map(|(step, output)| match step {
+        Some(step) => step.view_mut(),
+        None => output.view_mut(),
+    });
+    let mut results: Vec<_> = results.collect();
+    for (result, samples) in results.iter_mut().zip(&*deblocked) {
+        let columns = result.columns();
+        for row in result.rows() {
+            result.copy_row(samples, row, columns.clone());
         }
-        outputs.push(output);
     }
     if filters.has_cdef {
         let rows = picture.band_rows(band, 0);
         cdef::mark_outside(&drawing.coded(), rows.clone(), deblocked);
-        cdef::filter_directions(&drawing.coded(), rows, deblocked, &mut outputs);
+        cdef::filter_directions(&drawing.coded(), rows, deblocked, &mut results);
     }
-    let outputs = outputs.into_iter().zip(deblocked).enumerate();
-    let finish = |(plane, (mut filtered, deblocked)): (usize, (Grid<u16>, &mut Grid<u16>))| {
-        let (shift_x, shift_y) = drawing.shifts(plane);
-        let rows = picture.band_rows(band, shift_y);
-        let columns = 0..picture.band_width(shift_x);
+
+    let planes = steps.into_iter().zip(deblocked).zip(outputs).enumerate();
+    for (plane, ((step, deblocked), output)) in planes {
+        let Some(mut filtered) = step else { continue };
+        let (rows, columns) = (output.rows(), output.columns());
         let units = &filters.units[plane];
         let mut wide_deblocked = None;
         if has_superres {
-            let mut wide = match units {
-                None => picture.band_buffer(rows.clone(), columns.clone()),
-                Some(_) => buffers.grid(rows.clone(), columns.clone()),
-            };
-            superres::upscale(drawing, plane, &filtered, &mut wide, rows.clone());
-            buffers.keep(std::mem::replace(&mut filtered, wide));
-            if units.is_some() {
-                // The restoration filter also looks at two rows on each side.
-                let height = (size.mi_rows * 4) >> shift_y;
-                let rows = rows.start.saturating_sub(2)..(rows.end + 2).min(height);
-                let mut wide = buffers.grid(rows.clone(), columns.clone());
-                superres::upscale(drawing, plane, deblocked, &mut wide, rows);
-                wide_deblocked = Some(wide);
+            if units.is_none() {
+                superres::upscale(drawing, plane, &filtered, output, rows);
+                buffers.keep(filtered);
+                continue;
             }
+            let mut widen = |input: &Grid<u16>, rows: Range<usize>| {
+                let mut wide = buffers.grid(rows.clone(), columns.clone());
+                superres::upscale(drawing, plane, input, &mut wide.view_mut(), rows);
+                wide
+            };
+            // The restoration filter also looks at two rows on each side.
+            let height = (size.mi_rows * 4) >> drawing.shifts(plane).1;
+            let more_rows = rows.start.saturating_sub(2)..(rows.end + 2).min(height);
+            wide_deblocked = Some(widen(deblocked, more_rows));
+            let wide = widen(&filtered, rows);
+            buffers.keep(std::mem::replace(&mut filtered, wide));
         }
-        let Some(units) = units else { return filtered };
-        let mut output = picture.band_buffer(rows, columns);
-        let around = wide_deblocked.as_ref().unwrap_or(deblocked);
-        units.restore(around, &filtered, &mut output, &mut buffers.restoration);
+        if let Some(units) = units {
+            let around = wide_deblocked.as_ref().unwrap_or(deblocked);
+            units.restore(around, &filtered, output, &mut buffers.restoration);
+        }
         buffers.keep(filtered);
         wide_deblocked.into_iter().for_each(|grid| buffers.keep(grid));
-        output
-    };
-    outputs.map(finish).collect()
+    }
 }

@@ -178,9 +178,8 @@ impl<'a> Source<'a> {
         Source { picture, plane, shift_y, width, height }
     }
 
-    /// Gives samples of a rectangle and the distance between its rows. This needs a copy if the
-    /// rows are not all in one band, and behind the edges of the plane, where its outermost samples
-    /// are repeated.
+    /// Gives samples of a rectangle and the distance between its rows. This needs a copy behind the
+    /// edges of the plane, where its outermost samples are repeated.
     pub fn fetch(
         &self,
         (row, rows): (isize, usize),
@@ -188,31 +187,22 @@ impl<'a> Source<'a> {
         buffer: &'a mut [u16],
     ) -> (&'a [u16], usize) {
         let last_row = self.height as isize - 1;
+        let clamp = |row: isize| row.clamp(0, last_row) as usize;
+        let (first, end) = (clamp(row), clamp(row + rows as isize - 1));
+        let band_of = |row: usize| self.picture.band_of(row, self.shift_y);
+        let samples = self.picture.bands(self.plane, band_of(first), band_of(end));
         let is_inside = row >= 0 && row + rows as isize - 1 <= last_row;
         let has_columns = column >= 0 && column as usize + columns <= self.width;
-        let clamp = |row: isize| row.clamp(0, last_row) as usize;
-        let band_of = |row: usize| self.picture.band_of(row, self.shift_y);
-        let mut band = band_of(clamp(row));
-        let mut samples = &self.picture.band(band)[self.plane];
-        if is_inside && has_columns && band_of(clamp(row + rows as isize - 1)) == band {
-            return (samples.tail(row as usize, column as usize), samples.stride());
+        if is_inside && has_columns {
+            let stride = samples.stride();
+            return (samples.into_tail(row as usize, column as usize), stride);
         }
         let last = self.width as isize - 1;
         // How many samples lie before, in and behind the plane
         let before = (-column).clamp(0, columns as isize) as usize;
         let behind = (column + columns as isize - 1 - last).clamp(0, columns as isize) as usize;
         for (i, output) in buffer.chunks_exact_mut(columns).take(rows).enumerate() {
-            let row = clamp(row + i as isize);
-            if band_of(row) != band {
-                band = band_of(row);
-                samples = &self.picture.band(band)[self.plane];
-            }
-            if has_columns {
-                let start = column as usize;
-                output.copy_from_slice(samples.row(row, start..start + columns));
-                continue;
-            }
-            let row = samples.row(row, 0..self.width);
+            let row = samples.row(clamp(row + i as isize), 0..self.width);
             output[..before].fill(row[0]);
             if before + behind < columns {
                 let start = (column + before as isize) as usize;

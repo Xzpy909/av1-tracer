@@ -92,7 +92,7 @@ impl PlannedFrame {
     /// Lets others use the frame, after it has been encoded.
     pub fn store(&self, reference: Reference, threads: &Threads) {
         let picture = &reference.picture;
-        let luma = Pyramid::new(&picture.band(0)[0], &picture.size, picture.bit_depth, threads);
+        let luma = Pyramid::new(&picture.planes()[0], &picture.size, picture.bit_depth, threads);
         let frame = StoredFrame { reference, number: self.number, level: self.level, luma };
         let is_new = self.stored.set(Arc::new(frame)).is_ok();
         debug_assert!(is_new);

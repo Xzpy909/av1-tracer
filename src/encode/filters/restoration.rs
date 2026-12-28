@@ -167,7 +167,8 @@ impl UnitSearch<'_> {
     fn restore_band(&self, (plane, rows): Band) -> (Grid<u16>, Vec<f32>) {
         let (deblocked, samples) = (&self.deblocked[plane], &self.samples[plane]);
         let mut restored = Grid::new(rows.clone(), samples.columns(), 0);
-        self.units[plane].restore(deblocked, samples, &mut restored, &mut Buffers::default());
+        let units = &self.units[plane];
+        units.restore(deblocked, samples, &mut restored.view_mut(), &mut Buffers::default());
         let gain = |part: Part| {
             let error = |samples: &Grid<u16>| {
                 let (rows, columns) = (part.rows.clone(), part.columns.clone());

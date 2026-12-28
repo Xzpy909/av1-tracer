@@ -1,5 +1,6 @@
 //! Frames that were decoded, or that will be encoded.
 
+use crate::canvas::{Band, Canvas};
 use crate::cdf::Cdfs;
 use crate::error::EncodeError;
 use crate::grid::Grid;
@@ -8,7 +9,7 @@ use crate::motion::SavedMotion;
 use crate::pool::{lock, wait, Queue};
 use std::fmt;
 use std::ops::Range;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex};
 
 /// How far the bands of a frame are shifted up from the superblocks, in luma rows. The filters
 /// for the last rows of a superblock need the ones below it.
@@ -21,8 +22,8 @@ pub(crate) struct Picture {
     pub bit_depth: u8,
     pub layout: ChromaLayout,
     pub color: ColorInfo,
-    /// All planes for the rows of a band. They may be wider and higher than the frame.
-    bands: Vec<OnceLock<Vec<Grid<u16>>>>,
+    samples: Samples,
+    band_count: usize,
     /// The height of a band in luma rows.
     band_log2: u32,
     /// Whether some bands will never be finished, because of a bug.
@@ -30,6 +31,14 @@ pub(crate) struct Picture {
     changed: Condvar,
     /// The work that is left. Whoever waits for this picture can help.
     queue: Option<Arc<Queue>>,
+}
+
+/// The planes of a picture. They may be wider and higher than the frame.
+enum Samples {
+    /// Those that were there from the start.
+    Finished(Vec<Grid<u16>>),
+    /// Those that are made one band after the other.
+    Shared(Canvas),
 }
 
 impl Picture {
@@ -43,17 +52,26 @@ impl Picture {
         queue: &Arc<Queue>,
     ) -> Self {
         let count = (size.mi_rows * 4).div_ceil(1 << band_log2);
-        Picture {
+        let mut picture = Picture {
             size,
             bit_depth,
             layout,
             color,
-            bands: (0..count).map(|_| OnceLock::new()).collect(),
+            samples: Samples::Finished(Vec::new()),
+            band_count: count,
             band_log2,
             has_failed: Mutex::new(false),
             changed: Condvar::new(),
             queue: Some(queue.clone()),
-        }
+        };
+        let planes = (0..layout.planes()).map(|plane| {
+            let (shift_x, shift_y) = picture.shifts(plane);
+            let bands: Vec<_> = (0..count).map(|band| picture.band_rows(band, shift_y)).collect();
+            let width = picture.band_width(shift_x);
+            (queue.samples(width * bands[count - 1].end), width, bands)
+        });
+        picture.samples = Samples::Shared(Canvas::new(planes.collect()));
+        picture
     }
 
     /// Another picture of the same kind without samples.
@@ -74,7 +92,8 @@ impl Picture {
             bit_depth,
             layout,
             color,
-            bands: vec![OnceLock::from(planes)],
+            samples: Samples::Finished(planes),
+            band_count: 1,
             band_log2: 0,
             has_failed: Mutex::new(false),
             changed: Condvar::new(),
@@ -92,14 +111,14 @@ impl Picture {
     }
 
     pub fn band_count(&self) -> usize {
-        self.bands.len()
+        self.band_count
     }
 
     /// The rows of a plane that belong to a band. The end of the last one is rounded up to whole
     /// blocks of 8x8 luma samples.
     pub fn band_rows(&self, band: usize, shift_y: usize) -> Range<usize> {
         let start = |band: usize| ((band << self.band_log2).saturating_sub(BAND_OFFSET)) >> shift_y;
-        let end = match band + 1 == self.bands.len() {
+        let end = match band + 1 == self.band_count {
             true => (self.size.mi_rows * 4) >> shift_y,
             false => start(band + 1),
         };
@@ -114,51 +133,67 @@ impl Picture {
     /// Which band has a row.
     #[inline]
     pub fn band_of(&self, row: usize, shift_y: usize) -> usize {
-        (((row << shift_y) + BAND_OFFSET) >> self.band_log2).min(self.bands.len() - 1)
+        (((row << shift_y) + BAND_OFFSET) >> self.band_log2).min(self.band_count - 1)
     }
 
-    /// The samples of a band. This waits until they are there.
+    /// All planes of a picture that was finished from the start.
+    pub fn planes(&self) -> &[Grid<u16>] {
+        match &self.samples {
+            Samples::Finished(planes) => planes,
+            Samples::Shared(_) => panic!("the picture was made in bands"),
+        }
+    }
+
+    /// The samples of a plane in some bands next to each other. This waits until they are there.
     #[inline]
-    pub fn band(&self, band: usize) -> &[Grid<u16>] {
-        match self.bands[band].get() {
-            Some(planes) => planes,
-            None => self.wait_for(band),
+    pub fn bands(&self, plane: usize, first: usize, last: usize) -> Grid<u16, &[u16]> {
+        match &self.samples {
+            Samples::Finished(planes) => planes[plane].view(),
+            Samples::Shared(canvas) => {
+                for band in first..=last {
+                    if !canvas.is_finished(band) {
+                        self.wait_for(band);
+                    }
+                }
+                canvas.rows(plane, first, last)
+            }
+        }
+    }
+
+    fn is_finished(&self, band: usize) -> bool {
+        match &self.samples {
+            Samples::Finished(_) => true,
+            Samples::Shared(canvas) => canvas.is_finished(band),
         }
     }
 
     #[cold]
-    fn wait_for(&self, band: usize) -> &[Grid<u16>] {
+    fn wait_for(&self, band: usize) {
         let mut has_failed = lock(&self.has_failed);
-        loop {
-            if let Some(planes) = self.bands[band].get() {
-                return planes;
-            }
+        while !self.is_finished(band) {
             assert!(!*has_failed, "a thread of the decoder has panicked");
             has_failed = wait(&self.changed, has_failed);
         }
     }
 
-    /// Waits for a band too, but works on tasks until there are none left to start.
-    fn band_with_help(&self, band: usize) -> &[Grid<u16>] {
+    /// Works on tasks until a band is there, or until there are none left to start.
+    fn help_with(&self, band: usize) {
         if let Some(queue) = &self.queue {
-            while self.bands[band].get().is_none() && queue.help() {}
+            while !self.is_finished(band) && queue.help() {}
         }
-        self.band(band)
     }
 
-    /// Memory for a plane of a band, which can still have old samples.
-    pub fn band_buffer(&self, rows: Range<usize>, columns: Range<usize>) -> Grid<u16> {
-        let length = rows.len() * columns.len();
-        let data = match &self.queue {
-            Some(queue) => queue.buffer(length),
-            None => vec![0; length],
-        };
-        Grid::from_data(rows, columns, data)
+    /// Gives a band to fill, which is possible once.
+    pub fn fill(&self, band: usize) -> Band<'_> {
+        match &self.samples {
+            Samples::Finished(_) => panic!("the picture is finished"),
+            Samples::Shared(canvas) => canvas.fill(band),
+        }
     }
 
     /// Hands in the samples of a band.
-    pub fn finish_band(&self, band: usize, planes: Vec<Grid<u16>>) {
-        let _ = self.bands[band].set(planes);
+    pub fn finish(&self, band: Band) {
+        band.finish();
         // With the lock, nobody can miss this between looking for the band and waiting.
         drop(lock(&self.has_failed));
         self.changed.notify_all();
@@ -173,11 +208,10 @@ impl Picture {
 
 impl Drop for Picture {
     fn drop(&mut self) {
-        if let Some(queue) = &self.queue {
+        let samples = std::mem::replace(&mut self.samples, Samples::Finished(Vec::new()));
+        if let (Some(queue), Samples::Shared(canvas)) = (&self.queue, samples) {
             // Enough for two pictures
-            let limit = 2 * self.bands.len() * self.layout.planes();
-            let planes = self.bands.iter_mut().filter_map(OnceLock::take).flatten();
-            queue.keep(planes.map(Grid::into_data), limit);
+            queue.keep(canvas.into_samples(), 2 * self.layout.planes());
         }
     }
 }
@@ -460,7 +494,8 @@ impl<'a> Plane<'a> {
     pub fn row(&self, y: usize) -> &'a [u16] {
         assert!(y < self.height, "the plane has only {} rows", self.height);
         let band = self.picture.band_of(y, self.shift_y);
-        self.picture.band_with_help(band)[self.index].row(y, 0..self.width)
+        self.picture.help_with(band);
+        self.picture.bands(self.index, band, band).into_row(y, 0..self.width)
     }
 }
 
