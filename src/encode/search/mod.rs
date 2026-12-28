@@ -190,7 +190,7 @@ impl<'a> Search<'a> {
             known: KnownParts::new(frame.shifts(1), &frame.header.size),
             edges: Edges::default(),
             cdfs: Box::new(frame.cdfs.clone()),
-            quality: Quality::new(frame.sequence, frame.header),
+            quality: Quality::new(frame.sequence, frame.header, frame.effort.kind),
             costs: LevelCosts::default(),
             vector_costs: VectorCosts::default(),
             plan: Plan::default(),
@@ -689,7 +689,12 @@ impl<'a> Search<'a> {
         let source = &self.frame.source[plane];
         let source = (source.tail(place.0, place.1), source.stride());
         let shifts = self.frame.shifts(plane);
-        let error = self.frame.quality.error(shifts, place, size, source, samples);
+        let mut error = self.frame.quality.error(shifts, place, size, source, samples);
+        let contrast_weights = self.quality.contrast_weights;
+        if plane == 0 && contrast_weights != [0.0; 2] {
+            let [lost, new] = self.frame.quality.contrast_errors(place, size, source, samples);
+            error += lost * contrast_weights[0] + new * contrast_weights[1];
+        }
         error * self.quality.usual_weights[plane]
     }
 

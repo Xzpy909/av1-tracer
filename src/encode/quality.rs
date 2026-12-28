@@ -1,6 +1,6 @@
 //! How well the parts of a frame should look, and what bits may cost for that.
 
-use super::differences::{weighted_error, Samples};
+use super::differences::{contrast_errors, weighted_error, Samples};
 use super::effort::Kind;
 use super::estimate::estimate;
 use super::grain::Noise;
@@ -82,6 +82,25 @@ impl FrameQuality {
         weighted_error(source, samples, size, (weights, self.weights.stride()), part_size)
     }
 
+    /// The same for the contrast of the parts of an area of luma. The first sum is for those that
+    /// have more contrast in the source, and the second one for all others.
+    pub fn contrast_errors(
+        &self,
+        (row, column): (usize, usize),
+        (width, height): (usize, usize),
+        source: Samples,
+        samples: Samples,
+    ) -> [f32; 2] {
+        let rows = self.weights.rows().end * WEIGHT_SIZE;
+        let columns = self.weights.columns().end * WEIGHT_SIZE;
+        if row >= rows || column >= columns {
+            return [0.0; 2];
+        }
+        let size = (width.min(columns - column), height.min(rows - row));
+        let weights = self.weights.tail(row / WEIGHT_SIZE, column / WEIGHT_SIZE);
+        contrast_errors(source, samples, size, (weights, self.weights.stride()))
+    }
+
     /// Estimates what each luma sample costs on average if nothing helps to predict it but the
     /// average of the samples around it. `usual_weight` says how much squared errors count where the
     /// weight is 1.
@@ -147,6 +166,8 @@ pub(super) struct Quality {
     pub segment: u8,
     /// How much a squared error counts in each plane, if the weight is 1.
     pub usual_weights: [f32; 3],
+    /// How much it counts on top of that if parts of luma lose contrast, and if they get more.
+    pub contrast_weights: [f32; 2],
     /// The same for the current block. The price of a bit is always `BIT_PRICE`.
     pub weights: [f32; 3],
     /// How much each unit of `estimate` counts, which is about how much a prediction is off.
@@ -154,7 +175,7 @@ pub(super) struct Quality {
 }
 
 impl Quality {
-    pub fn new(sequence: &SequenceHeader, header: &FrameHeader) -> Self {
+    pub fn new(sequence: &SequenceHeader, header: &FrameHeader, kind: Kind) -> Self {
         let (segmentation, quantization) = (&header.segmentation, header.quantization);
         let quantizers = (0..=segmentation.last_active_segment).map(|segment| {
             let base_index = segmentation.quantizer_index(segment, quantization.base_index);
@@ -173,6 +194,7 @@ impl Quality {
             limits,
             segment: 0,
             usual_weights,
+            contrast_weights: contrast_weights(kind),
             weights: [0.0; 3],
             estimate_prices: [0.0; 3],
         };
@@ -223,6 +245,18 @@ fn quantizers(sequence: &SequenceHeader, quantization: &Quantization) -> Vec<Qua
 pub(super) fn usual_weights(sequence: &SequenceHeader, header: &FrameHeader) -> [f32; 3] {
     let quantizers = quantizers(sequence, &header.quantization);
     [0, 1, 2].map(|plane| quantizers[plane.min(quantizers.len() - 1)].step().powi(-2))
+}
+
+/// How much it counts if parts of luma have less contrast than in the source, and if they have more.
+///
+/// People see both, but the squared error is the same if a part has lost its texture, or if its
+/// samples are off in any other way.
+fn contrast_weights(kind: Kind) -> [f32; 2] {
+    match kind {
+        Kind::Image => [0.4, 0.0],
+        Kind::InterFrame | Kind::LeafFrame => [0.3, 0.8],
+        _ => [0.0; 2],
+    }
 }
 
 /// Segments with smaller and larger steps than those of a certain quantizer. `base` is the one in the
@@ -465,7 +499,7 @@ mod tests {
         let sequence = sequence_header(&size, 10, ChromaLayout::Yuv420, ColorInfo::default());
         let mut header = key_frame_header(&sequence, size, 120);
         header.segmentation = segmentation(120, 120, 10);
-        let mut quality = Quality::new(&sequence, &header);
+        let mut quality = Quality::new(&sequence, &header, Kind::Image);
         let step = quality.quantizers()[0].step();
         assert_eq!(quality.segment, 3);
         for (weight, segment) in [(100.0, 0), (1.9, 2), (0.51, 4), (0.26, 5), (0.01, 7)] {

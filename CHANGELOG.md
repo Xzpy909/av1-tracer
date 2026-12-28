@@ -7,6 +7,7 @@
 - Faster decoding of videos, most of all with 8 bits, which also need less memory
 - `Plane::rows_of_bytes` gives the samples of decoded videos with 8 bits as bytes
 - Faster encoding of videos, for files of about the same size
+- Slightly smaller photos and videos that look the same
 
 ## 0.2.0 (2026-12-28)
 
