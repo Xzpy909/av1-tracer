@@ -1,6 +1,6 @@
 //! How much contrast there is in the parts of a superblock.
 
-use super::super::differences::Samples;
+use super::super::differences::{contrast, Samples};
 use super::super::plan::Square;
 use super::SUPERBLOCK;
 use crate::block::BlockSize;
@@ -12,6 +12,8 @@ pub(super) struct Contrasts {
     sums: [Sums; STARTS[4]],
     /// For each square of 8x8, the sum of the standard deviations in its four squares of 4x4.
     deviations: [f32; 64],
+    /// The contrast in each square of 8x8.
+    parts: [f32; 64],
 }
 
 /// Where the squares of each size start, and the end.
@@ -26,7 +28,7 @@ struct Sums {
 
 impl Default for Contrasts {
     fn default() -> Self {
-        Contrasts { sums: [Sums::default(); STARTS[4]], deviations: [0.0; 64] }
+        Contrasts { sums: [Sums::default(); STARTS[4]], deviations: [0.0; 64], parts: [0.0; 64] }
     }
 }
 
@@ -74,6 +76,39 @@ impl Contrasts {
         sum / (4 * rows * columns) as f32
     }
 
+    /// Prepares everything for `of_parts`.
+    pub fn find_parts(&mut self) {
+        for (part, sums) in self.parts.iter_mut().zip(&self.sums[STARTS[1]..STARTS[2]]) {
+            *part = sums.contrast(64);
+        }
+    }
+
+    /// The contrast in each 8x8 samples of an area, and the distance between two rows of these. The
+    /// position and the size are in units of 4 samples. If the area has only 4 rows or columns, only
+    /// those count. It has up to two parts then, which go into `small`.
+    pub fn of_parts<'a>(
+        &'a self,
+        (row, column): (usize, usize),
+        (width, height): (usize, usize),
+        small: &'a mut [f32; 2],
+    ) -> (&'a [f32], usize) {
+        let (row, column) = (row % SUPERBLOCK, column % SUPERBLOCK);
+        if width > 1 && height > 1 {
+            return (&self.parts[row / 2 * 8 + column / 2..], 8);
+        }
+        let first = row * SUPERBLOCK + column;
+        let step = if width == 1 { SUPERBLOCK } else { 1 };
+        let count = width.max(height);
+        for (i, part) in small.iter_mut().enumerate().take(count.div_ceil(2)) {
+            let first = first + 2 * i * step;
+            *part = match count {
+                1 => self.sums[first].contrast(16),
+                _ => self.sums[first].add(self.sums[first + step]).contrast(32),
+            };
+        }
+        (small, 1)
+    }
+
     /// The variances of the samples in the quarters of a square.
     pub fn of_quarters(&self, square: Square) -> [f32; 4] {
         square.quarters().map(|quarter| {
@@ -88,6 +123,15 @@ impl Contrasts {
 }
 
 impl Sums {
+    fn add(self, other: Self) -> Self {
+        Sums { samples: self.samples + other.samples, squares: self.squares + other.squares }
+    }
+
+    /// The contrast of so many samples, see `differences::contrast`.
+    fn contrast(self, count: usize) -> f32 {
+        contrast([i64::from(self.samples), self.squares as i64], count)
+    }
+
     /// The variance of so many samples.
     fn variance(&self, count: usize) -> f32 {
         let average = f64::from(self.samples) / count as f64;
@@ -155,6 +199,42 @@ mod tests {
             let [first @ .., last] = contrasts.of_quarters(square);
             assert_eq!(first, [0.0; 3]);
             assert!((last - expected).abs() < 1e-6, "{last} instead of {expected}");
+        }
+    }
+
+    #[test]
+    fn contrasts_of_parts() {
+        let samples: Vec<u16> = (0..64 * 64).map(|i| (i * i % 4093) as u16).collect();
+        let mut contrasts = Contrasts::default();
+        contrasts.start((&samples, 64));
+        contrasts.find_parts();
+        for (place, size) in [
+            ((0, 0), (16, 16)),
+            ((4, 10), (2, 2)),
+            ((8, 0), (8, 4)),
+            ((5, 7), (1, 1)),
+            ((4, 13), (1, 2)),
+            ((8, 3), (1, 4)),
+            ((9, 2), (2, 1)),
+            ((3, 12), (4, 1)),
+        ] {
+            let mut small = [0.0; 2];
+            // The same place in another superblock
+            let other = (place.0 + 32, place.1 + 16);
+            let (parts, stride) = contrasts.of_parts(other, size, &mut small);
+            for (y, x) in
+                (0..size.1).step_by(2).flat_map(|y| (0..size.0).step_by(2).map(move |x| (y, x)))
+            {
+                let rows = place.0 * 4 + y * 4..(place.0 + size.1.min(y + 2)) * 4;
+                let columns = place.1 * 4 + x * 4..(place.1 + size.0.min(x + 2)) * 4;
+                let count = rows.len() * columns.len();
+                let values = rows.flat_map(|row| &samples[row * 64..][columns.clone()]);
+                let values: Vec<f64> = values.map(|&value| f64::from(value)).collect();
+                let average = values.iter().sum::<f64>() / count as f64;
+                let squares: f64 = values.iter().map(|value| (value - average).powi(2)).sum();
+                let part = f64::from(parts[y / 2 * stride + x / 2]);
+                assert!((part / squares.sqrt() - 1.0).abs() < 1e-6, "{place:?}, {size:?}");
+            }
         }
     }
 

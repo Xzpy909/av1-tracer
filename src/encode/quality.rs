@@ -1,6 +1,6 @@
 //! How well the parts of a frame should look, and what bits may cost for that.
 
-use super::differences::{contrast_errors, weighted_error, Samples};
+use super::differences::{weighted_error, weighted_error_with_contrast, Samples};
 use super::effort::Kind;
 use super::estimate::estimate;
 use super::grain::Noise;
@@ -82,23 +82,26 @@ impl FrameQuality {
         weighted_error(source, samples, size, (weights, self.weights.stride()), part_size)
     }
 
-    /// The same for the contrast of the parts of an area of luma. The first sum is for those that
-    /// have more contrast in the source, and the second one for all others.
-    pub fn contrast_errors(
+    /// The same for an area of luma, where changes of the contrast count too, as the factors say.
+    /// `contrasts` are those of the source in each 8x8 samples of the area.
+    pub fn error_with_contrast(
         &self,
         (row, column): (usize, usize),
         (width, height): (usize, usize),
         source: Samples,
         samples: Samples,
-    ) -> [f32; 2] {
+        contrasts: (&[f32], usize),
+        factors: [f32; 2],
+    ) -> f32 {
         let rows = self.weights.rows().end * WEIGHT_SIZE;
         let columns = self.weights.columns().end * WEIGHT_SIZE;
         if row >= rows || column >= columns {
-            return [0.0; 2];
+            return 0.0;
         }
         let size = (width.min(columns - column), height.min(rows - row));
         let weights = self.weights.tail(row / WEIGHT_SIZE, column / WEIGHT_SIZE);
-        contrast_errors(source, samples, size, (weights, self.weights.stride()))
+        let weights = (weights, self.weights.stride());
+        weighted_error_with_contrast(source, samples, size, weights, contrasts, factors)
     }
 
     /// Estimates what each luma sample costs on average if nothing helps to predict it but the

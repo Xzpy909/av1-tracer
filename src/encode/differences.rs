@@ -26,17 +26,18 @@ dispatch! {
         part_size: (usize, usize),
     ) -> f32 = weighted_error_any;
 
-    /// Adds up how much the contrast in two areas differs, where each part counts as much as its
-    /// weight says. A part has 8x8 samples, or less if the area ends before. Its contrast is the root
-    /// of the squared differences between its samples and their average, and the result has the
-    /// squared differences of these. The first sum is for parts where `a` has more contrast, and the
-    /// second one is for all others.
-    pub(super) fn contrast_errors(
+    /// The same for an area of luma, where it also counts if the contrast of a part differs. A part
+    /// has 8x8 samples, or less if the area ends before. `contrasts` has the contrast of each part of
+    /// `a`, and is laid out like the weights. The squared difference to that of `b` is multiplied by
+    /// the first factor if `a` has more contrast, and otherwise by the second one.
+    pub(super) fn weighted_error_with_contrast(
         a: Samples,
         b: Samples,
         size: (usize, usize),
         weights: (&[f32], usize),
-    ) -> [f32; 2] = contrast_errors_any;
+        contrasts: (&[f32], usize),
+        factors: [f32; 2],
+    ) -> f32 = weighted_error_with_contrast_any;
 }
 
 #[inline(always)]
@@ -124,85 +125,82 @@ fn weighted_error_any<S: Simd>(
 }
 
 #[inline(always)]
-fn contrast_errors_any<S: Simd>(
+fn weighted_error_with_contrast_any<S: Simd>(
     simd: S,
     (a, a_stride): Samples,
     (b, b_stride): Samples,
     (width, height): (usize, usize),
     (weights, weights_stride): (&[f32], usize),
-) -> [f32; 2] {
-    let mut errors = [0.0; 2];
-    for y in (0..height).step_by(8) {
-        let rows = (height - y).min(8);
-        let mut x = 0;
-        while x < width {
-            let places = [y * a_stride + x, y * b_stride + x];
-            let samples = [(&a[places[0]..], a_stride), (&b[places[1]..], b_stride)];
-            let mut sums = [[0; 4]; 2];
-            let count = match width - x {
-                16.. => {
-                    add_up_parts::<_, 16>(simd.eight(), samples, rows, &mut sums);
-                    16
-                }
-                8.. => {
-                    add_up_parts::<_, 8>(simd.four(), samples, rows, &mut sums[..1]);
-                    8
-                }
-                count => {
-                    sums[0] = add_up_few(samples, (count, rows));
-                    count
-                }
-            };
-            let weights = &weights[y / 8 * weights_stride + x / 8..];
-            for (sums, weight) in sums.iter().zip(weights).take(count.div_ceil(8)) {
-                let [a, b] = [0, 2].map(|i| contrast([sums[i], sums[i + 1]], count.min(8) * rows));
-                errors[usize::from(a <= b)] += (a - b) * (a - b) * weight;
-            }
-            x += count;
-        }
+    (contrasts, contrasts_stride): (&[f32], usize),
+    factors: [f32; 2],
+) -> f32 {
+    let mut total = 0.0;
+    let mut x = 0;
+    while x < width {
+        let area = AreaWithContrast {
+            samples: [(&a[x..], a_stride), (&b[x..], b_stride)],
+            height,
+            weights: (&weights[x / 8..], weights_stride),
+            contrasts: (&contrasts[x / 8..], contrasts_stride),
+            factors,
+        };
+        let (count, error) = match width - x {
+            32.. if S::LANES == 16 => (32, area.error::<_, 32, 4>(simd)),
+            16.. => (16, area.error::<_, 16, 2>(simd.eight())),
+            8.. => (8, area.error::<_, 8, 1>(simd.four())),
+            _ => (4, area.error::<_, 4, 1>(simd.four())),
+        };
+        total += error;
+        x += count;
     }
-    errors
+    total
 }
 
-/// Adds up the samples and their squares in some rows of two areas, for each 8 of `N` columns. The
-/// first two sums are for the first area.
-#[inline(always)]
-fn add_up_parts<S: Simd, const N: usize>(
-    simd: S,
-    samples: [Samples; 2],
+/// An area of up to 32 columns in which changes of the contrast count too.
+struct AreaWithContrast<'a> {
+    samples: [Samples<'a>; 2],
     height: usize,
-    output: &mut [[i32; 4]],
-) {
-    let ones = simd.shorts(1);
-    let mut sums = [[simd.ints(0); 2]; 2];
-    for (sums, samples) in sums.iter_mut().zip(samples) {
-        let rows = Rows::<_, N>::new(samples, height);
-        for y in 0..height {
-            let samples = simd.load_shorts::<_, N>(rows.row(y));
-            sums[0] = sums[0] + samples.multiply_pairs(ones);
-            sums[1] = sums[1] + samples.multiply_pairs(samples);
+    weights: (&'a [f32], usize),
+    contrasts: (&'a [f32], usize),
+    factors: [f32; 2],
+}
+
+impl AreaWithContrast<'_> {
+    /// The weighted error of `N` columns, which have `PARTS` parts next to each other.
+    #[inline(always)]
+    fn error<S: Simd, const N: usize, const PARTS: usize>(&self, simd: S) -> f32 {
+        let [a, b] = self.samples.map(|samples| Rows::<_, N>::new(samples, self.height));
+        let ones = simd.shorts(1);
+        let mut total = 0.0;
+        for (i, start) in (0..self.height).step_by(8).enumerate() {
+            let [mut sums, mut squares, mut errors] = [simd.ints(0); 3];
+            let end = (start + 8).min(self.height);
+            for y in start..end {
+                let [a, b] = [a, b].map(|rows| simd.load_shorts::<_, N>(rows.row(y)));
+                sums = sums + b.multiply_pairs(ones);
+                squares = squares + b.multiply_pairs(b);
+                errors = errors + (a - b).multiply_pairs(a - b);
+            }
+            let mut parts = [[0; 4]; PARTS];
+            let sums = sums.add_neighbors(squares).add_neighbors(errors.add_neighbors(errors));
+            sums.store(parts.as_flattened_mut());
+
+            let count = N.min(8) * (end - start);
+            let weights = &self.weights.0[i * self.weights.1..][..PARTS];
+            let contrasts = &self.contrasts.0[i * self.contrasts.1..][..PARTS];
+            for ((part, weight), source) in parts.iter().zip(weights).zip(contrasts) {
+                let change = source - contrast([part[0], part[1]].map(i64::from), count);
+                let factor = self.factors[usize::from(change <= 0.0)];
+                total += (part[2] as f32 + change * change * factor) * weight;
+            }
         }
+        total
     }
-    let [[a, a_squares], [b, b_squares]] = sums;
-    let sums = a.add_neighbors(a_squares).add_neighbors(b.add_neighbors(b_squares));
-    sums.store(output.as_flattened_mut());
 }
 
-/// The same for less than 8 columns.
-fn add_up_few(samples: [Samples; 2], (width, height): (usize, usize)) -> [i32; 4] {
-    let [a, b] = samples.map(|(samples, stride)| {
-        let rows = samples.chunks(stride).take(height).map(|row| &row[..width]);
-        rows.flatten().fold([0; 2], |[sum, squares], &sample| {
-            let sample = i32::from(sample);
-            [sum + sample, squares + sample * sample]
-        })
-    });
-    [a[0], a[1], b[0], b[1]]
-}
-
-/// The contrast of so many samples, given their sum and that of their squares.
-fn contrast([sum, squares]: [i32; 2], count: usize) -> f32 {
-    let [sum, squares] = [sum, squares].map(i64::from);
+/// The contrast of so many samples, given their sum and that of their squares: the root of the sum of
+/// the squared differences to their average.
+pub(super) fn contrast([sum, squares]: [i64; 2], count: usize) -> f32 {
     ((squares * count as i64 - sum * sum) as f32 / count as f32).sqrt()
 }
 
@@ -325,7 +323,7 @@ mod tests {
 
     /// Every part of 8x8 samples has its own contrast, also if it is not complete.
     #[test]
-    fn contrast_errors_are_the_same() {
+    fn changes_of_the_contrast_count() {
         let mut random = Random::new(1);
         let mut samples = || (0..130 * 64).map(|_| random.below(4096) as u16).collect::<Vec<_>>();
         let (a, mut b) = (samples(), samples());
@@ -336,27 +334,36 @@ mod tests {
             }
         }
         let weights: Vec<f32> = (0..60 * 10).map(|i| 0.1 + (i * 7 % 60) as f32 / 9.0).collect();
+        let factors = [0.3, 0.8];
         for size in [(64, 64), (32, 16), (24, 8), (8, 32), (8, 4), (4, 4), (4, 16), (16, 4)] {
-            let mut expected = [0.0; 2];
-            for y in (0..size.1).step_by(8) {
-                for x in (0..size.0).step_by(8) {
-                    let part = (size.0 - x).min(8) * (size.1 - y).min(8);
-                    let contrast = |samples: &[u16], stride: usize| {
-                        let rows = (y..size.1.min(y + 8)).map(|y| &samples[y * stride..]);
-                        let values = rows.flat_map(|row| &row[x..size.0.min(x + 8)]);
-                        let values: Vec<f64> = values.map(|&value| f64::from(value)).collect();
-                        let average = values.iter().sum::<f64>() / part as f64;
-                        values.iter().map(|value| (value - average).powi(2)).sum::<f64>().sqrt()
-                    };
-                    let difference = contrast(&a, 130) - contrast(&b, 126);
-                    let weight = f64::from(weights[y / 8 * 20 + x / 8]);
-                    expected[usize::from(difference < 0.0)] += difference.powi(2) * weight;
-                }
+            let mut contrasts = [0.0; 9 * 8];
+            let mut expected = 0.0;
+            for (y, x) in
+                (0..size.1).step_by(8).flat_map(|y| (0..size.0).step_by(8).map(move |x| (y, x)))
+            {
+                let part = |samples: &[u16], stride: usize| {
+                    let rows = (y..size.1.min(y + 8)).map(|y| &samples[y * stride..]);
+                    let values = rows.flat_map(|row| &row[x..size.0.min(x + 8)]);
+                    values.map(|&value| f64::from(value)).collect::<Vec<_>>()
+                };
+                let (a, b) = (part(&a, 130), part(&b, 126));
+                let contrast = |values: &[f64]| {
+                    let average = values.iter().sum::<f64>() / values.len() as f64;
+                    values.iter().map(|value| (value - average).powi(2)).sum::<f64>().sqrt()
+                };
+                contrasts[y / 8 * 9 + x / 8] = contrast(&a) as f32;
+                let change = contrast(&a) - contrast(&b);
+                let factor = f64::from(factors[usize::from(change < 0.0)]);
+                let error: f64 = a.iter().zip(&b).map(|(a, b)| (a - b).powi(2)).sum();
+                let weight = f64::from(weights[y / 8 * 20 + x / 8]);
+                expected += (error + change.powi(2) * factor) * weight;
             }
             let samples = [(&a[..], 130), (&b[..], 126)];
-            let weights = (&weights[..], 20);
+            let parts = [(&weights[..], 20), (&contrasts[..], 9)];
             let mut first = None;
-            with_all_vectors!(check_contrast(samples, size, weights, expected, &mut first));
+            with_all_vectors!(check_contrast(samples, size, parts, factors, &mut first));
+            let error = first.expect("there are always some vectors");
+            assert!((f64::from(error) / expected - 1.0).abs() < 1e-5, "{error}, {expected}");
         }
     }
 
@@ -364,15 +371,12 @@ mod tests {
         simd: S,
         [a, b]: [Samples; 2],
         size: (usize, usize),
-        weights: (&[f32], usize),
-        expected: [f64; 2],
-        first: &mut Option<[f32; 2]>,
+        [weights, contrasts]: [(&[f32], usize); 2],
+        factors: [f32; 2],
+        first: &mut Option<f32>,
     ) {
-        let errors = contrast_errors_any(simd, a, b, size, weights);
-        for (error, expected) in errors.into_iter().zip(expected) {
-            assert!((f64::from(error) - expected).abs() <= 1e-5 * expected, "{size:?}");
-        }
-        assert_eq!(*first.get_or_insert(errors), errors, "{size:?}");
+        let error = weighted_error_with_contrast_any(simd, a, b, size, weights, contrasts, factors);
+        assert_eq!(*first.get_or_insert(error), error, "{size:?}");
     }
 
     type WeightedArea<'a> = ([Samples<'a>; 2], (usize, usize), (&'a [f32], usize), (usize, usize));

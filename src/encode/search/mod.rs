@@ -372,6 +372,9 @@ impl<'a> Search<'a> {
         if self.effort.intra_differences > 0.0 {
             self.contrasts.find_deviations();
         }
+        if self.quality.contrast_weights != [0.0; 2] {
+            self.contrasts.find_parts();
+        }
         if self.frame.inter.is_none() && !is_lossless {
             self.draft = Draft::default();
             self.draw_draft(square);
@@ -688,13 +691,15 @@ impl<'a> Search<'a> {
         let (place, size) = ((row * 4, column * 4), (width * 4, height * 4));
         let source = &self.frame.source[plane];
         let source = (source.tail(place.0, place.1), source.stride());
-        let shifts = self.frame.shifts(plane);
-        let mut error = self.frame.quality.error(shifts, place, size, source, samples);
-        let contrast_weights = self.quality.contrast_weights;
-        if plane == 0 && contrast_weights != [0.0; 2] {
-            let [lost, new] = self.frame.quality.contrast_errors(place, size, source, samples);
-            error += lost * contrast_weights[0] + new * contrast_weights[1];
-        }
+        let quality = &self.frame.quality;
+        let factors = self.quality.contrast_weights;
+        let error = if plane == 0 && factors != [0.0; 2] {
+            let mut small = [0.0; 2];
+            let contrasts = self.contrasts.of_parts((row, column), (width, height), &mut small);
+            quality.error_with_contrast(place, size, source, samples, contrasts, factors)
+        } else {
+            quality.error(self.frame.shifts(plane), place, size, source, samples)
+        };
         error * self.quality.usual_weights[plane]
     }
 
