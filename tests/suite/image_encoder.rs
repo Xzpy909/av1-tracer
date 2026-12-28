@@ -226,6 +226,61 @@ fn lossless_at_all_speeds() {
     }
 }
 
+/// A window with letters, soft edges and slow changes, like in a screenshot.
+pub fn window(width: u32, height: u32, channels: u32) -> Image {
+    let letters = text(width, height, 40);
+    let letters = samples(&letters);
+    let mut output = Vec::new();
+    for i in 0..width * height {
+        let (x, y) = (i % width, i / width);
+        let letter = &letters[i as usize * 3..][..3];
+        // Discs in rows, whose edges have many colors
+        let from_center = |place: u32| (place % 64).abs_diff(32).pow(2);
+        let disc = (from_center(x) + from_center(y)).clamp(300, 420) - 300;
+        let mut pixel = match y / 32 % 4 {
+            0 => [(x / 9) as u8, (y / 5) as u8, 90],
+            1 => [letter[0], letter[1], letter[2]],
+            2 => [(255 - disc * 2) as u8, (disc + 40) as u8, 200],
+            _ if x % 50 < 25 => [letter[2]; 3],
+            _ => [20, 20, 25],
+        };
+        if x % 37 == 0 && y % 3 == 0 {
+            pixel[1] ^= 1;
+        }
+        match channels {
+            1 | 2 => output.push(pixel[0]),
+            _ => output.extend(pixel),
+        }
+        if channels % 2 == 0 {
+            output.push((255 - disc) as u8);
+        }
+    }
+    Image::srgb(width, height, channels, output)
+}
+
+#[test]
+fn lossless_screenshots() {
+    for channels in 1..=4 {
+        for (width, height) in [(1, 40), (37, 5), (75, 130), (330, 201)] {
+            let image = window(width, height, channels);
+            let encode = |speed, bit_depth| {
+                let mut options = lossless();
+                (options.speed, options.bit_depth) = (speed, Some(bit_depth));
+                let name = format!("{width}x{height}, {channels} channels");
+                let name = format!("{name}, speed {speed}, {bit_depth} bits");
+                check_lossless(&image, &options, &name).len()
+            };
+            let lengths = [0, 2, 5, 9].map(|speed| encode(speed, 8));
+            let deep = [10, 12].map(|bit_depth| encode(2, bit_depth));
+            // Only with 8 bits can transforms leave the samples as they are.
+            if width == 330 {
+                let is_smaller = lengths.iter().all(|&length| length < deep[0] * 9 / 10);
+                assert!(is_smaller, "{channels} channels: {lengths:?} and {deep:?}");
+            }
+        }
+    }
+}
+
 /// A gray image with a profile for RGB has color planes, but there is nothing in them.
 #[test]
 fn lossless_gray_with_profile() {

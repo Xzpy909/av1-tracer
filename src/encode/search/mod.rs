@@ -20,6 +20,7 @@ mod motion;
 mod palette;
 mod prediction;
 mod results;
+mod samples;
 mod shares;
 mod transform;
 mod worth;
@@ -48,6 +49,7 @@ use inter::InterSearch;
 use lossless::AreaCosts;
 use luma::Candidate;
 use results::Results;
+use samples::SampleRoom;
 use shares::{shares_after, Shares};
 use std::ops::Range;
 use std::sync::Mutex;
@@ -120,6 +122,8 @@ pub(super) struct Search<'a> {
     contrasts: Contrasts,
     /// What small areas cost if nothing gets lost.
     areas: AreaCosts,
+    /// Room for transforms that leave the samples as they are.
+    samples: SampleRoom,
 }
 
 /// The samples of an area, and the edges after it.
@@ -204,6 +208,7 @@ impl<'a> Search<'a> {
             draft: Draft::default(),
             contrasts: Contrasts::default(),
             areas: AreaCosts::default(),
+            samples: SampleRoom::default(),
             effort: *frame.effort,
             frame,
             row,
@@ -224,7 +229,7 @@ impl<'a> Search<'a> {
             let start = (row * 4) >> shift_y;
             let rows = start.saturating_sub(1)..start + (64 >> shift_y);
             samples.reuse(rows, (columns.start * 4) >> shift_x..(columns.end * 4) >> shift_x, 0);
-            if self.frame.header.coded_lossless {
+            if self.frame.is_exact() {
                 // The decoder will get the same samples.
                 let source = &self.frame.source[plane];
                 samples.rows().for_each(|row| samples.copy_row(source, row, samples.columns()));
@@ -355,7 +360,7 @@ impl<'a> Search<'a> {
                 self.vector_costs.update(&self.cdfs.modes.mv[0], self.frame.header);
             }
         }
-        let is_lossless = self.frame.header.coded_lossless;
+        let is_lossless = self.frame.is_exact();
         if is_lossless {
             self.find_area_costs(square);
         }
@@ -426,7 +431,7 @@ impl<'a> Search<'a> {
     fn split(&mut self, tries: &mut Tries) {
         use Partition::{Horizontal, None, Split, Vertical};
         let square = tries.square;
-        if self.frame.header.coded_lossless {
+        if self.frame.is_exact() {
             return self.split_lossless(tries);
         }
         if self.effort.kind.is_image() {
@@ -603,7 +608,7 @@ impl<'a> Search<'a> {
         let weight =
             self.frame.quality.average_weight((row, column), (size.width4(), size.height4()));
         self.quality.start_block(weight);
-        let is_lossless = self.frame.header.coded_lossless;
+        let is_lossless = self.frame.is_exact();
         let mut block = PlannedBlock {
             row,
             column,
@@ -742,7 +747,7 @@ impl<'a> Search<'a> {
         let (shift_x, shift_y) = self.frame.shifts(1);
         let length = square.length4();
         // Without any loss, there are no samples to save.
-        let planes = if self.frame.header.coded_lossless { 0 } else { self.planes.len() };
+        let planes = if self.frame.is_exact() { 0 } else { self.planes.len() };
         Area {
             planes: 0..planes,
             places: [

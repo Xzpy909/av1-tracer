@@ -157,7 +157,7 @@ impl<S: SymbolSink> BlockWriter<'_, S> {
     pub fn chroma_mode(&mut self, block: &PlannedBlock) {
         let (luma, mode) = (usize::from(block.luma.mode), usize::from(block.chroma.mode));
         let modes = &mut self.cdfs.modes;
-        if self.frame.allows_cfl(block.size) {
+        if self.frame.allows_cfl(block) {
             self.symbols.symbol(mode, &mut modes.uv_mode_with_cfl[luma]);
         } else {
             self.symbols.symbol(mode, &mut modes.uv_mode_without_cfl[luma]);
@@ -201,7 +201,10 @@ impl<S: SymbolSink> BlockWriter<'_, S> {
     }
 
     /// Writes how the luma transforms of an inter block are split.
-    fn tx_tree(&mut self, block: &PlannedBlock) {
+    pub fn tx_tree(&mut self, block: &PlannedBlock) {
+        if block.is_lossless {
+            return;
+        }
         let place = (block.row, block.column);
         let size = block.size.max_tx_size();
         self.tx_split(block, place, size, 0, block.tx_splits & 1 == 1);
@@ -243,7 +246,10 @@ impl<S: SymbolSink> BlockWriter<'_, S> {
 
     /// Writes how often the largest luma transform is split.
     pub fn tx_size(&mut self, block: &PlannedBlock) {
-        if self.frame.header.tx_mode != TxMode::Select || block.size == BlockSize::B4x4 {
+        if self.frame.header.tx_mode != TxMode::Select
+            || block.size == BlockSize::B4x4
+            || block.is_lossless
+        {
             return;
         }
         let largest = block.size.max_tx_size();

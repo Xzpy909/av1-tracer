@@ -1,6 +1,7 @@
 //! Encodes frames: takes them one after the other, and gives packets.
 
 mod bits;
+mod cells;
 mod clean;
 mod coefficients;
 mod copies;
@@ -444,6 +445,8 @@ pub(crate) fn encode_image(
         // The short header for images leaves this to the frame.
         screen_content: Choice::PerFrame,
         order_hint_bits: 0,
+        cdef: step.is_some(),
+        restoration: step.is_some(),
         ref_frame_mvs: false,
         ..sequence
     };
@@ -517,7 +520,8 @@ fn lossless_frame(
         return Err(EncodeError::Unsupported("smaller color planes without any loss"));
     }
     let (rows, columns) = (size.mi_rows.div_ceil(2), size.mi_cols.div_ceil(2));
-    let repeats = Repeats::find_lossless(&original, threads);
+    let is_drawn = share_of_equal(&original, threads) >= MIN_EQUAL;
+    let repeats = Repeats::find_lossless(&original, is_drawn.then_some(speed), threads);
     let share = few_colors(&original, threads);
     let content = match share {
         0.04.. => ImageContent::Screenshot,
@@ -525,7 +529,9 @@ fn lossless_frame(
         _ => ImageContent::Photo,
     };
     let has_palettes = content != ImageContent::Photo;
-    let header = lossless_header(sequence, size, has_palettes, repeats.is_some());
+    // With more bits, the smallest steps are not a whole number of samples.
+    let has_samples = is_drawn && sequence.info.bit_depth == 8;
+    let header = lossless_header(sequence, size, has_palettes, repeats.is_some(), has_samples);
     original.is_drawing = content == ImageContent::Drawing;
     progress.set_content(content);
     original.progress = Some(progress.clone());
@@ -535,24 +541,54 @@ fn lossless_frame(
     Ok(encode_frame(&original, sequence, header, sources, &quality, speed, threads).0)
 }
 
+/// The share of equal samples from which on an image without any loss is not treated like a photo.
+/// Photos have up to a quarter.
+const MIN_EQUAL: f32 = 0.3;
+
+/// The share of samples that are the same as those to their left in all planes.
+fn share_of_equal(original: &Original, threads: &Threads) -> f32 {
+    let (width, height) = (original.picture.size.width, original.picture.size.height);
+    let planes = original.planes();
+    let counts = threads.in_parallel((0..height).collect(), |y| {
+        let mut differences = vec![0; width - 1];
+        for plane in planes {
+            let line = plane.row(y, 0..width);
+            for (sum, (a, b)) in differences.iter_mut().zip(line.iter().zip(&line[1..])) {
+                *sum |= a ^ b;
+            }
+        }
+        differences.iter().filter(|&&difference| difference == 0).count()
+    });
+    counts.iter().sum::<usize>() as f32 / (width * height) as f32
+}
+
 /// The header of an image that loses nothing. Its steps are so small that all levels are exact, and
-/// it has no filters.
+/// it has no filters. With `has_samples`, there is a second segment for blocks with transforms that
+/// leave the samples as they are. Its steps are one larger than the smallest ones, because those are
+/// only for the usual transform without any loss.
 fn lossless_header(
     sequence: &SequenceHeader,
     size: FrameSize,
     has_few_colors: bool,
     has_repeats: bool,
+    has_samples: bool,
 ) -> FrameHeader {
+    let mut lossless = [!has_samples; MAX_SEGMENTS];
+    lossless[0] = true;
     FrameHeader {
+        segmentation: match has_samples {
+            true => Segmentation::with_quantizers(&[-1, 0]),
+            false => Segmentation::default(),
+        },
         quantization: Quantization {
-            base_index: 0,
+            base_index: has_samples.into(),
             dc_delta: [0; 3],
             ac_delta: [0; 3],
             matrix_levels: None,
         },
-        lossless: [true; MAX_SEGMENTS],
-        coded_lossless: true,
-        tx_mode: TxMode::Only4x4,
+        lossless,
+        coded_lossless: !has_samples,
+        tx_mode: if has_samples { TxMode::Select } else { TxMode::Only4x4 },
         screen_content: has_few_colors || has_repeats,
         intrabc: has_repeats,
         ..key_frame_header(sequence, size, 1)

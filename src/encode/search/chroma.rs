@@ -21,7 +21,7 @@ impl Search<'_> {
         let palettes = self.find_palettes(block, 1, candidates[0].estimate);
 
         let mut comparison = self.compare(self.block_area(block, 1..3), CHROMA, limit);
-        if self.frame.allows_cfl(block.size) {
+        if self.frame.allows_cfl(block) {
             if let Some(cfl_alpha) = self.find_cfl_alphas(block) {
                 self.try_cfl(&mut comparison, block, cfl_alpha);
                 for _ in 0..self.effort.color_rounds {
@@ -141,7 +141,7 @@ impl Search<'_> {
 
     /// Finds out how strongly the color planes follow luma, in units of 1/8. Returns nothing if
     /// they do not.
-    fn find_cfl_alphas(&mut self, block: &PlannedBlock) -> Option<[i8; 2]> {
+    pub(super) fn find_cfl_alphas(&mut self, block: &PlannedBlock) -> Option<[i8; 2]> {
         let shifts = self.frame.shifts(1);
         let place = (block.row >> shifts.1, block.column >> shifts.0);
         let size = block.uv_size.uv_tx_size();

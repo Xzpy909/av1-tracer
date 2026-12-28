@@ -4,9 +4,11 @@
 //! anything is decided, it is known what each of these small areas costs with each mode. The cost of
 //! a block is the sum over its areas, and it takes little time to compare all ways to split a
 //! square. Only the best way is really encoded.
+//!
+//! In screenshots and drawings, some blocks are smaller with other transforms, see `samples`.
 
 use super::super::costs::{TransformCosts, BIT, PART_PRICE};
-use super::super::palette::Palette;
+use super::super::palette::{Color, Palette};
 use super::super::places::{Places, Spot};
 use super::super::plan::{Mark, PlannedBlock, PlannedTransform, Square};
 use super::super::transform::walsh_hadamard;
@@ -26,6 +28,22 @@ type Area<T> = [T; 16];
 
 /// How strongly the color planes can follow luma at most, in units of 1/8.
 const MAX_ALPHA: i8 = 16;
+
+/// How many different colors a block can have at most if a palette predicts it.
+const MAX_DIFFERENT: usize = 64;
+/// The width and height of the largest blocks for which this is tried if a palette cannot have all
+/// of their colors.
+const MAX_FREQUENT: usize = 32;
+
+/// Copies whose differences need more bits for each sample than this are only encoded with the usual
+/// transform. The number is a rough estimate for all planes together.
+const MAX_COPY_BITS: f32 = 18.0;
+/// Differences to the samples around a block are only encoded as they are if at least this share of
+/// its samples is the same as the one to the left.
+const MIN_EQUAL: f32 = 0.2;
+/// They must cost less than this part of the best other way. If blocks change between both kinds all
+/// the time, the probabilities of neither adapt well.
+const FACTOR: f32 = 0.97;
 
 /// What all small areas of a superblock cost with each mode, in units of 1/1024 bits.
 #[derive(Default)]
@@ -397,84 +415,105 @@ impl Search<'_> {
     /// Finds the best way to encode a block. Returns its cost, or infinity if that is more than the
     /// limit. The transforms are still missing in the plan.
     pub(super) fn search_lossless(&mut self, block: PlannedBlock, limit: f32) -> f32 {
-        if !self.frame.has_vectors() {
+        let has_samples = self.frame.header.segmentation.enabled;
+        let block = PlannedBlock { segment: 0, ..block };
+        if !self.frame.has_vectors() && !has_samples {
             return self.plan_lossless(block, limit);
         }
         let start = self.plan.mark();
-        let copy = self.find_copy(&block);
+        let copies = match self.frame.has_vectors() {
+            true => self.find_exact_copies(&block, self.effort.lossless_copies),
+            false => Vec::new(),
+        };
+        let area = (block.size.width() * block.size.height()) as f32;
+        let mut is_repeat = false;
         let mut comparison = self.compare(self.block_area(&block, 0..0), WHOLE, limit);
-        if let Some(way) = copy {
+        for way in copies {
             let block = PlannedBlock { inter: Some(way.mode), ..block };
             self.attempt(&mut comparison, (), |s, _| s.plan_copy(block, way.bits));
+            if way.difference == 0.0 {
+                is_repeat = true;
+            } else if has_samples && way.difference < MAX_COPY_BITS * area {
+                self.attempt(&mut comparison, (), |s, limit| {
+                    s.plan_copy_samples(block, way.bits, limit)
+                });
+            }
         }
         self.attempt(&mut comparison, (), |s, limit| s.plan_lossless(block, limit));
+        if has_samples && !is_repeat && self.share_of_equal(&block) >= MIN_EQUAL {
+            self.attempt(&mut comparison, (), |s, limit| s.plan_samples(block, FACTOR * limit));
+        }
         let cost = self.settle(&comparison);
-        if cost < f32::INFINITY {
+        if cost < f32::INFINITY && self.frame.has_vectors() {
             self.fill_blocks(start);
         }
         cost
     }
 
+    /// The share of luma samples of a block that are the same as those to their left.
+    fn share_of_equal(&self, block: &PlannedBlock) -> f32 {
+        let (width, height) = (block.size.width(), block.size.height());
+        let columns = block.column * 4..block.column * 4 + width;
+        let lines =
+            (0..height).map(|y| self.frame.source[0].row(block.row * 4 + y, columns.clone()));
+        let count = |line: &[u16]| line.windows(2).filter(|pair| pair[0] == pair[1]).count();
+        lines.map(count).sum::<usize>() as f32 / ((width - 1) * height) as f32
+    }
+
     /// Predicts a block from the samples around it in the best way.
     fn plan_lossless(&mut self, mut block: PlannedBlock, limit: f32) -> f32 {
         let areas = std::mem::take(&mut self.areas);
-        let count = self.areas_inside(&block) as u32;
         let mut bits = self.count_parts(|writer| writer.is_inter(&block));
         let mut palettes = [None, None];
 
-        let (luma, mode_bits, mut cost) = self.best_luma(&areas, &block);
+        let (luma, mut mode_bits, mut cost) = self.best_luma(&areas, &block);
         block.luma = luma;
-        let mut best_bits = mode_bits;
-        if let Some(palette) = self.exact_palette(&block, 0) {
+        let has_samples = self.frame.header.segmentation.enabled;
+        let most = if has_samples { MAX_DIFFERENT } else { 0 };
+        if let Some(palette) = self.lossless_palette(&block, 0, most) {
             let palette_bits = self.count_palette_bits(&block, 0, &palette);
-            let empty = count * areas.empty[0];
-            if palette_bits + empty < mode_bits + cost.all {
-                (best_bits, cost) = (palette_bits, Cost { all: empty, levels: 0 });
-                block = block.with_palette(0, &palette);
-                palettes[0] = Some(palette);
-            }
-        }
-        bits += best_bits;
-
-        if block.has_chroma && ((bits + cost.levels) as f32) * PART_PRICE < limit {
-            let (chroma, alphas, mode_bits, mut color_cost) = self.best_chroma(&areas, &block);
-            (block.chroma, block.cfl_alpha) = (chroma, alphas);
-            let mut best_bits = mode_bits;
-            if let Some(palette) = self.exact_palette(&block, 1) {
-                let palette_bits = self.count_palette_bits(&block, 1, &palette);
-                let empty = count * areas.empty[1];
-                if palette_bits + empty < mode_bits + color_cost.all {
-                    (best_bits, color_cost) = (palette_bits, Cost { all: empty, levels: 0 });
-                    block = block.with_palette(1, &palette);
-                    palettes[1] = Some(palette);
+            if palette_bits < mode_bits + cost.all {
+                let rest = self.cost_of_rest(&block, 0, &palette);
+                if palette_bits + rest.all < mode_bits + cost.all {
+                    (mode_bits, cost) = (palette_bits, rest);
+                    block = block.with_palette(0, &palette);
+                    palettes[0] = Some(palette);
                 }
             }
-            bits += best_bits;
+        }
+        bits += mode_bits;
+
+        if block.has_chroma && ((bits + cost.levels) as f32) * PART_PRICE < limit {
+            let (chroma, alphas, mut mode_bits, mut color_cost) = self.best_chroma(&areas, &block);
+            (block.chroma, block.cfl_alpha) = (chroma, alphas);
+            if let Some(palette) = self.lossless_palette(&block, 1, most) {
+                let palette_bits = self.count_palette_bits(&block, 1, &palette);
+                if palette_bits < mode_bits + color_cost.all {
+                    let mut rest = self.cost_of_rest(&block, 1, &palette);
+                    rest.add(self.cost_of_rest(&block, 2, &palette));
+                    if palette_bits + rest.all < mode_bits + color_cost.all {
+                        (mode_bits, color_cost) = (palette_bits, rest);
+                        block = block.with_palette(1, &palette);
+                        palettes[1] = Some(palette);
+                    }
+                }
+            }
+            bits += mode_bits;
             cost.add(color_cost);
         }
         self.areas = areas;
 
-        block.skip = cost.levels == 0;
-        bits += self.count_parts(|writer| writer.skip(&block));
+        self.choose_skip(&mut block, cost.levels == 0);
+        bits += self.count_parts(|writer| {
+            writer.skip(&block);
+            writer.segment(&block);
+        });
         let total = (bits + if block.skip { 0 } else { cost.all }) as f32 * PART_PRICE;
         if total >= limit {
             return f32::INFINITY;
         }
-        self.plan.blocks.push(block);
-        self.edges.finish_block(&block, self.frame.shifts(1));
-        for (plane, palette) in palettes.into_iter().enumerate() {
-            if let Some(palette) = palette {
-                self.edges.keep_colors(&block, plane, &palette);
-                self.plan.palettes.push(palette);
-            }
-        }
+        self.add_block(&block, palettes);
         total
-    }
-
-    /// The number of small areas of a block that are not behind the end of the frame.
-    fn areas_inside(&self, block: &PlannedBlock) -> usize {
-        let (width, height) = block.visible_size(0, (0, 0), &self.frame.header.size);
-        width * height / 16
     }
 
     /// The best luma mode, what its bits cost, and what the transforms cost.
@@ -530,7 +569,7 @@ impl Search<'_> {
             })
         });
         let cost = Cost { all: costs[best], levels: areas.chroma.levels(place, size, best) };
-        if self.frame.allows_cfl(block.size) {
+        if self.frame.allows_cfl(block) {
             let FromLuma { alphas, cost: other } = areas.from_luma[place.0 * SUPERBLOCK + place.1];
             if alphas != [0; 2] && other.all < bits + cost.all {
                 let mode = IntraMode { mode: mode::CFL, ..IntraMode::default() };
@@ -583,8 +622,11 @@ impl Search<'_> {
                 cost.add(Cost { all: bits + empty[usize::from(bits == 0)], levels: bits });
             }
         }
-        block.skip = cost.levels == 0;
-        let bits = self.count_parts(|writer| writer.skip(&block));
+        self.choose_skip(&mut block, cost.levels == 0);
+        let bits = self.count_parts(|writer| {
+            writer.skip(&block);
+            writer.segment(&block);
+        });
         self.plan.blocks.push(block);
         self.edges.finish_block(&block, self.frame.shifts(1));
         mode_bits + (bits + if block.skip { 0 } else { cost.all }) as f32 * PART_PRICE
@@ -602,34 +644,103 @@ impl Search<'_> {
         self.exact_levels(plane, place, (&self.prediction[start..], width))
     }
 
+    /// Adds a block to the plan for which everything but the transforms has been decided.
+    pub(super) fn add_block(&mut self, block: &PlannedBlock, palettes: [Option<Palette>; 2]) {
+        self.plan.blocks.push(*block);
+        self.edges.finish_block(block, self.frame.shifts(1));
+        for (plane, palette) in palettes.into_iter().enumerate() {
+            if let Some(palette) = palette {
+                self.edges.keep_colors(block, plane, &palette);
+                self.plan.palettes.push(palette);
+            }
+        }
+    }
+
+    /// Decides whether to skip a block. Those without levels can only be skipped if their segment
+    /// is the one that the decoder expects.
+    pub(super) fn choose_skip(&self, block: &mut PlannedBlock, is_empty: bool) {
+        let predicted = self.edges.predict_segment((block.row, block.column)).0;
+        let has_segments = self.frame.header.segmentation.enabled;
+        block.skip = is_empty && (!has_segments || block.segment == predicted);
+    }
+
     /// Encodes the transforms of all blocks from a mark on, for which everything else has been
     /// decided. `self.edges` must be those before them.
     pub(super) fn add_transforms(&mut self, start: Mark) {
+        let mut next_palette = self.plan.palettes_before(start);
         for i in self.plan.block_numbers_from(start) {
             let mut block = self.plan.blocks[i];
+            let palettes = block.palette_sizes.map(|size| {
+                let palette = (size > 0).then(|| self.plan.palettes[next_palette].clone());
+                next_palette += usize::from(size > 0);
+                palette
+            });
+            let palettes = [palettes[0].as_ref(), palettes[1].as_ref()];
             let before = self.plan.mark();
-            let mut is_empty = true;
-            for plane in 0..block.planes(self.planes.len()) {
-                if block.inter.is_some() {
-                    self.predict_inter_apart(&block, plane);
-                }
-                for (place, _) in block.transforms(plane, (0, 0), &self.frame.header.size) {
-                    let levels = match block.inter {
-                        Some(_) => self.levels_of_copy(&block, plane, place),
-                        None => self.levels_of_area(&block, plane, place),
-                    };
-                    let count = self.add_exact_levels(&levels);
-                    is_empty &= count == 0;
-                    self.known.mark(plane, place, (1, 1));
-                }
-            }
-            block.skip = is_empty;
-            if is_empty && block.inter.is_some() {
+            let is_empty = match block.is_lossless {
+                true => self.add_exact_transforms(&block, palettes),
+                false => self.add_samples(&block, palettes),
+            };
+            self.choose_skip(&mut block, is_empty);
+            if block.skip && block.inter.is_some() {
                 self.plan.truncate(before);
             }
             self.plan.blocks[i] = block;
             self.edges.finish_block(&block, self.frame.shifts(1));
         }
+    }
+
+    /// Encodes the transforms of a block. Returns whether all are empty.
+    fn add_exact_transforms(
+        &mut self,
+        block: &PlannedBlock,
+        palettes: [Option<&Palette>; 2],
+    ) -> bool {
+        let mut is_empty = true;
+        for plane in 0..block.planes(self.planes.len()) {
+            if block.inter.is_some() {
+                self.predict_inter_apart(block, plane);
+            }
+            for (place, _) in block.transforms(plane, (0, 0), &self.frame.header.size) {
+                let levels = match (block.inter, palettes[plane.min(1)]) {
+                    (Some(_), _) => self.levels_of_copy(block, plane, place),
+                    (_, Some(palette)) => self.levels_of_palette(block, plane, place, palette),
+                    _ => self.levels_of_area(block, plane, place),
+                };
+                is_empty &= self.add_exact_levels(&levels) == 0;
+                self.known.mark(plane, place, (1, 1));
+            }
+        }
+        is_empty
+    }
+
+    /// What the differences cost that a palette leaves in a plane.
+    fn cost_of_rest(&mut self, block: &PlannedBlock, plane: usize, palette: &Palette) -> Cost {
+        let costs = self.costs.for_transform(SIZE, plane, Class::Both);
+        let empty = [false, true].map(|is_empty| {
+            self.costs.all_zero_parts(SIZE, if plane == 0 { 1 } else { 10 }, is_empty)
+        });
+        let mut cost = Cost::default();
+        for (place, _) in block.transforms(plane, (0, 0), &self.frame.header.size) {
+            let levels = self.levels_of_palette(block, plane, place, palette);
+            let bits = cost_of_levels(&levels, &costs);
+            cost.add(Cost { all: bits + empty[usize::from(bits == 0)], levels: bits });
+        }
+        cost
+    }
+
+    /// The levels of a small area that is predicted from a palette.
+    fn levels_of_palette(
+        &self,
+        block: &PlannedBlock,
+        plane: usize,
+        place: (usize, usize),
+        palette: &Palette,
+    ) -> Area<i32> {
+        let mut predicted = [0; 16];
+        let inside = ((place.0 - block.row) * 4, (place.1 - block.column) * 4);
+        palette.draw(plane.saturating_sub(1), inside, (4, 4), &mut predicted, 4);
+        self.exact_levels(plane, place, (&predicted, 4))
     }
 
     /// The levels of a small area that is predicted from the samples around it.
@@ -639,10 +750,6 @@ impl Search<'_> {
         plane: usize,
         place: (usize, usize),
     ) -> Area<i32> {
-        if block.palette_sizes[plane.min(1)] > 0 {
-            // These palettes have all colors.
-            return [0; 16];
-        }
         let mode = if plane > 0 { block.chroma } else { block.luma };
         let (predictor, filter) = self.predictor(block, plane, place, SIZE);
         let mut predicted = [0; 16];
@@ -665,24 +772,39 @@ impl Search<'_> {
         count
     }
 
-    /// The palette with all colors of a block, if there are only a few.
-    fn exact_palette(&self, block: &PlannedBlock, plane: usize) -> Option<Palette> {
-        if !self.frame.allows_palettes(block.size)
-            || block.size.width().min(block.size.height()) < 8
-        {
+    /// The palette with all colors of a block, or with the most frequent ones if there are more than
+    /// possible, but not more than `most`.
+    pub(super) fn lossless_palette(
+        &self,
+        block: &PlannedBlock,
+        plane: usize,
+        most: usize,
+    ) -> Option<Palette> {
+        let (width, height) = (block.size.width(), block.size.height());
+        if !self.frame.allows_palettes(block.size) || width.min(height) < 8 {
             return None;
         }
-        let columns = block.column * 4..block.column * 4 + block.size.width();
-        let rows = block.row * 4..block.row * 4 + block.size.height();
+        let most = if width.max(height) <= MAX_FREQUENT { most } else { 0 };
+        let columns = block.column * 4..block.column * 4 + width;
+        let rows = block.row * 4..block.row * 4 + height;
         let line = |plane: usize, y: usize| self.frame.source[plane].row(y, columns.clone());
         let mut palette = if plane == 0 {
             let samples = rows.flat_map(|y| line(0, y)).map(|&sample| [sample, 0]);
-            Palette::exact(samples, block.size.width())
+            find_palette(samples, width, most)
         } else {
             let samples = rows.flat_map(|y| line(1, y).iter().zip(line(2, y)));
-            Palette::exact(samples.map(|(&u, &v)| [u, v]), block.size.width())
+            find_palette(samples.map(|(&u, &v)| [u, v]), width, most)
         }?;
         palette.repeat_edges(block.visible_size(plane, (0, 0), &self.frame.header.size));
         Some(palette)
     }
+}
+
+fn find_palette(
+    samples: impl Iterator<Item = Color> + Clone,
+    width: usize,
+    most: usize,
+) -> Option<Palette> {
+    let palette = Palette::exact(samples.clone(), width);
+    palette.or_else(|| Palette::frequent(samples, width, most))
 }

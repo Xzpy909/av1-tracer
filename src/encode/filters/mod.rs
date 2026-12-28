@@ -117,7 +117,7 @@ impl Filters<'_> {
         cdfs: &Cdfs,
         mut planes: Vec<Grid<u16>>,
     ) -> (ChosenFilters, Vec<Grid<u16>>) {
-        if header.coded_lossless {
+        if header.lossless[0] {
             return (ChosenFilters::none(&header.size), planes);
         }
         if header.intrabc {

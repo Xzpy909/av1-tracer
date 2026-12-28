@@ -272,6 +272,11 @@ pub(super) fn parts(
 }
 
 impl Plan {
+    /// The number of palettes before a mark.
+    pub fn palettes_before(&self, mark: Mark) -> usize {
+        mark.palettes
+    }
+
     /// The end of the plan as it is now.
     pub fn mark(&self) -> Mark {
         Mark {

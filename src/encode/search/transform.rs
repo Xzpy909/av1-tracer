@@ -9,7 +9,7 @@ use crate::encode::differences::subtract;
 use crate::encode::effort::Effort;
 use crate::encode::levels::{Choice, LevelChooser};
 use crate::encode::matrix::{Matrices, Matrix};
-use crate::encode::places::Places;
+use crate::encode::places::{Places, Spot};
 use crate::encode::plan::{PlannedBlock, PlannedTransform};
 use crate::encode::quality::BIT_PRICE;
 use crate::encode::quantizer::{Quantizer, DIGITS};
@@ -559,6 +559,26 @@ impl TransformCoder {
         let Some(matrix) = matrix else { return matrices.average() };
         let number = self.transform(task, TxType::DctDct, matrices, Effort::MAX_TYPES);
         matrix.visible_error(self.energy, self.forward.results(number)) / self.energy.max(1.0)
+    }
+
+    /// Finds levels that change samples by certain differences with steps of one sample. Rounding can
+    /// make this impossible, so the result has to be checked. The levels must not be all zero.
+    pub(super) fn find_exact_levels(
+        &mut self,
+        kind: TxType,
+        size: TxSize,
+        differences: &[i16],
+        levels: &mut Vec<i32>,
+    ) {
+        /// The size of the coefficients for a step of one sample.
+        const STEP: f32 = 8.0;
+        self.forward.start(size);
+        let coefficients = self.forward.run(kind, differences, 0);
+        let spots = Places::new(size, Class::new(kind)).spots;
+        let level = |spot: &Spot| (coefficients[usize::from(spot.index)] / STEP).round() as i32;
+        levels.extend(spots.iter().map(level));
+        let last = levels.iter().rposition(|&level| level != 0);
+        levels.truncate(last.map_or(0, |last| last + 1));
     }
 
     /// Adds what the decoder gets from the levels to the prediction.

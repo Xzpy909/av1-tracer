@@ -1,5 +1,6 @@
 //! Finds parts of an image that look like others above, such as letters or patterns of dots.
 
+use super::cells::Cells;
 use super::copies::end_of_known;
 use super::estimate::estimate;
 use super::frame::Original;
@@ -13,16 +14,21 @@ use crate::threads::Threads;
 use std::ops::RangeInclusive;
 
 /// The size of superblocks in luma samples.
-const SUPERBLOCK: usize = 64;
+pub(super) const SUPERBLOCK: usize = 64;
 
 /// The size of the squares that are compared.
 const SIZE: usize = 8;
 
 /// How far away similar squares can be: up, and to each side.
-const RANGE: (usize, usize) = (64, 128);
+type Range = (usize, usize);
+const RANGE: Range = (64, 128);
+
+/// The same for each speed if nothing gets lost.
+const LOSSLESS_RANGES: [Range; 10] =
+    [(448, 512), (448, 512), (192, 256), (192, 256), (192, 256), RANGE, RANGE, RANGE, RANGE, RANGE];
 
 /// Vectors have to be shorter than this in each direction.
-const MAX_OFFSET: usize = 2048;
+pub(super) const MAX_OFFSET: usize = 2048;
 
 /// Copies are only worth it if they save a certain share of the data. To find this out, it is enough
 /// to look at one of so many rows and columns of squares. Most images fail already with a few.
@@ -44,28 +50,45 @@ pub(super) struct Repeats {
     similar: Places,
     /// Squares with exactly the same samples.
     equal: Places,
+    /// Small areas with exactly the same samples in all planes. There are none if the image is not
+    /// stored without any loss.
+    cells: Cells,
 }
 
 impl Repeats {
     /// Looks for repeated parts. Gives nothing if there are only a few, because images with copies
     /// have to go without all filters.
     pub fn find(original: &Original, threads: &Threads) -> Option<Self> {
-        Self::find_enough(original, &MIN_SHARES, threads)
+        Self::find_enough(original, RANGE, &MIN_SHARES, threads)
     }
 
     /// Looks for repeated parts of an image that is stored without any loss. Even a few are enough.
-    pub fn find_lossless(original: &Original, threads: &Threads) -> Option<Self> {
-        Self::find_enough(original, &MIN_SHARES_LOSSLESS, threads)
+    /// With a speed, it looks at small areas too, and farther away. That is a waste of time for
+    /// photos.
+    pub fn find_lossless(
+        original: &Original,
+        speed: Option<u8>,
+        threads: &Threads,
+    ) -> Option<Self> {
+        let range = speed.map_or(RANGE, |speed| LOSSLESS_RANGES[usize::from(speed)]);
+        let repeats = Self::find_enough(original, range, &MIN_SHARES_LOSSLESS, threads)?;
+        let cells = match speed {
+            Some(_) => Cells::new(original.planes(), &original.picture.size, threads),
+            None => Cells::default(),
+        };
+        Some(Repeats { cells, ..repeats })
     }
 
     fn find_enough(
         original: &Original,
+        range: Range,
         min_shares: &[(usize, f32); 2],
         threads: &Threads,
     ) -> Option<Self> {
         let plane = &original.luma.planes[0];
-        let find =
-            |step: usize| (find_similar(plane, step, threads), find_equal(plane, step, threads));
+        let find = |step: usize| {
+            (find_similar(plane, range, step, threads), find_equal(plane, step, threads))
+        };
         let count =
             (plane.width / SIZE / MIN_SHARES[0].0) * (plane.height / SIZE / MIN_SHARES[0].0);
         let factor = 1 << ((count / MIN_COUNT).max(1).ilog2() / 2);
@@ -76,7 +99,7 @@ impl Repeats {
             }
         }
         let (similar, equal) = find(1);
-        Some(Repeats { similar, equal })
+        Some(Repeats { similar, equal, cells: Cells::default() })
     }
 
     /// Places that a block could be copied from. Its position and size are in luma samples.
@@ -94,6 +117,15 @@ impl Repeats {
             let places = rows.flat_map(move |row| columns.clone().map(move |c| places[(row, c)]));
             places.flatten()
         })
+    }
+
+    /// The same for places where only a few samples have to match.
+    pub fn small_offsets(
+        &self,
+        place: (usize, usize),
+        size: (usize, usize),
+    ) -> impl Iterator<Item = Offset> + '_ {
+        self.cells.offsets(place, size)
     }
 
     /// Makes errors count more in the squares that others will be copied from.
@@ -190,11 +222,13 @@ fn compare(
 }
 
 /// Finds the most similar place that is not far away, for one of `step` squares in each direction.
-fn find_similar(plane: &SmallPlane, step: usize, threads: &Threads) -> Places {
+fn find_similar(plane: &SmallPlane, range: Range, step: usize, threads: &Threads) -> Places {
     let size = SIZE * step;
     let (rows, columns) = (plane.height.div_ceil(size), plane.width.div_ceil(size));
     let found = threads.in_parallel((0..rows).collect(), |row| {
-        let Some(area) = SearchArea::new(plane, row * size) else { return vec![None; columns] };
+        let Some(area) = SearchArea::new(plane, range, row * size) else {
+            return vec![None; columns];
+        };
         let find = |column: usize| Square::new(plane, row * size, column * size).look_around(&area);
         (0..columns).map(find).collect()
     });
@@ -205,6 +239,8 @@ fn find_similar(plane: &SmallPlane, step: usize, threads: &Threads) -> Places {
 struct SearchArea {
     /// The first rows of the squares to compare.
     rows: RangeInclusive<usize>,
+    /// How far away the squares can be to each side.
+    reach: usize,
     samples: Vec<i16>,
     /// The sums of the samples in each quarter of a square that starts at a place.
     quarters: Vec<i16>,
@@ -218,9 +254,9 @@ const HALF: usize = SIZE / 2;
 
 impl SearchArea {
     /// Everything that is not too far above the squares in a row, if there is anything.
-    fn new(plane: &SmallPlane, row: usize) -> Option<Self> {
+    fn new(plane: &SmallPlane, (up, reach): Range, row: usize) -> Option<Self> {
         let last = (row / SUPERBLOCK * SUPERBLOCK).checked_sub(SIZE)?;
-        let rows = last.saturating_sub(RANGE.0)..=last;
+        let rows = last.saturating_sub(up)..=last;
         // Places behind the last one are never used, but they are compared too.
         let stride = plane.width + SIZE + PLACES;
         let mut samples = vec![0; (last + SIZE - rows.start()) * stride];
@@ -230,7 +266,7 @@ impl SearchArea {
         }
         let mut quarters = vec![0; samples.len()];
         add_up_quarters(&samples, stride, &mut quarters);
-        Some(SearchArea { rows, samples, quarters, stride })
+        Some(SearchArea { rows, reach, samples, quarters, stride })
     }
 
     /// The lines of a square, and the sums of its quarters.
@@ -344,8 +380,8 @@ impl<'a> Square<'a> {
     fn look_around(&self, area: &SearchArea) -> Option<Offset> {
         let lines = |i: usize| self.plane.tail((self.row + i) as isize, self.column as isize);
         let square = std::array::from_fn(|i| std::array::from_fn(|x| lines(i)[x].into()));
-        let mut sums = [[0; PLACES]; (2 * RANGE.1 + 1).div_ceil(PLACES)];
-        let first = self.column.saturating_sub(RANGE.1);
+        let mut sums = vec![[0; PLACES]; (2 * area.reach + 1).div_ceil(PLACES)];
+        let first = self.column.saturating_sub(area.reach);
         let mut best = None;
         // A copy is of no use if a line next to the square predicts it just as well.
         let mut lowest = self.difference_to_lines(&square);
@@ -353,7 +389,7 @@ impl<'a> Square<'a> {
             if lowest == 0 {
                 break;
             }
-            let end = (self.end(y) + 1).saturating_sub(SIZE).min(self.column + RANGE.1 + 1);
+            let end = (self.end(y) + 1).saturating_sub(SIZE).min(self.column + area.reach + 1);
             let count = end.saturating_sub(first);
             let sums = &mut sums[..count.div_ceil(PLACES)];
             compare_places(&square, area.square(y, first), lowest, sums);
@@ -692,7 +728,7 @@ mod tests {
         });
         let plane = &original.luma.planes[0];
         assert!(find_equal(plane, 1, &Threads::new(2)).data().iter().all(Option::is_none));
-        let places = find_similar(plane, 1, &Threads::new(2));
+        let places = find_similar(plane, RANGE, 1, &Threads::new(2));
         for (row, column) in (0..16).flat_map(|row| (1..48).map(move |column| (row, column))) {
             let expected = (row >= 8).then_some((-64, -5));
             assert_eq!(places[(row, column)], expected, "{row}, {column}");
@@ -725,7 +761,7 @@ mod tests {
         let original =
             image(100, 128, |row, column| 20 + noise[row * 100 + column] / (1 + column / 20));
         let plane = &original.luma.planes[0];
-        let area = SearchArea::new(plane, 120).unwrap();
+        let area = SearchArea::new(plane, RANGE, 120).unwrap();
         for (row, column) in [(0, 0), (0, 30), (17, 5), (56, 44)] {
             let line = |i: usize| plane.tail((64 + i) as isize, column as isize);
             let square = std::array::from_fn(|i| std::array::from_fn(|x| line(i)[x].into()));

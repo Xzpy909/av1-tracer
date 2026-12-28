@@ -125,6 +125,12 @@ pub(super) struct Effort {
     /// parts that are not all squares.
     pub lossless_halves: usize,
     pub lossless_uneven: bool,
+    /// How many places to copy a block from are tried without any loss.
+    pub lossless_copies: usize,
+    /// The luma and the color modes that are tried if transforms leave the samples as they are.
+    pub sample_modes: [&'static [u8]; 2],
+    /// How often luma transforms can be split then.
+    pub sample_splits: usize,
     /// The number of palettes that are tried.
     pub tried_palettes: usize,
 
@@ -163,6 +169,10 @@ const ALL_MODES: [u8; 13] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
 
 /// The most important ones of them.
 const COMMON_MODES: [u8; 5] = [mode::DC, mode::V, mode::H, mode::SMOOTH, mode::PAETH];
+
+/// Those that do not need the samples behind the corners of a transform.
+const SAMPLE_MODES: [u8; 7] =
+    [mode::DC, mode::V, mode::H, mode::PAETH, mode::SMOOTH, mode::SMOOTH_V, mode::SMOOTH_H];
 
 /// Tells whether something is worth its time.
 ///
@@ -445,6 +455,12 @@ impl Effort {
             lossless_alphas: [2, 1, 1, 1, 1, 0, 0, 0, 0, 0][speed],
             lossless_halves: [6, 6, 6, 5, 5, 4, 4, 3, 3, 0][speed],
             lossless_uneven: speed < 3,
+            lossless_copies: if speed < 2 { 2 } else { 1 },
+            sample_modes: match speed {
+                0..2 => [&SAMPLE_MODES; 2],
+                _ => [&[mode::DC, mode::V, mode::H], &[mode::DC]],
+            },
+            sample_splits: [2, 2, 1, 1, 1, 0, 0, 0, 0, 0][speed],
             tried_palettes: [8, 5, 3, 2, 2, 2, 1, 1, 1, 1][speed],
             tried_types: match is_inter {
                 true => rule(7.3, 0.6, 1.0, 16.0, 4),

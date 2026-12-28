@@ -2,7 +2,7 @@
 //! SVT-AV1: `cargo test -- --ignored`.
 
 use crate::encoder::{cut, encode, encode_video, ivf, noise, FORMATS};
-use crate::image_encoder::{picture, text};
+use crate::image_encoder::{picture, text, window};
 use crate::videos::{decode, raw_samples, video};
 use av1_tracer::avif::{self, EncodeOptions, Image};
 use av1_tracer::{ChromaLayout, Decoder, EncoderSettings, Frame, Packet};
@@ -217,5 +217,9 @@ fn encoded_images() {
     // The encoder uses palettes and copies for these.
     for (width, height, letters) in [(500, 400, 12), (800, 90, 5), (90, 500, 5), (200, 90, 1000)] {
         compare_image("text", &text(width, height, letters));
+    }
+    // Without any loss, it leaves the samples of these as they are.
+    for (width, height) in [(330, 201), (75, 130), (142, 90)] {
+        compare_image("window", &window(width, height, 3));
     }
 }
