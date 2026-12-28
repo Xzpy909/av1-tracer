@@ -87,16 +87,37 @@ impl<'a> SymbolDecoder<'a> {
         symbol
     }
 
+    /// Does the same as [`read`](Self::read) for four values. If the first one is likely, the
+    /// processor can guess it and go on before the result is known. Otherwise a comparison with all
+    /// of them at once is faster, because wrong guesses take a lot of time.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn read_four(&mut self, cdf: &mut [u16; 5]) -> usize {
+        /// Below this, the first value has a probability of more than 63 %.
+        const LIKELY: u16 = 12000;
+        let value = (self.window >> 48) as u16;
+        if cdf[0] < LIKELY {
+            let low = (((self.range >> 8) * (u32::from(cdf[0]) >> 6)) >> 1) + 12;
+            if u32::from(value) >= low {
+                self.narrow(low, self.range);
+                if self.adapt {
+                    adapt(cdf, 4, 0);
+                }
+                return 0;
+            }
+        }
+        let split = split_four(cdf, self.range, value, self.adapt);
+        self.narrow(split.low, split.high);
+        split.symbol
+    }
+
     /// Reads a symbol with `N - 1` possible values.
     #[inline(always)]
     pub fn symbol<const N: usize>(&mut self, cdf: &mut [u16; N]) -> usize {
         // Most symbols have four values.
         #[cfg(target_arch = "x86_64")]
         if let Ok(cdf) = <&mut [u16; 5]>::try_from(&mut cdf[..]) {
-            let value = (self.window >> 48) as u16;
-            let split = split_four(cdf, self.range, value, self.adapt);
-            self.narrow(split.low, split.high);
-            return split.symbol;
+            return self.read_four(cdf);
         }
         self.read(cdf, N - 1)
     }
