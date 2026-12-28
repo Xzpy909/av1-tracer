@@ -156,6 +156,13 @@ the median of 3 runs on one thread, and of 5 runs on four.
 On average, videos are 1.11 times as fast as before on one thread, and 1.06 times on four. dav1d is
 still 2.0 times as fast on one thread, and 1.7 times on four. Photos became 1 to 7 % faster.
 
+A second round came later that month. What is known about a block now takes 16 bytes instead of 28 for
+each 4x4 samples, the directional filter copies samples only once, and motion from earlier frames is
+followed for several places at once. Eight of the videos above (without those with 4 tiles) became 0 to
+6 % faster on one thread, 3.6 % on average, and 0 to 8 % on four threads, 3 % on average. Photos became
+1 to 4 % faster. In these runs, dav1d was 2.0 times as fast on one thread, and 1.6 times on four. That
+is the median of 5 runs on one thread, and of 7 runs on four.
+
 ## Older numbers from a desktop computer
 
 These were measured before the comparison above, with other videos in 1920x1080. They are frames per
