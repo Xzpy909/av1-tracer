@@ -4,6 +4,7 @@ use super::frame::Original;
 use crate::grid::Grid;
 use crate::simd::{dispatch, Rows, Simd};
 use crate::threads::Threads;
+use std::cmp::Reverse;
 
 /// The largest number of colors in a palette.
 pub(super) const MAX_COLORS: usize = 8;
@@ -449,6 +450,38 @@ impl Palette {
         Some(Palette { colors, indices, width })
     }
 
+    /// Makes a palette with the most frequent colors of a block that has more than possible, but not
+    /// more than `most`. The other samples get the closest one.
+    pub fn frequent(
+        samples: impl Iterator<Item = Color> + Clone,
+        width: usize,
+        most: usize,
+    ) -> Option<Self> {
+        let mut list: Vec<(Color, u32)> = Vec::new();
+        for sample in samples.clone() {
+            match list.iter().position(|&(color, _)| color == sample) {
+                Some(i) => list[i].1 += 1,
+                None if list.len() == most => return None,
+                None => list.push((sample, 1)),
+            }
+        }
+        if list.len() <= MAX_COLORS {
+            return None;
+        }
+        list.sort_by_key(|&(_, count)| Reverse(count));
+        let mut colors: Vec<Color> = list[..MAX_COLORS].iter().map(|&(color, _)| color).collect();
+        colors.sort_unstable();
+        let place = |sample: Color| {
+            let distance = |&i: &usize| {
+                let distances = [0, 1].map(|plane| colors[i][plane].abs_diff(sample[plane]));
+                u32::from(distances[0]) + u32::from(distances[1])
+            };
+            (0..MAX_COLORS).min_by_key(distance).unwrap_or(0) as u8
+        };
+        let indices = samples.map(place).collect();
+        Some(Palette { colors, indices, width })
+    }
+
     /// Lets the samples outside of the frame repeat the last ones inside, as the decoder does it.
     /// `visible` is the size of the part inside.
     pub fn repeat_edges(&mut self, visible: (usize, usize)) {
@@ -735,6 +768,26 @@ mod tests {
     }
 
     /// Blocks with up to eight colors stay as they are.
+    #[test]
+    fn frequent_colors_stay() {
+        // The color with number i comes i + 1 times.
+        let samples: Vec<Color> = (0..10u16)
+            .flat_map(|i| vec![[100 * i, 7]; usize::from(i) + 1])
+            .chain([[0, 7]; 9])
+            .collect();
+        let find = |most: usize| Palette::frequent(samples.iter().copied(), 8, most);
+        let palette = find(10).unwrap();
+        let expected = [0, 300, 400, 500, 600, 700, 800, 900].map(|color| [color, 7]);
+        assert_eq!(palette.colors, expected);
+        for (&index, &[color, _]) in palette.indices.iter().zip(&samples) {
+            let error = expected[usize::from(index)][0].abs_diff(color);
+            assert_eq!(error, if [100, 200].contains(&color) { 100 } else { 0 });
+        }
+        assert!(find(9).is_none());
+        let few = samples.iter().copied().filter(|color| color[0] < 800);
+        assert!(Palette::frequent(few, 8, 10).is_none());
+    }
+
     #[test]
     fn few_colors_are_exact() {
         let mut random = Random::new(1);

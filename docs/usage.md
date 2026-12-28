@@ -69,8 +69,9 @@ about 5 % smaller at the same quality if this library decodes them, even if the 
 Many other programs round such colors down, and lose most of that again.
 
 With a quality of 100, decoders get exactly the same pixels, and the same transparency. This was
-checked with libavif, dav1d and Chrome. The file has planes for green, blue and red then. Such photos
-are about twice as large as with a quality of 99, so 99 is the better choice if tiny errors are fine.
+checked with libavif, dav1d, libaom, Chrome and Firefox. The file has planes for green, blue and red
+then. Such photos are about twice as large as with a quality of 99, so 99 is the better choice if tiny
+errors are fine.
 If the image has more than 12 bits, or if the options ask for smaller color planes or fewer bits,
 something still gets lost. `options.lossless` gives an error instead.
 

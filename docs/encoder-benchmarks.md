@@ -108,10 +108,10 @@ a server needs this many seconds per megapixel:
 
 Nothing gets lost with a quality of 100. At the default speed, 7 of these photos are 2 % smaller
 then than those from libaom at speed 6 without any loss, and 16 % smaller than PNG files. It takes
-1.16 times as long as libaom. 8 screenshots are 7 % smaller than those from libaom, and take 0.88
-times as long. Lossless WebP is better at this: its files are 14 % smaller for the photos, and less
-than half as large for the screenshots. Some of these images were used while the encoder was
-developed.
+1.16 times as long as libaom. 8 screenshots are 29 % smaller than those from libaom and 27 % smaller
+than PNG files, and take about 1.6 times as long as libaom. Lossless WebP is better at this: its files
+are 14 % smaller for the photos, and 43 % for the screenshots. Some of these images were used while
+the encoder was developed.
 
 ## Two passes for a bitrate
 

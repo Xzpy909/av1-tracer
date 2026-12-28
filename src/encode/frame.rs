@@ -7,6 +7,7 @@ use super::filters::Filters;
 use super::group::References;
 use super::headers;
 use super::motion::{guess_motion, Guesses};
+use super::plan::PlannedBlock;
 use super::progress::ImageProgress;
 use super::pyramid::Pyramid;
 use super::quality::{guess_cost, usual_weights, FrameQuality};
@@ -140,6 +141,11 @@ pub(super) struct InterContext<'a> {
 }
 
 impl FrameContext<'_> {
+    /// Whether nothing gets lost.
+    pub fn is_exact(&self) -> bool {
+        self.header.lossless[0]
+    }
+
     /// How much smaller a plane is than luma, as powers of two.
     pub fn shifts(&self, plane: usize) -> (usize, usize) {
         self.sequence.shifts(plane)
@@ -172,8 +178,9 @@ impl FrameContext<'_> {
 
     /// Whether color can be predicted from luma. Without any loss, this needs blocks that are as
     /// small as their transforms.
-    pub fn allows_cfl(&self, size: BlockSize) -> bool {
-        let largest = if self.header.coded_lossless { 4 } else { 32 };
+    pub fn allows_cfl(&self, block: &PlannedBlock) -> bool {
+        let size = block.size;
+        let largest = if block.is_lossless { 4 } else { 32 };
         size.width().max(size.height()) <= largest
     }
 
@@ -286,7 +293,7 @@ pub(super) fn encode_frame(
     };
     // The effort for other frames does not depend on this, and neither does the search without any
     // loss.
-    let cost = if kind.is_image() && !header.coded_lossless {
+    let cost = if kind.is_image() && !header.lossless[0] {
         let weight = usual_weights(sequence, &header)[0];
         let cost = quality.usual_cost(&source[0], weight, sequence.info.bit_depth);
         guess_cost(kind, original.jpeg_share.is_some(), cost)

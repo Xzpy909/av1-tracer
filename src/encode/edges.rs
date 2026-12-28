@@ -238,6 +238,8 @@ impl Edges {
             edge.intra_tx_sizes[range.clone()].fill(intra_tx_side as u8);
             if !info.is_inter || info.skip {
                 edge.tx_sizes[range].fill(intra_tx_side as u8);
+            } else if block.is_lossless {
+                edge.tx_sizes[range].fill(4);
             }
         };
         let (row, column) = (block.row, block.column);
