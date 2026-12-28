@@ -41,7 +41,7 @@ run="dist/$folder"
 can_run=true
 if [ -n "$processor" ]; then
     "dist/${folder%_AVX-512}/ppm2avif$end" tests/data/ultra-hdr.jpg "$work/usual.avif" 2>&1 \
-        | grep AVX-512 > /dev/null || can_run=false
+        | grep 'threads*, AVX-512' > /dev/null || can_run=false
 fi
 if $can_run; then
     for program in $programs; do
