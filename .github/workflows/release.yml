@@ -1,0 +1,80 @@
+# Builds the programs for all systems. When it is started by hand, it also makes a draft of a release
+# with them. Nobody else sees the draft until it is published, which also makes the tag.
+name: Release
+
+on:
+  workflow_dispatch:
+  # Shows whether everything still builds before there is a new version.
+  pull_request:
+    paths: [Cargo.toml, build.rs, .github/build-release.sh, .github/workflows/release.yml]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Windows_x86-64, runner: windows-latest, avx512: true }
+          - { name: Windows_arm64, runner: windows-11-arm }
+          # An old version, because the programs need at least the C library that they were built with.
+          - { name: Linux_x86-64, runner: ubuntu-22.04, avx512: true }
+          - { name: Linux_arm64, runner: ubuntu-22.04-arm }
+          - { name: macOS_arm64, runner: macos-latest }
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: .github/build-release.sh ${{ matrix.name }}
+      - if: matrix.avx512
+        run: .github/build-release.sh ${{ matrix.name }}_AVX-512 icelake-server
+      - run: cargo test --locked
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*.tar.xz
+          if-no-files-found: error
+
+  draft:
+    if: github.event_name == 'workflow_dispatch'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Make the draft
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
+          title=$(sed -n "s/^## \($version \".*\"\) (.*/\1/p" CHANGELOG.md)
+          test -n "$title"
+          if awk '/^## / { on = /Unreleased/; next } on' CHANGELOG.md | grep .; then
+            echo "These lines of the changelog belong below the title of a version first."
+            exit 1
+          fi
+          # What stands below the title of this version, up to the next one
+          awk -v start="## $title (" 'index($0, "## ") == 1 { on = index($0, start) == 1; next } on' \
+            CHANGELOG.md > notes.md
+          cat .github/release-notes.md >> notes.md
+          # A draft from an earlier try is replaced, but never a release that people can see.
+          case $(gh release view "v$version" --json isDraft --jq .isDraft 2> /dev/null || echo none) in
+            true) gh release delete "v$version" --yes ;;
+            false) echo "Version $version is already out."; exit 1 ;;
+          esac
+          gh release create "v$version" dist/*.tar.xz --draft --target "$GITHUB_SHA" \
+            --title "$title" --notes-file notes.md

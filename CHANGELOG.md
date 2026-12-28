@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- Programs for Windows, Linux and macOS to download with each version
 - Each version has a codename, which all programs show next to the number
 - Faster decoding of videos, most of all with 8 bits, which also need less memory
 - `Plane::rows_of_bytes` gives the samples of decoded videos with 8 bits as bytes

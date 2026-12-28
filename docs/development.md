@@ -29,7 +29,19 @@ codename in `Cargo.toml`, and puts a title such as `## 1.2.3 "Moonforge" (2030-0
 under "Unreleased". A test checks that they belong together, and that no codename comes twice. There is
 a new version when enough has changed to be worth it, not on a schedule.
 
-Version 1.0.0 comes when
+### Downloads
+
+Each version comes with the programs for Windows, Linux and macOS. To make them, start "Release" by hand
+on the Actions page of GitHub. It builds and tests everything, and makes a draft of a release with the
+files, the codename and the lines of the changelog. Publishing the draft also makes the tag.
+
+There are extra files for processors with AVX-512, which encode 1 to 4 % faster. There are none for
+`x86-64-v3` (AVX2), because they are not faster: the usual ones choose vector instructions by
+themselves. `.github/build-release.sh` has the settings, and makes one file on your own computer.
+
+### Version 1.0.0
+
+It comes when
 
 - the options of the programs and the public parts of the library have stayed the same for a while,
   with no change planned that would break something,

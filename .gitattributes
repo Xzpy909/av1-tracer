@@ -1,3 +1,5 @@
 # Test videos must not be changed by line ending conversion.
 *.ivf binary
 *.obu binary
+# Git Bash on Windows needs this too.
+*.sh text eol=lf
