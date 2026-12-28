@@ -383,6 +383,11 @@ impl<T: Shorts> Shorts for Twice<T> {
     }
 
     #[inline(always)]
+    fn arrange(self, places: &[u8; 16]) -> Self {
+        Twice(self.0.arrange(places), self.1.arrange(places))
+    }
+
+    #[inline(always)]
     fn multiply_pairs(self, other: Self) -> Self::Ints {
         Twice(self.0.multiply_pairs(other.0), self.1.multiply_pairs(other.1))
     }

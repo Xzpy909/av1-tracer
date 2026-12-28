@@ -270,6 +270,14 @@ impl<const L: usize> Neg for Vector<i32, L> {
     }
 }
 
+impl<const L: usize> Mul for Vector<i32, L> {
+    type Output = Self;
+    #[inline(always)]
+    fn mul(self, other: Self) -> Self {
+        vector!(|i| self.0[i].wrapping_mul(other.0[i]))
+    }
+}
+
 impl<const L: usize> Mul<i32> for Vector<i32, L> {
     type Output = Self;
     #[inline(always)]
@@ -544,6 +552,26 @@ impl<const L: usize> Shorts for Vector<[i16; 2], L> {
     }
 
     #[inline(always)]
+    fn arrange(self, places: &[u8; 16]) -> Self {
+        let mut result = self;
+        for (part, input) in result
+            .0
+            .as_flattened_mut()
+            .chunks_exact_mut(8)
+            .zip(self.0.as_flattened().chunks_exact(8))
+        {
+            for (i, value) in part.iter_mut().enumerate() {
+                let byte = |place: u8| match place {
+                    0..16 => input[usize::from(place / 2)].to_le_bytes()[usize::from(place % 2)],
+                    _ => 0,
+                };
+                *value = i16::from_le_bytes([byte(places[2 * i]), byte(places[2 * i + 1])]);
+            }
+        }
+        result
+    }
+
+    #[inline(always)]
     fn multiply_pairs(self, other: Self) -> Self::Ints {
         vector!(|i| {
             let ([a, b], [c, d]) = (self.0[i], other.0[i]);
@@ -578,7 +606,7 @@ fn transpose<T: Copy + Default, const L: usize>(rows: &mut [Vector<T, L>]) {
 mod tests {
     use super::*;
     use crate::encode::tests::Random;
-    use crate::simd::with_all_vectors;
+    use crate::simd::{arrange, with_all_vectors};
 
     #[inline(always)]
     fn check_differences<S: Simd, const W: usize>(simd: S, _: [(); W]) {
@@ -630,5 +658,34 @@ mod tests {
     #[test]
     fn closest_blocks_are_found() {
         with_all_vectors!(check_closest());
+    }
+
+    #[inline(always)]
+    fn check_arrange<S: Simd, const L: usize>(simd: S, _: [(); L]) {
+        if 2 * S::LANES != L {
+            return;
+        }
+        let values: [i16; L] = std::array::from_fn(|i| 300 * i as i16 + 7);
+        for (start, step) in [(0, 1), (7, -1), (-3, 1), (5, 1), (0, 2), (1, 2), (2, -1)] {
+            let mut result = [1; L];
+            let arranged = simd.load_shorts::<_, L>(&values).arrange(&arrange(start, step));
+            arranged.store::<_, L>(&mut result);
+            let expected: [i16; L] = std::array::from_fn(|i| {
+                let place = start + step * (i % 8) as isize;
+                if (0..8).contains(&place) {
+                    values[i / 8 * 8 + place as usize]
+                } else {
+                    0
+                }
+            });
+            assert_eq!(result, expected, "from {start} in steps of {step}");
+        }
+    }
+
+    #[test]
+    fn numbers_are_arranged() {
+        with_all_vectors!(check_arrange([(); 8]));
+        with_all_vectors!(check_arrange([(); 16]));
+        with_all_vectors!(check_arrange([(); 32]));
     }
 }

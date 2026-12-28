@@ -4,7 +4,7 @@
 use super::CodedFrame;
 use crate::grid::Grid;
 use crate::header::{CdefStrength, FrameHeader, FrameSize};
-use crate::simd::{dispatch, Rows, RowsMut, Shorts, Simd};
+use crate::simd::{arrange, dispatch, Ints, Rows, RowsMut, Shorts, Simd};
 use std::ops::{DerefMut, Range};
 
 /// How far the filter looks, in samples.
@@ -150,73 +150,86 @@ dispatch! {
     fn compare_directions(samples: Rows<u16, 8>, shift: u8) -> [i32; 8] = compare_with_vectors;
 }
 
-/// The rows of a block with some space on both sides, so that they can move there.
-type WideRows = [[i16; 8 + 2 * SPACE]; 8];
-const SPACE: usize = 8;
-
 #[inline(always)]
 fn compare_with_vectors<S: Simd>(simd: S, samples: Rows<u16, 8>, shift: u8) -> [i32; 8] {
+    /// Moves numbers up by each distance, and what falls out of the vector to the start of another.
+    const UP: [[u8; 16]; 8] = moves(0);
+    const OUT: [[u8; 16]; 8] = moves(8);
+    const fn moves(start: isize) -> [[u8; 16]; 8] {
+        let mut moves = [[0; 16]; 8];
+        let mut distance = 0;
+        while distance < 8 {
+            moves[distance] = arrange(start - distance as isize, 1);
+            distance += 1;
+        }
+        moves
+    }
+    const BACKWARDS: [u8; 16] = arrange(7, -1);
+    /// The numbers with an even index, and all others
+    const EVEN: [u8; 16] = arrange(0, 2);
+    const ODD: [u8; 16] = arrange(1, 2);
+
+    let simd = simd.four();
     // The samples of all rows, and the sums of two next to each other. Then the same backwards.
-    let mut rows: WideRows = [[0; 8 + 2 * SPACE]; 8];
+    let mut rows = [simd.shorts(0); 8];
     let [mut pairs, mut rows_back, mut pairs_back] = [rows; 3];
     for y in 0..8 {
-        let line = samples.row(y);
-        for x in 0..8 {
-            rows[y][SPACE + x] = (line[x] >> shift) as i16 - 128;
-        }
-        for x in 0..8 {
-            rows_back[y][SPACE + x] = rows[y][SPACE + 7 - x];
-        }
-        for x in 0..4 {
-            pairs[y][SPACE + x] = rows[y][SPACE + 2 * x] + rows[y][SPACE + 2 * x + 1];
-        }
-        for x in 0..4 {
-            pairs_back[y][SPACE + x] = pairs[y][SPACE + 3 - x];
-        }
+        let line = simd.load_shorts::<_, 8>(samples.row(y));
+        rows[y] = line.shift_right_unsigned(u32::from(shift)) - simd.shorts(128);
+        pairs[y] = rows[y].arrange(&EVEN) + rows[y].arrange(&ODD);
+        rows_back[y] = rows[y].arrange(&BACKWARDS);
+        pairs_back[y] = rows_back[y].arrange(&EVEN) + rows_back[y].arrange(&ODD);
     }
 
-    // Each row moves by another distance, so that all samples of a line are below each other.
-    let mut lines = [[0; 16]; 8];
-    add_moved(simd, &rows, [0, 1, 2, 3, 4, 5, 6, 7], &mut lines[0]);
-    add_moved(simd, &pairs, [0, 1, 2, 3, 4, 5, 6, 7], &mut lines[1]);
-    add_moved(simd, &pairs_back, [0, 1, 2, 3, 4, 5, 6, 7], &mut lines[3]);
-    add_moved(simd, &rows_back, [0, 1, 2, 3, 4, 5, 6, 7], &mut lines[4]);
-    add_moved(simd, &rows, [3, 3, 2, 2, 1, 1, 0, 0], &mut lines[5]);
-    add_moved(simd, &rows, [0; 8], &mut lines[6]);
-    add_moved(simd, &rows, [0, 0, 1, 1, 2, 2, 3, 3], &mut lines[7]);
-    for y in 0..8 {
-        for x in 0..4 {
-            lines[2][y] += pairs[y][SPACE + x];
-        }
+    /// Moves each row by another distance, so that all samples of a line are below each other. Then
+    /// adds them up.
+    macro_rules! add_moved {
+        ($rows:ident, $distances:expr) => {{
+            const DISTANCES: [usize; 8] = $distances;
+            let mut sums = [simd.shorts(0); 2];
+            for y in 0..8 {
+                let row = $rows[y];
+                sums[0] = sums[0] + row.arrange(&UP[DISTANCES[y]]);
+                sums[1] = sums[1] + row.arrange(&OUT[DISTANCES[y]]);
+            }
+            sums
+        }};
     }
+    let lines = [
+        add_moved!(rows, [0, 1, 2, 3, 4, 5, 6, 7]),
+        add_moved!(pairs, [0, 1, 2, 3, 4, 5, 6, 7]),
+        // The sums of the rows follow below.
+        [simd.shorts(0); 2],
+        add_moved!(pairs_back, [0, 1, 2, 3, 4, 5, 6, 7]),
+        add_moved!(rows_back, [0, 1, 2, 3, 4, 5, 6, 7]),
+        add_moved!(rows, [3, 3, 2, 2, 1, 1, 0, 0]),
+        add_moved!(rows, [0; 8]),
+        add_moved!(rows, [0, 0, 1, 1, 2, 2, 3, 3]),
+    ];
 
     /// 840 divided by the number of samples on each line: for diagonal lines, for rows and columns,
-    /// and for all others.
-    const FACTORS: [[i32; 16]; 3] = [
-        [840, 420, 280, 210, 168, 140, 120, 105, 120, 140, 168, 210, 280, 420, 840, 0],
-        [105, 105, 105, 105, 105, 105, 105, 105, 0, 0, 0, 0, 0, 0, 0, 0],
-        [420, 210, 140, 105, 105, 105, 105, 105, 140, 210, 420, 0, 0, 0, 0, 0],
+    /// and for all others. The numbers are for squares of two lines with the same number of samples:
+    /// the first and the last one, and so on.
+    const FACTORS: [[i32; 8]; 3] = [
+        [840, 420, 280, 210, 168, 140, 120, 105],
+        [105; 8],
+        [420, 210, 140, 105, 105, 105, 105, 105],
     ];
+    /// Where the last lines are, in the order of the first ones with the same factor
+    const LAST: [[u8; 16]; 3] = [arrange(6, -1), arrange(0, 1), arrange(2, -1)];
     let mut costs = [0; 8];
     for direction in 0..8 {
-        let factors = &FACTORS[[0, 2, 1, 2][direction % 4]];
-        for i in 0..16 {
-            let sum = i32::from(lines[direction][i]);
-            costs[direction] += sum * sum * factors[i];
-        }
+        let kind = [0, 2, 1, 2][direction % 4];
+        let [first, last] = lines[direction];
+        let [low, high] = first.interleave(last.arrange(&LAST[kind]));
+        let low = low.multiply_pairs(low) * simd.load_ints(&FACTORS[kind]);
+        let high = high.multiply_pairs(high) * simd.load_ints(&FACTORS[kind][4..]);
+        costs[direction] = (low + high).sum();
+    }
+    for row in rows {
+        costs[2] += row.multiply_pairs(simd.shorts(1)).sum().pow(2) * 105;
     }
     costs
-}
-
-/// Adds up rows after moving them to the right.
-#[inline(always)]
-fn add_moved<S: Simd>(simd: S, rows: &WideRows, distances: [usize; 8], output: &mut [i16; 16]) {
-    let simd = simd.eight();
-    let mut sum = simd.shorts(0);
-    for y in 0..8 {
-        sum = sum + simd.load_shorts::<_, 16>(&rows[y][SPACE - distances[y]..]);
-    }
-    sum.store::<_, 16>(output);
 }
 
 /// The filter for the blocks of a 64x64 area in one plane.

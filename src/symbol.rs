@@ -1,5 +1,8 @@
 //! The arithmetic decoder, which reads everything inside tiles.
 
+#[cfg(target_arch = "x86_64")]
+use crate::simd::split_four;
+
 /// Reads symbols whose probabilities adapt to the values read so far.
 pub(crate) struct SymbolDecoder<'a> {
     data: &'a [u8],
@@ -86,6 +89,14 @@ impl<'a> SymbolDecoder<'a> {
     /// Reads a symbol with `N - 1` possible values.
     #[inline(always)]
     pub fn symbol<const N: usize>(&mut self, cdf: &mut [u16; N]) -> usize {
+        // Most symbols have four values.
+        #[cfg(target_arch = "x86_64")]
+        if let Ok(cdf) = <&mut [u16; 5]>::try_from(&mut cdf[..]) {
+            let value = (self.window >> 48) as u16;
+            let split = split_four(cdf, self.range, value, self.adapt);
+            self.narrow(split.low, split.high);
+            return split.symbol;
+        }
         self.read(cdf, N - 1)
     }
 
@@ -160,4 +171,34 @@ pub(crate) fn adapt(cdf: &mut [u16], count: usize, symbol: usize) {
         }
     }
     cdf[last] = uses + u16::from(uses < 32);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encode::tests::Random;
+
+    #[test]
+    fn vectors_find_the_same_symbols() {
+        let mut random = Random::new(1);
+        for (adapt, limit) in [(true, 256), (false, 256), (true, 2)] {
+            // With small bytes, the first or the last symbols are much more likely.
+            let data: Vec<u8> = (0..4000).map(|_| random.below(limit) as u8).collect();
+            let mut decoders = [SymbolDecoder::new(&data, adapt), SymbolDecoder::new(&data, adapt)];
+            let mut found = [0; 4];
+            for i in 0..12000 {
+                let mut parts = [0; 3].map(|_: u16| random.below(32768) as u16);
+                parts.sort_by_key(|&part| std::cmp::Reverse(part));
+                let mut cdf = [parts[0], parts[1], parts[2], 0, random.below(33) as u16];
+                let mut other = cdf;
+                let symbol = decoders[0].symbol(&mut cdf);
+                assert_eq!(symbol, decoders[1].read(&mut other, 4), "symbol {i}");
+                assert_eq!(cdf, other, "symbol {i}");
+                let [a, b] = [&decoders[0], &decoders[1]].map(|d| (d.window, d.range, d.position));
+                assert_eq!(a, b, "symbol {i}");
+                found[symbol] += 1;
+            }
+            assert!(found.iter().all(|&count| count > 100), "{found:?}");
+        }
+    }
 }

@@ -11,12 +11,16 @@
 mod portable;
 mod rows;
 #[cfg(target_arch = "x86_64")]
+mod split;
+#[cfg(target_arch = "x86_64")]
 mod twice;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 
 pub(crate) use portable::Portable;
 pub(crate) use rows::{Lines, LinesMut, Rows, RowsMut};
+#[cfg(target_arch = "x86_64")]
+pub(crate) use split::split_four;
 use std::ops::{Add, Deref, DerefMut, Mul, Neg, Sub};
 #[cfg(target_arch = "x86_64")]
 pub(crate) use twice::Twice;
@@ -132,7 +136,12 @@ pub(crate) trait Floats:
 
 /// `Simd::LANES` whole numbers with 32 bits. If a result is too large, its upper bits are lost.
 pub(crate) trait Ints:
-    Copy + Add<Output = Self> + Sub<Output = Self> + Neg<Output = Self> + Mul<i32, Output = Self>
+    Copy
+    + Add<Output = Self>
+    + Sub<Output = Self>
+    + Mul<Output = Self>
+    + Neg<Output = Self>
+    + Mul<i32, Output = Self>
 {
     type Shorts: Shorts;
     type Mask: Mask;
@@ -210,10 +219,29 @@ pub(crate) trait Shorts: Copy + Add<Output = Self> + Sub<Output = Self> {
     /// Takes numbers from both vectors in turns. The first result has the first 4 of each part, and
     /// the second the last 4.
     fn interleave(self, other: Self) -> [Self; 2];
+    /// Takes the bytes at these places, in each part with 128 bits. Those with the upper bit set give
+    /// zeros. [`arrange`] helps to make the places.
+    fn arrange(self, places: &[u8; 16]) -> Self;
     /// Multiplies the numbers of both vectors, and adds the products of neighbors.
     fn multiply_pairs(self, other: Self) -> Self::Ints;
     /// Multiplies the numbers of both vectors, divides by 2^15, and rounds.
     fn multiply_high(self, other: Self) -> Self;
+}
+
+/// The places of bytes for [`Shorts::arrange`]: result `i` is the number at `start + step * i`, or
+/// zero if there is none.
+pub(crate) const fn arrange(start: isize, step: isize) -> [u8; 16] {
+    let mut places = [0x80; 16];
+    let mut i = 0;
+    while i < 8 {
+        let place = start + step * i as isize;
+        if place >= 0 && place < 8 {
+            places[2 * i] = 2 * place as u8;
+            places[2 * i + 1] = 2 * place as u8 + 1;
+        }
+        i += 1;
+    }
+    places
 }
 
 /// Numbers in memory that vectors treat like `i16`.
