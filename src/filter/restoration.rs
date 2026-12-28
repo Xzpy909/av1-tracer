@@ -3,7 +3,7 @@
 
 use crate::grid::Grid;
 use crate::header::{FrameHeader, SequenceHeader};
-use crate::predict::inter::{to_i16, FilterInput};
+use crate::simd::{dispatch, Ints, Short, Shorts, Simd};
 use crate::tile::{RestorationFilter, RestorationUnit};
 use std::ops::Range;
 
@@ -206,60 +206,142 @@ struct Area {
     bit_depth: u8,
 }
 
-/// The Wiener filter: a horizontal and a vertical filter that make the average error small.
-fn wiener(
+dispatch! {
+    /// The Wiener filter: a horizontal and a vertical filter that make the average error small.
+    fn wiener(
+        buffers: &mut Buffers,
+        area: Area,
+        factors: [[i8; 3]; 2],
+        output: &mut [u16],
+        stride: usize,
+    ) = wiener_with_vectors;
+
+    /// The self-guided filter: mixes two smoothed versions with the samples.
+    fn self_guided(
+        buffers: &mut Buffers,
+        area: Area,
+        set: u8,
+        weights: [i8; 2],
+        output: &mut [u16],
+        stride: usize,
+    ) = self_guided_with_vectors;
+}
+
+#[inline(always)]
+fn wiener_with_vectors<S: Simd>(
+    simd: S,
     buffers: &mut Buffers,
-    Area { rows, columns, bit_depth }: Area,
+    area: Area,
     factors: [[i8; 3]; 2],
     output: &mut [u16],
     stride: usize,
 ) {
-    let [vertical, horizontal] = factors.map(|factors| {
-        let [a, b, c] = factors.map(i16::from);
-        [a, b, c, 128 - 2 * (a + b + c), c, b, a].map(|factor| [factor; LANES])
-    });
-    let first_shift = if bit_depth == 12 { 5 } else { 3 };
-    let last_shift = 14 - first_shift;
-    let offset = 1 << (bit_depth + 7 - first_shift - 1);
-    let limit = ((1 << (bit_depth + 8 - first_shift)) - 1 - i32::from(offset)) as i16;
-    let width = columns.next_multiple_of(LANES);
-    let lines = buffers.input.chunks_exact(STRIDE).zip(buffers.filtered.chunks_exact_mut(STRIDE));
-    for (input, filtered) in lines.take(rows + 2 * REACH) {
-        let parts = std::array::from_fn(|i| &input[i..i + width]);
-        filter_line(parts, &horizontal, &mut filtered[..columns], |sum| {
-            to_i16((sum + (1 << first_shift >> 1)) >> first_shift).clamp(-offset, limit)
-        });
-    }
-    let max = ((1 << bit_depth) - 1) as i16;
-    for (y, output) in output.chunks_mut(stride).take(rows).enumerate() {
-        let parts =
-            std::array::from_fn(|i| &buffers.filtered[(y + i) * STRIDE..(y + i) * STRIDE + width]);
-        filter_line(parts, &vertical, &mut output[..columns], |sum| {
-            to_i16((sum + (1 << last_shift >> 1)) >> last_shift).clamp(0, max) as u16
-        });
+    match S::LANES {
+        16 => wiener_steps::<S, 32>(simd, buffers, area, factors, output, stride),
+        8 => wiener_steps::<S, 16>(simd, buffers, area, factors, output, stride),
+        _ => wiener_steps::<S, 8>(simd, buffers, area, factors, output, stride),
     }
 }
 
-/// How many samples are filtered side by side.
-const LANES: usize = 8;
+/// Runs both filters. `N` is the number of samples in a vector.
+#[inline(always)]
+fn wiener_steps<S: Simd, const N: usize>(
+    simd: S,
+    buffers: &mut Buffers,
+    Area { rows, columns, bit_depth }: Area,
+    [vertical, horizontal]: [[i8; 3]; 2],
+    output: &mut [u16],
+    stride: usize,
+) {
+    let first_shift = if bit_depth == 12 { 5 } else { 3 };
+    let offset = 1 << (bit_depth + 7 - first_shift - 1);
+    let limit = ((1 << (bit_depth + 8 - first_shift)) - 1 - i32::from(offset)) as i16;
+    let first = Steps { factors: horizontal, shift: first_shift.into(), limits: (-offset, limit) };
+    let max = ((1 << bit_depth) - 1) as i16;
+    let last = Steps { factors: vertical, shift: (14 - first_shift).into(), limits: (0, max) };
+
+    let width = columns.next_multiple_of(N);
+    let lines = buffers.input.chunks_exact(STRIDE).zip(buffers.filtered.chunks_exact_mut(STRIDE));
+    for (input, filtered) in lines.take(rows + 2 * REACH) {
+        let mut parts = [input; 7];
+        for i in 0..7 {
+            parts[i] = &input[i..i + width];
+        }
+        filter_line::<S, _, _, N, true>(simd, parts, first, &mut filtered[..columns]);
+    }
+    for (y, output) in output.chunks_mut(stride).take(rows).enumerate() {
+        let mut parts = [&buffers.filtered[..]; 7];
+        for i in 0..7 {
+            parts[i] = &buffers.filtered[(y + i) * STRIDE..][..width];
+        }
+        let output = &mut output[..columns];
+        if bit_depth == 8 {
+            filter_line::<S, _, _, N, true>(simd, parts, last, output);
+        } else {
+            filter_line::<S, _, _, N, false>(simd, parts, last, output);
+        }
+    }
+}
+
+/// What a Wiener filter does in one direction.
+#[derive(Clone, Copy)]
+struct Steps {
+    /// The factors for the outer samples on both sides. The one in the middle makes the sum 128.
+    factors: [i8; 3],
+    shift: u32,
+    limits: (i16, i16),
+}
 
 /// Filters a line. The parts are those that belong to each factor, and their lengths are multiples
-/// of `LANES`.
+/// of `N`. `SMALL` means that the sum of two numbers fits into 16 bits.
 #[inline(always)]
-fn filter_line<T: FilterInput, O: Copy + Default>(
+fn filter_line<S: Simd, T: Short, O: Short, const N: usize, const SMALL: bool>(
+    simd: S,
     parts: [&[T]; 7],
-    factors: &[[i16; LANES]; 7],
+    Steps { factors, shift, limits }: Steps,
     output: &mut [O],
-    round: impl Fn(i32) -> O,
 ) {
-    for (x, output) in output.chunks_mut(LANES).enumerate() {
-        let start = x * LANES;
-        let samples: [&[T]; 7] = std::array::from_fn(|k| &parts[k][start..start + LANES]);
-        let results: [O; LANES] = std::array::from_fn(|i| {
-            let products = (0..7).map(|k| samples[k][i].widen() * i32::from(factors[k][i]));
-            round(products.sum())
-        });
-        output.copy_from_slice(&results[..output.len()]);
+    let [a, b, c] = factors.map(i16::from);
+    let middle = 128 - 2 * (a + b + c);
+    let (outer, inner) = (simd.short_pairs(a, b), simd.short_pairs(c, middle));
+    let (inner_back, outer_back) = (simd.short_pairs(c, b), simd.short_pairs(a, 0));
+    let mut start = 0;
+    while start < output.len() {
+        let mut samples = [simd.shorts(0); 8];
+        for i in 0..7 {
+            samples[i] = simd.load_shorts::<_, N>(&parts[i][start..start + N]);
+        }
+        let [s0, s1, s2, s3, s4, s5, s6, zero] = samples;
+        let mut halves = [simd.ints(0); 2];
+        if SMALL {
+            let first = (s0 + s6).interleave(s1 + s5);
+            let last = (s2 + s4).interleave(s3);
+            for i in 0..2 {
+                halves[i] = first[i].multiply_pairs(outer) + last[i].multiply_pairs(inner);
+            }
+        } else {
+            let (first, second) = (s0.interleave(s1), s2.interleave(s3));
+            let (third, last) = (s4.interleave(s5), s6.interleave(zero));
+            for i in 0..2 {
+                halves[i] = first[i].multiply_pairs(outer)
+                    + second[i].multiply_pairs(inner)
+                    + third[i].multiply_pairs(inner_back)
+                    + last[i].multiply_pairs(outer_back);
+            }
+        }
+        for half in &mut halves {
+            *half = half.offset(1 << shift >> 1).shift_right(shift);
+        }
+        let results = halves[0].pack(halves[1]).clamp(limits.0, limits.1);
+        let output = &mut output[start..];
+        if output.len() >= N {
+            results.store::<_, N>(output);
+        } else {
+            let mut all = [O::default(); N];
+            results.store::<_, N>(&mut all);
+            output.copy_from_slice(&all[..output.len()]);
+        }
+        start += N;
     }
 }
 
@@ -284,8 +366,9 @@ const STRENGTHS: [[u32; 2]; 16] = [
     [75, 0],
 ];
 
-/// The self-guided filter: mixes two smoothed versions with the samples.
-fn self_guided(
+#[inline(always)]
+fn self_guided_with_vectors<S: Simd>(
+    _: S,
     buffers: &mut Buffers,
     area: Area,
     set: u8,
@@ -346,6 +429,7 @@ impl BoxFilter {
     }
 
     /// Runs the filter with squares that reach `R` samples far.
+    #[inline(always)]
     fn smooth<const R: usize>(&mut self, input: &[u16], area: Area, strength: u32) {
         let Area { rows, columns, bit_depth } = area;
         // Every other row is enough for the larger squares.
@@ -457,10 +541,80 @@ fn round_output(factor: u32, sample: u16, offset: u32, weight_bits: u32) -> i32 
 }
 
 /// Adds up `2 * R + 1` values next to each other for each output.
+#[inline(always)]
 fn add_neighbors<const R: usize>(input: &[u32], output: &mut [u32]) {
     let count = output.len();
     let input = &input[..count + 2 * R];
     for (i, output) in output.iter_mut().enumerate() {
         *output = input[i..=i + 2 * R].iter().sum();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encode::tests::Random;
+    use crate::predict::inter::to_i16;
+    use crate::simd::with_all_vectors;
+
+    const AREA: Area = Area { rows: 9, columns: 77, bit_depth: 8 };
+    /// The distance between the rows of the output
+    const WIDTH: usize = 80;
+
+    fn buffers(bit_depth: u8) -> Buffers {
+        let mut random = Random::new(1);
+        let mut buffers = Buffers::default();
+        for (i, sample) in buffers.input.iter_mut().enumerate() {
+            // Noise with different strengths, and some samples at the limits
+            let limit = [2, 30, 1 << bit_depth][i / 60 % 3];
+            *sample = random.below(limit) as u16;
+        }
+        buffers
+    }
+
+    /// The formula of the specification for one sample.
+    fn slow_wiener(input: &[u16], bit_depth: u8, factors: [[i8; 3]; 2], y: usize, x: usize) -> u16 {
+        let [vertical, horizontal] = factors.map(|factors| {
+            let [a, b, c] = factors.map(i32::from);
+            [a, b, c, 128 - 2 * (a + b + c), c, b, a]
+        });
+        let shift = if bit_depth == 12 { 5 } else { 3 };
+        let offset = 1 << (bit_depth + 6 - shift);
+        let limit = (1 << (bit_depth + 8 - shift)) - 1;
+        let sum = |factors: [i32; 7], value: &dyn Fn(usize) -> i32, shift: u8| {
+            let products = (0..7).map(|i| factors[i] * value(i));
+            (products.sum::<i32>() + (1 << shift >> 1)) >> shift
+        };
+        let row = |i: usize| {
+            let sample = |k: usize| i32::from(input[(y + i) * STRIDE + x + k]);
+            sum(horizontal, &sample, shift).clamp(-offset, limit - offset)
+        };
+        to_i16(sum(vertical, &row, 14 - shift)).clamp(0, (1 << bit_depth) - 1) as u16
+    }
+
+    #[inline(always)]
+    fn check_wiener<S: Simd>(simd: S, bit_depth: u8) {
+        let mut buffers = buffers(bit_depth);
+        let area = Area { bit_depth, ..AREA };
+        for factors in [[[3, -7, 15]; 2], [[-5, -23, -17], [10, 8, 46]], [[0, 8, 46], [0, -23, 5]]]
+        {
+            let mut output = vec![9999; WIDTH * AREA.rows];
+            wiener_with_vectors(simd, &mut buffers, area, factors, &mut output, WIDTH);
+            for (i, &sample) in output.iter().enumerate() {
+                let (y, x) = (i / WIDTH, i % WIDTH);
+                let expected = match x < AREA.columns {
+                    true => slow_wiener(&buffers.input, bit_depth, factors, y, x),
+                    false => 9999,
+                };
+                assert_eq!(sample, expected, "{factors:?} with {bit_depth} bits, {y} {x}");
+            }
+        }
+    }
+
+    #[test]
+    fn wiener_matches_formula() {
+        for bit_depth in [8, 10, 12] {
+            with_all_vectors!(check_wiener(bit_depth));
+        }
     }
 }

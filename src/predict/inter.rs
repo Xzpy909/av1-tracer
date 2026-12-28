@@ -617,25 +617,6 @@ fn factors<S: Simd, const N: usize>(simd: S, taps: &[i16; 8]) -> [S::Shorts; 4] 
     factors
 }
 
-/// A sample that is multiplied with filter taps. All values fit into 16 bits with a sign.
-pub(crate) trait FilterInput: Copy {
-    fn widen(self) -> i32;
-}
-
-impl FilterInput for u16 {
-    #[inline(always)]
-    fn widen(self) -> i32 {
-        i32::from(self as i16)
-    }
-}
-
-impl FilterInput for i16 {
-    #[inline(always)]
-    fn widen(self) -> i32 {
-        i32::from(self)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
