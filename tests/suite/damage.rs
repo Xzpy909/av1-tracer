@@ -80,3 +80,24 @@ fn large_frames_can_be_refused() {
     let result = decoder.decode(&packets(video("intra.ivf"))[0]);
     assert!(matches!(result, Err(DecodeError::Unsupported(_))));
 }
+
+/// Tiles are read at the same time, but the error is always that of the first damaged one.
+#[test]
+fn threads_find_the_same_errors() {
+    let mut random = Random(2);
+    let packets = packets(video("tiles.ivf"));
+    let decode = |packets: &[Vec<u8>], threads| {
+        let mut decoder = Decoder::new();
+        decoder.set_threads(threads);
+        let results = packets.iter().map(|packet| decoder.decode(packet));
+        results.map(|frames| frames.map(|frames| checksum(&frames))).collect::<Vec<_>>()
+    };
+    for _ in 0..60 {
+        let mut packets = packets.clone();
+        for packet in &mut packets {
+            let at = random.below(packet.len());
+            packet[at] ^= 1 << random.below(8);
+        }
+        assert_eq!(decode(&packets, 1), decode(&packets, 4));
+    }
+}

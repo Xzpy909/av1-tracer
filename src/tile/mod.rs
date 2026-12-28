@@ -21,7 +21,7 @@ use crate::error::{DecodeError, Result};
 use crate::grid::Grid;
 use crate::header::{FrameHeader, SequenceHeader};
 use crate::motion::SavedMotion;
-use crate::pool::Queue;
+use crate::pool::{BlockGrids, Queue};
 use crate::predict::inter::Scale;
 use crate::symbol::SymbolDecoder;
 use crate::transform::TxType;
@@ -49,7 +49,7 @@ pub(crate) struct FrameContext<'a> {
     pub motion_field: Option<&'a Grid<SavedMotion>>,
 }
 
-/// What the tiles of a frame say about its blocks.
+/// What the tiles of a frame say about its blocks. This can also be for only one of the tiles.
 pub(crate) struct Decoded {
     /// The block at each place.
     pub blocks: Grid<BlockInfo>,
@@ -58,7 +58,8 @@ pub(crate) struct Decoded {
     /// The filter chosen for each 64x64 samples, or -1 if all blocks there are skipped.
     pub cdef: Grid<i8>,
     pub restoration: Vec<RestorationUnit>,
-    /// For each row of superblocks, the blocks of all tiles from left to right.
+    /// For each row of superblocks, the blocks of all tiles from left to right. The first one is
+    /// where the arrays start.
     pub plans: Vec<Vec<Plan>>,
 }
 
@@ -66,17 +67,51 @@ impl Decoded {
     /// Makes room for a frame.
     pub fn new(sequence: &SequenceHeader, header: &FrameHeader, queue: &Queue) -> Self {
         let (rows, columns) = (header.size.mi_rows, header.size.mi_cols);
+        Self::with_grids(sequence, queue.block_grids(rows, columns))
+    }
+
+    /// Makes room for a single tile.
+    pub fn for_tile(
+        sequence: &SequenceHeader,
+        rows: Range<usize>,
+        columns: Range<usize>,
+        queue: &Queue,
+    ) -> Self {
+        Self::with_grids(sequence, queue.tile_grids(rows, columns))
+    }
+
+    fn with_grids(sequence: &SequenceHeader, (blocks, tx_sizes): BlockGrids) -> Self {
         // Blocks may reach behind the edge of the frame.
-        let cdef_size = |length: usize| 0..length.next_multiple_of(32) / 16;
-        let superblock_rows = rows.div_ceil(sequence.superblock_size() / 4);
-        let (blocks, tx_sizes) = queue.block_grids(rows, columns);
+        let cdef_range = |r: Range<usize>| r.start / 16..r.end.next_multiple_of(32) / 16;
+        let superblock_rows = blocks.rows().len().div_ceil(sequence.superblock_size() / 4);
         Decoded {
+            cdef: Grid::new(cdef_range(blocks.rows()), cdef_range(blocks.columns()), -1),
             blocks,
             tx_sizes,
-            cdef: Grid::new(cdef_size(rows), cdef_size(columns), -1),
             restoration: Vec::new(),
             plans: (0..superblock_rows).map(|_| Vec::new()).collect(),
         }
+    }
+
+    /// Takes over what a single tile says. The tiles can come in any order.
+    pub fn add_tile(&mut self, sequence: &SequenceHeader, tile: Decoded, queue: &Queue) {
+        let (rows, columns) = (tile.blocks.rows(), tile.blocks.columns());
+        for row in rows.clone() {
+            self.blocks.copy_row(&tile.blocks, row, columns.clone());
+            self.tx_sizes.copy_row(&tile.tx_sizes, row, columns.clone());
+        }
+        // What lies behind the edges of the tile is not part of it.
+        for row in rows.start / 16..rows.end.div_ceil(16) {
+            let columns = columns.start / 16..columns.end.div_ceil(16);
+            self.cdef.copy_row(&tile.cdef, row, columns);
+        }
+        self.restoration.extend(tile.restoration);
+        let first = rows.start / (sequence.superblock_size() / 4);
+        for (all, plans) in self.plans[first..].iter_mut().zip(tile.plans) {
+            let place = all.partition_point(|plan| plan.columns.start < columns.start);
+            all.splice(place..place, plans);
+        }
+        queue.keep_tile_grids((tile.blocks, tile.tx_sizes));
     }
 }
 
@@ -253,7 +288,8 @@ impl<'a> Tile<'a> {
             let plan = std::mem::replace(&mut self.plan, next);
             // The next row probably needs about as much memory.
             self.plan.reserve_like(&plan);
-            self.output.plans[row / size].push(plan);
+            let first_row = self.output.blocks.rows().start;
+            self.output.plans[(row - first_row) / size].push(plan);
         }
         Ok(self.cdfs)
     }
