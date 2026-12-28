@@ -4,7 +4,7 @@
 
 ## Unreleased
 
-- Faster encoding of videos, and slightly smaller ones at speeds 8 and 9
+- Videos: 9 % less time at the default speed, 1 to 3 % smaller for 4 % more time from speed 5 on
 
 ## 0.2.0 "Power Creep" (2026-12-28)
 

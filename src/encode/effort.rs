@@ -312,7 +312,8 @@ const SCREENSHOTS: [Prices; 10] = [
     prices(5.9, -3.4, -3.2, -3.4),
     prices(5.9, -3.0, -2.6, -2.6),
 ];
-const KEY_FRAMES: [Prices; 10] = [
+/// The last prices for videos are for the first pass of the bitrate mode.
+const KEY_FRAMES: [Prices; 11] = [
     prices(-4.0, -4.0, -3.0, -3.0),
     prices(-3.5, -4.0, -3.0, -3.0),
     prices(-2.5, -2.5, -2.9, -2.5),
@@ -323,18 +324,20 @@ const KEY_FRAMES: [Prices; 10] = [
     prices(0.3, 0.0, -1.0, 0.4),
     prices(0.4, 0.5, -0.8, 0.4),
     prices(1.2, 0.5, 0.1, 1.3),
+    prices(2.2, 0.5, 0.7, 2.3),
 ];
-const INTER_FRAMES: [Prices; 10] = [
+const INTER_FRAMES: [Prices; 11] = [
     prices(-8.0, -5.0, -2.5, -3.0),
-    prices(-2.5, -4.0, -1.0, -1.5),
-    prices(0.3, -3.5, 0.2, -0.5),
-    prices(1.3, -3.5, 0.4, 0.2),
-    prices(1.7, -3.2, 0.5, 0.8),
-    prices(2.0, -3.0, 0.6, 1.4),
-    prices(2.5, -2.0, 0.8, 2.2),
-    prices(3.5, -0.6, 1.1, 2.5),
-    prices(3.5, -1.0, 1.3, 3.0),
-    prices(3.5, -1.0, 2.0, 3.0),
+    prices(-2.1, -3.5, -1.0, -1.5),
+    prices(0.7, -2.8, -0.05, -0.3),
+    prices(1.5, -2.8, 0.0, 0.3),
+    prices(1.8, -2.6, 0.15, 0.8),
+    prices(2.0, -2.4, 0.25, 1.4),
+    prices(2.35, -2.0, 0.65, 2.2),
+    prices(3.0, -1.1, 1.1, 2.5),
+    prices(3.0, -1.4, 1.1, 4.2),
+    prices(3.0, -1.0, 1.7, 4.5),
+    prices(4.5, -1.0, 2.6, 5.0),
 ];
 
 /// The logarithm of what a sample of a usual photo costs. This is for a rather low quality. With a
@@ -371,21 +374,15 @@ impl Effort {
 
     /// `cost` is what each sample of an image will probably cost on average, as a logarithm.
     pub fn new(speed: u8, kind: Kind, cost: f32) -> Self {
-        let is_first_pass = speed == FIRST_PASS;
-        let speed = usize::from(speed.min(FASTEST));
-        let levels = match kind {
-            Kind::Image => IMAGES,
-            Kind::Drawing => DRAWINGS,
-            Kind::Screenshot => SCREENSHOTS,
-            Kind::KeyFrame => KEY_FRAMES,
-            Kind::InterFrame | Kind::LeafFrame => INTER_FRAMES,
+        let levels: &[Prices] = match kind {
+            Kind::Image => &IMAGES,
+            Kind::Drawing => &DRAWINGS,
+            Kind::Screenshot => &SCREENSHOTS,
+            Kind::KeyFrame => &KEY_FRAMES,
+            Kind::InterFrame | Kind::LeafFrame => &INTER_FRAMES,
         };
-        let mut prices = levels[speed].for_cost(cost, kind);
-        if is_first_pass {
-            prices.usual += 1.0;
-            prices.quarters += 0.6;
-            prices.halves += 1.0;
-        }
+        let prices = levels[usize::from(speed).min(levels.len() - 1)].for_cost(cost, kind);
+        let speed = usize::from(speed.min(FASTEST));
         let rule = |base, growth, rank, distance, count| {
             Rule::new(Gain { base, growth, rank, distance }, prices.usual, count)
         };
@@ -402,7 +399,7 @@ impl Effort {
             reserve: if is_inter { 0.9 } else { 0.0 },
             uneven_parts: rule(if is_inter { 8.0 } else { 8.5 }, 1.0, 0.0, 1.0, 1),
             drafted_modes: if speed < 5 { &ALL_MODES } else { &COMMON_MODES },
-            blocks: rule(9.5, 1.0, 0.0, 6.0, 1),
+            blocks: rule(10.0, 1.0, 0.0, 6.0, 1),
             references: match speed {
                 0..2 => &ALL_REFERENCES,
                 2..6 if kind != Kind::LeafFrame => {
@@ -412,27 +409,27 @@ impl Effort {
                 _ => &[LAST_FRAME, BWDREF_FRAME],
             },
             likely_references: rule(8.5, 1.0, 1.5, 2.0, 7),
-            combined_references: rule(fast(11.0, 1.2), 1.0, 1.5, 2.0, 7),
+            combined_references: rule(fast(11.5, 1.2), 1.0, 1.5, 2.0, 7),
             mixed_pairs: !is_fast,
             close_vectors: !is_fast,
-            motion: rule(fast(12.0, 1.6), 1.6, 0.0, 4.0, 7),
+            motion: rule(fast(12.4, 1.6), 1.6, 0.0, 4.0, 7),
             motion_rings: match speed {
                 0..3 => [&[2, 1], &[2, 1]],
                 3..6 => [&[2, 1], &[]],
                 _ => [&[2], &[]],
             },
-            pair_motion: rule(13.5, 1.8, 0.0, 16.0, if speed < 9 { 4 } else { 0 }),
+            pair_motion: rule(fast(14.2, -0.7), 1.8, 0.0, 16.0, if speed < 9 { 4 } else { 0 }),
             pair_rounds: if speed == 0 { 2 } else { 1 },
             pair_rings: if speed < 4 { &[4, 1] } else { &[4] },
             filters: rule(fast(8.2, -0.7), 1.0, 2.2, 12.0, 4),
             motion_modes: rule(fast(11.0, -1.5), 1.5, 1.2, 4.0, 4),
             measured_ways: {
                 let count = if is_fast { 1 } else { [8, 4][speed.min(1)] };
-                rule(8.5, 1.0, 0.8, 3.0, count)
+                rule(8.0, 1.0, 0.8, 3.0, count)
             },
-            tried_ways: rule(4.0, 0.6, 1.7, 10.0, 4),
+            tried_ways: rule(fast(4.0, 0.5), 0.6, 1.7, 10.0, 4),
             always_skip_mode: !is_fast,
-            intra: rule(8.5, 1.3, 0.0, 8.0, 1),
+            intra: rule(fast(9.0, -1.5), 1.3, 0.0, 8.0, 1),
             intra_differences: if is_fast { 0.55 } else { 0.0 },
             filter_intra: match kind {
                 Kind::KeyFrame => true,
@@ -470,12 +467,15 @@ impl Effort {
             sample_splits: [2, 2, 1, 1, 1, 0, 0, 0, 0, 0][speed],
             tried_palettes: [8, 5, 3, 2, 2, 2, 1, 1, 1, 1][speed],
             tried_types: match is_inter {
-                true => rule(7.3, 0.6, 1.0, 16.0, 4),
+                true => rule(7.8, 0.6, 1.0, 16.0, 4),
                 false => rule(4.0, 0.35, 1.0, 14.0, 4),
             },
             measured_types: if speed == 0 { 2 } else { 1 },
             inter_types: !is_fast,
-            splits: [rule(fast(9.5, 1.0), 1.0, 0.0, 1.0, 1), rule(8.5, 1.0, 0.0, 1.0, 1)],
+            splits: [
+                rule(if is_inter { fast(10.0, 0.5) } else { 9.5 }, 1.0, 0.0, 1.0, 1),
+                rule(8.5, 1.0, 0.0, 1.0, 1),
+            ],
             exact_errors: !is_fast,
             adapts: !is_fast,
             level_rows: [1, 1, 4, 4, 4, 4, 4, 4, 8, 8][speed],
@@ -568,8 +568,9 @@ mod tests {
     #[test]
     fn higher_speeds_do_less() {
         for (kind, cost) in KINDS.into_iter().flat_map(|kind| [(kind, -4.0), (kind, 1.0)]) {
+            let fastest = if kind.is_image() { FASTEST } else { FIRST_PASS };
             let efforts: Vec<Effort> =
-                (0..=FIRST_PASS).map(|speed| Effort::new(speed, kind, cost)).collect();
+                (0..=fastest).map(|speed| Effort::new(speed, kind, cost)).collect();
             for pair in efforts.windows(2) {
                 let [slow, fast] = [pair[0], pair[1]].map(|effort| {
                     let rules = [effort.blocks, effort.tried_modes, effort.tried_types];
