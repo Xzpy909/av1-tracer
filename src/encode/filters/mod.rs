@@ -148,11 +148,8 @@ impl Filters<'_> {
         let mut outputs: Vec<_> =
             self.source.iter().map(|plane| Grid::new(plane.rows(), plane.columns(), 0)).collect();
         self.change_bands(&mut outputs, 0, |i, outputs| {
-            for (output, input) in outputs.iter_mut().zip(inputs) {
-                output.rows().for_each(|row| output.copy_row(input, row, output.columns()));
-            }
             let rows = i * BAND * 4..((i + 1) * BAND).min(header.size.mi_rows) * 4;
-            filter_directions(&frame, rows, inputs, outputs);
+            filter_directions(&frame, rows, inputs, outputs, false);
         });
         outputs
     }
@@ -188,7 +185,7 @@ impl Filters<'_> {
             };
             let inputs: Vec<Grid<u16>> = planes.iter().zip(&edges).map(copy).collect();
             let rows = i * BAND * 4..((i + 1) * BAND).min(header.size.mi_rows) * 4;
-            filter_directions(&frame, rows, &inputs, planes);
+            filter_directions(&frame, rows, &inputs, planes, true);
         });
     }
 

@@ -19,23 +19,32 @@ pub(super) fn is_used(header: &FrameHeader) -> bool {
     cdef.luma.iter().chain(&cdef.chroma).any(|strength| *strength != CdefStrength::default())
 }
 
-/// Filters some rows of luma samples, and the same part of the other planes. `outputs` has a copy
-/// of the samples. The input has space around the frame, which `mark_outside` must have filled.
+/// Filters some rows of luma samples, and the same part of the other planes. The input has space
+/// around the frame, which `mark_outside` must have filled. If `is_copy` is set, the outputs already
+/// have the samples of the input. Otherwise those that stay the same are copied.
 pub(crate) fn filter_directions<D: DerefMut<Target = [u16]>>(
     frame: &CodedFrame,
     rows: Range<usize>,
     inputs: &[Grid<u16>],
     outputs: &mut [Grid<u16, D>],
+    is_copy: bool,
 ) {
     let cdef = &frame.header.cdef;
+    let columns = frame.header.size.mi_cols;
     let mut blocks = Vec::with_capacity(16);
     for row in (rows.start / 4..rows.end / 4).step_by(2) {
-        for column in (0..frame.header.size.mi_cols).step_by(16) {
+        // Where the part of each plane starts that still has to be copied. Copying long parts of a
+        // row at once is faster.
+        let mut waiting = [0; 3];
+        for column in (0..columns).step_by(16) {
             let Ok(index) = usize::try_from(frame.cdef[(row / 16, column / 16)]) else {
                 continue;
             };
             blocks.clear();
             add_blocks(frame, row, column, &mut blocks);
+            if blocks.is_empty() {
+                continue;
+            }
             if cdef.luma[index].primary > 0 || cdef.chroma[index].primary > 0 {
                 for block in &mut blocks {
                     block.find_direction(&inputs[0], frame.sequence.info.bit_depth);
@@ -46,14 +55,40 @@ pub(crate) fn filter_directions<D: DerefMut<Target = [u16]>>(
                 if strength == CdefStrength::default() {
                     continue;
                 }
+                let shifts = frame.shifts(plane);
                 let filter = Filter::new(frame, plane, strength);
                 for block in &blocks {
-                    let (y, x) = block.place(frame.shifts(plane));
+                    let (y, x) = block.place(shifts);
                     let stride = output.stride();
-                    filter.apply(block, input, output.tail_mut(y, x), stride);
+                    if !filter.apply(block, input, output.tail_mut(y, x), stride) || is_copy {
+                        continue;
+                    }
+                    copy_blocks(input, output, (row, waiting[plane]..block.column), shifts);
+                    waiting[plane] = block.column + 2;
                 }
             }
         }
+        if !is_copy {
+            for (plane, (input, output)) in inputs.iter().zip(outputs.iter_mut()).enumerate() {
+                copy_blocks(input, output, (row, waiting[plane]..columns), frame.shifts(plane));
+            }
+        }
+    }
+}
+
+/// Copies a row of blocks with 8x8 luma samples. The position is in units of 4 luma samples.
+fn copy_blocks<D: DerefMut<Target = [u16]>>(
+    input: &Grid<u16>,
+    output: &mut Grid<u16, D>,
+    (row, columns): (usize, Range<usize>),
+    (shift_x, shift_y): (usize, usize),
+) {
+    if columns.is_empty() {
+        return;
+    }
+    let columns = (columns.start * 4) >> shift_x..(columns.end * 4) >> shift_x;
+    for row in (row * 4) >> shift_y..((row + 2) * 4) >> shift_y {
+        output.copy_row(input, row, columns.clone());
     }
 }
 
@@ -164,72 +199,80 @@ fn compare_with_vectors<S: Simd>(simd: S, samples: Rows<u16, 8>, shift: u8) -> [
         }
         moves
     }
-    const BACKWARDS: [u8; 16] = arrange(7, -1);
     /// The numbers with an even index, and all others
     const EVEN: [u8; 16] = arrange(0, 2);
     const ODD: [u8; 16] = arrange(1, 2);
 
-    let simd = simd.four();
-    // The samples of all rows, and the sums of two next to each other. Then the same backwards.
+    // The first half of each vector has a row of the block, and the second one that of the block
+    // turned upside down. This changes one direction into another, so each step is for two of them.
+    let simd = simd.eight();
     let mut rows = [simd.shorts(0); 8];
-    let [mut pairs, mut rows_back, mut pairs_back] = [rows; 3];
+    // The sums of two samples next to each other in a row, and of those below each other in two rows
+    let (mut pairs, mut sums_of_rows) = (rows, [simd.shorts(0); 4]);
     for y in 0..8 {
-        let line = simd.load_shorts::<_, 8>(samples.row(y));
-        rows[y] = line.shift_right_unsigned(u32::from(shift)) - simd.shorts(128);
+        let both = simd.load_parts(&[samples.row(y), samples.row(7 - y)]);
+        rows[y] = both.shift_right_unsigned(u32::from(shift)) - simd.shorts(128);
         pairs[y] = rows[y].arrange(&EVEN) + rows[y].arrange(&ODD);
-        rows_back[y] = rows[y].arrange(&BACKWARDS);
-        pairs_back[y] = rows_back[y].arrange(&EVEN) + rows_back[y].arrange(&ODD);
+        sums_of_rows[y / 2] = sums_of_rows[y / 2] + rows[y];
     }
 
     /// Moves each row by another distance, so that all samples of a line are below each other. Then
     /// adds them up.
     macro_rules! add_moved {
         ($rows:ident, $distances:expr) => {{
-            const DISTANCES: [usize; 8] = $distances;
             let mut sums = [simd.shorts(0); 2];
-            for y in 0..8 {
-                let row = $rows[y];
-                sums[0] = sums[0] + row.arrange(&UP[DISTANCES[y]]);
-                sums[1] = sums[1] + row.arrange(&OUT[DISTANCES[y]]);
+            for (row, distance) in $rows.into_iter().zip($distances) {
+                sums[0] = sums[0] + row.arrange(&UP[distance]);
+                sums[1] = sums[1] + row.arrange(&OUT[distance]);
             }
             sums
         }};
     }
-    let lines = [
-        add_moved!(rows, [0, 1, 2, 3, 4, 5, 6, 7]),
-        add_moved!(pairs, [0, 1, 2, 3, 4, 5, 6, 7]),
-        // The sums of the rows follow below.
-        [simd.shorts(0); 2],
-        add_moved!(pairs_back, [0, 1, 2, 3, 4, 5, 6, 7]),
-        add_moved!(rows_back, [0, 1, 2, 3, 4, 5, 6, 7]),
-        add_moved!(rows, [3, 3, 2, 2, 1, 1, 0, 0]),
-        add_moved!(rows, [0; 8]),
-        add_moved!(rows, [0, 0, 1, 1, 2, 2, 3, 3]),
-    ];
+    /// Adds up the squares of the sums of all lines. Each is multiplied by 840 divided by the number
+    /// of samples on the line. The lines at both ends have the same number of samples, so the last
+    /// ones are put next to the first ones in the opposite order.
+    macro_rules! add_squares {
+        ($sums:expr, $last:expr, $factors:expr) => {{
+            const LAST: [u8; 16] = $last;
+            const FACTORS: [[i32; 8]; 2] = $factors;
+            let [first, last] = $sums;
+            let [low, high] = first.interleave(last.arrange(&LAST));
+            low.multiply_pairs(low) * simd.load_ints(&FACTORS[0])
+                + high.multiply_pairs(high) * simd.load_ints(&FACTORS[1])
+        }};
+    }
+    // Directions 0 and 4
+    let diagonal = add_squares!(
+        add_moved!(rows, 0..8),
+        arrange(6, -1),
+        [[840, 420, 280, 210, 840, 420, 280, 210], [168, 140, 120, 105, 168, 140, 120, 105]]
+    );
+    // Directions 1 and 3
+    let flat = add_squares!(
+        add_moved!(pairs, 0..8),
+        arrange(2, -1),
+        [[420, 210, 140, 105, 420, 210, 140, 105], [105; 8]]
+    );
+    // Directions 5 and 7
+    let steep = add_squares!(
+        add_moved!(sums_of_rows, (0..4).rev()),
+        arrange(2, -1),
+        [[420, 210, 140, 105, 420, 210, 140, 105], [105; 8]]
+    );
+    // Direction 6, where both halves are the same
+    let [a, b, c, d] = sums_of_rows;
+    let columns = a + b + c + d;
+    let columns = columns.multiply_pairs(columns) * 105;
+    // Direction 2: the first half has the sums of the upper four rows, the second half the others.
+    let [a, b, c, d] = [0, 1, 2, 3].map(|y| pairs[y].multiply_pairs(simd.shorts(1)));
+    let lines = a.add_neighbors(b).add_neighbors(c.add_neighbors(d));
 
-    /// 840 divided by the number of samples on each line: for diagonal lines, for rows and columns,
-    /// and for all others. The numbers are for squares of two lines with the same number of samples:
-    /// the first and the last one, and so on.
-    const FACTORS: [[i32; 8]; 3] = [
-        [840, 420, 280, 210, 168, 140, 120, 105],
-        [105; 8],
-        [420, 210, 140, 105, 105, 105, 105, 105],
-    ];
-    /// Where the last lines are, in the order of the first ones with the same factor
-    const LAST: [[u8; 16]; 3] = [arrange(6, -1), arrange(0, 1), arrange(2, -1)];
-    let mut costs = [0; 8];
-    for direction in 0..8 {
-        let kind = [0, 2, 1, 2][direction % 4];
-        let [first, last] = lines[direction];
-        let [low, high] = first.interleave(last.arrange(&LAST[kind]));
-        let low = low.multiply_pairs(low) * simd.load_ints(&FACTORS[kind]);
-        let high = high.multiply_pairs(high) * simd.load_ints(&FACTORS[kind][4..]);
-        costs[direction] = (low + high).sum();
-    }
-    for row in rows {
-        costs[2] += row.multiply_pairs(simd.shorts(1)).sum().pow(2) * 105;
-    }
-    costs
+    let costs = diagonal.add_neighbors(flat).add_neighbors(steep.add_neighbors(columns));
+    let (mut both, mut upright) = ([0; 8], [0; 8]);
+    costs.store(&mut both);
+    (lines * lines).store(&mut upright);
+    let rows = upright.iter().sum::<i32>() * 105;
+    [both[0], both[1], rows, both[5], both[4], both[2], both[3], both[6]]
 }
 
 /// The filter for the blocks of a 64x64 area in one plane.
@@ -252,11 +295,17 @@ impl Filter {
         }
     }
 
-    /// Filters a block. The output is a copy of its samples.
-    pub fn apply(&self, block: &Block, input: &Grid<u16>, output: &mut [u16], stride: usize) {
+    /// Filters a block. Returns false if this would not change anything.
+    pub fn apply(
+        &self,
+        block: &Block,
+        input: &Grid<u16>,
+        output: &mut [u16],
+        stride: usize,
+    ) -> bool {
         let kernel = self.kernel(block);
         if kernel.primary.threshold == 0 && kernel.secondary.threshold == 0 {
-            return;
+            return false;
         }
         let (y, x) = block.place(self.shifts);
         let place = input.index(y, x);
@@ -279,6 +328,7 @@ impl Filter {
                 height,
             );
         }
+        true
     }
 
     /// Finds out how to filter a block.

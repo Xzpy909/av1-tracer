@@ -104,16 +104,17 @@ pub(crate) fn finish_band(
         None => output.view_mut(),
     });
     let mut results: Vec<_> = results.collect();
-    for (result, samples) in results.iter_mut().zip(&*deblocked) {
-        let columns = result.columns();
-        for row in result.rows() {
-            result.copy_row(samples, row, columns.clone());
-        }
-    }
     if filters.has_cdef {
         let rows = picture.band_rows(band, 0);
         cdef::mark_outside(&drawing.coded(), rows.clone(), deblocked);
-        cdef::filter_directions(&drawing.coded(), rows, deblocked, &mut results);
+        cdef::filter_directions(&drawing.coded(), rows, deblocked, &mut results, false);
+    } else {
+        for (result, samples) in results.iter_mut().zip(&*deblocked) {
+            let columns = result.columns();
+            for row in result.rows() {
+                result.copy_row(samples, row, columns.clone());
+            }
+        }
     }
 
     let planes = steps.into_iter().zip(deblocked).zip(outputs).enumerate();

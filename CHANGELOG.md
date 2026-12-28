@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Faster decoding of videos
+
 ## 0.2.0 (2026-12-28)
 
 The first version with a number of its own. All builds before it say 0.1.0, so only the commit tells
