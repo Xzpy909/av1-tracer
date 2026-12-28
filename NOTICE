@@ -1,0 +1,9 @@
+av1-tracer
+Copyright 2026 av1-tracer contributors
+https://github.com/Xzpy909/av1-tracer
+
+The tables in src/tables are taken from the AV1 Bitstream & Decoding Process
+Specification, Copyright 2018, The Alliance for Open Media.
+
+This software is based in part on the work of the Independent JPEG Group:
+JPEG photos are decoded with the same transform and rounding as in libjpeg.
