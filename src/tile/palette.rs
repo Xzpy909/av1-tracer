@@ -23,28 +23,30 @@ impl Tile<'_> {
         let size = block.info.size;
         let size_context = size.width_log2() + size.height_log2() - 6;
         if block.info.mode == mode::DC {
-            let has = |b: Option<BlockInfo>| usize::from(b.is_some_and(|b| b.palette_sizes[0] > 0));
+            let has =
+                |b: Option<BlockInfo>| usize::from(b.is_some_and(|b| b.palette_sizes()[0] > 0));
             let context = has(block.neighbors.above) + has(block.neighbors.left);
             let modes = &mut self.cdfs.modes;
             if self.symbols.flag(&mut modes.palette_y_mode[size_context][context]) {
                 let size = self.symbols.symbol(&mut modes.palette_y_size[size_context]) + 2;
-                block.info.palette_sizes[0] = size as u8;
+                block.info.set_palette_sizes([size as u8, 0]);
                 self.palettes.colors[0] = self.read_sorted_palette(block, 0, size);
             }
         }
-        if block.has_chroma && block.info.uv_mode == mode::DC {
-            let context = usize::from(block.info.palette_sizes[0] > 0);
+        if block.has_chroma && block.info.uv_mode() == mode::DC {
+            let context = usize::from(block.info.palette_sizes()[0] > 0);
             let modes = &mut self.cdfs.modes;
             if self.symbols.flag(&mut modes.palette_uv_mode[context]) {
                 let size = self.symbols.symbol(&mut modes.palette_uv_size[size_context]) + 2;
-                block.info.palette_sizes[1] = size as u8;
+                let luma = block.info.palette_sizes()[0];
+                block.info.set_palette_sizes([luma, size as u8]);
                 self.palettes.colors[1] = self.read_sorted_palette(block, 1, size);
                 self.palettes.colors[2] = self.read_second_color_palette(size);
             }
         }
         // Keep the colors for the blocks below and to the right.
         for plane in 0..2 {
-            if block.info.palette_sizes[plane] > 0 {
+            if block.info.palette_sizes()[plane] > 0 {
                 let colors = self.palettes.colors[plane];
                 let start = self.above.index(0, block.column);
                 self.above.palettes[plane][start..][..size.width4()].fill(colors);
@@ -99,10 +101,10 @@ impl Tile<'_> {
     fn known_colors(&self, block: &Block, plane: usize) -> ([u16; 16], usize) {
         let above = match block.neighbors.above {
             // The row above is not used across superblocks, nor across half of a large one.
-            Some(b) if block.row % 16 != 0 => usize::from(b.palette_sizes[plane]),
+            Some(b) if block.row % 16 != 0 => usize::from(b.palette_sizes()[plane]),
             _ => 0,
         };
-        let left = block.neighbors.left.map_or(0, |b| usize::from(b.palette_sizes[plane]));
+        let left = block.neighbors.left.map_or(0, |b| usize::from(b.palette_sizes()[plane]));
         let above_colors = &self.above.palettes[plane][self.above.index(0, block.column)];
         let left_colors = &self.left.palettes[plane][self.left.index(0, block.row)];
         merge_colors(&above_colors[..above], &left_colors[..left])
@@ -139,7 +141,7 @@ impl Tile<'_> {
         let height = size.height();
         let visible_width = width.min((frame_size.mi_cols - block.column) * 4);
         let visible_height = height.min((frame_size.mi_rows - block.row) * 4);
-        for (plane, colors) in block.info.palette_sizes.into_iter().enumerate() {
+        for (plane, colors) in block.info.palette_sizes().into_iter().enumerate() {
             let colors = usize::from(colors);
             if colors == 0 {
                 continue;

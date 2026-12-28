@@ -147,7 +147,7 @@ impl Plan {
 
     /// Keeps the palettes of a block.
     pub(super) fn add_palettes(&mut self, block: &Block, palettes: &Palettes) {
-        if block.info.palette_sizes == [0; 2] {
+        if block.info.palette_sizes() == [0; 2] {
             return;
         }
         self.colors.push(palettes.colors);
@@ -168,5 +168,5 @@ pub(crate) fn palette_areas(info: &BlockInfo, uv_size: BlockSize) -> [(usize, us
         0 => (0, 0),
         _ => (size.width(), size.height()),
     };
-    [area(info.size, info.palette_sizes[0]), area(uv_size, info.palette_sizes[1])]
+    [area(info.size, info.palette_sizes()[0]), area(uv_size, info.palette_sizes()[1])]
 }

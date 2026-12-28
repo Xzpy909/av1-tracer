@@ -1,7 +1,7 @@
 //! Deblocking: smooths the edges between transforms.
 
 use super::CodedFrame;
-use crate::block::{mode, BlockInfo, TxSize};
+use crate::block::{flag, mode, BlockInfo, TxSize};
 use crate::grid::{Grid, GridMut};
 use crate::header::{FrameHeader, INTRA_FRAME};
 use crate::simd::{dispatch, Shorts, Simd};
@@ -47,6 +47,7 @@ impl Deblock {
                 header: frame.header,
                 strengths: &strengths.as_ref()?[pass as usize],
                 blocks: frame.blocks,
+                changes: frame.delta_lf,
                 tx_sizes: frame.tx_sizes,
                 plane,
                 shifts: frame.shifts(plane),
@@ -147,16 +148,16 @@ impl Strengths {
         level as u8
     }
 
-    fn get(&self, header: &FrameHeader, block: &BlockInfo) -> u8 {
+    /// The strength for a block. It can come with changes for a part of the frame.
+    fn get(&self, header: &FrameHeader, block: &BlockInfo, changes: Option<&[i8; 4]>) -> u8 {
         let reference = block.references[0].max(INTRA_FRAME) as usize;
         let is_global = matches!(block.mode, mode::GLOBAL_MV | mode::GLOBAL_GLOBAL_MV);
         let kind = usize::from(block.mode >= mode::NEAREST_MV && !is_global);
-        let deltas = &header.deltas;
-        if !deltas.loop_filter {
+        let Some(changes) = changes else {
             return self.table[usize::from(block.segment_id)][reference][kind];
-        }
-        let index = if deltas.loop_filter_multi { self.index } else { 0 };
-        self.compute(header, block.segment_id, reference, kind, block.delta_lf[index])
+        };
+        let index = if header.deltas.loop_filter_multi { self.index } else { 0 };
+        self.compute(header, block.segment_id, reference, kind, changes[index])
     }
 }
 
@@ -166,6 +167,8 @@ struct PlaneFilter<'a> {
     strengths: &'a Strengths,
     blocks: &'a Grid<BlockInfo>,
     tx_sizes: &'a Grid<TxSize>,
+    /// Changes of the strengths for each 64x64 samples, if there are any.
+    changes: Option<&'a Grid<[i8; 4]>>,
     plane: usize,
     shifts: (usize, usize),
     bit_depth: u8,
@@ -173,7 +176,7 @@ struct PlaneFilter<'a> {
 
 impl PlaneFilter<'_> {
     /// The block and transform at a position, which is in units of 4 luma samples.
-    fn at(&self, row: usize, column: usize) -> (&BlockInfo, TxSize) {
+    fn at(&self, row: usize, column: usize) -> Part<'_> {
         let (shift_x, shift_y) = self.shifts;
         let place = (row | shift_y, column | shift_x);
         let block = &self.blocks[place];
@@ -185,7 +188,8 @@ impl PlaneFilter<'_> {
             let size = block.size.subsampled(shift_x, shift_y);
             size.map_or(TxSize::T4x4, |size| size.uv_tx_size())
         };
-        (block, size)
+        let changes = self.changes.map(|changes| &changes[(row / 16, column / 16)]);
+        Part { block, size, changes }
     }
 
     /// The number of samples that may be used on each side of an edge between two transforms.
@@ -234,14 +238,14 @@ impl PlaneFilter<'_> {
     fn next_edge<'a>(&'a self, row: usize, walk: &mut Walk<'a>) -> Option<Edge> {
         let shift_x = self.shifts.0;
         while walk.column * 4 < self.header.size.width {
-            let (block, tx_size) = self.at(row, walk.column);
+            let part = self.at(row, walk.column);
             let place = (walk.column * 4) >> shift_x;
-            walk.column += tx_size.width4() << shift_x;
-            let Some((other, other_size)) = walk.before.replace((block, tx_size)) else { continue };
-            let is_block_edge = place % self.plane_length(block.size.width(), shift_x) == 0;
-            let level = self.level(block, other, is_block_edge);
+            walk.column += part.size.width4() << shift_x;
+            let Some(other) = walk.before.replace(part) else { continue };
+            let is_block_edge = place % self.plane_length(part.block.size.width(), shift_x) == 0;
+            let level = self.level(part, other, is_block_edge);
             if level > 0 {
-                let reach = self.reach(tx_size.width(), other_size.width());
+                let reach = self.reach(part.size.width(), other.size.width());
                 return Some(Edge { place, reach, level });
             }
         }
@@ -260,21 +264,21 @@ impl PlaneFilter<'_> {
             let mut run: Option<(Edge, usize)> = None;
             let mut column = 0;
             while column < columns {
-                let (block, tx_size) = self.at(row, column);
-                let end = (column + (tx_size.width4() << shift_x)).min(columns);
-                if y % tx_size.height() != 0 {
+                let part = self.at(row, column);
+                let end = (column + (part.size.width4() << shift_x)).min(columns);
+                if y % part.size.height() != 0 {
                     column = end;
                     continue;
                 }
-                let is_block_edge = y % self.plane_length(block.size.height(), shift_y) == 0;
+                let is_block_edge = y % self.plane_length(part.block.size.height(), shift_y) == 0;
                 for column in (column..end).step_by(1 << shift_x) {
-                    let (other, other_size) = self.at(row - (1 << shift_y), column);
-                    let level = self.level(block, other, is_block_edge);
+                    let other = self.at(row - (1 << shift_y), column);
+                    let level = self.level(part, other, is_block_edge);
                     if level == 0 {
                         continue;
                     }
                     let place = (column * 4) >> shift_x;
-                    let reach = self.reach(tx_size.height(), other_size.height());
+                    let reach = self.reach(part.size.height(), other.size.height());
                     match &mut run {
                         Some((edge, end))
                             if *end == place && (edge.reach, edge.level) == (reach, level) =>
@@ -317,15 +321,24 @@ impl PlaneFilter<'_> {
 
     /// How strongly to smooth the edge between two transforms. Within a block there is nothing to
     /// smooth if it is only a prediction from another frame.
-    fn level(&self, block: &BlockInfo, other: &BlockInfo, is_block_edge: bool) -> u8 {
-        if !is_block_edge && block.skip && !block.is_intra() {
+    fn level(&self, part: Part, other: Part, is_block_edge: bool) -> u8 {
+        if !is_block_edge && part.block.has(flag::SKIP) && !part.block.is_intra() {
             return 0;
         }
-        match self.strengths.get(self.header, block) {
-            0 => self.strengths.get(self.header, other),
+        let level = |part: Part| self.strengths.get(self.header, part.block, part.changes);
+        match level(part) {
+            0 => level(other),
             level => level,
         }
     }
+}
+
+/// A transform and its block.
+#[derive(Clone, Copy)]
+struct Part<'a> {
+    block: &'a BlockInfo,
+    size: TxSize,
+    changes: Option<&'a [i8; 4]>,
 }
 
 /// Where an edge crosses a row or column of transforms, and how it is smoothed.
@@ -342,7 +355,7 @@ struct Edge {
 struct Walk<'a> {
     /// In units of 4 luma samples.
     column: usize,
-    before: Option<(&'a BlockInfo, TxSize)>,
+    before: Option<Part<'a>>,
 }
 
 /// The largest differences between samples for each kind of smoothing.

@@ -41,6 +41,7 @@ pub(crate) struct Drawing {
     pub tx_sizes: Grid<TxSize>,
     /// The filter chosen for each 64x64 samples, or -1.
     pub cdef: Grid<i8>,
+    pub delta_lf: Grid<[i8; 4]>,
     pub filters: FrameFilters,
     /// What each row of superblocks leaves behind for the next one.
     handovers: Vec<Shared<Handover>>,
@@ -100,7 +101,7 @@ impl Drawing {
         picture: Arc<Picture>,
         queue: Arc<Queue>,
     ) -> (Arc<Self>, Vec<Vec<Plan>>) {
-        let Decoded { blocks, tx_sizes, cdef, restoration, plans } = decoded;
+        let Decoded { blocks, tx_sizes, cdef, delta_lf, restoration, plans } = decoded;
         let drawing = Drawing {
             filters: FrameFilters::new(&sequence, &header, &restoration),
             handovers: plans.iter().map(|_| Shared::default()).collect(),
@@ -112,6 +113,7 @@ impl Drawing {
             blocks,
             tx_sizes,
             cdef,
+            delta_lf,
             picture,
             queue,
         };
@@ -142,6 +144,7 @@ impl Drawing {
             blocks: &self.blocks,
             tx_sizes: &self.tx_sizes,
             cdef: &self.cdef,
+            delta_lf: self.header.deltas.loop_filter.then_some(&self.delta_lf),
         }
     }
 

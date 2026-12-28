@@ -304,7 +304,7 @@ impl Mv {
 }
 
 /// What later blocks and the filters need to know about a block. It is kept for each 4x4 luma
-/// samples.
+/// samples, so it must be small: it is written and read very often.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BlockInfo {
     pub mv: [Mv; 2],
@@ -313,21 +313,32 @@ pub(crate) struct BlockInfo {
     pub references: [i8; 2],
     pub size: BlockSize,
     pub mode: u8,
-    pub uv_mode: u8,
     pub segment_id: u8,
-    /// Interpolation filters in the vertical and horizontal direction.
-    pub filters: [u8; 2],
-    /// The number of palette colors for luma and for the color planes.
-    pub palette_sizes: [u8; 2],
-    /// Changes of the loop filter strengths.
-    pub delta_lf: [i8; 4],
-    pub is_inter: bool,
-    pub skip: bool,
-    pub skip_mode: bool,
-    pub comp_group_idx: bool,
-    pub compound_idx: bool,
-    /// Whether this place has been decoded at all.
-    pub is_decoded: bool,
+    /// Any of the numbers in `flag`.
+    pub flags: u8,
+    /// The mode of the color planes in the lower 4 bits. Then the interpolation filters in the
+    /// vertical and horizontal direction with 2 bits each.
+    pub uv_mode_and_filters: u8,
+    /// The number of palette colors: for luma in the lower 4 bits, and for the color planes.
+    pub palette_counts: u8,
+}
+
+const _: () = assert!(size_of::<BlockInfo>() == 16);
+
+/// What can be true for a block.
+pub(crate) mod flag {
+    /// It is predicted from another place, which can also be in the same frame.
+    pub const INTER: u8 = 1;
+    /// It has no coefficients.
+    pub const SKIP: u8 = 2;
+    /// It uses the two closest frames, without any further details.
+    pub const SKIP_MODE: u8 = 4;
+    /// Two predictions are combined with a mask.
+    pub const MASKED: u8 = 8;
+    /// Two predictions have the same weight, no matter how far away their frames are.
+    pub const SAME_WEIGHT: u8 = 16;
+    /// This place has been decoded at all.
+    pub const DECODED: u8 = 32;
 }
 
 impl Default for BlockInfo {
@@ -337,22 +348,53 @@ impl Default for BlockInfo {
             references: [INTRA_FRAME, NONE],
             size: B4x4,
             mode: mode::DC,
-            uv_mode: mode::DC,
             segment_id: 0,
-            filters: [0; 2],
-            palette_sizes: [0; 2],
-            delta_lf: [0; 4],
-            is_inter: false,
-            skip: false,
-            skip_mode: false,
-            comp_group_idx: false,
-            compound_idx: false,
-            is_decoded: false,
+            flags: 0,
+            uv_mode_and_filters: mode::DC,
+            palette_counts: 0,
         }
     }
 }
 
 impl BlockInfo {
+    /// Whether one of the numbers in `flag` is set.
+    pub fn has(&self, flag: u8) -> bool {
+        self.flags & flag != 0
+    }
+
+    /// Sets one of the numbers in `flag`, or removes it.
+    pub fn set(&mut self, flag: u8, value: bool) {
+        self.flags = self.flags & !flag | if value { flag } else { 0 };
+    }
+
+    /// The mode of the color planes.
+    pub fn uv_mode(&self) -> u8 {
+        self.uv_mode_and_filters & 15
+    }
+
+    pub fn set_uv_mode(&mut self, mode: u8) {
+        self.uv_mode_and_filters = self.uv_mode_and_filters & !15 | mode;
+    }
+
+    /// The interpolation filters in the vertical and horizontal direction.
+    pub fn filters(&self) -> [u8; 2] {
+        [self.uv_mode_and_filters >> 4 & 3, self.uv_mode_and_filters >> 6]
+    }
+
+    pub fn set_filters(&mut self, [vertical, horizontal]: [u8; 2]) {
+        debug_assert!(vertical < 4 && horizontal < 4);
+        self.uv_mode_and_filters = self.uv_mode() | vertical << 4 | horizontal << 6;
+    }
+
+    /// The number of palette colors for luma and for the color planes.
+    pub fn palette_sizes(&self) -> [u8; 2] {
+        [self.palette_counts & 15, self.palette_counts >> 4]
+    }
+
+    pub fn set_palette_sizes(&mut self, [luma, color]: [u8; 2]) {
+        self.palette_counts = luma | color << 4;
+    }
+
     /// Whether the block is predicted without another frame.
     pub fn is_intra(&self) -> bool {
         self.references[0] <= INTRA_FRAME
@@ -367,7 +409,7 @@ impl BlockInfo {
     pub fn is_smooth(&self, plane: usize) -> bool {
         match plane {
             0 => mode::is_smooth(self.mode),
-            _ => self.is_intra() && mode::is_smooth(self.uv_mode),
+            _ => self.is_intra() && mode::is_smooth(self.uv_mode()),
         }
     }
 }

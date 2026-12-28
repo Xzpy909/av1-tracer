@@ -26,6 +26,8 @@ pub(crate) struct CodedFrame<'a> {
     pub tx_sizes: &'a Grid<TxSize>,
     /// The directional filter chosen for each 64x64 samples, or -1.
     pub cdef: &'a Grid<i8>,
+    /// Changes of the strengths for smoothing edges, if there are any.
+    pub delta_lf: Option<&'a Grid<[i8; 4]>>,
 }
 
 impl CodedFrame<'_> {

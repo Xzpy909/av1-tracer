@@ -2,7 +2,7 @@
 //! frames.
 
 use super::neighbors::Neighbors;
-use crate::block::{mode, BlockInfo, Mv};
+use crate::block::{flag, mode, BlockInfo, Mv};
 use crate::grid::Grid;
 use crate::header::{
     FrameHeader, GlobalMotion, MotionKind, SequenceHeader, INTRA_FRAME, NONE, WARP_PRECISION,
@@ -300,7 +300,9 @@ impl<'a> Surroundings<'a> {
         column: Option<usize>,
     ) -> bool {
         match self.block_at(row, column) {
-            Some(other) if other.is_decoded => self.add_candidate(block, candidates, other, 4),
+            Some(other) if other.has(flag::DECODED) => {
+                self.add_candidate(block, candidates, other, 4)
+            }
             _ => false,
         }
     }
@@ -313,7 +315,7 @@ impl<'a> Surroundings<'a> {
         other: &BlockInfo,
         weight: u32,
     ) -> bool {
-        if !other.is_inter {
+        if !other.has(flag::INTER) {
             return false;
         }
         let references = block.info.references;
@@ -545,7 +547,7 @@ impl<'a> Surroundings<'a> {
         let frame_size = &self.header.size;
         let mut visit = |row: Option<usize>, column: Option<usize>| {
             let other = self.block_at(row, column)?;
-            if other.is_decoded {
+            if other.has(flag::DECODED) {
                 visit(row?, column?, other);
             }
             Some(other.size)

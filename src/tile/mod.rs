@@ -15,7 +15,7 @@ pub(crate) mod palette;
 mod plan;
 pub(crate) mod restoration;
 
-use crate::block::{BlockInfo, BlockSize, TxSize};
+use crate::block::{flag, BlockInfo, BlockSize, TxSize};
 use crate::cdf::Cdfs;
 use crate::error::{DecodeError, Result};
 use crate::grid::Grid;
@@ -57,6 +57,8 @@ pub(crate) struct Decoded {
     pub tx_sizes: Grid<TxSize>,
     /// The filter chosen for each 64x64 samples, or -1 if all blocks there are skipped.
     pub cdef: Grid<i8>,
+    /// Changes of the loop filter strengths for each 64x64 samples.
+    pub delta_lf: Grid<[i8; 4]>,
     pub restoration: Vec<RestorationUnit>,
     /// For each row of superblocks, the blocks of all tiles from left to right. The first one is
     /// where the arrays start.
@@ -82,10 +84,12 @@ impl Decoded {
 
     fn with_grids(sequence: &SequenceHeader, (blocks, tx_sizes): BlockGrids) -> Self {
         // Blocks may reach behind the edge of the frame.
-        let cdef_range = |r: Range<usize>| r.start / 16..r.end.next_multiple_of(32) / 16;
+        let large = |r: Range<usize>| r.start / 16..r.end.next_multiple_of(32) / 16;
+        let (large_rows, large_columns) = (large(blocks.rows()), large(blocks.columns()));
         let superblock_rows = blocks.rows().len().div_ceil(sequence.superblock_size() / 4);
         Decoded {
-            cdef: Grid::new(cdef_range(blocks.rows()), cdef_range(blocks.columns()), -1),
+            cdef: Grid::new(large_rows.clone(), large_columns.clone(), -1),
+            delta_lf: Grid::new(large_rows, large_columns, [0; 4]),
             blocks,
             tx_sizes,
             restoration: Vec::new(),
@@ -103,7 +107,8 @@ impl Decoded {
         // What lies behind the edges of the tile is not part of it.
         for row in rows.start / 16..rows.end.div_ceil(16) {
             let columns = columns.start / 16..columns.end.div_ceil(16);
-            self.cdef.copy_row(&tile.cdef, row, columns);
+            self.cdef.copy_row(&tile.cdef, row, columns.clone());
+            self.delta_lf.copy_row(&tile.delta_lf, row, columns);
         }
         self.restoration.extend(tile.restoration);
         let first = rows.start / (sequence.superblock_size() / 4);
@@ -415,7 +420,7 @@ impl<'a> Tile<'a> {
         let mut block = Block {
             row,
             column,
-            info: BlockInfo { size, is_decoded: true, ..BlockInfo::default() },
+            info: BlockInfo { size, flags: flag::DECODED, ..BlockInfo::default() },
             neighbors: self.surroundings().neighbors(row, column),
             has_chroma,
             uv_size,
@@ -436,7 +441,7 @@ impl<'a> Tile<'a> {
         self.read_mode_info(&mut block)?;
         self.read_palette_colors(&block);
         self.read_tx_sizes(&mut block);
-        if block.info.skip {
+        if block.info.has(flag::SKIP) {
             self.reset_coefficient_contexts(&block);
         }
         let frame_size = &self.frame.header.size;
@@ -445,10 +450,10 @@ impl<'a> Tile<'a> {
         self.output.blocks.fill(rows, columns, block.info);
         self.plan.add_block(&block);
         self.plan.add_palettes(&block, &self.palettes);
-        if !block.info.skip {
+        if !block.info.has(flag::SKIP) {
             self.set_quantizer(&mut block);
         }
-        if !(block.info.skip && block.info.is_inter) {
+        if !(block.info.has(flag::SKIP) && block.info.has(flag::INTER)) {
             self.read_transforms(&block);
         }
         Ok(())
@@ -490,7 +495,7 @@ impl<'a> Tile<'a> {
         let column = (block.column + chunk_column) >> shift_x;
         let rows = row..row + block_size.height4().min(16 >> shift_y);
         let columns = column..column + block_size.width4().min(16 >> shift_x);
-        let is_tree = block.info.is_inter && !block.lossless && plane == 0;
+        let is_tree = block.info.has(flag::INTER) && !block.lossless && plane == 0;
         let tx_size = match plane {
             _ if block.lossless => TxSize::T4x4,
             0 if is_tree => block_size.max_tx_size(),
@@ -540,11 +545,11 @@ impl<'a> Tile<'a> {
         if row >= frame_size.mi_rows >> shift_y || column >= frame_size.mi_cols >> shift_x {
             return;
         }
-        let coded = match block.info.skip {
+        let coded = match block.info.has(flag::SKIP) {
             true => None,
             false => self.read_coefficients(block, plane, (row, column), size),
         };
-        if coded.is_none() && block.info.is_inter {
+        if coded.is_none() && block.info.has(flag::INTER) {
             return;
         }
         let coded = coded.unwrap_or_default();

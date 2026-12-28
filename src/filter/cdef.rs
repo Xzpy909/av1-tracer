@@ -2,6 +2,7 @@
 //! following their direction.
 
 use super::CodedFrame;
+use crate::block::flag;
 use crate::grid::Grid;
 use crate::header::{CdefStrength, FrameHeader, FrameSize};
 use crate::simd::{arrange, dispatch, Ints, Rows, RowsMut, Shorts, Simd};
@@ -96,7 +97,8 @@ fn copy_blocks<D: DerefMut<Target = [u16]>>(
 /// position is in units of 4 luma samples. The row ends with an area of 64x64 samples.
 pub(crate) fn add_blocks(frame: &CodedFrame, row: usize, column: usize, blocks: &mut Vec<Block>) {
     for column in (column..frame.header.size.mi_cols.min(column + 16)).step_by(2) {
-        let is_skipped = |row| frame.blocks.row(row, column..column + 2).iter().all(|b| b.skip);
+        let is_skipped =
+            |row| frame.blocks.row(row, column..column + 2).iter().all(|b| b.has(flag::SKIP));
         if !(is_skipped(row) && is_skipped(row + 1)) {
             blocks.push(Block { row, column, direction: 0, variance: 0 });
         }

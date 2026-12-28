@@ -2,7 +2,7 @@
 
 use super::candidates::Candidates;
 use super::{Block, Tile};
-use crate::block::{mode, BlockSize, Mv};
+use crate::block::{flag, mode, BlockSize, Mv};
 use crate::error::{DecodeError, Result};
 use crate::header::{
     Feature, MotionKind, ALTREF2_FRAME, ALTREF_FRAME, BWDREF_FRAME, GOLDEN_FRAME, INTRA_FRAME,
@@ -48,8 +48,8 @@ impl Tile<'_> {
         let header = self.frame.header;
         self.read_inter_segment(block, true)?;
         self.read_skip_mode(block);
-        if block.info.skip_mode {
-            block.info.skip = true;
+        if block.info.has(flag::SKIP_MODE) {
+            block.info.set(flag::SKIP, true);
         } else {
             self.read_skip(block);
         }
@@ -60,7 +60,7 @@ impl Tile<'_> {
         self.read_cdef(block);
         self.read_deltas(block);
         self.read_is_inter(block);
-        if block.info.is_inter {
+        if block.info.has(flag::INTER) {
             self.read_inter_block(block)
         } else {
             let group = block.info.size.group();
@@ -86,7 +86,7 @@ impl Tile<'_> {
         let (width, height) = (block.info.size.width4(), block.info.size.height4());
         let (above, left) = (self.above.index(0, block.column), self.left.index(0, block.row));
         let mut is_predicted = false;
-        if segmentation.temporal_update && (before_skip || !block.info.skip) {
+        if segmentation.temporal_update && (before_skip || !block.info.has(flag::SKIP)) {
             let context = usize::from(self.above.segment_predicted[above])
                 + usize::from(self.left.segment_predicted[left]);
             let cdf = &mut self.cdfs.modes.segment_id_predicted[context];
@@ -120,13 +120,13 @@ impl Tile<'_> {
             return;
         }
         let context = block.neighbors.skip_mode_context();
-        block.info.skip_mode = self.symbols.flag(&mut self.cdfs.modes.skip_mode[context]);
+        block.info.set(flag::SKIP_MODE, self.symbols.flag(&mut self.cdfs.modes.skip_mode[context]));
     }
 
     fn read_is_inter(&mut self, block: &mut Block) {
         let segmentation = &self.frame.header.segmentation;
         let segment = block.info.segment_id;
-        block.info.is_inter = if block.info.skip_mode {
+        let is_inter = if block.info.has(flag::SKIP_MODE) {
             true
         } else if let Some(reference) = segmentation.feature(segment, Feature::Reference) {
             reference != i32::from(INTRA_FRAME)
@@ -136,6 +136,7 @@ impl Tile<'_> {
             let context = block.neighbors.is_inter_context();
             self.symbols.flag(&mut self.cdfs.modes.is_inter[context])
         };
+        block.info.set(flag::INTER, is_inter);
     }
 
     fn read_inter_block(&mut self, block: &mut Block) -> Result<()> {
@@ -146,7 +147,7 @@ impl Tile<'_> {
         let candidates = self.surroundings().find_candidates(block.located());
         let is_compound = block.info.is_compound();
 
-        block.info.mode = if block.info.skip_mode {
+        block.info.mode = if block.info.has(flag::SKIP_MODE) {
             mode::NEAREST_NEAREST_MV
         } else if segmentation.has(segment, Feature::Skip)
             || segmentation.has(segment, Feature::GlobalMotion)
@@ -184,7 +185,7 @@ impl Tile<'_> {
         let header = self.frame.header;
         let segment = block.info.segment_id;
         let size = block.info.size;
-        if let (true, Some(references)) = (block.info.skip_mode, header.skip_mode) {
+        if let (true, Some(references)) = (block.info.has(flag::SKIP_MODE), header.skip_mode) {
             block.info.references = references;
             return;
         }
@@ -348,7 +349,7 @@ impl Tile<'_> {
     fn read_inter_intra(&mut self, block: &mut Block) {
         let size = block.info.size;
         let is_allowed = self.frame.sequence.interintra
-            && !block.info.skip_mode
+            && !block.info.has(flag::SKIP_MODE)
             && !block.info.is_compound()
             && (BlockSize::B8x8..=BlockSize::B32x32).contains(&size);
         let modes = &mut self.cdfs.modes;
@@ -370,7 +371,7 @@ impl Tile<'_> {
         let is_global = !header.integer_mv
             && matches!(block.info.mode, mode::GLOBAL_MV | mode::GLOBAL_GLOBAL_MV)
             && header.global_motion[reference as usize].kind > MotionKind::Translation;
-        if block.info.skip_mode
+        if block.info.has(flag::SKIP_MODE)
             || !header.motion_mode_switchable
             || size.width().min(size.height()) < 8
             || is_global
@@ -395,8 +396,8 @@ impl Tile<'_> {
 
     /// Reads how two predictions are combined.
     fn read_compound(&mut self, block: &mut Block) {
-        block.info.compound_idx = true;
-        if block.info.skip_mode || !block.info.is_compound() {
+        block.info.set(flag::SAME_WEIGHT, true);
+        if block.info.has(flag::SKIP_MODE) || !block.info.is_compound() {
             return;
         }
         let sequence = self.frame.sequence;
@@ -405,9 +406,9 @@ impl Tile<'_> {
         let symbols = &mut self.symbols;
         if sequence.masked_compound {
             let context = block.neighbors.mask_context();
-            block.info.comp_group_idx = symbols.flag(&mut modes.comp_group_idx[context]);
+            block.info.set(flag::MASKED, symbols.flag(&mut modes.comp_group_idx[context]));
         }
-        if !block.info.comp_group_idx {
+        if !block.info.has(flag::MASKED) {
             if sequence.distance_weights {
                 let header = self.frame.header;
                 let [first, second] = block.info.references.map(|reference| {
@@ -415,8 +416,8 @@ impl Tile<'_> {
                     sequence.relative_distance(hint, header.order_hint).abs()
                 });
                 let context = block.neighbors.weight_context(first == second);
-                block.info.compound_idx = symbols.flag(&mut modes.compound_idx[context]);
-                if !block.info.compound_idx {
+                block.info.set(flag::SAME_WEIGHT, symbols.flag(&mut modes.compound_idx[context]));
+                if !block.info.has(flag::SAME_WEIGHT) {
                     block.compound = Compound::Distance;
                 }
             }
@@ -435,7 +436,7 @@ impl Tile<'_> {
     fn read_filters(&mut self, block: &mut Block) {
         let header = self.frame.header;
         if let Some(filter) = header.interpolation {
-            block.info.filters = [filter; 2];
+            block.info.set_filters([filter; 2]);
             return;
         }
         let size = block.info.size;
@@ -445,7 +446,9 @@ impl Tile<'_> {
         };
         let is_large = size.width().min(size.height()) >= 8;
         let is_needed = match block.info.mode {
-            _ if block.info.skip_mode || block.motion_mode == MotionMode::Warped => false,
+            _ if block.info.has(flag::SKIP_MODE) || block.motion_mode == MotionMode::Warped => {
+                false
+            }
             mode::GLOBAL_MV if is_large => is_translation(references[0]),
             mode::GLOBAL_GLOBAL_MV if is_large => references.into_iter().any(is_translation),
             _ => true,
@@ -454,20 +457,22 @@ impl Tile<'_> {
             return;
         }
         let has_two = self.frame.sequence.dual_filter;
+        let mut filters = [0; 2];
         for direction in 0..if has_two { 2 } else { 1 } {
             let context = block.neighbors.filter_context(references, direction);
             let cdf = &mut self.cdfs.modes.interp_filter[context];
-            block.info.filters[direction] = self.symbols.symbol(cdf) as u8;
+            filters[direction] = self.symbols.symbol(cdf) as u8;
         }
         if !has_two {
-            block.info.filters[1] = block.info.filters[0];
+            filters[1] = filters[0];
         }
+        block.info.set_filters(filters);
     }
 
     /// Reads a vector that points to another place in the same frame.
     pub(super) fn read_block_copy(&mut self, block: &mut Block) -> Result<()> {
-        block.info.is_inter = true;
-        block.info.filters = [BILINEAR; 2];
+        block.info.set(flag::INTER, true);
+        block.info.set_filters([BILINEAR; 2]);
         let predicted = self.surroundings().predict_copy(block.located());
         let difference = self.read_mv(1);
         let mv = add_vectors(predicted, difference)?;

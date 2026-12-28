@@ -1,7 +1,7 @@
 //! What the encoder has decided about the blocks of a tile, until it is written.
 
 use super::palette::Palette;
-use crate::block::{mode, BlockInfo, BlockSize, Mv, TxSize};
+use crate::block::{flag, mode, BlockInfo, BlockSize, Mv, TxSize};
 use crate::header::FrameSize;
 use crate::predict::intra::IntraMode;
 use crate::predict::warp::Warp;
@@ -122,29 +122,23 @@ pub(super) struct Mark {
 impl PlannedBlock {
     /// What the filters and other blocks need to know.
     pub fn info(&self) -> BlockInfo {
-        let info = BlockInfo {
+        let mut info = BlockInfo {
             size: self.size,
             mode: self.luma.mode,
-            uv_mode: self.chroma.mode,
-            palette_sizes: self.palette_sizes,
-            skip: self.skip,
-            skip_mode: self.skip_mode,
             segment_id: self.segment,
-            is_decoded: true,
+            flags: flag::DECODED,
             ..BlockInfo::default()
         };
-        match self.inter {
-            None => info,
-            Some(inter) => BlockInfo {
-                mode: inter.mode,
-                references: inter.references,
-                mv: inter.mv,
-                filters: inter.filters,
-                is_inter: true,
-                compound_idx: true,
-                ..info
-            },
+        info.set(flag::SKIP, self.skip);
+        info.set(flag::SKIP_MODE, self.skip_mode);
+        info.set_uv_mode(self.chroma.mode);
+        info.set_palette_sizes(self.palette_sizes);
+        if let Some(inter) = self.inter {
+            info.set(flag::INTER | flag::SAME_WEIGHT, true);
+            info.set_filters(inter.filters);
+            (info.mode, info.references, info.mv) = (inter.mode, inter.references, inter.mv);
         }
+        info
     }
 
     /// The rows and columns of the block.

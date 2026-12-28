@@ -2,7 +2,7 @@
 
 use super::plan::Coefficient;
 use super::{Block, Tile};
-use crate::block::{mode, BlockSize, TxSize};
+use crate::block::{flag, mode, BlockSize, TxSize};
 use crate::simd::{dispatch, Simd};
 use crate::symbol::SymbolDecoder;
 use crate::tables::qmatrix;
@@ -541,7 +541,7 @@ impl Tile<'_> {
         (row, column): (usize, usize),
         size: TxSize,
     ) -> TxType {
-        let is_inter = block.info.is_inter;
+        let is_inter = block.info.has(flag::INTER);
         let set = type_set(size, is_inter, self.frame.header.reduced_tx_set);
         if plane > 0 {
             if block.lossless {
@@ -552,7 +552,7 @@ impl Tile<'_> {
                 let column = block.column.max(column << self.shift_x);
                 self.tx_types[row % 32][column % 32]
             } else {
-                type_for_mode(block.info.uv_mode)
+                type_for_mode(block.info.uv_mode())
             };
             return if set.contains(&kind) { kind } else { TxType::DctDct };
         }

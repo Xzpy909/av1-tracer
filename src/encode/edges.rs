@@ -2,7 +2,7 @@
 
 use super::palette::Palette;
 use super::plan::{PlannedBlock, Square};
-use crate::block::{mode, BlockSize, TxSize};
+use crate::block::{flag, mode, BlockSize, TxSize};
 use crate::tile::coefficients::{sign_context, zero_context};
 use crate::tile::modes::{mode_context, predict_segment, split_context};
 use crate::tile::palette::merge_colors;
@@ -229,14 +229,14 @@ impl Edges {
             let range = start % 16..start % 16 + length;
             edge.sizes[range.clone()].fill(side.ilog2() as u8);
             edge.luma_modes[range.clone()].fill(info.mode);
-            edge.skips[range.clone()].fill(info.skip);
+            edge.skips[range.clone()].fill(info.has(flag::SKIP));
             edge.segments[range.clone()].fill(Some(block.segment));
             for (sizes, size) in edge.palette_sizes.iter_mut().zip(block.palette_sizes) {
                 sizes[range.clone()].fill(size);
             }
-            let intra_tx_side = if info.is_inter { side } else { tx_side };
+            let intra_tx_side = if info.has(flag::INTER) { side } else { tx_side };
             edge.intra_tx_sizes[range.clone()].fill(intra_tx_side as u8);
-            if !info.is_inter || info.skip {
+            if !info.has(flag::INTER) || info.has(flag::SKIP) {
                 edge.tx_sizes[range].fill(intra_tx_side as u8);
             } else if block.is_lossless {
                 edge.tx_sizes[range].fill(4);

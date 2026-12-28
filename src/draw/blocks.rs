@@ -2,7 +2,7 @@
 
 use super::inter::Predictions;
 use super::Drawing;
-use crate::block::{mode, neighbors, BlockInfo, TxSize};
+use crate::block::{flag, mode, neighbors, BlockInfo, TxSize};
 use crate::grid::Grid;
 use crate::predict::cfl::{luma_end, LumaChanges};
 use crate::predict::intra::{EdgeFilter, IntraMode, IntraPredictor};
@@ -87,7 +87,7 @@ impl<'a> Painter<'a> {
                 self.known.start(superblock, size, (self.rows.end, self.columns.end));
             }
 
-            if block.info.is_inter {
+            if block.info.has(flag::INTER) {
                 self.predict_inter(block, &mut warp_samples);
                 for plane in 0..if block.has_chroma { 3 } else { 1 } {
                     let (shift_x, shift_y) = self.drawing.shifts(plane);
@@ -97,7 +97,7 @@ impl<'a> Painter<'a> {
                 }
             }
             let mut palettes = None;
-            if block.info.palette_sizes != [0; 2] {
+            if block.info.palette_sizes() != [0; 2] {
                 let areas = palette_areas(&block.info, block.uv_size);
                 let indices = areas.map(|(width, height)| take(&mut color_indices, width * height));
                 palettes = Some(Palettes { colors: &take(&mut colors, 1)[0], indices });
@@ -105,7 +105,7 @@ impl<'a> Painter<'a> {
             for transform in take(&mut transforms, block.transforms) {
                 let (plane, size) = (usize::from(transform.plane), transform.size);
                 let place = (usize::from(transform.row), usize::from(transform.column));
-                if !block.info.is_inter {
+                if !block.info.has(flag::INTER) {
                     self.predict_transform(block, plane, place, size, palettes.as_ref());
                     self.known.mark(plane, place, (size.width4(), size.height4()));
                 }
@@ -144,12 +144,12 @@ impl<'a> Painter<'a> {
     ) {
         let kind = plane.min(1);
         match palettes {
-            Some(palettes) if block.info.palette_sizes[kind] > 0 => {
+            Some(palettes) if block.info.palette_sizes()[kind] > 0 => {
                 self.predict_from_palette(block, plane, place, size, palettes);
             }
             _ => {
                 let mode = IntraMode {
-                    mode: [block.info.mode, block.info.uv_mode][kind],
+                    mode: [block.info.mode, block.info.uv_mode()][kind],
                     angle_delta: block.angle_delta[kind],
                     filter: block.filter_intra.filter(|_| plane == 0),
                 };

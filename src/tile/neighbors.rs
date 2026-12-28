@@ -1,7 +1,7 @@
 //! What the blocks above and to the left of a block say about it: they select the probabilities
 //! for how it is predicted.
 
-use crate::block::BlockInfo;
+use crate::block::{flag, BlockInfo};
 use crate::header::{
     ALTREF2_FRAME, ALTREF_FRAME, BWDREF_FRAME, GOLDEN_FRAME, INTRA_FRAME, LAST2_FRAME, LAST3_FRAME,
     LAST_FRAME,
@@ -22,12 +22,12 @@ impl Neighbors {
 
     /// For whether the block has no coefficients.
     pub fn skip_context(&self) -> usize {
-        self.iter().filter(|b| b.skip).count()
+        self.iter().filter(|b| b.has(flag::SKIP)).count()
     }
 
     /// For whether the block uses the two closest frames, without any further details.
     pub fn skip_mode_context(&self) -> usize {
-        self.iter().filter(|b| b.skip_mode).count()
+        self.iter().filter(|b| b.has(flag::SKIP_MODE)).count()
     }
 
     /// For whether the block is predicted from other frames.
@@ -112,13 +112,13 @@ impl Neighbors {
 
     /// For whether two predictions are combined with a mask.
     pub fn mask_context(&self) -> usize {
-        self.sum_of_choices(|b| b.comp_group_idx, 3).min(5)
+        self.sum_of_choices(|b| b.has(flag::MASKED), 3).min(5)
     }
 
     /// For whether two predictions have the same weight. `is_centered` tells whether both frames
     /// are equally far away.
     pub fn weight_context(&self, is_centered: bool) -> usize {
-        self.sum_of_choices(|b| b.compound_idx, 1) + if is_centered { 3 } else { 0 }
+        self.sum_of_choices(|b| b.has(flag::SAME_WEIGHT), 1) + if is_centered { 3 } else { 0 }
     }
 
     /// Counts how often something was chosen. Blocks with one reference frame count as `altref`
@@ -138,7 +138,7 @@ impl Neighbors {
         let filter = |other: Option<BlockInfo>| {
             other
                 .filter(|b| b.references.contains(&references[0]))
-                .map_or(3, |b| usize::from(b.filters[direction]))
+                .map_or(3, |b| usize::from(b.filters()[direction]))
         };
         let context = match (filter(self.left), filter(self.above)) {
             (left, above) if left == above => left,

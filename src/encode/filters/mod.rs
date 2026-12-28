@@ -216,7 +216,7 @@ impl Filters<'_> {
 
     fn frame<'a>(&'a self, header: &'a FrameHeader, cdef: &'a Grid<i8>) -> CodedFrame<'a> {
         let BlockGrids { blocks, tx_sizes } = &self.grids;
-        CodedFrame { sequence: self.sequence, header, blocks, tx_sizes, cdef }
+        CodedFrame { sequence: self.sequence, header, blocks, tx_sizes, cdef, delta_lf: None }
     }
 
     /// The sum of the squared differences between an area of a plane and the source. Each one counts

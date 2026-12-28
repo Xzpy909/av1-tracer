@@ -1,7 +1,7 @@
 //! Reading how each block is predicted.
 
 use super::{Block, Tile};
-use crate::block::{mode, BlockInfo, BlockSize, TxSize};
+use crate::block::{flag, mode, BlockInfo, BlockSize, TxSize};
 use crate::error::{DecodeError, Result};
 use crate::header::{Feature, TxMode};
 
@@ -128,7 +128,7 @@ impl Tile<'_> {
             } else {
                 self.symbols.symbol(&mut modes.uv_mode_without_cfl[usize::from(luma_mode)])
             } as u8;
-            block.info.uv_mode = uv_mode;
+            block.info.set_uv_mode(uv_mode);
             if uv_mode == mode::CFL {
                 block.cfl_alpha = self.read_cfl_alphas();
             }
@@ -139,7 +139,7 @@ impl Tile<'_> {
         if has_angles && largest_side <= 64 && self.frame.header.screen_content {
             self.read_palettes(block);
         }
-        let no_palette = block.info.palette_sizes[0] == 0;
+        let no_palette = block.info.palette_sizes()[0] == 0;
         let allowed = self.frame.sequence.filter_intra && luma_mode == mode::DC && no_palette;
         let modes = &mut self.cdfs.modes;
         if allowed
@@ -178,10 +178,11 @@ impl Tile<'_> {
     pub(super) fn read_skip(&mut self, block: &mut Block) {
         let segmentation = &self.frame.header.segmentation;
         let is_skipped = segmentation.has(block.info.segment_id, Feature::Skip);
-        block.info.skip = segmentation.before_skip && is_skipped || {
+        let skip = segmentation.before_skip && is_skipped || {
             let context = block.neighbors.skip_context();
             self.symbols.flag(&mut self.cdfs.modes.skip[context])
         };
+        block.info.set(flag::SKIP, skip);
     }
 
     fn read_intra_segment(&mut self, block: &mut Block) -> Result<()> {
@@ -200,7 +201,7 @@ impl Tile<'_> {
             _ => None,
         };
         let (predicted, context) = predict_segment(above, left, corner.map(|b| b.segment_id));
-        if block.info.skip {
+        if block.info.has(flag::SKIP) {
             return Ok(predicted);
         }
         let coded = self.symbols.symbol(&mut self.cdfs.modes.segment_id[context]);
@@ -212,7 +213,11 @@ impl Tile<'_> {
     /// Reads which filter to use for the 64x64 samples around a block, once for each of them.
     pub(super) fn read_cdef(&mut self, block: &Block) {
         let header = self.frame.header;
-        if block.info.skip || header.coded_lossless || !self.frame.sequence.cdef || header.intrabc {
+        if block.info.has(flag::SKIP)
+            || header.coded_lossless
+            || !self.frame.sequence.cdef
+            || header.intrabc
+        {
             return;
         }
         let (row, column) = (block.row / 16, block.column / 16);
@@ -227,13 +232,15 @@ impl Tile<'_> {
 
     /// Reads changes of the quantizer and the loop filter, once for each superblock.
     pub(super) fn read_deltas(&mut self, block: &mut Block) {
-        let read = std::mem::take(&mut self.read_deltas);
+        if !std::mem::take(&mut self.read_deltas) {
+            return;
+        }
         let is_superblock = match self.frame.sequence.superblock_128 {
             true => block.info.size == BlockSize::B128x128,
             false => block.info.size == BlockSize::B64x64,
         };
         let deltas = &self.frame.header.deltas;
-        if read && !(is_superblock && block.info.skip) {
+        if !(is_superblock && block.info.has(flag::SKIP)) {
             let modes = &mut self.cdfs.modes;
             let symbols = &mut self.symbols;
             // Values above 2 are written in another way.
@@ -270,7 +277,11 @@ impl Tile<'_> {
                 }
             }
         }
-        block.info.delta_lf = self.delta_lf;
+        if deltas.loop_filter {
+            let count = self.frame.sequence.superblock_size() / 64;
+            let (row, column) = (block.row / 16, block.column / 16);
+            self.output.delta_lf.fill(row..row + count, column..column + count, self.delta_lf);
+        }
     }
 
     /// Reads the sizes of the luma transforms.
@@ -283,7 +294,7 @@ impl Tile<'_> {
         let (row, column) = (block.row, block.column);
         let (width, height) = (size.width4(), size.height4());
         let (above, left) = (self.above.index(0, column), self.left.index(0, row));
-        if select && block.info.is_inter && !block.info.skip {
+        if select && block.info.has(flag::INTER) && !block.info.has(flag::SKIP) {
             for row in (row..row + height).step_by(max.height4()) {
                 for column in (column..column + width).step_by(max.width4()) {
                     self.read_tx_tree(block, row, column, max, 0);
@@ -294,15 +305,15 @@ impl Tile<'_> {
 
         block.tx_size = if block.lossless {
             TxSize::T4x4
-        } else if select && !(block.info.skip && block.info.is_inter) {
+        } else if select && !(block.info.has(flag::SKIP) && block.info.has(flag::INTER)) {
             let modes = &mut self.cdfs.modes;
             let above_width = match block.neighbors.above {
-                Some(b) if b.is_inter => b.size.width(),
+                Some(b) if b.has(flag::INTER) => b.size.width(),
                 Some(_) => usize::from(self.above.tx_sizes[above]),
                 None => 0,
             };
             let left_height = match block.neighbors.left {
-                Some(b) if b.is_inter => b.size.height(),
+                Some(b) if b.has(flag::INTER) => b.size.height(),
                 Some(_) => usize::from(self.left.tx_sizes[left]),
                 None => 0,
             };
@@ -317,7 +328,7 @@ impl Tile<'_> {
             max
         };
         self.set_tx_size(row, column, (width, height), block.tx_size);
-        if block.info.skip && block.info.is_inter {
+        if block.info.has(flag::SKIP) && block.info.has(flag::INTER) {
             self.above.tx_sizes[above..][..width].fill(size.width() as u8);
             self.left.tx_sizes[left..][..height].fill(size.height() as u8);
         }

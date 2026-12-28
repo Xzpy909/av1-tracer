@@ -171,7 +171,8 @@ impl Predictor<'_> {
             return self.follow_camera_roughly(references, area, output);
         }
         let mode = mode::NEAREST_MV;
-        let info = BlockInfo { mode, references, mv, filters, ..BlockInfo::default() };
+        let mut info = BlockInfo { mode, references, mv, ..BlockInfo::default() };
+        info.set_filters(filters);
         self.predict_area(&info, None, area, output, width);
     }
 
@@ -285,7 +286,7 @@ impl Predictor<'_> {
                     warp.predict(&source, place, size, shifts, bit_depth, rounding, output, stride);
                 }
                 _ => {
-                    let motion = motion(self.frame, area, info.mv[0], info.filters);
+                    let motion = motion(self.frame, area, info.mv[0], info.filters());
                     predict(&source, &motion, bit_depth, buffers, rounding, output, stride);
                 }
             }
@@ -307,7 +308,7 @@ impl Predictor<'_> {
         let Room { buffers, parts, .. } = &mut *self.room;
         let key = match warp {
             Some(_) => key(name, Mv::ZERO, [memory::CAMERA; 2], area),
-            None => key(name, mv, info.filters, area),
+            None => key(name, mv, info.filters(), area),
         };
         if let Some(start) = parts.find(key) {
             return start;
@@ -315,7 +316,7 @@ impl Predictor<'_> {
         let length = area.width * area.height;
         let start = parts.add(key, length);
         let source = source(self.frame, name, area.plane);
-        let motion = motion(self.frame, area, mv, info.filters);
+        let motion = motion(self.frame, area, mv, info.filters());
         let bit_depth = self.frame.sequence.info.bit_depth;
         let samples = &mut parts.samples[start..][..length];
         if let Some(warp) = warp {
@@ -388,7 +389,7 @@ impl Predictor<'_> {
             };
             let bit_depth = self.frame.sequence.info.bit_depth;
             let source = source(self.frame, other.references[0], area.plane);
-            let motion = motion(self.frame, part, other.mv[0], other.filters);
+            let motion = motion(self.frame, part, other.mv[0], other.filters());
             let Room { buffers, other: samples, .. } = &mut *self.room;
             let rounding = ToSamples::new(bit_depth);
             predict(&source, &motion, bit_depth, buffers, rounding, samples, part.width);

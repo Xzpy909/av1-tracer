@@ -377,7 +377,7 @@ impl<'a> Predictor<'a, '_> {
             shift_x: self.shifts.0,
             shift_y: self.shifts.1,
             scale: self.drawing.scales[index],
-            filters: self.source.filters,
+            filters: self.source.filters(),
         };
         let bit_depth = self.drawing.sequence.info.bit_depth;
         predict(&self.plane(reference), &motion, bit_depth, buffers, rounding, output, stride);
