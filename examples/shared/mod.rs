@@ -1,5 +1,7 @@
 //! What the programs that encode have in common: reading options, and showing text in a terminal.
 
+mod version;
+
 use std::io::{IsTerminal, Write};
 use std::ops::RangeInclusive;
 use std::process::ExitCode;
@@ -207,7 +209,7 @@ impl Screen {
         let name = self.paint(Style::Strong, &format!("{program} {}", env!("CARGO_PKG_VERSION")));
         let vectors = av1_tracer::vector_instructions();
         let vectors = vectors.map(|name| format!(", {name}")).unwrap_or_default();
-        self.line(&format!("{name}{}, {}{vectors}", commit(), count(threads, "thread")));
+        self.line(&format!("{name}{}, {}{vectors}", version::commit(), count(threads, "thread")));
         if self.is_terminal {
             self.line("");
         }
@@ -248,14 +250,6 @@ fn allow_colors() -> bool {
     std::env::var_os("TERM").is_none_or(|name| name != "dumb")
 }
 
-/// The commit that the program was built from, if it is known.
-fn commit() -> String {
-    match env!("AV1_TRACER_COMMIT") {
-        "" => String::new(),
-        commit => format!(" ({commit})"),
-    }
-}
-
 /// Runs a program. Errors come last, because other programs show only the last lines.
 pub fn run(
     program: &str,
@@ -264,7 +258,7 @@ pub fn run(
 ) -> ExitCode {
     let is_option =
         |names: [&str; 2]| std::env::args().skip(1).any(|a| names.contains(&a.as_str()));
-    let title = format!("{program} {}{}", env!("CARGO_PKG_VERSION"), commit());
+    let title = version::title(program);
     if is_option(["--help", "-h"]) {
         println!("{title}\n{help}");
         return ExitCode::SUCCESS;

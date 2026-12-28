@@ -1,0 +1,22 @@
+# Changes
+
+[What the numbers mean](docs/development.md#versions)
+
+## Unreleased
+
+## 0.2.0 (2026-12-28)
+
+The first version with a number of its own. All builds before it say 0.1.0, so only the commit tells
+them apart. New since the encoder got speed levels:
+
+- Speeds 8 and 9 for the encoder, so the range is 0 to 9
+- Two passes for a bitrate (`--bitrate`, `--pass`, `--stats`), and zones (`--zones`)
+- Film grain in place of lost noise (`--grain`)
+- Palettes and copies for screen recordings, found automatically
+- HDR10, HDR10+ and Dolby Vision metadata in videos
+- Gain maps for HDR screens in AVIF images, also from JPEG photos
+- AVIF images without any loss with a quality of 100. Before, that was only the best lossy quality.
+- AVIF files with overlays, nested grids and other rare parts can be opened
+- `av1enc` and `ppm2avif` show progress and a summary, and have `--quiet`, `--help` and `--version`
+- `av1dec`, `av1info` and `avif2ppm` have `--version`
+- Faster decoding and encoding

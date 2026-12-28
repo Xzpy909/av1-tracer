@@ -4,12 +4,18 @@
 //! output stands for the standard output. Samples with more than 8 bits are written as two bytes,
 //! the lower one first. With `--no-grain`, film grain is left out.
 
+#[path = "shared/version.rs"]
+mod version;
+
 use av1_tracer::{Decoder, Frame, StreamReader};
 use std::collections::VecDeque;
 use std::error::Error;
 use std::io::{BufWriter, Write};
 
 fn main() -> Result<(), Box<dyn Error>> {
+    if version::is_asked("av1dec") {
+        return Ok(());
+    }
     let mut decoder = Decoder::new();
     let mut arguments = std::env::args().skip(1).peekable();
     if arguments.next_if_eq("--no-grain").is_some() {

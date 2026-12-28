@@ -71,7 +71,9 @@ libaom with `tune=iq`, and screenshots 12 to 18 %. Videos with the same PSNR are
 
 ## Development
 
-[How to run the tests](docs/development.md)
+[How to run the tests, and what the version numbers mean](docs/development.md)
+
+[What changed](CHANGELOG.md)
 
 ## Origin
 
