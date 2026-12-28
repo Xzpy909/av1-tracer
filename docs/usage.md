@@ -317,8 +317,9 @@ codegen-units = 1
 lto = "fat"
 ```
 
-Optimizing with a profile of test runs (PGO) brings only another 1 to 3 %. `target-cpu=native` does
-not help, because the library chooses between vector instructions by itself.
+Optimizing with a profile of test runs (PGO) brings only another 1 to 3 %. `target-cpu=native` makes
+encoding 1 to 4 % faster with AVX-512, and does not help otherwise, because the library chooses between
+vector instructions by itself.
 
 Windows takes back a large block of memory as soon as nobody uses it, and the encoder needs many of
 them again for the next frame. `av1enc` keeps them with the allocator in `examples/shared/memory.rs`,
