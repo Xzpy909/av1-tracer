@@ -144,7 +144,7 @@ pub(super) struct Effort {
     /// and the second time.
     pub splits: [Rule; 2],
     /// Whether to find the errors of these blocks by comparing the samples that the decoder will
-    /// get. Those of the coefficients are close.
+    /// get. Otherwise only those of the prediction are exact.
     pub exact_errors: bool,
     /// Whether the costs of bits follow the probabilities, which adapt to what has been decided.
     /// Otherwise they stay the same in each row of superblocks.

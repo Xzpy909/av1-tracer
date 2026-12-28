@@ -4,7 +4,7 @@ use super::memory::{self, Memory};
 use super::motion::FoundMotion;
 use super::prediction::{Predictor, Room};
 use super::results::Entry;
-use super::transform::{Coded, Task};
+use super::transform::Task;
 use super::{Search, Square, SUPERBLOCK_LOG2, WHOLE};
 use crate::block::{mode, BlockInfo, BlockSize, Mv, TxSize};
 use crate::encode::costs::PART_PRICE;
@@ -1028,16 +1028,19 @@ impl Search<'_> {
         let number = self.choose_levels(&task, Effort::MAX_TYPES, limit);
         self.add_levels(&task, number);
         let Entry { best: coded, errors, .. } = *self.results.entry(number);
-        if !self.effort.exact_errors {
-            let Coded { count, bits, first_error, error, .. } = coded;
-            return (Outcome { bits, first_error, error }, count);
-        }
         let [first_error, error] = errors.unwrap_or_else(|| {
             let area = (size.width4(), size.height4());
             let first_error = self.error_cost(plane, place, area) * coded.visibility[0];
-            let error = match coded.count {
-                0 => first_error,
-                _ => self.error_with_levels(&task, number) * coded.visibility[1],
+            let error = if coded.count == 0 {
+                first_error
+            } else if self.effort.exact_errors {
+                self.error_with_levels(&task, number) * coded.visibility[1]
+            } else {
+                // The error of the coefficients has the average weight of the area, but errors are
+                // often larger where they count less. This matters where the levels do not change
+                // much. What they leave elsewhere is about the same everywhere.
+                let share = coded.error / coded.first_error.max(1e-6);
+                coded.error + share * share * (first_error - coded.first_error)
             };
             self.results.entry(number).errors = Some([first_error, error]);
             [first_error, error]
