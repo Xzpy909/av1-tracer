@@ -22,6 +22,7 @@ impl Search<'_> {
     /// Finds the best way to encode a block that can be a copy. Returns the cost, or infinity if
     /// it is more than the limit.
     pub(super) fn search_with_copies(&mut self, block: PlannedBlock, limit: f32) -> f32 {
+        self.inter.start_block();
         let intra = self.rank_luma_modes(&block, f32::INFINITY);
         let copy = self.find_copy(&block).filter(|copy| copy.estimate < FACTOR * intra);
         let area = self.block_area(&block, 0..self.planes.len());

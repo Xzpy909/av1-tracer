@@ -83,6 +83,10 @@ pub(super) struct InterSearch {
     likely: [Names; SUPERBLOCK_LOG2 + 1],
     /// What is known about predictions for the superblock.
     pub memory: Memory,
+    /// The way to predict the current block that looks best, and its luma samples.
+    best: (Option<InterMode>, Box<[u16; 64 * 64]>),
+    /// The lowest cost of the color planes of the current block so far.
+    color_cost: f32,
 }
 
 /// What is known about the predictions of a block from one reference frame.
@@ -98,6 +102,11 @@ struct Single {
     /// The lowest estimate of all ways.
     estimate: f32,
 }
+
+/// Smaller transforms rarely make the cost lower than this part of it.
+const LEAST_SPLIT: f32 = 0.85;
+/// The color planes rarely cost less than this part of what they have cost with another prediction.
+const LEAST_COLOR: f32 = 0.8;
 
 /// Some reference frames, with one bit for each name.
 type Names = u8;
@@ -130,6 +139,8 @@ impl Default for InterSearch {
             found: Box::new([[None; 64]; 8]),
             likely: Default::default(),
             memory: Memory::default(),
+            best: (None, Box::new([0; 64 * 64])),
+            color_cost: 0.0,
         }
     }
 }
@@ -139,6 +150,12 @@ impl InterSearch {
     pub fn clear(&mut self) {
         self.found.fill([None; 64]);
         self.memory.clear();
+    }
+
+    /// Forgets everything about the last block.
+    pub fn start_block(&mut self) {
+        self.candidates.clear();
+        (self.best.0, self.color_cost) = (None, 0.0);
     }
 }
 
@@ -182,7 +199,7 @@ impl Search<'_> {
     /// Finds the best way to encode a block in a frame that has reference frames. Returns the
     /// cost, or infinity if it is more than the limit.
     pub(super) fn search_all_modes(&mut self, block: PlannedBlock, limit: f32) -> f32 {
-        self.inter.candidates.clear();
+        self.inter.start_block();
         let mut ways = std::mem::take(&mut self.inter.ways);
         let samples = block.size.width() * block.size.height();
         let highest = self.effort.blocks.limit(0, limit, samples);
@@ -239,6 +256,7 @@ impl Search<'_> {
             return estimate;
         }
 
+        let mut lowest = f32::INFINITY;
         for (rank, way) in ways.iter_mut().enumerate() {
             let choices =
                 [effort.filters, effort.motion_modes].map(|rule| is_worth(rule, rank, way));
@@ -251,6 +269,11 @@ impl Search<'_> {
             let block = PlannedBlock { inter: Some(way.mode), ..*block };
             self.predict_inter_apart(&block, 0);
             way.estimate = way.bits + self.measure_transforms(&block);
+            if way.estimate < lowest {
+                lowest = way.estimate;
+                self.inter.best.0 = block.inter;
+                std::mem::swap(&mut self.inter.best.1, &mut self.prediction);
+            }
         }
         ways.sort_by(|a, b| a.estimate.total_cmp(&b.estimate));
         estimate
@@ -774,20 +797,27 @@ impl Search<'_> {
             })
         });
 
-        self.predict_inter(&block);
+        self.predict_inter(&block, 0);
         let (place, size) = ((block.row, block.column), block.size.max_tx_size());
-        let mut outcome = self.encode_tree(&mut block, place, size, 0);
+        let luma_limit = self.limit_for_transforms(limit - mode_bits - skip_bits[0]);
+        let mut outcome = self.encode_tree(&mut block, place, size, 0, luma_limit);
         let costs = |outcome: &Outcome| {
             [outcome.cost() + skip_bits[0], outcome.first_error + skip_bits[1]]
                 .map(|cost| mode_bits + cost)
         };
+        let luma = outcome;
         for plane in 1..planes {
             // The color planes only add to the costs.
-            if costs(&outcome).iter().all(|&cost| cost >= limit) {
+            let least = if plane == 1 { LEAST_COLOR * self.inter.color_cost } else { 0.0 };
+            if costs(&outcome).iter().all(|&cost| cost + least >= limit) {
                 return f32::INFINITY;
             }
+            self.predict_inter(&block, plane);
             outcome.add(self.encode_color(&block, plane, start));
         }
+        let color = (outcome.cost() - luma.cost()).min(outcome.first_error - luma.first_error);
+        let known = self.inter.color_cost;
+        self.inter.color_cost = if known > 0.0 { known.min(color) } else { color };
         let [cost, skip_cost] = costs(&outcome);
         if cost.min(skip_cost) >= limit {
             return f32::INFINITY;
@@ -808,10 +838,13 @@ impl Search<'_> {
     fn encode_without_details(&mut self, block: PlannedBlock, limit: f32) -> f32 {
         let inter = Some(self.skip_mode(&block));
         let block = PlannedBlock { skip: true, skip_mode: true, inter, ..block };
-        self.predict_inter(&block);
-        let cost = self.count_bits(|writer| writer.skip(&block)) + self.error(&block);
-        if cost >= limit {
-            return f32::INFINITY;
+        let mut cost = self.count_bits(|writer| writer.skip(&block));
+        for plane in 0..block.planes(self.planes.len()) {
+            self.predict_inter(&block, plane);
+            cost += self.error(&block, plane);
+            if cost >= limit {
+                return f32::INFINITY;
+            }
         }
         self.finish_inter(block);
         cost
@@ -832,20 +865,26 @@ impl Search<'_> {
         self.edges.finish_block(&block, self.frame.shifts(1));
     }
 
-    /// Predicts all planes of a block from other frames.
-    fn predict_inter(&mut self, block: &PlannedBlock) {
-        for plane in 0..block.planes(self.planes.len()) {
-            let (row, column) = self.place_in(plane, block);
-            let samples = &mut self.planes[plane];
-            let stride = samples.stride();
-            let output = samples.tail_mut(row * 4, column * 4);
-            let mut predictor = Predictor {
-                frame: self.frame,
-                surroundings: self.frame.surroundings(&self.tile_rows, &self.columns, &self.blocks),
-                room: &mut self.inter.room,
-            };
-            predictor.predict_plane(block, plane, output, stride);
+    /// Predicts a plane of a block from other frames.
+    fn predict_inter(&mut self, block: &PlannedBlock, plane: usize) {
+        let (row, column) = self.place_in(plane, block);
+        let samples = &mut self.planes[plane];
+        let stride = samples.stride();
+        let output = samples.tail_mut(row * 4, column * 4);
+        if plane == 0 && block.inter == self.inter.best.0 {
+            let width = block.size.width();
+            let rows = self.inter.best.1.chunks_exact(width).take(block.size.height());
+            for (output, row) in output.chunks_mut(stride).zip(rows) {
+                output[..width].copy_from_slice(row);
+            }
+            return;
         }
+        let mut predictor = Predictor {
+            frame: self.frame,
+            surroundings: self.frame.surroundings(&self.tile_rows, &self.columns, &self.blocks),
+            room: &mut self.inter.room,
+        };
+        predictor.predict_plane(block, plane, output, stride);
     }
 
     /// The position of a block in units of 4 samples of a plane.
@@ -854,27 +893,34 @@ impl Search<'_> {
         (block.row >> shift_y, block.column >> shift_x)
     }
 
-    /// What the errors in a block cost, as far as it is inside of the frame.
-    fn error(&self, block: &PlannedBlock) -> f32 {
-        let planes = 0..block.planes(self.planes.len());
-        let costs = planes.map(|plane| {
-            let (row, column) = self.place_in(plane, block);
-            let end = self.frame.plane_end4(plane);
-            let size = block.plane_size(plane);
-            let size = (size.width4().min(end.1 - column), size.height4().min(end.0 - row));
-            self.error_cost(plane, (row, column), size)
-        });
-        costs.sum()
+    /// What the errors in a plane of a block cost, as far as it is inside of the frame.
+    fn error(&self, block: &PlannedBlock, plane: usize) -> f32 {
+        let (row, column) = self.place_in(plane, block);
+        let end = self.frame.plane_end4(plane);
+        let size = block.plane_size(plane);
+        let size = (size.width4().min(end.1 - column), size.height4().min(end.0 - row));
+        self.error_cost(plane, (row, column), size)
+    }
+
+    /// The limit for the cost of transforms. Above it, not all ways to encode them are tried.
+    /// Copies have none, because small transforms and rare types can save a lot in screenshots.
+    fn limit_for_transforms(&self, limit: f32) -> f32 {
+        match self.frame.copies {
+            Some(_) => f32::INFINITY,
+            None => limit,
+        }
     }
 
     /// Finds the best way to split a luma transform of an inter block, and adds the result to the
-    /// plan. `number` is 0 for the largest transform, and 1 to 4 for the parts of it.
+    /// plan. `number` is 0 for the largest transform, and 1 to 4 for the parts of it. If the cost
+    /// is clearly more than the limit, it can be higher than necessary.
     fn encode_tree(
         &mut self,
         block: &mut PlannedBlock,
         place: (usize, usize),
         size: TxSize,
         number: usize,
+        limit: f32,
     ) -> Outcome {
         let frame_size = &self.frame.header.size;
         if place.0 >= frame_size.mi_rows || place.1 >= frame_size.mi_cols {
@@ -882,14 +928,14 @@ impl Search<'_> {
         }
         let depth = usize::from(number > 0);
         let (edges, start) = (self.edges, self.plan.mark());
-        let (mut whole, count) = self.encode_rest(block, 0, place, size, TxType::DctDct);
+        let (mut whole, count) = self.encode_rest(block, 0, place, size, TxType::DctDct, limit);
         whole.bits += self.count_bits(|writer| writer.tx_split(block, place, size, depth, false));
         // Large transforms have only the lower half of the frequencies.
         let is_cut = size.longer() == 4;
         let samples = size.width() * size.height();
         let can_split =
             size != TxSize::T4x4 && self.effort.splits[depth].allows(whole.cost(), samples);
-        if !can_split || count == 0 && !is_cut {
+        if !can_split || count == 0 && !is_cut || whole.cost() * LEAST_SPLIT > limit {
             return whole;
         }
 
@@ -898,9 +944,10 @@ impl Search<'_> {
         let bits = self.count_bits(|writer| writer.tx_split(block, place, size, depth, true));
         let mut split = Outcome { bits, ..Outcome::default() };
         for (i, (place, part)) in parts(place, size).enumerate() {
+            let limit = self.limit_for_transforms(limit.min(whole.cost()) - split.cost());
             split.add(match depth {
-                0 => self.encode_tree(block, place, part, i + 1),
-                _ => self.encode_part(block, place, part),
+                0 => self.encode_tree(block, place, part, i + 1, limit),
+                _ => self.encode_part(block, place, part, limit),
             });
             if split.cost() >= whole.cost() {
                 break;
@@ -925,12 +972,13 @@ impl Search<'_> {
         block: &PlannedBlock,
         place: (usize, usize),
         size: TxSize,
+        limit: f32,
     ) -> Outcome {
         let frame_size = &self.frame.header.size;
         if place.0 >= frame_size.mi_rows || place.1 >= frame_size.mi_cols {
             return Outcome::default();
         }
-        self.encode_rest(block, 0, place, size, TxType::DctDct).0
+        self.encode_rest(block, 0, place, size, TxType::DctDct, limit).0
     }
 
     /// Encodes the transforms of a color plane. `start` is where those of the block start in the
@@ -943,7 +991,7 @@ impl Search<'_> {
             let row = luma_place(place.0, block.row, shifts.1);
             let column = luma_place(place.1, block.column, shifts.0);
             let kind = self.type_of_luma(block, (row, column), start);
-            outcome.add(self.encode_rest(block, plane, place, size, kind).0);
+            outcome.add(self.encode_rest(block, plane, place, size, kind, f32::INFINITY).0);
         }
         outcome
     }
@@ -970,13 +1018,14 @@ impl Search<'_> {
         place: (usize, usize),
         size: TxSize,
         color_type: TxType,
+        limit: f32,
     ) -> (Outcome, usize) {
         let (y, x) = (place.0 * 4, place.1 * 4);
         let (source, predicted) = (&self.frame.source[plane], &self.planes[plane]);
         let samples = (source.tail(y, x), source.stride());
         self.coder.subtract(samples, (predicted.tail(y, x), predicted.stride()), size);
         let task = self.task(block, plane, place, size, color_type);
-        let number = self.choose_levels(&task, Effort::MAX_TYPES, f32::INFINITY);
+        let number = self.choose_levels(&task, Effort::MAX_TYPES, limit);
         self.add_levels(&task, number);
         let Entry { best: coded, errors, .. } = *self.results.entry(number);
         if !self.effort.exact_errors {
