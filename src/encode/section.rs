@@ -247,12 +247,18 @@ impl Section {
 
     /// Chooses how well the parts of a frame should look. `position` is that in the group, and the
     /// frame before the group has the position 0.
-    fn choose_quality(&self, index: usize, position: usize, threads: &Threads) -> FrameQuality {
+    fn choose_quality(
+        &self,
+        index: usize,
+        position: usize,
+        level: usize,
+        threads: &Threads,
+    ) -> FrameQuality {
         /// The size of the steps for parts that no other frames depend on, compared with those of
         /// the setting.
-        const FACTOR: f32 = 1.25;
+        const FACTOR: f32 = 1.12;
         let importance = self.importance.get().expect("frames wait for this");
-        let importance = importance::weights(&importance[position]);
+        let importance = importance::weights(&importance[position], level);
         let bit_depth = self.sequence.info.bit_depth;
         let step = self.step * FACTOR;
         let mut weights = visibility::weights(&self.frames[index], visibility::VIDEO, threads);
@@ -315,7 +321,7 @@ impl Section {
     /// Encodes the first frame without any others.
     fn encode_key_frame(&self, planned: &PlannedFrame, threads: &Threads) -> Encoded {
         let sequence = &self.sequence;
-        let mut quality = self.choose_quality(0, 0, threads);
+        let mut quality = self.choose_quality(0, 0, 0, threads);
         quality.noise = self.find_noise(threads);
         let cleaned = self.clean(0, quality.base, threads);
         let original = cleaned.as_ref().unwrap_or(&self.frames[0]);
@@ -355,7 +361,7 @@ impl Section {
         let references = frame.references.map(|planned| {
             planned.map(|planned| planned.stored().expect("frames wait for others").clone())
         });
-        let quality = self.choose_quality(frame.index, frame.index + 1, threads);
+        let quality = self.choose_quality(frame.index, frame.index + 1, frame.level, threads);
         let sequence = &self.sequence;
         // Not many others depend on frames of higher levels.
         let is_cleaned = frame.level <= BASE_LEVEL;
@@ -439,7 +445,7 @@ impl Work {
     /// metadata, and with a guess for frames that were left out.
     pub fn finish(self, packets: &mut Vec<Packet>) -> usize {
         /// How large a frame that no others depend on is, compared with those of the level below.
-        const LEAF_SIZE: f32 = 0.55;
+        const LEAF_SIZE: f32 = 0.64;
         self.importance.finish();
         let mut size = 0;
         // The number of bytes and of frames on each level

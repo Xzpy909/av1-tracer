@@ -5,7 +5,8 @@
 //! those for things that are only seen once.
 
 use super::frame::Original;
-use super::group::{steps, Step};
+use super::group::{steps, Step, BASE_LEVEL};
+use super::logarithm::{exp2, log2};
 use super::motion::{guess_motion, Guesses, MovedBlock, Offset, WholeSamples};
 use super::pyramid::difference_from_average;
 use super::quality::geometric_average;
@@ -220,12 +221,20 @@ fn compare_average(
     difference_from_average((plane.tail(y, x), plane.stride), moved) as f32
 }
 
-/// How much errors matter in each block, given how important the blocks are.
-pub(super) fn weights(importance: &Importance) -> Grid<f32> {
-    // Differences inside of a frame bring less than those between frames.
+/// How much errors matter in each block of a frame, given how important the blocks are. `level` is
+/// that of the frame in its group.
+pub(super) fn weights(importance: &Importance, level: usize) -> Grid<f32> {
+    /// Parts that are twice as important get smaller errors, but not half of them. This is the power
+    /// for the importance of a block itself, and the same for the average of the frame, because
+    /// differences inside of a frame bring less than those between frames.
+    const POWER: f32 = 0.4;
+    // Many more groups can depend on the last frame of a group than only the next one.
+    let share = if level == BASE_LEVEL { 1.0 } else { 0.87 };
     let average = geometric_average(importance);
     let mut output = importance.clone();
-    output.data_mut().iter_mut().for_each(|value| *value = (*value * average).sqrt());
+    for value in output.data_mut() {
+        *value = (share * exp2(POWER * log2(*value * average))).max(1.0);
+    }
     output
 }
 
@@ -261,8 +270,8 @@ mod tests {
         // The last frame of the group matters more if there is another group.
         assert!(comparison.importance(true)[8][(3, 1)] > importance[8][(3, 1)] + 3.0);
 
-        let weights = weights(&importance[0]);
-        assert!(weights[(3, 1)] > 1.8 * weights[(3, 6)] && weights[(3, 6)] > 1.0);
+        let weights = weights(&importance[0], 0);
+        assert!(weights[(3, 1)] > 1.6 * weights[(3, 6)] && weights[(3, 6)] > 1.0);
     }
 
     #[test]

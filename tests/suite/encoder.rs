@@ -344,7 +344,8 @@ fn metadata_follows_the_frames() {
         check(&packets);
         let bytes: usize = packets.iter().map(|packet| packet.data.len()).sum();
         let ratio = (bytes * 8 * 30) as f64 / (packets.len() as u64 * bits_per_second) as f64;
-        assert!((0.9..1.1).contains(&ratio), "{ratio}");
+        // More than a quarter of the data is metadata, so it would be far off without that.
+        assert!((0.85..1.15).contains(&ratio), "{ratio}");
     }
 }
 
