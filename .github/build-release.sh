@@ -32,7 +32,9 @@ mkdir -p "dist/$folder"
 for program in $programs; do
     cp "$target/release/examples/$program$end" "dist/$folder/"
 done
-cp LICENSE-APACHE LICENSE-MIT CHANGELOG.md "dist/$folder/"
+cp LICENSE-APACHE LICENSE-MIT NOTICE CHANGELOG.md "dist/$folder/"
+# The programs contain parts of the standard library of Rust, which has licenses of its own.
+cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "dist/$folder/LICENSES-rust.html"
 
 # The usual programs run everywhere. They also tell whether this computer can run those for AVX-512.
 work=$target/check
