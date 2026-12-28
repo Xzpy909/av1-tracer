@@ -4,12 +4,13 @@
 
 ## Unreleased
 
+- Each version has a codename, which all programs show next to the number
 - Faster decoding of videos, most of all with 8 bits, which also need less memory
 - `Plane::rows_of_bytes` gives the samples of decoded videos with 8 bits as bytes
 - Faster encoding of videos, for files of about the same size
 - Slightly smaller photos and videos that look the same
 
-## 0.2.0 (2026-12-28)
+## 0.2.0 "First Light" (2026-12-28)
 
 The first version with a number of its own. All builds before it say 0.1.0, so only the commit tells
 them apart. New since the encoder got speed levels:
