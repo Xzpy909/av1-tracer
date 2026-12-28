@@ -239,7 +239,7 @@ impl Decoder {
             ObuKind::TileList => {
                 return Err(DecodeError::Unsupported("large scale tile decoding"));
             }
-            ObuKind::Other => {}
+            ObuKind::Metadata | ObuKind::Other => {}
         }
         Ok(())
     }

@@ -8,6 +8,7 @@
 //! quality a bit if needed.
 
 use super::effort::FIRST_PASS;
+use super::hdr;
 use super::quality::step_size;
 use super::zones::{quality_at, ZoneQuality};
 use super::{Encoder, EncoderSettings, Progress};
@@ -48,7 +49,7 @@ pub(super) struct Measured {
     pub is_key: bool,
     /// The size of the steps between levels, in samples with 8 bits.
     pub step: f32,
-    /// The number of bytes.
+    /// The number of bytes without metadata.
     pub size: f32,
 }
 
@@ -201,7 +202,10 @@ impl FirstPass {
         let mut encoder = Encoder::new(settings)?;
         encoder.settings.speed = FIRST_PASS;
         encoder.settings.film_grain = 0;
-        encoder.rate = Rate::Measured(Vec::new(), frame_bytes(bits_per_second, frame_rate));
+        // Metadata has the same size at all qualities, so it only leaves less for the frames.
+        let bytes = frame_bytes(bits_per_second, frame_rate);
+        let bytes = (bytes - hdr::average_size(&encoder.settings)).max(1.0);
+        encoder.rate = Rate::Measured(Vec::new(), bytes);
         Ok(FirstPass { encoder, size: (0, 0), bits_per_second, frame_rate })
     }
 
@@ -415,7 +419,7 @@ pub(super) struct Budget {
     scenes: Vec<usize>,
     /// The number of frames in the video.
     frames: usize,
-    /// The number of bytes that the video should have.
+    /// The number of bytes that the video should have without metadata.
     wanted: f64,
     /// What all sections from each one on need.
     rest: Vec<Needs>,
@@ -453,12 +457,13 @@ impl Budget {
             }
             rest[i] = needs;
         }
+        let wanted = frame_bytes(analysis.bits_per_second, analysis.frame_rate) * frames as f64;
         Budget {
             size: analysis.size,
             sections,
             scenes,
             frames,
-            wanted: frame_bytes(analysis.bits_per_second, analysis.frame_rate) * frames as f64,
+            wanted: wanted - hdr::size(settings, frames) as f64,
             rest,
             expected: Vec::new(),
             done: Vec::new(),

@@ -3,8 +3,8 @@
 use crate::damage::Random;
 use crate::videos::{decode, raw_samples, video};
 use av1_tracer::{
-    Analysis, ChromaLayout, ColorInfo, EncodeError, Encoder, EncoderSettings, FirstPass, Frame,
-    IvfWriter, Packet, Zone, ZoneQuality,
+    Analysis, ChromaLayout, ColorInfo, ContentLight, DolbyVision, EncodeError, Encoder,
+    EncoderSettings, FirstPass, Frame, Hdr10Plus, IvfWriter, Packet, Zone, ZoneQuality,
 };
 
 /// Videos in all formats: with 8 bits, 10 bits, 12 bits and 4:2:2, 4:4:4, and without color.
@@ -253,6 +253,99 @@ fn zones_change_the_quality() {
     assert!(more[1] > 1.5 * usual[1], "{usual:?}, {more:?}");
     assert!((more[0] / usual[0] - 1.0).abs() < 0.1, "{usual:?}, {more:?}");
     assert!(fewer[1] < 0.7 * usual[1] && fewer[0] > 1.3 * usual[0], "{usual:?}, {fewer:?}");
+}
+
+/// The kind and the content of each unit in a packet.
+fn units(mut packet: &[u8]) -> Vec<(u8, &[u8])> {
+    let mut units = Vec::new();
+    while let Some((&header, mut rest)) = packet.split_first() {
+        let (mut size, mut shift) = (0, 0);
+        while let Some((&byte, after)) = rest.split_first() {
+            rest = after;
+            size |= usize::from(byte & 0x7f) << shift;
+            shift += 7;
+            if byte < 0x80 {
+                break;
+            }
+        }
+        let (content, after) = rest.split_at(size);
+        units.push((header >> 3, content));
+        packet = after;
+    }
+    units
+}
+
+/// HDR10+ metadata for so many frames. The largest value of red is different in each of them.
+fn hdr10_plus(frames: usize) -> Hdr10Plus {
+    let frame = |number: usize| {
+        format!(
+            r#"{{"LuminanceParameters": {{"AverageRGB": 1, "MaxScl": [{number}, 0, 0],
+                "LuminanceDistributions": {{"DistributionIndex": [99],
+                "DistributionValues": [5]}}}}}}"#
+        )
+    };
+    let list: Vec<String> = (0..frames).map(frame).collect();
+    Hdr10Plus::from_json(&format!(r#"{{"SceneInfo": [{}]}}"#, list.join(","))).unwrap()
+}
+
+/// Metadata is right before the frame that it belongs to, although frames are encoded in another
+/// order. It changes nothing about the frames.
+#[test]
+fn metadata_follows_the_frames() {
+    let frames = scenes();
+    let mut settings = settings(110);
+    settings.speed = 9;
+    settings.key_distance = 37;
+    settings.zones = vec![Zone { first: 11, last: 13, quality: ZoneQuality::Percent(150) }];
+    let usual = encode_video(&frames, settings.clone());
+    settings.content_light = Some(ContentLight { max_pixel: 1000, max_frame_average: 400 });
+    // There is less metadata than frames.
+    settings.hdr10_plus = Some(hdr10_plus(85));
+    let dolby_vision = DolbyVision::from_rpu(include_bytes!("../data/dolby-vision.rpu")).unwrap();
+    settings.dolby_vision = Some(dolby_vision);
+
+    let check = |packets: &[Packet]| {
+        let mut last = Vec::new();
+        for (number, packet) in packets.iter().enumerate() {
+            let units = units(&packet.data);
+            let is_key = packet.contents.iter().any(|frame| frame.layer == 0);
+            let light = [1, 3, 0xe8, 1, 0x90, 0x80];
+            assert_eq!(units.contains(&(5, &light)), is_key, "frame {number}");
+            let [.., hdr10_plus, dolby_vision, shown] = units[..] else { panic!() };
+            assert!(matches!(shown.0, 3 | 6), "frame {number}");
+            assert!(dolby_vision.0 == 5 && dolby_vision.1.starts_with(&[4, 0xb5, 0, 0x3b]));
+            assert!(hdr10_plus.0 == 5 && hdr10_plus.1.starts_with(&[4, 0xb5, 0, 0x3c]));
+            // Behind 8 bytes for the format and 30 bits, there are 17 bits for red.
+            let bytes = hdr10_plus.1[8..16].try_into().unwrap();
+            let red = u64::from_be_bytes(bytes) << 30 >> 47;
+            assert_eq!(red, number.min(84) as u64);
+            if number > 4 {
+                assert!(dolby_vision.1 == last, "frame {number}");
+            }
+            last = dolby_vision.1.to_vec();
+        }
+    };
+    let packets = encode_video(&frames, settings.clone());
+    check(&packets);
+    let decoded = decode(&ivf(&frames[0], &packets)).unwrap();
+    for ((usual, packet), decoded) in usual.iter().zip(&packets).zip(&decoded) {
+        assert!(raw_samples(&packet.frame) == raw_samples(&usual.frame));
+        assert!(raw_samples(&packet.frame) == raw_samples(decoded));
+    }
+
+    // Metadata is a part of the bitrate, also if the first pass does not know it.
+    let mut without = settings.clone();
+    (without.hdr10_plus, without.dolby_vision) = (None, None);
+    let bits_per_second = 200_000;
+    for first_settings in [&settings, &without] {
+        let analysis = analyze(&frames, first_settings, bits_per_second);
+        let encoder = Encoder::with_analysis(settings.clone(), &analysis).unwrap();
+        let packets = encode_with(encoder, &frames);
+        check(&packets);
+        let bytes: usize = packets.iter().map(|packet| packet.data.len()).sum();
+        let ratio = (bytes * 8 * 30) as f64 / (packets.len() as u64 * bits_per_second) as f64;
+        assert!((0.9..1.1).contains(&ratio), "{ratio}");
+    }
 }
 
 /// Threads may still be busy when nobody needs the results any more.

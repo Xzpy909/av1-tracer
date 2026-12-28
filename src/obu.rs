@@ -15,7 +15,9 @@ pub(crate) enum ObuKind {
     /// A copy of the frame header that was already sent.
     RedundantFrameHeader,
     TileList,
-    /// Metadata, padding and kinds that are not defined yet. These are skipped.
+    /// Facts for screens, for example HDR10+ and Dolby Vision. The decoder skips them.
+    Metadata,
+    /// Padding and kinds that are not defined yet. These are skipped.
     Other,
 }
 
@@ -43,6 +45,7 @@ pub(crate) fn read_obu(data: &[u8]) -> Result<(Obu<'_>, &[u8])> {
         2 => ObuKind::TemporalDelimiter,
         3 => ObuKind::FrameHeader,
         4 => ObuKind::TileGroup,
+        5 => ObuKind::Metadata,
         6 => ObuKind::Frame,
         7 => ObuKind::RedundantFrameHeader,
         8 => ObuKind::TileList,

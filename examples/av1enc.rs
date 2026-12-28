@@ -13,11 +13,14 @@
 //! It shows how far it is, and at the end how large the video is and which frames need the most data.
 //! `--help` explains the options.
 
+#[path = "shared/color.rs"]
+mod color;
 mod shared;
 
 use av1_tracer::{
-    Analysis, ChromaLayout, ChromaPosition, ColorInfo, EncodeError, EncodedFrame, Encoder,
-    EncoderSettings, FirstPass, Frame, IvfWriter, Packet, StreamInfo, Zone, ZoneQuality,
+    Analysis, ChromaLayout, ChromaPosition, ColorInfo, ContentLight, DolbyVision, EncodeError,
+    EncodedFrame, Encoder, EncoderSettings, FirstPass, Frame, Hdr10Plus, IvfWriter, Packet,
+    StreamInfo, Zone, ZoneQuality,
 };
 use shared::{clock, count, duration, file_error, layout_name, size, Arguments, Screen, Style};
 use std::fs::File;
@@ -29,7 +32,7 @@ use std::time::Instant;
 const NAME: &str = "av1enc";
 
 /// All options, and whether there is a value behind them.
-const OPTIONS: [(&str, bool); 11] = [
+const OPTIONS: [(&str, bool); 20] = [
     ("--quantizer", true),
     ("--speed", true),
     ("--bits", true),
@@ -39,6 +42,15 @@ const OPTIONS: [(&str, bool); 11] = [
     ("--bitrate", true),
     ("--pass", true),
     ("--stats", true),
+    ("--primaries", true),
+    ("--transfer", true),
+    ("--matrix", true),
+    ("--range", true),
+    ("--chroma", true),
+    ("--master-display", true),
+    ("--max-cll", true),
+    ("--hdr10plus", true),
+    ("--dolby-vision", true),
     ("--frames", true),
     ("--quiet", false),
 ];
@@ -65,6 +77,23 @@ Size
   --pass 1|2          Only one of the two passes, for piped videos. The first
                       one has no OUTPUT
   --stats FILE        Where pass 1 stores what pass 2 needs
+
+Color, which y4m files say nothing about. For HDR10:
+--primaries bt2020 --transfer pq --matrix bt2020nc --chroma topleft
+  --primaries NAME    For example bt709, bt2020 or smpte432
+  --transfer NAME     For example bt709, pq or hlg
+  --matrix NAME       For example bt709, bt2020nc or ictcp
+  --range limited|full
+  --chroma left|topleft
+                      Where the color samples lie
+
+HDR metadata
+  --master-display G(X,Y)B(X,Y)R(X,Y)WP(X,Y)L(MAX,MIN)
+                      The screen that the video was made on
+  --max-cll MAX,AVERAGE
+                      Brightest pixel and brightest frame (MaxCLL and MaxFALL)
+  --hdr10plus FILE    JSON file of hdr10plus_tool
+  --dolby-vision FILE RPU file of dovi_tool. Nothing in it is changed
 
 Output
   --frames NUMBER     Length of a piped video, to show the time left
@@ -101,6 +130,7 @@ fn run(screen: &mut Screen) -> Result<(), String> {
     if let Some(zones) = arguments.text("--zones") {
         settings.zones = read_zones(zones)?;
     }
+    read_hdr(&arguments, &mut settings)?;
     let is_quiet = arguments.has("--quiet");
     let passes = Passes::read(&arguments)?;
     if let Passes::First { bitrate, stats } = passes {
@@ -109,6 +139,7 @@ fn run(screen: &mut Screen) -> Result<(), String> {
         if !is_quiet {
             show_input(screen, &settings, input, &video, expected);
         }
+        // The second pass warns about metadata.
         let start = Instant::now();
         let analysis = analyze(screen, &mut video, &settings, bitrate, expected, is_quiet)?;
         std::fs::write(stats, analysis.to_string())
@@ -151,6 +182,11 @@ fn run(screen: &mut Screen) -> Result<(), String> {
     if !is_quiet {
         show_input(screen, &settings, input, &video, expected);
     }
+    warn(screen, wrong_color(&settings, &video.color));
+    warn(screen, wrong_profile(&settings));
+    // Often there is another number of frames only because the metadata is for another video.
+    let mut lengths = expected.map_or(Vec::new(), |expected| wrong_lengths(&settings, expected));
+    warn(screen, lengths.clone());
     let start = Instant::now();
     if let Passes::Both { bitrate } = passes {
         let found = analyze(screen, &mut video, &settings, bitrate, expected, is_quiet)?;
@@ -216,6 +252,10 @@ fn run(screen: &mut Screen) -> Result<(), String> {
 
     let seconds = start.elapsed().as_secs_f64();
     let results = results.into_inner().unwrap_or_else(PoisonError::into_inner);
+    // The length of a piped video is known only now.
+    let known = std::mem::replace(&mut lengths, wrong_lengths(&settings, results.frames));
+    lengths.retain(|text| !known.contains(text));
+    warn(screen, lengths);
     if is_quiet {
         let Results { frames, bytes, .. } = results;
         screen.line(&format!("{frames} frames, {bytes} bytes in {seconds:.2} seconds"));
@@ -223,6 +263,124 @@ fn run(screen: &mut Screen) -> Result<(), String> {
         results.show(screen, seconds, &video, bitrate);
     }
     Ok(())
+}
+
+/// Reads the options for HDR metadata, and the files that belong to them.
+fn read_hdr(arguments: &Arguments, settings: &mut EncoderSettings) -> Result<(), String> {
+    if let Some(text) = arguments.text("--master-display") {
+        settings.mastering_display =
+            Some(text.parse().map_err(|error| format!("--master-display: {}", reason(&error)))?);
+    }
+    if let Some(text) = arguments.text("--max-cll") {
+        let numbers = text.split_once(',');
+        let numbers = numbers.map(|(a, b)| (a.trim().parse(), b.trim().parse()));
+        let Some((Ok(max_pixel), Ok(max_frame_average))) = numbers else {
+            return Err(format!("--max-cll needs two numbers like 1000,400, not {text}"));
+        };
+        settings.content_light = Some(ContentLight { max_pixel, max_frame_average });
+    }
+    if let Some(path) = arguments.text("--hdr10plus") {
+        let text = std::fs::read(path).map_err(|error| file_error("open", path, &error))?;
+        let metadata = Hdr10Plus::from_json(&String::from_utf8_lossy(&text))
+            .map_err(|error| format!("{path}: {}", reason(&error)))?;
+        settings.hdr10_plus = Some(metadata);
+    }
+    if let Some(path) = arguments.text("--dolby-vision") {
+        let file = std::fs::read(path).map_err(|error| file_error("open", path, &error))?;
+        let metadata =
+            DolbyVision::from_rpu(&file).map_err(|error| format!("{path}: {}", reason(&error)))?;
+        settings.dolby_vision = Some(metadata);
+    }
+    Ok(())
+}
+
+/// What is wrong with a file or an option, without the words for frames that cannot be encoded.
+fn reason(error: &EncodeError) -> String {
+    match error {
+        EncodeError::Invalid(what) => what.to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Changes what the input says about colors.
+fn read_color(arguments: &Arguments, color: &mut ColorInfo) -> Result<(), String> {
+    for (option, names, number) in [
+        ("--primaries", color::PRIMARIES, &mut color.primaries),
+        ("--transfer", color::TRANSFERS, &mut color.transfer),
+        ("--matrix", color::MATRICES, &mut color.matrix),
+    ] {
+        if let Some(text) = arguments.text(option) {
+            *number = color::number(option, names, text)?;
+        }
+    }
+    match arguments.text("--range") {
+        None => {}
+        Some("limited") => color.full_range = false,
+        Some("full") => color.full_range = true,
+        Some(text) => return Err(format!("--range is limited or full, not {text}")),
+    }
+    match arguments.text("--chroma") {
+        None => {}
+        Some("left") => color.chroma_position = ChromaPosition::Vertical,
+        Some("topleft") => color.chroma_position = ChromaPosition::Colocated,
+        Some(text) => return Err(format!("--chroma is left or topleft, not {text}")),
+    }
+    Ok(())
+}
+
+fn warn(screen: &mut Screen, texts: impl IntoIterator<Item = String>) {
+    for text in texts {
+        let name = screen.paint(Style::Bad, "Warning:");
+        screen.line(&format!("{name} {text}"));
+    }
+}
+
+/// HDR metadata is of no use if players take the video for a normal one.
+fn wrong_color(settings: &EncoderSettings, color: &ColorInfo) -> Option<String> {
+    let EncoderSettings { mastering_display, content_light, hdr10_plus, dolby_vision, .. } =
+        settings;
+    // Profile 5 has its own colors, which have no number.
+    let own_colors = dolby_vision.as_ref().is_some_and(|metadata| metadata.profile() == Some(5));
+    let has_metadata = mastering_display.is_some()
+        || content_light.is_some()
+        || hdr10_plus.is_some()
+        || dolby_vision.is_some();
+    (has_metadata && !own_colors && color.transfer == 2).then(|| {
+        "the video does not say that it is HDR. It usually needs\n\
+         --primaries bt2020 --transfer pq --matrix bt2020nc"
+            .to_string()
+    })
+}
+
+fn wrong_profile(settings: &EncoderSettings) -> Option<String> {
+    let profile = settings.dolby_vision.as_ref()?.profile()?;
+    matches!(profile, 4 | 7).then(|| {
+        format!(
+            "the Dolby Vision metadata has profile {profile}, for videos with two layers.\n\
+             AV1 has only one, so the colors can be wrong. This makes metadata that fits:\n\
+             dovi_tool -m 2 extract-rpu"
+        )
+    })
+}
+
+/// Tells if there is metadata for more or fewer frames than the video has.
+fn wrong_lengths(settings: &EncoderSettings, frames: usize) -> Vec<String> {
+    let hdr10_plus = settings.hdr10_plus.as_ref().map(|metadata| ("HDR10+", metadata.frames()));
+    let dolby_vision =
+        settings.dolby_vision.as_ref().map(|metadata| ("Dolby Vision", metadata.frames()));
+    let all = hdr10_plus.into_iter().chain(dolby_vision);
+    let wrong = all.filter(|&(_, length)| length != frames);
+    let explain = |(name, length)| {
+        format!(
+            "the {name} metadata is for {}, but the video has {frames}.\n{}",
+            count(length, "frame"),
+            match length < frames {
+                true => "The last frames all get the same.",
+                false => "The rest of it is left out.",
+            }
+        )
+    };
+    wrong.map(explain).collect()
 }
 
 /// How often to go through the video, and what is known before.
@@ -314,7 +472,8 @@ fn open_video(
             (Box::new(file), size)
         }
     };
-    let video = RawVideo::open(BufReader::new(reader), input)?;
+    let mut video = RawVideo::open(BufReader::new(reader), input)?;
+    read_color(arguments, &mut video.color)?;
     let expected = arguments.number("--frames", 1..=usize::MAX)?;
     let expected = expected.or(video.count_frames(file_size));
     Ok((video, expected))
@@ -399,6 +558,15 @@ fn describe_settings(settings: &EncoderSettings, bitrate: Option<f64>) -> String
     }
     if settings.film_grain > 0 {
         text += &format!(", film grain {} %", settings.film_grain);
+    }
+    for (name, is_there) in [
+        ("HDR10", settings.mastering_display.is_some() || settings.content_light.is_some()),
+        ("HDR10+", settings.hdr10_plus.is_some()),
+        ("Dolby Vision", settings.dolby_vision.is_some()),
+    ] {
+        if is_there {
+            text += &format!(", {name}");
+        }
     }
     text
 }
@@ -797,6 +965,53 @@ mod tests {
         for text in wrong.into_iter().chain(["0,9,c=1", "0,9,q=60,b=2", "0,9,q=60/", "-1,9,b=2"]) {
             assert!(read_zones(text).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn colors_have_names_and_numbers() {
+        let color = |arguments: &[&str]| {
+            let mut color = ColorInfo { full_range: true, ..ColorInfo::default() };
+            read_color(&read(arguments).unwrap(), &mut color).map(|_| color)
+        };
+        let names = ["--primaries=bt2020", "--transfer=smpte2084", "--matrix=bt2020nc"];
+        let hdr = ColorInfo { full_range: true, ..ColorInfo::HDR };
+        assert_eq!(color(&names), Ok(hdr));
+        assert_eq!(color(&["--primaries=9", "--transfer=16", "--matrix=9"]), Ok(hdr));
+        let rest = color(&["--range", "limited", "--chroma", "topleft"]).unwrap();
+        let chroma_position = ChromaPosition::Colocated;
+        assert_eq!(rest, ColorInfo { chroma_position, ..ColorInfo::default() });
+        for wrong in ["--matrix=bt2020", "--transfer=256", "--range=1", "--chroma=center"] {
+            assert!(color(&[wrong]).is_err(), "{wrong}");
+        }
+        for names in [color::PRIMARIES, color::TRANSFERS, color::MATRICES] {
+            for line in color::number("--transfer", names, "x").unwrap_err().lines() {
+                assert!(line.len() < 200, "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn metadata_that_does_not_fit_is_noticed() {
+        let hdr = |arguments: &[&str]| {
+            let mut settings = EncoderSettings::default();
+            read_hdr(&read(arguments).unwrap(), &mut settings).map(|_| settings)
+        };
+        let settings = hdr(&["--max-cll", "1000,400"]).unwrap();
+        let light = ContentLight { max_pixel: 1000, max_frame_average: 400 };
+        assert_eq!(settings.content_light, Some(light));
+        assert!(wrong_color(&settings, &ColorInfo::default()).is_some());
+        assert_eq!(wrong_color(&settings, &ColorInfo::HDR), None);
+        assert_eq!(wrong_lengths(&settings, 9), [""; 0]);
+        for wrong in ["--max-cll=1000", "--max-cll=1,99999", "--master-display=P3"] {
+            assert!(hdr(&[wrong]).is_err(), "{wrong}");
+        }
+
+        let file = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/dolby-vision.rpu");
+        let settings = hdr(&["--dolby-vision", file]).unwrap();
+        assert_eq!(wrong_profile(&settings), None);
+        assert_eq!(wrong_lengths(&settings, 4), [""; 0]);
+        assert!(wrong_lengths(&settings, 5)[0].ends_with("all get the same."));
+        assert!(wrong_lengths(&settings, 1)[0].ends_with("is left out."));
     }
 
     #[test]
