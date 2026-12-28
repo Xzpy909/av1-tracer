@@ -18,6 +18,7 @@ mod group;
 mod hdr;
 mod headers;
 mod importance;
+mod incoming;
 mod levels;
 mod logarithm;
 mod matrix;
@@ -60,6 +61,7 @@ use effort::{Cleaning, FASTEST};
 use frame::{encode_frame, Original, Sources};
 use group::{Slots, GROUP_SIZE};
 pub use hdr::{ContentLight, DolbyVision, Hdr10Plus, MasteringDisplay};
+use incoming::{Copies, NewFrame};
 use motion::guess_motion;
 use palette::few_colors;
 pub use progress::{ImageContent, ImageFormat, ImageProgress, Progress};
@@ -197,6 +199,10 @@ pub struct Encoder {
     settings: EncoderSettings,
     /// What all frames have in common. This is known from the first one on.
     sequence: Option<SequenceHeader>,
+    /// The last frames, which threads prepare.
+    incoming: VecDeque<NewFrame>,
+    /// Copies of the very last one, for the next frame.
+    last_copies: Option<Copies>,
     /// Frames that wait until enough of those after them are known.
     waiting: VecDeque<Arc<Original>>,
     /// The last frames before those that wait.
@@ -237,6 +243,8 @@ impl Encoder {
         Ok(Encoder {
             settings,
             sequence: None,
+            incoming: VecDeque::new(),
+            last_copies: None,
             waiting: VecDeque::new(),
             earlier: Vec::new(),
             next_number: 0,
@@ -297,24 +305,22 @@ impl Encoder {
             return Err(EncodeError::Invalid("a frame has another size or format than the first"));
         }
         self.sequence = Some(sequence);
-        let mut original = Original::converted(frame, &conversion, &self.threads);
-        if let Some(last) = self.waiting.back().or(self.earlier.last()) {
-            let motion = guess_motion(&original.luma, &last.luma);
-            original.starts_scene = is_new_scene(&last.luma, &original.luma, &motion);
-            original.motion = Some(motion);
-        }
-        self.waiting.push_back(Arc::new(original));
-        while self.waiting.len() > GROUP_SIZE + Cleaning::new(self.settings.speed).reach {
-            self.start_next()?;
-        }
+        let new = NewFrame::start(frame, conversion, self.last_copies.take(), &self.threads);
+        self.last_copies = Some(new.copies.clone());
+        self.incoming.push_back(new);
         let mut packets = Vec::new();
-        self.finish_work(self.most_in_work(), &mut packets);
+        while self.incoming.len() > self.most_incoming() {
+            self.take_in(&mut packets)?;
+        }
         Ok(packets)
     }
 
     /// Gives the packets that are left after the last frame.
     pub fn finish(&mut self) -> Result<Vec<Packet>, EncodeError> {
         let mut packets = Vec::new();
+        while !self.incoming.is_empty() {
+            self.take_in(&mut packets)?;
+        }
         self.is_complete = true;
         while !self.waiting.is_empty() {
             self.start_next()?;
@@ -323,6 +329,26 @@ impl Encoder {
         self.finish_work(0, &mut packets);
         self.rate.check_end(self.next_number)?;
         Ok(packets)
+    }
+
+    /// Waits until the oldest new frame is ready, and starts to encode those before it if that is
+    /// possible now.
+    fn take_in(&mut self, packets: &mut Vec<Packet>) -> Result<(), EncodeError> {
+        let Some(new) = self.incoming.pop_front() else { return Ok(()) };
+        self.waiting.push_back(Arc::new(new.finish()));
+        while self.waiting.len() > GROUP_SIZE + Cleaning::new(self.settings.speed).reach {
+            self.start_next()?;
+        }
+        self.finish_work(self.most_in_work(), packets);
+        Ok(())
+    }
+
+    /// So many new frames can be prepared at the same time while others are encoded.
+    fn most_incoming(&self) -> usize {
+        match self.settings.threads {
+            1 => 0,
+            threads => threads.div_ceil(4).min(8),
+        }
     }
 
     /// So many frames can be in work when packets are returned. More of them keep more threads busy,

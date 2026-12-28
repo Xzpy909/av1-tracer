@@ -39,7 +39,7 @@ pub(super) struct Original {
     /// The samples. The planes are filled up to whole superblocks with those at the edges.
     pub picture: Picture,
     /// Copies for finding motion.
-    pub luma: Pyramid,
+    pub luma: Arc<Pyramid>,
     /// Whether this frame shows something else than the one before.
     pub starts_scene: bool,
     /// How things seem to have moved since the frame before, if there is one.
@@ -91,7 +91,7 @@ impl Original {
         let luma = Pyramid::new(&picture.planes()[0], &picture.size, picture.bit_depth, threads);
         Original {
             picture,
-            luma,
+            luma: Arc::new(luma),
             starts_scene: false,
             motion: None,
             jpeg_share: None,
