@@ -15,6 +15,8 @@
 
 #[path = "shared/color.rs"]
 mod color;
+#[path = "shared/memory.rs"]
+mod memory;
 mod shared;
 
 use av1_tracer::{
@@ -30,6 +32,9 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 const NAME: &str = "av1enc";
+
+#[global_allocator]
+static MEMORY: memory::Keeper = memory::Keeper;
 
 /// All options, and whether there is a value behind them.
 const OPTIONS: [(&str, bool); 20] = [

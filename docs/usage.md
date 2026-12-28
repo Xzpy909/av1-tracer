@@ -321,6 +321,11 @@ Optimizing with a profile of test runs (PGO) brings only another 1 to 3 %. `targ
 encoding 1 to 4 % faster with AVX-512, and does not help otherwise, because the library chooses between
 vector instructions by itself.
 
+Windows takes back a large block of memory as soon as nobody uses it, and the encoder needs many of
+them again for the next frame. `av1enc` keeps them with the allocator in `examples/shared/memory.rs`,
+which you can copy into your own program. At speed 9, this saves 6 % of the time if Linux is made to
+handle memory like Windows. It was not measured on Windows itself.
+
 ## Examples
 
 The first one writes the frames of a video as raw samples, one plane after the other. The second

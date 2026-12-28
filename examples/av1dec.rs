@@ -41,8 +41,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     // work on the next ones in the meantime.
     let reserve = if threads > 1 { 8 } else { 0 };
     let mut waiting = VecDeque::new();
+    let mut bytes = Vec::new();
     let mut finish = |frame: Frame| match &mut output {
-        Some(output) => write_frame(output, &frame),
+        Some(output) => {
+            bytes.clear();
+            add_samples(&mut bytes, &frame);
+            output.write_all(&bytes)
+        }
         None => {
             for plane in frame.planes() {
                 if plane.rows_of_bytes().map(|rows| rows.for_each(|_| ())).is_none() {
@@ -71,8 +76,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn write_frame(output: &mut impl Write, frame: &Frame) -> std::io::Result<()> {
-    let mut bytes = Vec::new();
+fn add_samples(bytes: &mut Vec<u8>, frame: &Frame) {
     for plane in frame.planes() {
         match plane.rows_of_bytes() {
             Some(rows) => rows.for_each(|row| bytes.extend(row)),
@@ -83,5 +87,4 @@ fn write_frame(output: &mut impl Write, frame: &Frame) -> std::io::Result<()> {
             }
         }
     }
-    output.write_all(&bytes)
 }
