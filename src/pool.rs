@@ -5,6 +5,7 @@ use crate::draw::Scratch;
 use crate::grid::Grid;
 use crate::tile::Plan;
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
@@ -28,6 +29,8 @@ pub(crate) struct Queue {
     buffers: Mutex<VecDeque<Vec<u16>>>,
     /// The same for what is known about the blocks of frames.
     frames: Mutex<Vec<BlockGrids>>,
+    /// The same for tiles that are read on their own.
+    tiles: Mutex<Vec<BlockGrids>>,
     plans: Mutex<Vec<Plan>>,
     /// The number of threads, together with the one that adds the tasks.
     threads: usize,
@@ -46,6 +49,11 @@ pub(crate) type BlockGrids = (Grid<BlockInfo>, Grid<TxSize>);
 
 /// The memory of so many frames is kept.
 const MAX_FRAMES: usize = 4;
+
+/// So many tasks can wait before the thread that reads the video helps with them. Each one is a row
+/// of superblocks, so this is about one frame with 8K or four with 1080p. Reading limits the speed
+/// of many videos, so it should not stop too early.
+const MAX_WAITING: usize = 64;
 
 /// Locks a mutex. The data is still fine after a panic somewhere else.
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -70,6 +78,11 @@ struct SharedState<T> {
 }
 
 impl<T> Shared<T> {
+    pub fn new(value: T) -> Self {
+        let state = Mutex::new(SharedState { value, has_failed: false });
+        Shared { state, changed: Condvar::new() }
+    }
+
     /// Changes the value, and lets the others know.
     pub fn change(&self, change: impl FnOnce(&mut T)) {
         change(&mut lock(&self.state).value);
@@ -105,6 +118,7 @@ impl Pool {
                 spare: Mutex::default(),
                 buffers: Mutex::default(),
                 frames: Mutex::default(),
+                tiles: Mutex::default(),
                 plans: Mutex::default(),
                 threads: threads.max(1),
             }),
@@ -117,6 +131,15 @@ impl Pool {
 
     /// Runs a task, now or later.
     pub fn add(&self, task: Task) {
+        self.add_to_queue(task, false);
+    }
+
+    /// The same for a task that should start before all others. It must not wait for any of them.
+    pub fn add_urgent(&self, task: Task) {
+        self.add_to_queue(task, true);
+    }
+
+    fn add_to_queue(&self, task: Task, is_urgent: bool) {
         let queue = &self.queue;
         let mut state = lock(&queue.state);
         if state.idle <= state.tasks.len() && state.workers + 1 < queue.threads {
@@ -132,14 +155,19 @@ impl Pool {
             queue.run(task);
             return;
         }
-        state.tasks.push_back(task);
+        if is_urgent {
+            state.tasks.push_front(task);
+        } else {
+            state.tasks.push_back(task);
+        }
         drop(state);
         queue.changed.notify_one();
     }
 
     /// Helps with the tasks if there are too many. This limits how much memory they take.
     pub fn catch_up(&self) {
-        while lock(&self.queue.state).tasks.len() > 2 * self.queue.threads && self.queue.help() {}
+        let limit = MAX_WAITING.max(2 * self.queue.threads);
+        while lock(&self.queue.state).tasks.len() > limit && self.queue.help() {}
     }
 }
 
@@ -196,6 +224,26 @@ impl Queue {
         if frames.len() < MAX_FRAMES {
             frames.push(grids);
         }
+    }
+
+    /// Gives arrays for the blocks of a tile, which can still have old values.
+    pub fn tile_grids(&self, rows: Range<usize>, columns: Range<usize>) -> BlockGrids {
+        let mut grids = lock(&self.tiles).pop().unwrap_or_default();
+        grids.0.reuse(rows.clone(), columns.clone(), BlockInfo::default());
+        grids.1.reuse(rows, columns, TxSize::T4x4);
+        grids
+    }
+
+    pub fn keep_tile_grids(&self, grids: BlockGrids) {
+        let mut tiles = lock(&self.tiles);
+        if tiles.len() < self.threads {
+            tiles.push(grids);
+        }
+    }
+
+    /// The number of threads, together with the one that adds the tasks.
+    pub fn threads(&self) -> usize {
+        self.threads
     }
 
     /// Gives an empty plan.

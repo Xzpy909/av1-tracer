@@ -14,10 +14,12 @@ use crate::header::{
 };
 use crate::motion::{project_motion, save_motion, SavedMotion};
 use crate::obu::{read_obu, Obu, ObuKind};
-use crate::pool::{Pool, Queue};
+use crate::pool::{Pool, Queue, Shared};
 use crate::predict::inter::Scale;
 use crate::predict::warp::Warp;
 use crate::tile::{Decoded, FrameContext, Tile};
+use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// All eight slots for reference frames.
@@ -62,12 +64,42 @@ struct Shown {
 
 /// A frame that is being decoded.
 struct Current {
-    setup: Setup,
+    setup: Arc<Setup>,
     spatial_id: u8,
     /// The probabilities to keep.
     final_cdfs: Option<Box<Cdfs>>,
     decoded: Option<Decoded>,
     next_tile: usize,
+}
+
+/// Where a tile is, in the frame and in the data.
+struct Place {
+    number: usize,
+    rows: Range<usize>,
+    columns: Range<usize>,
+    bytes: Range<usize>,
+}
+
+/// Some tiles of a frame that several threads read at the same time.
+struct Reading {
+    setup: Arc<Setup>,
+    data: Vec<u8>,
+    places: Vec<Place>,
+    /// The index of the next one that no thread has started yet.
+    next: AtomicUsize,
+    results: Shared<Results>,
+    queue: Arc<Queue>,
+}
+
+/// What has been read so far.
+#[derive(Default)]
+struct Results {
+    decoded: Option<Decoded>,
+    final_cdfs: Option<Box<Cdfs>>,
+    /// How many tiles are done.
+    count: usize,
+    /// What is wrong with the first damaged tile, and its index.
+    error: Option<(usize, DecodeError)>,
 }
 
 /// What is known about a frame before its tiles are decoded.
@@ -274,7 +306,7 @@ impl Decoder {
         }
         let setup = Setup::new(sequence, header, &self.references)?;
         self.current = Some(Current {
-            setup,
+            setup: Arc::new(setup),
             spatial_id: obu.spatial_id,
             final_cdfs: None,
             decoded: None,
@@ -324,7 +356,7 @@ impl Decoder {
     fn decode_tiles(&mut self, data: &[u8]) -> Result<()> {
         let current = self.current.as_mut();
         let current = current.ok_or(DecodeError::Invalid("tiles without a frame header"))?;
-        current.decode_tiles(data, self.pool.queue())?;
+        current.decode_tiles(data, &self.pool)?;
         if current.next_tile == current.setup.header.tiles.count() {
             if let Some(current) = self.current.take() {
                 self.finish_frame(current)?;
@@ -336,11 +368,12 @@ impl Decoder {
     fn finish_frame(&mut self, current: Current) -> Result<()> {
         let Some(decoded) = current.decoded else { return Ok(()) };
         let spatial_id = current.spatial_id;
-        let segments = current.setup.segments(&decoded.blocks);
-        let Setup { sequence, header, cdfs, references, scales, global_warps, .. } = current.setup;
+        let setup = &*current.setup;
+        let segments = setup.segments(&decoded.blocks);
+        let (sequence, header) = (setup.sequence.clone(), setup.header.clone());
         let mut cdfs = match current.final_cdfs {
             Some(cdfs) if !header.disable_frame_end_update_cdf => *cdfs,
-            _ => cdfs,
+            _ => setup.cdfs.clone(),
         };
         cdfs.reset_counters();
         let motion = save_motion(&sequence, &header, &decoded.blocks);
@@ -353,13 +386,14 @@ impl Decoder {
             sequence.superblock_size().ilog2(),
             self.pool.queue(),
         ));
-        let references = references.map(|r| r.map(|r| r.picture.clone()));
+        let references = setup.references.each_ref();
+        let references = references.map(|r| r.as_ref().map(|r| r.picture.clone()));
         let (drawing, plans) = Drawing::new(
             sequence,
             header.clone(),
             references,
-            scales,
-            global_warps,
+            setup.scales,
+            setup.global_warps,
             decoded,
             picture.clone(),
             self.pool.queue().clone(),
@@ -434,6 +468,27 @@ impl Setup {
         }
     }
 
+    /// Reads tiles one after the other. Gives what they say, and the probabilities to keep if one of
+    /// them has these.
+    fn read_tiles(
+        &self,
+        data: &[u8],
+        places: Vec<Place>,
+        mut decoded: Decoded,
+        queue: &Queue,
+    ) -> Result<(Decoded, Option<Box<Cdfs>>)> {
+        let context = self.context();
+        let mut final_cdfs = None;
+        for Place { number, rows, columns, bytes } in places {
+            let tile = Tile::new(&context, rows, columns, &data[bytes], &mut decoded, queue);
+            let cdfs = tile.decode()?;
+            if number == self.header.tiles.context_update_tile {
+                final_cdfs = Some(cdfs);
+            }
+        }
+        Ok((decoded, final_cdfs))
+    }
+
     /// The segments of the blocks in the frame that most settings are taken from. All are zero
     /// if there are none.
     fn previous_segments(&self) -> Option<&Grid<u8>> {
@@ -465,7 +520,34 @@ impl Setup {
 }
 
 impl Current {
-    fn decode_tiles(&mut self, data: &[u8], queue: &Queue) -> Result<()> {
+    fn decode_tiles(&mut self, data: &[u8], pool: &Pool) -> Result<()> {
+        let places = self.find_tiles(data)?;
+        let (setup, queue) = (&self.setup, pool.queue());
+        let count = places.len();
+        let new = || Decoded::new(&setup.sequence, &setup.header, queue);
+        let decoded = self.decoded.take().unwrap_or_else(new);
+        let (decoded, final_cdfs) = match queue.threads().min(count) {
+            0 | 1 => setup.read_tiles(data, places, decoded, queue)?,
+            threads => {
+                let reading = Reading {
+                    setup: setup.clone(),
+                    data: data.to_vec(),
+                    places,
+                    next: AtomicUsize::new(0),
+                    results: Shared::new(Results { decoded: Some(decoded), ..Results::default() }),
+                    queue: queue.clone(),
+                };
+                Arc::new(reading).run(threads, pool)?
+            }
+        };
+        self.decoded = Some(decoded);
+        self.final_cdfs = final_cdfs.or(self.final_cdfs.take());
+        self.next_tile += count;
+        Ok(())
+    }
+
+    /// Finds the tiles of a tile group.
+    fn find_tiles(&self, data: &[u8]) -> Result<Vec<Place>> {
         let header = &self.setup.header;
         let tiles = &header.tiles;
         let mut r = BitReader::new(data);
@@ -479,34 +561,100 @@ impl Current {
         if first != self.next_tile || last < first || last >= tiles.count() {
             return Err(DecodeError::Invalid("tiles are out of order"));
         }
-        let mut data = r.remaining_bytes();
-        let context = self.setup.context();
+        let mut rest = r.remaining_bytes();
+        let mut places = Vec::with_capacity(last + 1 - first);
         for number in first..=last {
-            let mut size = data.len();
+            let mut size = rest.len();
             if number < last {
-                let (head, rest) = data
+                let (head, tail) = rest
                     .split_at_checked(tiles.size_bytes)
                     .ok_or(DecodeError::Invalid("a tile is cut off"))?;
                 size = head.iter().rev().fold(0, |size, &byte| size << 8 | usize::from(byte)) + 1;
-                data = rest;
+                rest = tail;
             }
-            if size > data.len() || size == 0 {
+            if size > rest.len() || size == 0 {
                 return Err(DecodeError::Invalid("a tile is cut off"));
             }
-            let (tile, rest) = data.split_at(size);
-            data = rest;
+            let start = data.len() - rest.len();
+            rest = &rest[size..];
             let (row, column) = (number / tiles.columns(), number % tiles.columns());
-            let rows = tiles.row_starts[row]..tiles.row_starts[row + 1];
-            let columns = tiles.column_starts[column]..tiles.column_starts[column + 1];
-            let decoded =
-                self.decoded.get_or_insert_with(|| Decoded::new(context.sequence, header, queue));
-            let cdfs = Tile::new(&context, rows, columns, tile, decoded, queue).decode()?;
-            if number == tiles.context_update_tile {
-                self.final_cdfs = Some(cdfs);
+            places.push(Place {
+                number,
+                rows: tiles.row_starts[row]..tiles.row_starts[row + 1],
+                columns: tiles.column_starts[column]..tiles.column_starts[column + 1],
+                bytes: start..start + size,
+            });
+        }
+        Ok(places)
+    }
+}
+
+impl Reading {
+    /// Reads all tiles together with the threads of the pool. Gives what they say, and the
+    /// probabilities to keep if one of them has these.
+    fn run(self: Arc<Self>, threads: usize, pool: &Pool) -> Result<(Decoded, Option<Box<Cdfs>>)> {
+        for _ in 1..threads {
+            let reading = self.clone();
+            pool.add_urgent(Box::new(move |_| reading.work()));
+        }
+        self.work();
+        self.results.wait_for(|results| {
+            if results.count < self.places.len() {
+                return None;
+            }
+            Some(match results.error.take() {
+                Some((_, error)) => Err(error),
+                None => Ok((results.decoded.take()?, results.final_cdfs.take())),
+            })
+        })
+    }
+
+    /// Reads tiles until there are none left to start.
+    fn work(&self) {
+        /// Lets the others know if this thread panics, so that they do not wait forever.
+        struct Guard<'a>(&'a Reading);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    self.0.results.fail();
+                }
             }
         }
-        self.next_tile = last + 1;
-        Ok(())
+        let _guard = Guard(self);
+        let Setup { sequence, header, .. } = &*self.setup;
+        let context = self.setup.context();
+        loop {
+            let index = self.next.fetch_add(1, Ordering::Relaxed);
+            let Some(place) = self.places.get(index) else { return };
+            // The tiles start in their order, so the error is always that of the first damaged one.
+            let mut is_needed = true;
+            self.results.change(|results| is_needed = results.error.is_none());
+            let result = is_needed.then(|| {
+                let (rows, columns) = (place.rows.clone(), place.columns.clone());
+                let data = &self.data[place.bytes.clone()];
+                let mut output =
+                    Decoded::for_tile(sequence, rows.clone(), columns.clone(), &self.queue);
+                let tile = Tile::new(&context, rows, columns, data, &mut output, &self.queue);
+                tile.decode().map(|cdfs| (output, cdfs))
+            });
+            self.results.change(|results| {
+                results.count += 1;
+                match result {
+                    Some(Ok((output, cdfs))) => {
+                        if let Some(decoded) = &mut results.decoded {
+                            decoded.add_tile(sequence, output, &self.queue);
+                        }
+                        if place.number == header.tiles.context_update_tile {
+                            results.final_cdfs = Some(cdfs);
+                        }
+                    }
+                    Some(Err(error)) if results.error.as_ref().is_none_or(|e| index < e.0) => {
+                        results.error = Some((index, error));
+                    }
+                    _ => {}
+                }
+            });
+        }
     }
 }
 

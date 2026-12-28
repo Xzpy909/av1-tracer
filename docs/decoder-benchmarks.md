@@ -7,6 +7,10 @@ than libgav1. On four threads, it is faster than both, except for videos with ti
 
 All five decoders give exactly the same samples for all of these videos.
 
+The comparison is older than two changes for several threads, which are
+[described below](#several-threads-since-then). With them, av1-tracer is faster on four threads than
+these tables say, most of all for videos with tiles.
+
 ## Comparison with other decoders
 
 Frames per second on one thread:
@@ -96,6 +100,32 @@ samples were written, with film grain, and their MD5 sums compared.
 | Forest floor, a lot of detail | SVT-AV1 | 10 | 30.9 |
 | Sports, 3840x2160 | SVT-AV1 | 10 | 44 |
 
+## Several threads since then
+
+Two changes from December 2026 make better use of several threads. The tiles of a frame are now read
+at the same time. And the thread that reads the video goes on for longer before it helps the others,
+so that they do not run out of work later. This is the time on four threads of the same kind of
+server, as the median of 5 runs, or 9 for photos. The videos are not the ones from above.
+
+| Video or photo | Before | After | Speed |
+| --- | ---: | ---: | ---: |
+| Sports, SVT-AV1, 8 bits | 1109 ms | 848 ms | 1.31 times |
+| Animated graphics, libaom, 8 bits | 1264 ms | 1150 ms | 1.10 times |
+| Game, libaom, 8 bits | 451 ms | 416 ms | 1.08 times |
+| Game, 4 tiles, libaom, 8 bits | 471 ms | 311 ms | 1.52 times |
+| HDR, SVT-AV1, 10 bits | 505 ms | 401 ms | 1.26 times |
+| Café, film grain, SVT-AV1, 10 bits | 680 ms | 637 ms | 1.07 times |
+| A lot of detail, SVT-AV1, 10 bits | 2793 ms | 2416 ms | 1.16 times |
+| Sports, av1-tracer, 10 bits | 1863 ms | 1535 ms | 1.21 times |
+| Sports, 3840x2160, SVT-AV1, 10 bits | 3286 ms | 2553 ms | 1.29 times |
+| The same with 4 tiles | 3291 ms | 1762 ms | 1.87 times |
+| Photo, 4 megapixels, no tiles | 99 ms | 98 ms | 1.01 times |
+| Photo, 10 megapixels, tiles | 220 ms | 137 ms | 1.61 times |
+| Photo, 24 megapixels, 16 tiles | 346 ms | 154 ms | 2.25 times |
+
+dav1d 1.6.0 needs 936 ms for the large video with 4 tiles, so it is still 1.9 times as fast there. It
+was 3.5 times before.
+
 ## Older numbers from a desktop computer
 
 These were measured before the comparison above, with other videos in 1920x1080. They are frames per
@@ -113,9 +143,9 @@ second on one thread, and 680 to 1040 on all cores.
 
 ## Threads and vector instructions
 
-An AVIF photo with 12 megapixels takes about 0.1 seconds. Reading the data of an image or a frame
-takes one thread, and the others work on the samples. Images that consist of tiles are read with
-several threads.
+An AVIF photo with 12 megapixels takes about 0.1 seconds. One thread reads
+the data of an image or a frame, and the others work on the samples. If a frame has tiles, several
+threads read them at the same time.
 
 On x86-64, the decoder uses SSE4.1, AVX2 or AVX-512 for most of its work. It finds out which of these
 the processor has while it runs, so this needs no special build. On other processors, the compiler
