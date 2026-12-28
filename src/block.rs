@@ -67,31 +67,15 @@ impl BlockSize {
 
     /// There is no block with one side more than four times the other.
     pub fn from_log2(width_log2: usize, height_log2: usize) -> Option<Self> {
-        Some(match (width_log2, height_log2) {
-            (2, 2) => B4x4,
-            (2, 3) => B4x8,
-            (2, 4) => B4x16,
-            (3, 2) => B8x4,
-            (3, 3) => B8x8,
-            (3, 4) => B8x16,
-            (3, 5) => B8x32,
-            (4, 2) => B16x4,
-            (4, 3) => B16x8,
-            (4, 4) => B16x16,
-            (4, 5) => B16x32,
-            (4, 6) => B16x64,
-            (5, 3) => B32x8,
-            (5, 4) => B32x16,
-            (5, 5) => B32x32,
-            (5, 6) => B32x64,
-            (6, 4) => B64x16,
-            (6, 5) => B64x32,
-            (6, 6) => B64x64,
-            (6, 7) => B64x128,
-            (7, 6) => B128x64,
-            (7, 7) => B128x128,
-            _ => return None,
-        })
+        const TABLE: [[Option<BlockSize>; 6]; 6] = [
+            [Some(B4x4), Some(B4x8), Some(B4x16), None, None, None],
+            [Some(B8x4), Some(B8x8), Some(B8x16), Some(B8x32), None, None],
+            [Some(B16x4), Some(B16x8), Some(B16x16), Some(B16x32), Some(B16x64), None],
+            [None, Some(B32x8), Some(B32x16), Some(B32x32), Some(B32x64), None],
+            [None, None, Some(B64x16), Some(B64x32), Some(B64x64), Some(B64x128)],
+            [None, None, None, None, Some(B128x64), Some(B128x128)],
+        ];
+        *TABLE.get(width_log2.wrapping_sub(2))?.get(height_log2.wrapping_sub(2))?
     }
 
     /// The size of the matching area of a plane that is smaller by the given shifts. There is none

@@ -71,7 +71,13 @@ pub(crate) fn save_motion(
     for row in 0..rows {
         let saved = motion.row_mut(row, 0..columns);
         let blocks = blocks.row(2 * row + 1, 0..2 * columns);
-        for (saved, block) in saved.iter_mut().zip(blocks.iter().skip(1).step_by(2)) {
+        let mut column = 0;
+        while column < columns {
+            // Blocks start at multiples of their width, and all of this one has the same motion.
+            let block = &blocks[2 * column + 1];
+            let width = (block.size.width4() / 2).max(1);
+            let end = (column + width - column % width).min(columns);
+            let mut motion = SavedMotion::default();
             for (mv, reference) in block.mv.into_iter().zip(block.references) {
                 if reference <= INTRA_FRAME {
                     continue;
@@ -79,9 +85,11 @@ pub(crate) fn save_motion(
                 let (is_past, distance) = references[reference as usize];
                 let is_small = mv.row.unsigned_abs() <= LIMIT && mv.col.unsigned_abs() <= LIMIT;
                 if is_past && is_small {
-                    *saved = SavedMotion { mv, distance };
+                    motion = SavedMotion { mv, distance };
                 }
             }
+            saved[column..end].fill(motion);
+            column = end;
         }
     }
     motion
@@ -149,12 +157,17 @@ fn project_frame(
         let allowed = (start - limit).max(0)..(start + 8 + limit).min(count as isize);
         allowed.contains(&position).then_some(position as usize)
     };
+    // The last vector and where it leads. Most often, the next one is the same.
+    let mut last = (SavedMotion::default(), Mv::ZERO);
     for row in 0..rows {
         for (column, &saved) in motion.row(row, 0..columns).iter().enumerate() {
             if saved.distance == 0 {
                 continue;
             }
-            let mv = saved.over(distance * sign as i32);
+            if saved != last.0 {
+                last = (saved, saved.over(distance * sign as i32));
+            }
+            let mv = last.1;
             let row = shift(row, mv.row, rows, 0);
             let column = shift(column, mv.col, columns, 8);
             if let (Some(row), Some(column)) = (row, column) {
