@@ -4,7 +4,7 @@
 use super::boxes::Reader;
 use super::encode::check_image;
 use super::light::{Light, Matrix};
-use super::profile::find_color;
+use super::profile::{find_color, Profile};
 use super::raster::Sample;
 use super::{Image, Pixels};
 use crate::decoder::default_threads;
@@ -12,6 +12,7 @@ use crate::error::{DecodeError, EncodeError, Result};
 use crate::header::ColorInfo;
 use crate::threads::{in_parallel, Threads};
 use std::ops::Range;
+use std::sync::Arc;
 
 /// A small picture that tells how much brighter or darker each place of an image is in another
 /// version of it.
@@ -122,9 +123,9 @@ impl GainMap {
     /// Compares two versions of the same picture. The base is the one that programs show if they do
     /// not know gain maps, so it is usually the one for normal screens.
     ///
-    /// Both must have the same size, and [`Image::color`] must say what their colors mean. Of
-    /// ICC profiles, only those for sRGB, Display P3 and BT.2020 with the transfer function of sRGB are
-    /// supported. Premultiplied alpha is not.
+    /// Both must have the same size, and [`Image::color`] or an ICC profile must say what their colors
+    /// mean. Profiles that have tables for whole colors are not supported, unless they also have the
+    /// numbers of a [`ColorInfo`]. Premultiplied alpha is not supported either.
     pub fn new(
         base: &Image,
         alternate: &Image,
@@ -138,15 +139,17 @@ impl GainMap {
         if options.reduction == 0 {
             return Err(EncodeError::Invalid("the gain map cannot be larger than the image"));
         }
-        let base_light = find_light(base).map_err(EncodeError::Unsupported)?;
-        let alternate_light = find_light(alternate).map_err(EncodeError::Unsupported)?;
+        let Meaning { light: base_light, .. } =
+            Meaning::of(base).map_err(EncodeError::Unsupported)?;
+        let Meaning { light: alternate_light, color, icc_profile } =
+            Meaning::of(alternate).map_err(EncodeError::Unsupported)?;
         // With the wider primaries, no color of either version is negative.
         let has_base_primaries = !alternate_light.is_wider_than(&base_light);
-        let common = if has_base_primaries { base_light } else { alternate_light };
+        let common = if has_base_primaries { &base_light } else { &alternate_light };
         let comparison = Comparison {
             sources: [
-                Source::new(base, base_light, common),
-                Source::new(alternate, alternate_light, common),
+                Source::new(base, &base_light, common),
+                Source::new(alternate, &alternate_light, common),
             ],
             weights: (!options.has_color).then(|| common.weights()),
             size: [base.width, base.height].map(|size| size as usize),
@@ -190,8 +193,8 @@ impl GainMap {
             base_headroom,
             alternate_headroom,
             has_base_primaries,
-            color: color_of(alternate).map_err(EncodeError::Unsupported)?,
-            icc_profile: None,
+            color,
+            icc_profile: icc_profile.map(<[u8]>::to_vec),
             bit_depth: alternate.bit_depth,
         })
     }
@@ -201,8 +204,10 @@ impl GainMap {
     ///
     /// A headroom of 0 gives the picture for normal screens, and [`f64::INFINITY`] the one with the
     /// whole range. The result has the colors of the version for HDR screens, or those of the other
-    /// one if the screen cannot show more than that. The limits for ICC profiles and premultiplied
-    /// alpha are the same as for [`new`](Self::new).
+    /// one if the screen cannot show more than that. ICC profiles cannot describe light beyond normal
+    /// white. So if the colors of a brighter alternate version come from a profile, the result has PQ,
+    /// and the primaries of BT.2020 unless a [`ColorInfo`] can tell those of the profile. The limits for
+    /// profiles and premultiplied alpha are the same as for [`new`](Self::new).
     pub fn apply(&self, base: &Image, headroom: f64) -> Result<Image, DecodeError> {
         self.apply_with(base, headroom, default_threads())
     }
@@ -225,47 +230,47 @@ impl GainMap {
         if weight == 0.0 {
             return Ok(base.clone());
         }
-        if self.icc_profile.is_some() {
-            return Err(DecodeError::Unsupported("gain maps for ICC profiles"));
+        let own = Meaning::of(base).map_err(DecodeError::Unsupported)?;
+        let mut alternate = Meaning::new(&self.color, self.icc_profile.as_deref())
+            .map_err(DecodeError::Unsupported)?;
+        if alternate.icc_profile.is_none() && alternate.color.primaries == 2 {
+            alternate.light = own.light.clone();
+            alternate.color.primaries = match own.icc_profile {
+                Some(_) => ColorInfo::HDR.primaries,
+                None => own.color.primaries,
+            };
         }
-        let base_light = find_light(base).map_err(DecodeError::Unsupported)?;
-        let base_color = color_of(base).map_err(DecodeError::Unsupported)?;
         let is_bright = headroom > from.min(to);
         // Only the colors of the brighter version have room for something in between.
-        let (mut color, mut bit_depth) = match is_bright == (to > from) {
-            true => (self.color, self.bit_depth),
-            false => (base_color, base.bit_depth),
+        let is_alternate = is_bright == (to > from);
+        let (target, mut bit_depth) = match is_alternate {
+            true => (&alternate, self.bit_depth),
+            false => (&own, base.bit_depth),
         };
-        if color.primaries == 2 {
-            color.primaries = base_color.primaries;
-        }
+        let (mut color, mut icc_profile) = (target.color, target.icc_profile);
         if is_bright {
-            if color.transfer == 2 {
+            bit_depth = bit_depth.max(10);
+            let has_profile = self.icc_profile.as_ref().is_some_and(|profile| !profile.is_empty());
+            if is_alternate && icc_profile.is_some() {
+                icc_profile = None;
+                color = ColorInfo { matrix: color.matrix, ..ColorInfo::HDR };
+            } else if is_alternate && has_profile && !matches!(color.transfer, 16 | 18)
+                || icc_profile.is_none() && color.transfer == 2
+            {
                 color.transfer = ColorInfo::HDR.transfer;
             }
-            bit_depth = bit_depth.max(10);
         }
-        let find = |color| Light::new(color).ok_or(DecodeError::Unsupported("these colors"));
-        let alternate = ColorInfo {
-            primaries: if self.color.primaries == 2 {
-                base_color.primaries
-            } else {
-                self.color.primaries
-            },
-            transfer: 8,
-            ..self.color
-        };
-        let common = if self.has_base_primaries { base_light } else { find(&alternate)? };
-        let output = find(&color)?;
+        let output = Meaning::new(&color, icc_profile).map_err(DecodeError::Unsupported)?.light;
+        let common = if self.has_base_primaries { &own.light } else { &alternate.light };
         let application = Application {
-            source: Source::new(base, base_light, common),
+            source: Source::new(base, &own.light, common),
             map: &self.image,
             columns: neighbors(self.image.width as usize, base.width as usize),
             rows: neighbors(self.image.height as usize, base.height as usize),
             channels: self.channels.map(|channel| Curve::new(&channel)),
             // The map always tells how to get to the brighter version.
             weight: if to > from { weight } else { -weight },
-            conversion: common.conversion(output),
+            conversion: common.conversion(&output),
             output,
             max: ((1u32 << bit_depth) - 1) as f32,
         };
@@ -274,7 +279,8 @@ impl GainMap {
             _ => Pixels::U16(application.run(threads)),
         };
         let channels = if base.channels % 2 == 0 { 4 } else { 3 };
-        Ok(Image { channels, bit_depth, pixels, color, ..without_pixels(base) })
+        let icc_profile = icc_profile.map(<[u8]>::to_vec);
+        Ok(Image { channels, bit_depth, pixels, color, icc_profile, ..without_pixels(base) })
     }
 
     /// Tells what is wrong with the facts about the map.
@@ -406,23 +412,37 @@ fn fraction(value: f64, max: u32) -> (i64, u32) {
     (sign * best.0 as i64, best.1 as u32)
 }
 
-/// The meaning of the colors of an image. Its ICC profile counts if there is one.
-fn color_of(image: &Image) -> Result<ColorInfo, &'static str> {
-    match image.icc_profile.as_deref() {
-        None | Some([]) => Ok(image.color),
-        Some(profile) => {
-            let color = find_color(profile).ok_or("gain maps for this ICC profile")?;
-            Ok(ColorInfo { matrix: image.color.matrix, ..color })
-        }
-    }
+/// What the colors of an image mean.
+#[derive(Clone)]
+struct Meaning<'a> {
+    light: Light,
+    color: ColorInfo,
+    /// The ICC profile, if `color` does not say the same.
+    icc_profile: Option<&'a [u8]>,
 }
 
-/// Finds out what the colors of an image mean, or why they cannot be used.
-fn find_light(image: &Image) -> Result<Light, &'static str> {
-    if image.premultiplied_alpha && image.channels % 2 == 0 {
-        return Err("gain maps for premultiplied alpha");
+impl<'a> Meaning<'a> {
+    /// Finds out what the colors of an image mean, or why they cannot be used.
+    fn of(image: &'a Image) -> Result<Self, &'static str> {
+        if image.premultiplied_alpha && image.channels % 2 == 0 {
+            return Err("gain maps for premultiplied alpha");
+        }
+        Self::new(&image.color, image.icc_profile.as_deref())
     }
-    Light::new(&color_of(image)?).ok_or("gain maps for these colors")
+
+    /// The ICC profile counts if there is one.
+    fn new(color: &ColorInfo, icc_profile: Option<&'a [u8]>) -> Result<Self, &'static str> {
+        let Some(profile) = icc_profile.filter(|profile| !profile.is_empty()) else {
+            let light = Light::new(color).ok_or("gain maps for these colors")?;
+            return Ok(Meaning { light, color: *color, icc_profile: None });
+        };
+        if let Some(known) = find_color(profile) {
+            return Self::new(&ColorInfo { matrix: color.matrix, ..known }, None);
+        }
+        let parsed = Profile::parse(profile).ok_or("gain maps for this ICC profile")?;
+        let light = Light::from_profile(parsed);
+        Ok(Meaning { light, color: *color, icc_profile: Some(profile) })
+    }
 }
 
 /// Copies everything but the pixels and the ICC profile.
@@ -433,17 +453,17 @@ fn without_pixels(image: &Image) -> Image {
 /// An image whose pixels are needed as light.
 struct Source<'a> {
     image: &'a Image,
-    light: Light,
-    /// The light for each sample.
-    table: Vec<f32>,
+    light: &'a Light,
+    /// The light for each sample of red, green and blue.
+    tables: [Arc<[f32]>; 3],
     /// How to get to the primaries that the map is used with.
     conversion: Option<Matrix>,
 }
 
 impl<'a> Source<'a> {
-    fn new(image: &'a Image, light: Light, common: Light) -> Self {
-        let (table, conversion) = (light.table(image.bit_depth), light.conversion(common));
-        Source { image, light, table, conversion }
+    fn new(image: &'a Image, light: &'a Light, common: &Light) -> Self {
+        let (tables, conversion) = (light.tables(image.bit_depth), light.conversion(common));
+        Source { image, light, tables, conversion }
     }
 
     /// The light of the pixels in a row, with the primaries of the image.
@@ -457,11 +477,16 @@ impl<'a> Source<'a> {
     }
 
     fn convert<T: Copy + Into<usize>>(&self, samples: &[T], channels: usize) -> Vec<[f32; 3]> {
-        let light = |sample: T| self.table[sample.into()];
+        let [red_light, green_light, blue_light] = &self.tables;
         let pixels = samples.chunks_exact(channels).map(|pixel| {
             let rgb = match *pixel {
-                [red, green, blue, ..] => [red, green, blue].map(light),
-                _ => [light(pixel[0]); 3],
+                [red, green, blue, ..] => {
+                    [red_light[red.into()], green_light[green.into()], blue_light[blue.into()]]
+                }
+                _ => {
+                    let gray = pixel[0].into();
+                    [red_light[gray], green_light[gray], blue_light[gray]]
+                }
             };
             self.light.finish(rgb)
         });

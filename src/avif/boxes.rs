@@ -333,6 +333,11 @@ impl<'a> Meta<'a> {
         }
     }
 
+    /// The number of bytes in the whole file.
+    pub fn file_size(&self) -> usize {
+        self.file.len()
+    }
+
     pub fn item(&self, id: u32) -> Result<&Item<'a>> {
         self.items.get(&id).ok_or(DecodeError::Invalid("an image is missing"))
     }

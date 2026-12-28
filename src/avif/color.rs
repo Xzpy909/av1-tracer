@@ -264,7 +264,7 @@ impl<'a> Alpha<'a> {
     }
 
     /// Fills one of `height` rows, and changes the size if it is different.
-    fn fill<T: Sample>(&self, y: usize, height: usize, output_depth: u8, output: &mut [T]) {
+    pub fn fill<T: Sample>(&self, y: usize, height: usize, output_depth: u8, output: &mut [T]) {
         let row = self.plane.row(y * self.plane.height() / height);
         let max = (1 << output_depth) - 1;
         let (offset, range) = if self.full_range {

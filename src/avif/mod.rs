@@ -19,6 +19,7 @@
 mod animation;
 mod boxes;
 mod color;
+mod derived;
 mod encode;
 mod from_rgb;
 mod gain_map;
@@ -36,6 +37,7 @@ use crate::obu::{read_obu, ObuKind};
 use crate::threads::in_parallel;
 use boxes::{Colors, Item, Kind, Meta, Property, Reader, Transform};
 use color::Alpha;
+use derived::Budget;
 use gain_map::Facts;
 use raster::{Raster, Sample};
 use std::borrow::Cow;
@@ -316,12 +318,16 @@ impl<'m, 'a> MainImage<'m, 'a> {
         self.chain.iter().flat_map(|item| self.meta.properties(item))
     }
 
-    /// The first tile, or the image itself if there are no tiles.
+    /// The first tile or part, or the image itself if it is not put together from others.
     fn first_tile(&self) -> Result<&'m Item<'a>> {
-        match (&self.item.kind, self.meta.references(b"dimg", self.item.id)) {
-            (b"grid", &[first, ..]) => self.meta.item(first),
-            _ => Ok(self.item),
+        let mut item = self.item;
+        for _ in 0..derived::MAX_DEPTH {
+            match (&item.kind, self.meta.references(b"dimg", item.id)) {
+                (b"grid" | b"iovl" | b"iden", &[first, ..]) => item = self.meta.item(first)?,
+                _ => break,
+            }
         }
+        Ok(item)
     }
 
     /// The color information for the image, or for its first tile.
@@ -411,7 +417,7 @@ impl<'m, 'a> MainImage<'m, 'a> {
             width: width as u32,
             height: height as u32,
             bit_depth: u32::from(bit_depth),
-            has_alpha: self.alpha().is_some(),
+            has_alpha: self.has_alpha()?,
             is_animated: false,
             has_gain_map: self.gain_map().is_some(),
             color,
@@ -420,6 +426,14 @@ impl<'m, 'a> MainImage<'m, 'a> {
     }
 
     fn decode(&self, options: &Options) -> Result<Image> {
+        self.decode_part(options, 0, &mut Budget::new(self.meta, options))
+    }
+
+    /// Decodes the image. `depth` tells how many others it is a part of.
+    fn decode_part(&self, options: &Options, depth: usize, budget: &mut Budget) -> Result<Image> {
+        if self.is_composed() {
+            return self.compose(options, depth, budget);
+        }
         let alpha = self.alpha();
         // The color planes and the alpha plane are independent.
         let parts = [Some(Layers::Item(self.item)), alpha];
@@ -431,15 +445,23 @@ impl<'m, 'a> MainImage<'m, 'a> {
         let mut frames = in_parallel(options.threads, parts, decode).into_iter();
         let frame = frames.next().ok_or(DecodeError::Invalid("the image has no data"))??;
         let alpha = frames.next().transpose()?;
+        for frame in [Some(&frame), alpha.as_ref()].into_iter().flatten() {
+            budget.add_pixels(frame.width(), frame.height())?;
+        }
         let (color, icc_profile) = self.colors()?;
         let color = color.unwrap_or(frame.color());
         let transforms: Vec<_> = self.transforms().filter(|_| options.apply_transforms).collect();
-        let premultiplied_alpha = self.chain.iter().any(|item| {
-            let alpha = self.meta.alpha(item.id);
-            alpha.is_some_and(|id| self.meta.references(b"prem", item.id).contains(&id))
-        });
+        let premultiplied_alpha = self.is_premultiplied();
         let settings = Settings { color, icc_profile, transforms, premultiplied_alpha };
         finish(&frame, alpha.as_ref(), settings, options)
+    }
+
+    /// Whether the colors are already multiplied by the alpha image that belongs to them.
+    fn is_premultiplied(&self) -> bool {
+        self.chain.iter().any(|item| {
+            let alpha = self.meta.alpha(item.id);
+            alpha.is_some_and(|id| self.meta.references(b"prem", item.id).contains(&id))
+        })
     }
 
     /// Decodes an image that is stored as AV1, or as a grid of such images.
@@ -471,6 +493,11 @@ impl<'m, 'a> MainImage<'m, 'a> {
         }
         if tiles.iter().any(|tile| &tile.kind != b"av01") {
             return Err(DecodeError::Unsupported("tiles that are not AV1 images"));
+        }
+        // Tiles for the colors do not come here then, but those for the transparency do.
+        let mut properties = tiles.iter().flat_map(|tile| self.meta.properties(tile));
+        if properties.any(|property| matches!(property, Property::Transform(_))) {
+            return Err(DecodeError::Unsupported("tiles that are turned"));
         }
         let mut whole = None;
         let mut first: Option<Frame> = None;
@@ -660,14 +687,29 @@ fn finish_with<T: Sample>(
     format: Format,
     wrap: fn(Vec<T>) -> Pixels,
 ) -> Result<Image> {
+    check_transforms(&settings.transforms)?;
+    let alpha = alpha.map(Alpha::new).transpose()?;
+    let raster: Raster<T> = color::to_rgb(frame, alpha, &settings.color, &format)?;
+    finish_raster(raster, settings, format.bit_depth, wrap)
+}
+
+fn check_transforms(transforms: &[&Transform]) -> Result<()> {
     /// Images need one of each kind at most. Each one takes time.
     const MAX_TRANSFORMS: usize = 16;
-    let Settings { color, icc_profile, transforms, premultiplied_alpha } = settings;
     if transforms.len() > MAX_TRANSFORMS {
         return Err(DecodeError::Unsupported("so many rotations and other changes"));
     }
-    let alpha = alpha.map(Alpha::new).transpose()?;
-    let mut raster: Raster<T> = color::to_rgb(frame, alpha, &color, &format)?;
+    Ok(())
+}
+
+/// Turns and crops the finished pixels.
+fn finish_raster<T: Sample>(
+    mut raster: Raster<T>,
+    settings: Settings,
+    bit_depth: u8,
+    wrap: fn(Vec<T>) -> Pixels,
+) -> Result<Image> {
+    let Settings { color, icc_profile, transforms, premultiplied_alpha } = settings;
     for transform in transforms {
         raster = raster.apply(transform)?;
     }
@@ -675,7 +717,7 @@ fn finish_with<T: Sample>(
         width: raster.width as u32,
         height: raster.height as u32,
         channels: raster.channels as u32,
-        bit_depth: u32::from(format.bit_depth),
+        bit_depth: u32::from(bit_depth),
         pixels: wrap(raster.samples),
         premultiplied_alpha,
         color,

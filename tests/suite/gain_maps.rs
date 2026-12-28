@@ -274,3 +274,92 @@ fn wrong_input() {
         assert!(matches!(result, Err(EncodeError::Invalid(_))), "{result:?}");
     }
 }
+
+/// Red, green and blue of a profile with wide colors that no number stands for.
+const WIDE: [[f64; 3]; 3] =
+    [[0.6097, 0.3111, 0.0195], [0.2053, 0.6257, 0.0609], [0.1492, 0.0632, 0.7446]];
+
+/// Makes a profile for [`WIDE`]. The curve is a power, or a table with a slightly different one.
+fn wide_profile(has_table: bool) -> Vec<u8> {
+    let mut curve = b"curv\0\0\0\0".to_vec();
+    if has_table {
+        curve.extend(1024u32.to_be_bytes());
+        let power = |i: u32| ((f64::from(i) / 1023.0).powf(1.8) * 65535.0).round() as u16;
+        curve.extend((0..1024).flat_map(|i| power(i).to_be_bytes()));
+    } else {
+        curve.extend([0, 0, 0, 1, 2, 0x33]);
+    }
+    let mut profile = vec![0; 128];
+    profile[16..24].copy_from_slice(b"RGB XYZ ");
+    profile.extend(6u32.to_be_bytes());
+    let place = 132 + 6 * 12;
+    let names = [b"rXYZ", b"gXYZ", b"bXYZ", b"rTRC", b"gTRC", b"bTRC"];
+    for (i, name) in (0..).zip(names) {
+        let (start, size) = if i < 3 { (20 * i, 20) } else { (60, curve.len() as u32) };
+        profile.extend(name);
+        profile.extend([place + start, size].map(u32::to_be_bytes).concat());
+    }
+    for color in WIDE {
+        profile.extend(b"XYZ \0\0\0\0");
+        profile.extend(color.map(|n| ((n * 65536.0).round() as i32).to_be_bytes()).concat());
+    }
+    [profile, curve].concat()
+}
+
+/// Many cameras store photos with a profile that numbers cannot tell.
+#[test]
+fn unusual_profiles() {
+    // Gray has the same light with all primaries, only the curve is different.
+    let ramp = |power: Option<f64>| {
+        let sample = |i: u32| {
+            let sample = (4 * (i % 64) + i / 64 % 4) as u8;
+            let own = |power: f64| (light(sample).powf(1.0 / power) * 255.0).round() as u8;
+            [power.map_or(sample, own); 3]
+        };
+        Image::srgb(64, 48, 3, (0..64 * 48).flat_map(sample).collect())
+    };
+    let hdr = brighter(&ramp(None), 1.0);
+    for (has_table, power) in [(false, 563.0 / 256.0), (true, 1.8)] {
+        let icc_profile = Some(wide_profile(has_table));
+        let base = Image { icc_profile, ..ramp(Some(power)) };
+        let gain_map = new_map(&base, &hdr);
+        let result = gain_map.apply(&base, f64::INFINITY).unwrap();
+        // The base has the wider colors, and numbers have to tell what the result means.
+        assert_eq!(result.icc_profile, None);
+        check(&result, &hdr, [0.004, 0.06], "bright version");
+
+        // The other way around, the result has the profile.
+        let gain_map = new_map(&hdr, &base);
+        assert_eq!(gain_map.icc_profile, base.icc_profile);
+        let mut options = options(100, gain_map);
+        options.speed = 9;
+        let file = avif::encode(&hdr, &options).unwrap();
+        let gain_map = avif::decode_gain_map(&file).unwrap().unwrap();
+        let result = gain_map.apply(&hdr, 0.0).unwrap();
+        assert_eq!(result.icc_profile, base.icc_profile);
+        let (result, expected) = (samples(&result), samples(&base));
+        let errors = result.iter().zip(&expected).map(|(a, b)| (a - b).abs());
+        let mean = errors.sum::<f64>() / expected.len() as f64;
+        assert!(mean < 0.01, "normal version: {mean}");
+    }
+
+    // Damaged profiles
+    let base = ramp(None);
+    let mut random = crate::damage::Random(1);
+    for i in 0..600 {
+        let mut profile = wide_profile(i % 2 == 0);
+        if i % 3 == 0 {
+            profile.truncate(random.below(profile.len()));
+        }
+        let end = profile.len().min(340);
+        for _ in 0..(i % 4).min(end) {
+            profile[random.below(end)] = random.below(256) as u8;
+        }
+        let base = Image { icc_profile: Some(profile), ..base.clone() };
+        for (one, other) in [(&base, &hdr), (&hdr, &base)] {
+            if let Ok(gain_map) = GainMap::new(one, other, &GainMapOptions::default()) {
+                let _ = gain_map.apply(one, 1.0);
+            }
+        }
+    }
+}
