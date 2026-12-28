@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Faster encoding of videos, and slightly smaller ones at speeds 8 and 9
+
 ## 0.2.0 "Power Creep" (2026-12-28)
 
 The first version with a number of its own. All builds before it say 0.1.0, so only the commit tells
