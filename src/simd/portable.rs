@@ -111,6 +111,17 @@ impl<const L: usize> Simd for Portable<L> {
     }
 
     #[inline(always)]
+    fn load_parts<T: Short>(self, parts: &[&[T; 8]]) -> Self::Shorts {
+        let mut result = [[0; 2]; L];
+        for (i, numbers) in result.as_flattened_mut().chunks_exact_mut(8).enumerate() {
+            for (number, value) in numbers.iter_mut().zip(parts[i]) {
+                *number = value.to_i16();
+            }
+        }
+        Vector(result)
+    }
+
+    #[inline(always)]
     fn load_block(self, rows: Rows<u8, 8>) -> [[u8; 8]; 8] {
         let mut block = [[0; 8]; 8];
         for y in 0..8 {
@@ -680,6 +691,24 @@ mod tests {
             });
             assert_eq!(result, expected, "from {start} in steps of {step}");
         }
+    }
+
+    #[inline(always)]
+    fn check_parts<S: Simd, const L: usize>(simd: S, _: [(); L]) {
+        if L == 2 * S::LANES {
+            let values: Vec<i16> = (0..64).collect();
+            let parts = [24, 3, 40, 17].map(|start| values[start..].first_chunk().unwrap());
+            let mut result = [0; L];
+            simd.load_parts(&parts).store::<_, L>(&mut result);
+            assert!(result.iter().eq(parts.into_iter().flatten().take(L)));
+        }
+    }
+
+    #[test]
+    fn parts_are_joined() {
+        with_all_vectors!(check_parts([(); 8]));
+        with_all_vectors!(check_parts([(); 16]));
+        with_all_vectors!(check_parts([(); 32]));
     }
 
     #[test]

@@ -19,6 +19,8 @@ const COLUMNS: usize = SIZE / 2;
 pub(super) type Motion = ([i8; 2], [Mv; 2], [u8; 2]);
 
 pub(super) const CAMERA: u8 = 255;
+/// The same for predictions that are not exact.
+pub(super) const PARTS_WITH_CAMERA: u8 = 254;
 
 /// How much the luma samples of a superblock are off, for all kinds of motion that have been tried.
 pub(super) struct Memory {

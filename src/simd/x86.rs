@@ -532,7 +532,7 @@ macro_rules! instructions {
         set: $set_float:ident, $set_int:ident,
         load: $load_floats:ident, $load_ints:ident,
         half: $load_half:ident, $from_signed:ident, $from_unsigned:ident, $to_floats:ident,
-        shorts: $load_shorts:ident, $load_rows:ident,
+        shorts: $load_shorts:ident, $load_rows:ident, $load_parts:ident,
         bytes: $block:ty, $load_block:ident, $find_closest:ident, $add_up_differences:ident,
     })*) => {$(
         impl Simd for $simd {
@@ -616,6 +616,11 @@ macro_rules! instructions {
             }
 
             #[inline(always)]
+            fn load_parts<T: Short>(self, parts: &[&[T; 8]]) -> $shorts {
+                $load_parts(parts)
+            }
+
+            #[inline(always)]
             fn load_block(self, rows: Rows<u8, 8>) -> $block {
                 $load_block(rows)
             }
@@ -649,7 +654,7 @@ instructions! {
         set: _mm_set1_ps, _mm_set1_epi32,
         load: _mm_loadu_ps, _mm_loadu_si128,
         half: _mm_loadl_epi64, _mm_cvtepi16_epi32, _mm_cvtepu16_epi32, _mm_cvtepi32_ps,
-        shorts: load_shorts8, load_rows8,
+        shorts: load_shorts8, load_rows8, load_parts8,
         bytes: [__m128i; 4], load_block16, find_closest16, add_up_differences16,
     }
     Ymm(8): Floats8, Ints8, Shorts16, Mask8 {
@@ -658,7 +663,7 @@ instructions! {
         set: _mm256_set1_ps, _mm256_set1_epi32,
         load: _mm256_loadu_ps, _mm256_loadu_si256,
         half: _mm_loadu_si128, _mm256_cvtepi16_epi32, _mm256_cvtepu16_epi32, _mm256_cvtepi32_ps,
-        shorts: load_shorts16, load_rows16,
+        shorts: load_shorts16, load_rows16, load_parts16,
         bytes: [__m256i; 4], load_block32, find_closest32, add_up_differences32,
     }
     Zmm(16): Floats16, Ints16, Shorts32, Mask16 {
@@ -667,7 +672,7 @@ instructions! {
         set: _mm512_set1_ps, _mm512_set1_epi32,
         load: _mm512_loadu_ps, _mm512_loadu_si512,
         half: _mm256_loadu_si256, _mm512_cvtepi16_epi32, _mm512_cvtepu16_epi32, _mm512_cvtepi32_ps,
-        shorts: load_shorts32, load_rows32,
+        shorts: load_shorts32, load_rows32, load_parts32,
         bytes: [__m256i; 4], load_block32, find_closest32, add_up_differences32,
     }
 }
@@ -857,13 +862,37 @@ fn load_rows8<T: Short, const W: usize>(rows: Rows<T, W>, y: usize) -> Shorts8 {
 
 #[inline(always)]
 fn load_rows16<T: Short, const W: usize>(rows: Rows<T, W>, y: usize) -> Shorts16 {
-    let (first, second) = (load_rows8(rows, y), load_rows8(rows, y + 8 / W));
-    run!(Shorts16(_mm256_inserti128_si256::<1>(_mm256_castsi128_si256(first.0), second.0)))
+    join8(load_rows8(rows, y), load_rows8(rows, y + 8 / W))
 }
 
 #[inline(always)]
 fn load_rows32<T: Short, const W: usize>(rows: Rows<T, W>, y: usize) -> Shorts32 {
-    let (first, second) = (load_rows16(rows, y), load_rows16(rows, y + 16 / W));
+    join16(load_rows16(rows, y), load_rows16(rows, y + 16 / W))
+}
+
+#[inline(always)]
+fn load_parts8<T: Short>(parts: &[&[T; 8]]) -> Shorts8 {
+    load_shorts8(parts[0])
+}
+
+#[inline(always)]
+fn load_parts16<T: Short>(parts: &[&[T; 8]]) -> Shorts16 {
+    join8(load_parts8(parts), load_parts8(&parts[1..]))
+}
+
+#[inline(always)]
+fn load_parts32<T: Short>(parts: &[&[T; 8]]) -> Shorts32 {
+    join16(load_parts16(parts), load_parts16(&parts[2..]))
+}
+
+/// Makes a vector from two smaller ones.
+#[inline(always)]
+fn join8(first: Shorts8, second: Shorts8) -> Shorts16 {
+    run!(Shorts16(_mm256_inserti128_si256::<1>(_mm256_castsi128_si256(first.0), second.0)))
+}
+
+#[inline(always)]
+fn join16(first: Shorts16, second: Shorts16) -> Shorts32 {
     run!(Shorts32(_mm512_inserti64x4::<1>(_mm512_castsi256_si512(first.0), second.0)))
 }
 

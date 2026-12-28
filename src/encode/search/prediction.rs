@@ -165,11 +165,57 @@ impl Predictor<'_> {
         size: BlockSize,
         output: &mut [u16],
     ) {
-        let mode = if filters[0] == memory::CAMERA { mode::GLOBAL_MV } else { mode::NEAREST_MV };
-        let info = BlockInfo { mode, references, mv, filters, ..BlockInfo::default() };
         let (width, height) = (size.width(), size.height());
         let area = Area { plane: 0, row: row * 4, column: column * 4, width, height };
+        if filters[0] == memory::CAMERA {
+            return self.follow_camera_roughly(references, area, output);
+        }
+        let mode = mode::NEAREST_MV;
+        let info = BlockInfo { mode, references, mv, filters, ..BlockInfo::default() };
         self.predict_area(&info, None, area, output, width);
+    }
+
+    /// Predicts luma samples with the motion of the camera. This is much faster than the exact
+    /// prediction, but only good enough to compare it with others.
+    fn follow_camera_roughly(&mut self, references: [i8; 2], area: Area, output: &mut [u16]) {
+        let first = self.follow_with_parts(references[0], area);
+        let second = match references[1] {
+            NONE => first,
+            name => self.follow_with_parts(name, area),
+        };
+        let bit_depth = self.frame.sequence.info.bit_depth;
+        let samples = &self.room.parts.samples;
+        let parts = [first, second].map(|start| &samples[start..][..area.width * area.height]);
+        blend::mix(parts, [8, 8], bit_depth, output, area.width, area.width);
+    }
+
+    /// Lets each part with 8x8 luma samples move like its center, without any distortion. Returns
+    /// the start of the result in `Parts::samples`.
+    fn follow_with_parts(&mut self, name: i8, area: Area) -> usize {
+        let Room { buffers, parts, .. } = &mut *self.room;
+        let key = key(name, Mv::ZERO, [memory::PARTS_WITH_CAMERA; 2], area);
+        if let Some(start) = parts.find(key) {
+            return start;
+        }
+        let length = area.width * area.height;
+        let start = parts.add(key, length);
+        let samples = &mut parts.samples[start..][..length];
+        let source = source(self.frame, name, area.plane);
+        let bit_depth = self.frame.sequence.info.bit_depth;
+        let warp = self.frame.camera_warp(mode::GLOBAL_MV, name);
+        for y in (0..area.height).step_by(8) {
+            for x in (0..area.width).step_by(8) {
+                let (row, column) = (area.row + y, area.column + x);
+                let part = Area { row, column, width: 8, height: 8, ..area };
+                let mv = warp.map_or(Mv::ZERO, |warp| warp.motion_at((row + 4, column + 4)));
+                // Vectors for smaller planes have the precision that is needed here.
+                let motion =
+                    Motion { shift_x: 1, shift_y: 1, ..motion(self.frame, part, mv, [0; 2]) };
+                let output = &mut samples[y * area.width + x..];
+                predict(&source, &motion, bit_depth, buffers, ToPrediction, output, area.width);
+            }
+        }
+        start
     }
 
     /// Copies an area from another place in the same frame.

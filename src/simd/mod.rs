@@ -86,6 +86,8 @@ pub(crate) trait Simd: Copy {
     /// Loads as many rows as the vector has room for, one after the other. `y` is the first one, and
     /// `W` is 4 or 8.
     fn load_rows<T: Short, const W: usize>(self, rows: Rows<T, W>, y: usize) -> Self::Shorts;
+    /// Loads 8 numbers from each of several places, as many as the vector has room for.
+    fn load_parts<T: Short>(self, parts: &[&[T; 8]]) -> Self::Shorts;
 
     fn load_block(self, rows: Rows<u8, 8>) -> Self::Block;
     /// Compares a block with 8 others, which start next to each other. Returns the lowest sum of a

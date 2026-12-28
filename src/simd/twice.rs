@@ -87,6 +87,11 @@ impl<S: Simd> Simd for Twice<S> {
     }
 
     #[inline(always)]
+    fn load_parts<T: Short>(self, parts: &[&[T; 8]]) -> Self::Shorts {
+        Twice(self.0.load_parts(parts), self.1.load_parts(&parts[S::LANES / 4..]))
+    }
+
+    #[inline(always)]
     fn load_block(self, rows: Rows<u8, 8>) -> S::Block {
         self.0.load_block(rows)
     }

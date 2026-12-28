@@ -8,6 +8,17 @@ use crate::tables::interpolation::WARP_FILTERS;
 
 const ONE: i32 = 1 << WARP_PRECISION;
 
+/// The filters, and behind them some that are never used. So each byte is the number of a filter.
+static FILTERS: Aligned<[[i16; 8]; 256]> = {
+    let mut filters = [[0; 8]; 256];
+    let mut i = 0;
+    while i < WARP_FILTERS.len() {
+        filters[i] = WARP_FILTERS[i];
+        i += 1;
+    }
+    Aligned(filters)
+};
+
 /// A motion model that can be done as a horizontal and a vertical shear.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Warp {
@@ -118,6 +129,20 @@ impl Warp {
         Self::new(params)
     }
 
+    /// How far a luma sample moves, in units of 1/16 sample.
+    pub fn motion_at(&self, (row, column): (usize, usize)) -> Mv {
+        let params = self.params.map(i64::from);
+        let (y, x) = (row as i64, column as i64);
+        let one = i64::from(ONE);
+        let row = params[4] * x + (params[5] - one) * y + params[1];
+        let column = (params[2] - one) * x + params[3] * y + params[0];
+        let [row, col] = [row, column].map(|distance| {
+            let distance = (distance + one / 32) >> (WARP_PRECISION - 4);
+            distance.clamp(i16::MIN.into(), i16::MAX.into()) as i16
+        });
+        Mv { row, col }
+    }
+
     /// Predicts a block, whose position and size are given in samples of the plane.
     #[allow(clippy::too_many_arguments)]
     pub fn predict<R: Rounding>(
@@ -200,41 +225,59 @@ fn shear_twice<S: Simd, R: Rounding>(
     output: &mut [R::Sample],
     stride: usize,
 ) {
-    let simd = simd.four();
+    // Each half of a vector has its own row.
+    let simd = simd.eight();
     let input = Rows::<_, 15>::new(input, 15);
     // Each row has the results for a column.
     let mut columns = Aligned([[0i16; 16]; 8]);
+    let filters = find_filters::<_, 16>(simd, across);
     for (x, column) in columns.iter_mut().enumerate() {
-        let [start, for_row, for_column] = across;
-        let start = start + x as i32 * for_column;
-        for first in [0, 7] {
-            let mut sums = [simd.ints(0); 8];
-            for (i, sums) in sums.iter_mut().enumerate() {
-                let y = first + i;
-                *sums = multiply(simd, &input.row(y)[x..], start + y as i32 * for_row);
-            }
-            let results = add_up(sums, (1 << shift >> 1, shift));
-            results.store::<_, 8>(&mut column[first..]);
+        let mut sums = [simd.ints(0); 8];
+        for (y, sums) in sums.iter_mut().enumerate() {
+            // The row in the middle is there twice.
+            let samples = [&input.row(y)[x..], &input.row(y + 7)[x..]];
+            *sums = multiply(simd, samples, [filters[x][y], filters[x][y + 7]]);
         }
+        let results = add_up(sums, (1 << shift >> 1, shift));
+        results.store_rows(&mut RowsMut::<_, 8>::new((column, 7), 2), 0);
     }
     let mut output = RowsMut::<_, 8>::new((output, stride), 8);
-    for y in 0..8 {
-        let [start, for_row, for_column] = down;
-        let start = start + y as i32 * for_row;
+    let filters = find_filters::<_, 8>(simd, down);
+    for y in (0..8).step_by(2) {
         let mut sums = [simd.ints(0); 8];
         for (x, sums) in sums.iter_mut().enumerate() {
-            *sums = multiply(simd, &columns[x][y..], start + x as i32 * for_column);
+            let samples = [&columns[x][y..], &columns[x][y + 1..]];
+            *sums = multiply(simd, samples, [filters[x][y], filters[x][y + 1]]);
         }
-        rounding.limit(add_up(sums, rounding.steps())).store::<_, 8>(output.row(y));
+        rounding.limit(add_up(sums, rounding.steps())).store_rows(&mut output, y);
     }
 }
 
-/// Multiplies the first 8 numbers with the factors of a filter. The sum of the results is the
-/// filtered sample.
+/// The numbers of the filters for some rows of each column.
 #[inline(always)]
-fn multiply<S: Simd, T: Short>(simd: S, samples: &[T], position: i32) -> S::Ints {
-    let taps = &WARP_FILTERS[(((position + 512) >> 10) + 64) as usize];
-    simd.load_shorts::<_, 8>(samples).multiply_pairs(simd.load_shorts::<_, 8>(taps))
+fn find_filters<S: Simd, const ROWS: usize>(
+    simd: S,
+    [start, for_row, for_column]: Shear,
+) -> [[i32; ROWS]; 8] {
+    let mut numbers = [[0; ROWS]; 8];
+    let rows = simd.load_ints(&[0, 1, 2, 3, 4, 5, 6, 7]) * for_row;
+    for (x, numbers) in numbers.iter_mut().enumerate() {
+        let start = start + x as i32 * for_column + (64 << 10) + 512;
+        for (i, numbers) in numbers.chunks_exact_mut(S::LANES).enumerate() {
+            let positions = rows + simd.ints(start + (i * S::LANES) as i32 * for_row);
+            positions.shift_right(10).store(numbers);
+        }
+    }
+    numbers
+}
+
+/// Multiplies the first 8 numbers of two arrays with the factors of a filter for each. The sums of
+/// the results are the filtered samples.
+#[inline(always)]
+fn multiply<S: Simd, T: Short>(simd: S, samples: [&[T]; 2], filters: [i32; 2]) -> S::Ints {
+    let samples = samples.map(|samples| samples.first_chunk().expect("there are enough samples"));
+    let taps = filters.map(|number| &FILTERS[usize::from(number as u8)]);
+    simd.load_parts(&samples).multiply_pairs(simd.load_parts(&taps))
 }
 
 /// Adds up the numbers of each vector. `steps` says what is added to the sums, and by how many bits
@@ -296,6 +339,15 @@ mod tests {
             assert_eq!(output, samples.row(8 + i, 8..24));
         }
     }
+
+    #[test]
+    fn motion_of_samples() {
+        // Everything moves down by 2 samples and to the left by 3, and rows become longer.
+        let warp = Warp::new([-3 * ONE, 2 * ONE, ONE + ONE / 64, 0, 0, ONE]).unwrap();
+        assert_eq!(warp.motion_at((100, 0)), Mv { row: 32, col: -48 });
+        assert_eq!(warp.motion_at((7, 640)), Mv { row: 32, col: 112 });
+    }
+
     /// Filters one sample after the other, like the specification.
     fn slow_shear<R: Rounding>(
         input: &[u16],
