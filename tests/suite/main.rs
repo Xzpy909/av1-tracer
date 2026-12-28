@@ -7,6 +7,7 @@ mod formats;
 mod gain_maps;
 mod image_encoder;
 mod images;
+mod jpeg;
 mod pixels;
 mod reference;
 mod videos;

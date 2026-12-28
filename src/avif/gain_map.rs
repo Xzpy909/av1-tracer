@@ -4,6 +4,7 @@
 use super::boxes::Reader;
 use super::encode::check_image;
 use super::light::{Light, Matrix};
+use super::profile::find_color;
 use super::raster::Sample;
 use super::{Image, Pixels};
 use crate::decoder::default_threads;
@@ -121,8 +122,9 @@ impl GainMap {
     /// Compares two versions of the same picture. The base is the one that programs show if they do
     /// not know gain maps, so it is usually the one for normal screens.
     ///
-    /// Both must have the same size, and [`Image::color`] must say what their colors mean. ICC
-    /// profiles and premultiplied alpha are not supported.
+    /// Both must have the same size, and [`Image::color`] must say what their colors mean. Of
+    /// ICC profiles, only those for sRGB, Display P3 and BT.2020 with the transfer function of sRGB are
+    /// supported. Premultiplied alpha is not.
     pub fn new(
         base: &Image,
         alternate: &Image,
@@ -188,7 +190,7 @@ impl GainMap {
             base_headroom,
             alternate_headroom,
             has_base_primaries,
-            color: alternate.color,
+            color: color_of(alternate).map_err(EncodeError::Unsupported)?,
             icc_profile: None,
             bit_depth: alternate.bit_depth,
         })
@@ -199,8 +201,8 @@ impl GainMap {
     ///
     /// A headroom of 0 gives the picture for normal screens, and [`f64::INFINITY`] the one with the
     /// whole range. The result has the colors of the version for HDR screens, or those of the other
-    /// one if the screen cannot show more than that. ICC profiles and premultiplied alpha are not
-    /// supported.
+    /// one if the screen cannot show more than that. The limits for ICC profiles and premultiplied
+    /// alpha are the same as for [`new`](Self::new).
     pub fn apply(&self, base: &Image, headroom: f64) -> Result<Image, DecodeError> {
         self.apply_with(base, headroom, default_threads())
     }
@@ -227,14 +229,15 @@ impl GainMap {
             return Err(DecodeError::Unsupported("gain maps for ICC profiles"));
         }
         let base_light = find_light(base).map_err(DecodeError::Unsupported)?;
+        let base_color = color_of(base).map_err(DecodeError::Unsupported)?;
         let is_bright = headroom > from.min(to);
         // Only the colors of the brighter version have room for something in between.
         let (mut color, mut bit_depth) = match is_bright == (to > from) {
             true => (self.color, self.bit_depth),
-            false => (base.color, base.bit_depth),
+            false => (base_color, base.bit_depth),
         };
         if color.primaries == 2 {
-            color.primaries = base.color.primaries;
+            color.primaries = base_color.primaries;
         }
         if is_bright {
             if color.transfer == 2 {
@@ -245,7 +248,7 @@ impl GainMap {
         let find = |color| Light::new(color).ok_or(DecodeError::Unsupported("these colors"));
         let alternate = ColorInfo {
             primaries: if self.color.primaries == 2 {
-                base.color.primaries
+                base_color.primaries
             } else {
                 self.color.primaries
             },
@@ -339,8 +342,26 @@ impl Facts {
             return Err(DecodeError::Unsupported("the version of the gain map"));
         }
         let flags = r.u8()?;
+        Facts::parse_numbers(r, flags, None)
+    }
+
+    /// Reads the same facts from a JPEG file, where the first version is left out.
+    pub fn parse_jpeg(data: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(data);
+        let (needed_version, _writer) = (r.u16()?, r.u16()?);
+        if needed_version != 0 {
+            return Err(DecodeError::Unsupported("the version of the gain map"));
+        }
+        let flags = r.u8()?;
+        // Older files can have the same denominator for all numbers.
+        let denominator = if flags >> 3 & 1 == 1 { Some(r.u32()?) } else { None };
+        Facts::parse_numbers(r, flags, denominator)
+    }
+
+    fn parse_numbers(mut r: Reader, flags: u8, denominator: Option<u32>) -> Result<Self> {
         let mut number = |is_signed: bool| {
-            let (numerator, denominator) = (r.u32()?, r.u32()?);
+            let numerator = r.u32()?;
+            let denominator = denominator.map_or_else(|| r.u32(), Ok)?;
             if denominator == 0 {
                 return Err(DecodeError::Invalid("a number of the gain map is divided by zero"));
             }
@@ -385,21 +406,28 @@ fn fraction(value: f64, max: u32) -> (i64, u32) {
     (sign * best.0 as i64, best.1 as u32)
 }
 
+/// The meaning of the colors of an image. Its ICC profile counts if there is one.
+fn color_of(image: &Image) -> Result<ColorInfo, &'static str> {
+    match image.icc_profile.as_deref() {
+        None | Some([]) => Ok(image.color),
+        Some(profile) => {
+            let color = find_color(profile).ok_or("gain maps for this ICC profile")?;
+            Ok(ColorInfo { matrix: image.color.matrix, ..color })
+        }
+    }
+}
+
 /// Finds out what the colors of an image mean, or why they cannot be used.
 fn find_light(image: &Image) -> Result<Light, &'static str> {
-    if image.icc_profile.as_ref().is_some_and(|profile| !profile.is_empty()) {
-        return Err("gain maps for ICC profiles");
-    }
     if image.premultiplied_alpha && image.channels % 2 == 0 {
         return Err("gain maps for premultiplied alpha");
     }
-    Light::new(&image.color).ok_or("gain maps for these colors")
+    Light::new(&color_of(image)?).ok_or("gain maps for these colors")
 }
 
-/// Copies everything but the pixels.
+/// Copies everything but the pixels and the ICC profile.
 fn without_pixels(image: &Image) -> Image {
-    let icc_profile = image.icc_profile.clone();
-    Image { pixels: Pixels::U8(Vec::new()), icc_profile, ..*image }
+    Image { pixels: Pixels::U8(Vec::new()), icc_profile: None, ..*image }
 }
 
 /// An image whose pixels are needed as light.

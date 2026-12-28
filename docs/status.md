@@ -10,6 +10,8 @@ av1-tracer is still in development. It supports:
   consist of tiles or layers, and can be rotated, flipped and cropped.
 - Animated AVIF images
 - Gain maps of AVIF images (ISO 21496-1), which lead to a version for HDR screens
+- JPEG photos as input for AVIF files, with their gain map, ICC profile, Exif and XMP. The gain map
+  can follow ISO 21496-1, the format of Adobe and Android (Ultra HDR), or that of iPhones.
 
 Every pixel is the same as with dav1d in 125 test videos from the libaom project, and in 139 more
 streams made for this project. Damaged files give errors, and never a panic.
@@ -22,8 +24,11 @@ Not supported:
 
 - Large scale tile decoding, a special mode of AV1 for light field pictures
 - AVIF images that are put together from others in other ways than a grid
-- Making or using a gain map with colors that only an ICC profile describes. Such maps can still be
-  read, and stored in a file.
+- Making or using a gain map with an ICC profile, unless it is for sRGB, Display P3 or BT.2020 with
+  the transfer function of sRGB. Such maps can still be read, and stored in a file.
+- JPEG files for printing (CMYK), with more than 8 bits, arithmetic coding or lossless coding.
+  Damaged ones give an error, even where other programs show a part of the picture. If the XMP data
+  has several parts, only the first one is kept.
 - Colors with constant luminance, which hardly any file uses
 
 The encoder makes AVIF images and videos with 8, 10 and 12 bits, in all chroma layouts. dav1d and

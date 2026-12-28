@@ -28,7 +28,7 @@ impl Sample for u16 {
 pub(super) struct Raster<T> {
     pub width: usize,
     pub height: usize,
-    /// 3 or 4 samples per pixel.
+    /// 1, 3 or 4 samples per pixel.
     pub channels: usize,
     pub samples: Vec<T>,
 }
@@ -114,6 +114,7 @@ impl<T: Sample> Raster<T> {
         from: impl Fn(usize, usize) -> (usize, usize),
     ) -> Self {
         match self.channels {
+            1 => self.take_pixels::<1>(width, height, from),
             3 => self.take_pixels::<3>(width, height, from),
             _ => self.take_pixels::<4>(width, height, from),
         }
