@@ -6,10 +6,14 @@ use super::quantizer::{Quantizer, SCALE};
 use super::transform::ForwardTransform;
 use crate::block::TxSize;
 use crate::grid::Grid;
+use crate::threads::Threads;
 use crate::transform::TxType;
 
 /// The length of the squares.
 const SIZE: usize = 8;
+
+/// Each thread looks at so many rows of squares at once.
+const BAND: usize = 8;
 
 /// Transforms squares of an image.
 struct Squares<'a> {
@@ -45,20 +49,29 @@ impl<'a> Squares<'a> {
 /// This compares what the squares cost with others that are between them. It gives the share of the
 /// costs if this is low enough to make use of it. It depends on the quantizer, because all small
 /// coefficients are lost if the steps are large.
-pub(super) fn jpeg_share(luma: &Grid<u16>, quantizer: &Quantizer) -> Option<f32> {
+pub(super) fn jpeg_share(
+    luma: &Grid<u16>,
+    quantizer: &Quantizer,
+    threads: &Threads,
+) -> Option<f32> {
     /// Above this it is better to encode an image in the usual way. The original images have a
     /// share of nearly 1.
     const LARGEST: f32 = 0.82;
-    let mut squares = Squares::new(luma);
-    let mut cost = |row, column| i64::from(quantizer.estimate(squares.transform(row, column).1));
-    let (mut own, mut others) = (0, 0);
-    // A quarter of them is enough.
-    for row in luma.rows().step_by(2 * SIZE) {
-        for column in luma.columns().step_by(2 * SIZE) {
-            own += cost(row, column);
-            others += cost(row + SIZE / 2, column + SIZE / 2);
+    let costs = threads.in_parts(luma.rows(), BAND * SIZE, |rows| {
+        let mut squares = Squares::new(luma);
+        let mut cost =
+            |row, column| i64::from(quantizer.estimate(squares.transform(row, column).1));
+        let mut costs = [0; 2];
+        // A quarter of them is enough.
+        for row in rows.step_by(2 * SIZE) {
+            for column in luma.columns().step_by(2 * SIZE) {
+                costs[0] += cost(row, column);
+                costs[1] += cost(row + SIZE / 2, column + SIZE / 2);
+            }
         }
-    }
+        costs
+    });
+    let [own, others] = [0, 1].map(|i| costs.iter().map(|costs| costs[i]).sum::<i64>());
     let share = own as f32 / others as f32;
     (share < LARGEST).then_some(share)
 }
@@ -66,23 +79,33 @@ pub(super) fn jpeg_share(luma: &Grid<u16>, quantizer: &Quantizer) -> Option<f32>
 /// How strong the high frequencies in an image are, on average for each coefficient. They count
 /// less in dark squares and in those with a low weight, because people do not see much of them
 /// there.
-pub(super) fn fine_texture(luma: &Grid<u16>, weights: &Grid<f32>, bit_depth: u8) -> f32 {
+pub(super) fn fine_texture(
+    luma: &Grid<u16>,
+    weights: &Grid<f32>,
+    bit_depth: u8,
+    threads: &Threads,
+) -> f32 {
     /// High frequencies are those where the sum of the squares of both coordinates is above this.
     const LOW: usize = 20;
     const _: () = assert!(SIZE == WEIGHT_SIZE);
     let is_high = |index: &usize| (index / SIZE).pow(2) + (index % SIZE).pow(2) > LOW;
     let high: Vec<usize> = (0..SIZE * SIZE).filter(is_high).collect();
-    let mut squares = Squares::new(luma);
-    let (mut sum, mut count) = (0.0, 0);
-    // A quarter of them is enough.
-    for row in weights.rows().step_by(2) {
-        for column in weights.columns().step_by(2) {
-            let (average, coefficients) = squares.transform(row * SIZE, column * SIZE);
-            let strength: f32 = high.iter().map(|&index| coefficients[index].abs()).sum();
-            sum += strength * f32::from(average) * weights[(row, column)];
-            count += high.len();
+    let strengths = threads.in_parts(weights.rows(), BAND, |rows| {
+        let mut squares = Squares::new(luma);
+        let (mut sum, mut count) = (0.0, 0);
+        // A quarter of them is enough.
+        for row in rows.step_by(2) {
+            for column in weights.columns().step_by(2) {
+                let (average, coefficients) = squares.transform(row * SIZE, column * SIZE);
+                let strength: f32 = high.iter().map(|&index| coefficients[index].abs()).sum();
+                sum += strength * f32::from(average) * weights[(row, column)];
+                count += high.len();
+            }
         }
-    }
+        (sum, count)
+    });
+    let sum: f32 = strengths.iter().map(|strength| strength.0).sum();
+    let count: usize = strengths.iter().map(|strength| strength.1).sum();
     // The size of coefficients, and that of the average, which is compared with middle gray
     let unit = f32::from(1u16 << (bit_depth - 8));
     sum / count as f32 / (SCALE.sqrt() * unit * 128.0 * unit)
@@ -94,12 +117,11 @@ mod tests {
     use crate::encode::frame::Original;
     use crate::encode::tests::{jpeg_frame, part, Random};
     use crate::header::{ChromaLayout, Quantization};
-    use crate::threads::Threads;
 
     fn share(image: &Grid<u16>, base_index: u8) -> Option<f32> {
         let quantization =
             Quantization { base_index, dc_delta: [0; 3], ac_delta: [0; 3], matrix_levels: None };
-        jpeg_share(image, &Quantizer::new(&quantization, 0, 8))
+        jpeg_share(image, &Quantizer::new(&quantization, 0, 8), &Threads::new(2))
     }
 
     #[test]
@@ -132,7 +154,7 @@ mod tests {
         let mut texture = |darkest: usize, strength: usize, bit_depth: u8| {
             let sample = |_| ((darkest + random.below(strength)) << (bit_depth - 8)) as u16;
             let image = Grid::from_data(0..64, 0..64, (0..64 * 64).map(sample).collect());
-            fine_texture(&image, &Grid::new(0..8, 0..8, 1.0), bit_depth)
+            fine_texture(&image, &Grid::new(0..8, 0..8, 1.0), bit_depth, &Threads::new(2))
         };
         let usual = texture(100, 20, 8);
         assert!((texture(100, 20, 12) / usual - 1.0).abs() < 0.1);
@@ -141,6 +163,8 @@ mod tests {
         // Smooth images have nearly none.
         let samples = (0..64 * 64).map(|i| (i % 64 + i / 64) as u16).collect();
         let smooth = Grid::from_data(0..64, 0..64, samples);
-        assert!(fine_texture(&smooth, &Grid::new(0..8, 0..8, 1.0), 8) < 0.02 * usual);
+        assert!(
+            fine_texture(&smooth, &Grid::new(0..8, 0..8, 1.0), 8, &Threads::new(2)) < 0.02 * usual
+        );
     }
 }

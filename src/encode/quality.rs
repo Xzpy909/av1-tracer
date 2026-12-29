@@ -12,6 +12,7 @@ use crate::header::{
     ChromaLayout, FrameHeader, Quantization, Segmentation, SequenceHeader, MAX_SEGMENTS,
 };
 use crate::tables::quantizer::AC;
+use crate::threads::Threads;
 use std::cell::OnceCell;
 
 /// By how much the squared error has to go down for each bit, if the steps between two levels have
@@ -115,7 +116,13 @@ impl FrameQuality {
     /// Estimates what each luma sample costs on average if nothing helps to predict it but the
     /// average of the samples around it. `usual_weight` says how much squared errors count where the
     /// weight is 1.
-    pub fn usual_cost(&self, luma: &Grid<u16>, usual_weight: f32, bit_depth: u8) -> f32 {
+    pub fn usual_cost(
+        &self,
+        luma: &Grid<u16>,
+        usual_weight: f32,
+        bit_depth: u8,
+        threads: &Threads,
+    ) -> f32 {
         const SIZE: usize = WEIGHT_SIZE;
         let row_cost = |row: usize| -> f32 {
             let weights = self.weights.row(row, self.weights.columns());
@@ -128,7 +135,9 @@ impl FrameQuality {
             });
             squares.sum()
         };
-        let sum: f32 = self.weights.rows().map(row_cost).sum();
+        // Each thread looks at 8 rows of weights at once.
+        let sums = threads.in_parts(self.weights.rows(), 8, |rows| rows.map(row_cost).sum::<f32>());
+        let sum: f32 = sums.iter().sum();
         let count = self.weights.data().len() * SIZE * SIZE;
         sum * ESTIMATE_PRICE * usual_weight.sqrt() / count as f32
     }
@@ -493,7 +502,7 @@ mod tests {
             let cost = |strength: usize, weight| {
                 let sample = |i: usize| ((100 + i * 13 % 7 * strength) << (bit_depth - 8)) as u16;
                 let luma = Grid::from_data(0..64, 0..64, (0..64 * 64).map(sample).collect());
-                quality.usual_cost(&luma, weight, bit_depth)
+                quality.usual_cost(&luma, weight, bit_depth, &Threads::new(2))
             };
             assert_eq!(cost(0, 1.0), 0.0);
             assert!((cost(4, 1.0) / cost(2, 1.0) - 2.0).abs() < 0.1);

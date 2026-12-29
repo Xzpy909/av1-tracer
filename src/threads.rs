@@ -9,6 +9,7 @@
 use crate::pool::{lock, Shared};
 use std::any::Any;
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -144,6 +145,18 @@ impl Threads {
             *result = item.take().map(&work);
         });
         results.into_iter().map(|(_, result)| result.expect("each item is used once")).collect()
+    }
+
+    /// Splits a range into parts with at most `count` numbers, and gives the results for all of them.
+    pub fn in_parts<R: Send>(
+        &self,
+        range: Range<usize>,
+        count: usize,
+        work: impl Fn(Range<usize>) -> R + Sync,
+    ) -> Vec<R> {
+        let starts = range.clone().step_by(count);
+        let parts = starts.map(|start| start..(start + count).min(range.end));
+        self.in_parallel(parts.collect(), work)
     }
 
     /// Fills an array, whose rows have `width` values each. `work` gets the number of a row, and the
@@ -526,6 +539,15 @@ mod tests {
             });
             assert_eq!(rows, [9; 7]);
             assert!((1..=count).contains(&counter.most.load(Ordering::SeqCst)));
+        }
+    }
+
+    #[test]
+    fn parts_have_all_numbers() {
+        for (range, count) in [(0..0, 4), (3..4, 4), (3..15, 4), (0..9, 4)] {
+            let parts = Threads::new(2).in_parts(range.clone(), count, |part| part);
+            assert!(parts.iter().all(|part| (1..=count).contains(&part.len())));
+            assert_eq!(parts.into_iter().flatten().collect::<Vec<_>>(), range.collect::<Vec<_>>());
         }
     }
 

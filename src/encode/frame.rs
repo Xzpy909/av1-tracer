@@ -328,7 +328,7 @@ pub(super) fn encode_frame(
     // loss.
     let cost = if kind.is_image() && !header.lossless[0] {
         let weight = usual_weights(sequence, &header)[0];
-        let cost = quality.usual_cost(&source[0], weight, sequence.info.bit_depth);
+        let cost = quality.usual_cost(&source[0], weight, sequence.info.bit_depth, threads);
         guess_cost(kind, original.jpeg_share.is_some(), cost)
     } else {
         0.0

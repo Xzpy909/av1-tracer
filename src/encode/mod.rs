@@ -510,7 +510,7 @@ pub(crate) fn encode_image(
         // With such weights, a quantizer would mean a bit less quality than for other images.
         step *= 0.96;
     } else {
-        let own = matrix_change(fine_texture(&original.planes()[0], &weights, bit_depth));
+        let own = matrix_change(fine_texture(&original.planes()[0], &weights, bit_depth, threads));
         // Strong matrices make most of the steps larger. This makes up for it, so that a quantizer
         // means about the same quality for all images. There is not much to make up for in those
         // with a weak matrix, because they have few high frequencies.
@@ -522,7 +522,7 @@ pub(crate) fn encode_image(
     let mut quantization = image_quantization(&sequence, quality.base, change);
     if let Some(change) = change {
         let quantizer = Quantizer::new(&quantization, 0, bit_depth);
-        original.jpeg_share = jpeg_share(&original.planes()[0], &quantizer);
+        original.jpeg_share = jpeg_share(&original.planes()[0], &quantizer, threads);
         if original.jpeg_share.is_some() {
             let weights = visibility::weights(&original, visibility::FORMER_JPEG, threads);
             // Many of the high frequencies are gone already, so larger steps do less harm there.
