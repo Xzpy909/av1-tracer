@@ -268,8 +268,8 @@ fn compare_with_vectors<S: Simd, T: Sample>(simd: S, samples: Rows<T, 8>, shift:
     let columns = a + b + c + d;
     let columns = columns.multiply_pairs(columns) * 105;
     // Direction 2: the first half has the sums of the upper four rows, the second half the others.
-    let [a, b, c, d] = [0, 1, 2, 3].map(|y| pairs[y].multiply_pairs(simd.shorts(1)));
-    let lines = a.add_neighbors(b).add_neighbors(c.add_neighbors(d));
+    let line = |y: usize| pairs[y].multiply_pairs(simd.shorts(1));
+    let lines = line(0).add_neighbors(line(1)).add_neighbors(line(2).add_neighbors(line(3)));
 
     let costs = diagonal.add_neighbors(flat).add_neighbors(steep.add_neighbors(columns));
     let (mut both, mut upright) = ([0; 8], [0; 8]);

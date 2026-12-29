@@ -594,20 +594,23 @@ impl TransformCoder {
         if levels.is_empty() {
             return;
         }
-        let bit_depth = quantizer.bit_depth;
-        let quantizer = quantizer.inverse(size);
         let spots = Places::new(size, Class::new(kind)).spots;
-        let height_log2 = size.height_log2().min(5);
-        let (mut columns, mut rows) = (0, 0);
-        for (i, (&level, spot)) in levels.iter().zip(spots).enumerate() {
+        let values = &mut self.coefficients.values[..];
+        // The bits that are set in the place of any level that is not zero. This does not give the
+        // exact number of rows and columns, but never less.
+        let mut places = 0;
+        for (&level, spot) in levels.iter().zip(spots) {
             let index = usize::from(spot.index);
-            let (x, y) = (index >> height_log2, index % (1 << height_log2));
             // Processors cannot predict which levels are zero, so there is no branch for that.
-            let is_set = usize::from(level == 0).wrapping_sub(1);
-            (columns, rows) = (columns.max((x + 1) & is_set), rows.max((y + 1) & is_set));
-            let factor = matrix.map_or(32, |matrix| matrix.factor(index));
-            self.coefficients.values[index] = quantizer.run(level, i == 0, factor);
+            places |= index & usize::from(level == 0).wrapping_sub(1);
+            values[index] = level;
         }
+        let height_log2 = size.height_log2().min(5);
+        let (columns, rows) = ((places >> height_log2) + 1, places % (1 << height_log2) + 1);
+        let count = (columns << height_log2).next_multiple_of(8);
+        let steps = matrix.map(|matrix| &matrix.steps[..]);
+        quantizer.inverse(size).run(&mut values[..count], steps);
+        let bit_depth = quantizer.bit_depth;
         let transform = Transform { size, kind, lossless: false, columns, rows, bit_depth };
         transform.add(&mut self.coefficients, output, stride);
     }

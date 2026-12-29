@@ -1,7 +1,7 @@
 //! Quantizer matrices, which make the steps larger for high frequencies. People do not see errors
 //! there as well as in low ones.
 
-use super::quantizer::{step_with_factor, SCALE};
+use super::quantizer::SCALE;
 use crate::block::TxSize;
 use crate::simd::{dispatch, Floats, Simd};
 use crate::tile::coefficients::QuantizerMatrix;
@@ -13,10 +13,10 @@ pub(super) struct Matrices(Vec<Matrix>);
 
 /// The matrix for the transforms of a size. The coefficients go column after column.
 pub(super) struct Matrix {
-    /// How much larger the step of each coefficient is, in units of 1/32.
-    factors: Vec<u8>,
-    /// The inverse of how much larger it really is, because decoders round the steps to whole
-    /// numbers. It says how well errors are seen.
+    /// The step of the decoder for each coefficient. Those are rounded to whole numbers.
+    pub steps: Vec<u32>,
+    /// The inverse of how much larger each of them is than without a matrix. It says how well errors
+    /// are seen.
     inverse: Vec<f32>,
     /// The squares of what `inverse` is the inverse of. They turn the squares of scaled coefficients
     /// into those of the original ones.
@@ -74,12 +74,12 @@ impl Matrix {
     ) -> Self {
         let matrix = QuantizerMatrix::new(level, plane.min(1), width_log2, height_log2);
         let places = (0..1 << width_log2).flat_map(|x| (0..1 << height_log2).map(move |y| (x, y)));
-        let factors: Vec<u8> = places.map(|(x, y)| matrix.get(x, y) as u8).collect();
-        let inverse = |(index, &factor): (usize, &u8)| {
-            let step = steps[usize::from(index > 0)];
-            step as f32 / step_with_factor(step, u32::from(factor)) as f32
-        };
-        let inverse: Vec<f32> = factors.iter().enumerate().map(inverse).collect();
+        let usual_step = |index: usize| steps[usize::from(index > 0)];
+        // The factors are in units of 1/32.
+        let step = |(index, (x, y))| (usual_step(index) * matrix.get(x, y) + 16) >> 5;
+        let own_steps: Vec<u32> = places.enumerate().map(step).collect();
+        let inverse = |(index, &step): (usize, &u32)| usual_step(index) as f32 / step as f32;
+        let inverse: Vec<f32> = own_steps.iter().enumerate().map(inverse).collect();
         let squares = inverse.iter().map(|&inverse| inverse.powi(-2)).collect();
         let average = inverse.iter().map(|v| v * v).sum::<f32>() / inverse.len() as f32;
         let mut all_ways = Vec::new();
@@ -89,12 +89,7 @@ impl Matrix {
                 all_ways.resize(all_ways.len() + column.len(), 1.0);
             }
         }
-        Matrix { factors, inverse, squares, all_ways, average, weight: 1.0 }
-    }
-
-    /// The factor for the step of a coefficient, in units of 1/32.
-    pub fn factor(&self, index: usize) -> u32 {
-        u32::from(self.factors[index])
+        Matrix { steps: own_steps, inverse, squares, all_ways, average, weight: 1.0 }
     }
 
     /// Divides coefficients by their factors, so that they all have steps of the same size.
@@ -139,11 +134,11 @@ fn add_up_squares_of_eight<S: Simd>(simd: S, values: &[f32], weights: &[f32]) ->
             *weighted = *weighted + squares * simd.load_floats(&weights[8 * i..]);
         }
     }
-    [0, 1].map(|kind| {
-        let mut parts = [0.0; 8];
-        (sums[0][kind] + sums[1][kind]).store(&mut parts);
-        parts.iter().sum()
-    })
+    // Without a closure, which the compiler would make a slow function of its own
+    let mut parts = [[0.0; 8]; 2];
+    (sums[0][0] + sums[1][0]).store(&mut parts[0]);
+    (sums[0][1] + sums[1][1]).store(&mut parts[1]);
+    [parts[0].iter().sum(), parts[1].iter().sum()]
 }
 
 #[cfg(test)]
@@ -183,9 +178,11 @@ mod tests {
         for steps in [[4, 4], [15, 17], [60, 73]] {
             let matrices = Matrices::new(11, 0, steps);
             let matrix = matrices.for_size(size).expect("all sizes have one");
+            let mut decoded = vec![50; 64];
             let quantizer = Quantizer { steps, bit_depth: 8 }.inverse(size);
-            let decoded = |index| quantizer.run(50, index == 0, matrix.factor(index)) as f32;
-            let mut coefficients: Vec<f32> = (0..64).map(decoded).collect();
+            quantizer.run(&mut decoded, Some(&matrix.steps));
+            let mut coefficients: Vec<f32> =
+                decoded.into_iter().map(|value| value as f32).collect();
             matrix.scale(&mut coefficients);
             for (index, coefficient) in coefficients.into_iter().enumerate() {
                 let levels = coefficient / steps[usize::from(index > 0)] as f32;

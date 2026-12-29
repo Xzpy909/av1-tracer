@@ -54,12 +54,6 @@ impl Quantizer {
     }
 }
 
-/// The step of the decoder for a coefficient with a factor from a matrix, which is in units of 1/32.
-#[inline(always)]
-pub(super) fn step_with_factor(step: u32, factor: u32) -> u32 {
-    (step * factor + 16) >> 5
-}
-
 /// Turns the levels of a transform into coefficients again.
 pub(super) struct InverseQuantizer {
     steps: [u32; 2],
@@ -68,15 +62,51 @@ pub(super) struct InverseQuantizer {
 }
 
 impl InverseQuantizer {
-    /// The coefficient for a level. `factor` comes from a matrix and is in units of 1/32.
+    /// Turns levels, which are in the places of their coefficients, into these. There have to be a
+    /// multiple of 8. `steps` has the step for each place, if they come from a matrix.
+    pub fn run(&self, levels: &mut [i32], steps: Option<&[u32]>) {
+        restore_coefficients(levels, self, steps);
+    }
+
     #[inline(always)]
-    pub fn run(&self, level: i32, is_first: bool, factor: u32) -> i32 {
-        let step = step_with_factor(self.steps[usize::from(!is_first)], factor);
+    fn coefficient(&self, level: i32, step: u32) -> i32 {
         let value = (level.unsigned_abs().wrapping_mul(step) & 0xFF_FFFF) >> self.shift;
         // Changes the sign without a branch, because it is hard to guess.
         let sign = level >> 31;
         ((value as i32 ^ sign) - sign).clamp(-self.limit, self.limit - 1)
     }
+}
+
+dispatch! {
+    fn restore_coefficients(
+        levels: &mut [i32],
+        quantizer: &InverseQuantizer,
+        steps: Option<&[u32]>,
+    ) = restore_with_vectors;
+}
+
+/// The compiler turns the inner loops into vector instructions.
+#[inline(always)]
+fn restore_with_vectors<S: Simd>(
+    _: S,
+    levels: &mut [i32],
+    quantizer: &InverseQuantizer,
+    steps: Option<&[u32]>,
+) {
+    let (parts, _) = levels.as_chunks_mut::<8>();
+    if let Some(steps) = steps {
+        for (levels, steps) in parts.iter_mut().zip(steps.as_chunks::<8>().0) {
+            for (level, &step) in levels.iter_mut().zip(steps) {
+                *level = quantizer.coefficient(*level, step);
+            }
+        }
+        return;
+    }
+    let first = quantizer.coefficient(parts[0][0], quantizer.steps[0]);
+    for level in parts.iter_mut().flatten() {
+        *level = quantizer.coefficient(*level, quantizer.steps[1]);
+    }
+    parts[0][0] = first;
 }
 
 /// How many digits of logarithms count.
