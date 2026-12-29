@@ -324,7 +324,7 @@ impl Search<'_> {
                         CoefficientWriter {
                             symbols: writer.symbols,
                             cdfs: writer.cdfs,
-                            levels: writer.levels,
+                            room: writer.level_room,
                         }
                         .write(size, kind, levels, types, contexts);
                     });

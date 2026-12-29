@@ -462,11 +462,11 @@ fn walk<const LINE: usize, const HAS_LINES: bool>(
 mod tests {
     use super::*;
     use crate::cdf::Cdfs;
-    use crate::encode::coefficients::{CoefficientWriter, Order, Place};
+    use crate::encode::coefficients::{CoefficientWriter, LevelRoom};
     use crate::encode::costs::{count_kind, size, size_context, BitCounter, LevelCosts};
     use crate::encode::tests::Random;
     use crate::simd::with_all_vectors;
-    use crate::tile::coefficients::Levels;
+    use crate::tile::coefficients::{scan_for, Levels, BORDER};
     use crate::transform::TxType;
 
     const SIZES: [TxSize; 19] = [
@@ -490,6 +490,101 @@ mod tests {
         TxSize::T16x64,
         TxSize::T64x16,
     ];
+
+    /// The order of the coefficients of a transform.
+    #[derive(Clone, Copy)]
+    struct Order {
+        class: Class,
+        scan: &'static [u16],
+        width_log2: usize,
+        height_log2: usize,
+    }
+
+    /// Where a coefficient is.
+    #[derive(Clone, Copy)]
+    struct Place {
+        x: usize,
+        y: usize,
+        /// What the place adds to the context for the level up to 3.
+        base: usize,
+        /// The same for the part above it.
+        range: usize,
+    }
+
+    impl Order {
+        fn new(size: TxSize, kind: TxType) -> Self {
+            Order {
+                class: Class::new(kind),
+                scan: scan_for(size),
+                width_log2: size.width_log2().min(5),
+                height_log2: size.height_log2().min(5),
+            }
+        }
+
+        /// The number of coefficients that can be written.
+        fn area_log2(&self) -> usize {
+            self.width_log2 + self.height_log2
+        }
+
+        fn place(&self, i: usize) -> Place {
+            let range = |is_near: bool| if is_near { 7 } else { 14 };
+            match self.class {
+                Class::Both => {
+                    let entry = usize::from(self.scan[i]);
+                    Place {
+                        x: (entry & 1023) >> self.height_log2,
+                        y: entry & ((1 << self.height_log2) - 1),
+                        base: entry >> 10 & 31,
+                        range: range(entry >> 15 == 0),
+                    }
+                }
+                Class::Rows => {
+                    let x = i >> self.height_log2;
+                    let y = i & ((1 << self.height_log2) - 1);
+                    Place { x, y, base: 26 + 5 * x.min(2), range: range(x == 0) }
+                }
+                Class::Columns => {
+                    let x = i & ((1 << self.width_log2) - 1);
+                    let y = i >> self.width_log2;
+                    Place { x, y, base: 26 + 5 * y.min(2), range: range(y == 0) }
+                }
+            }
+        }
+
+        /// The index of a place in `Levels`.
+        fn level_index(&self, place: Place) -> usize {
+            place.x * self.stride() + place.y
+        }
+
+        fn stride(&self) -> usize {
+            (1 << self.height_log2) + BORDER
+        }
+
+        /// Selects probabilities for a level that is not the last one: for the part up to 3, and for
+        /// the part above it.
+        fn contexts(&self, i: usize, place: Place, levels: &Levels) -> (usize, usize) {
+            let (near, all) = levels.around(self.level_index(place), self.stride(), self.class);
+            let base = match self.class {
+                Class::Both if i == 0 => 0,
+                _ => ((all + 1) >> 1).min(4) + place.base,
+            };
+            (base, ((near + 1) >> 1).min(6) + if i == 0 { 0 } else { place.range })
+        }
+
+        /// The same for the last level. All others count as zero.
+        fn last_contexts(&self, i: usize, place: Place) -> (usize, usize) {
+            match i {
+                0 => (0, 0),
+                _ => (self.last_context(i), place.range),
+            }
+        }
+
+        /// The context for the part of the last level up to 3. `i` is not 0.
+        fn last_context(&self, i: usize) -> usize {
+            let area = 1 << self.area_log2();
+            1 + usize::from(i > area / 8) + usize::from(i > area / 4)
+        }
+    }
 
     /// A transform, and what its levels are written with.
     struct Example<'a> {
@@ -650,7 +745,7 @@ mod tests {
             let mut writer = CoefficientWriter {
                 symbols: &mut counter,
                 cdfs: &mut cdfs,
-                levels: &mut Levels::default(),
+                room: &mut LevelRoom::default(),
             };
             writer.write(self.task.size, self.kind, levels, None, (0, self.sign_context));
             let all_zero = &self.cdfs.coeffs.all_zero[size_context(self.task.size)][0];

@@ -1,110 +1,96 @@
 //! Writing transform coefficients.
 
 use super::costs::size_context;
+use super::places::{Places, Spot};
 use super::plan::PlannedBlock;
 use super::symbol::SymbolSink;
 use crate::block::TxSize;
 use crate::cdf::Cdfs;
-use crate::tile::coefficients::{mode_for_type, scan_for, type_set, Class, Levels, BORDER};
+use crate::simd::{dispatch, Shorts, Simd};
+use crate::tile::coefficients::{mode_for_type, type_set, Class, BORDER};
 use crate::transform::TxType;
 
-/// The order of the coefficients of a transform.
-#[derive(Clone, Copy)]
-pub(super) struct Order {
-    pub class: Class,
-    scan: &'static [u16],
-    width_log2: usize,
-    height_log2: usize,
+/// Room for the levels of a transform, and for what is around each of them.
+pub(super) struct LevelRoom {
+    /// The levels at their places: up to 15 in the lower byte, and up to 3 in the upper one. Columns
+    /// are further apart than they are high, see `BORDER`. All are zero between two transforms.
+    levels: [u16; ROOM],
+    /// What the levels around each place add to its contexts: to the one for the part above 3 in the
+    /// lower byte, and to the one for the part up to 3 in the upper byte.
+    around: [u16; ROOM],
+    /// The places of the levels in these lists, in the order of the scan.
+    places: [u16; 1024],
 }
 
-/// Where a coefficient is.
-#[derive(Clone, Copy)]
-pub(super) struct Place {
-    pub x: usize,
-    pub y: usize,
-    /// What the place adds to the context for the level up to 3.
-    base: usize,
-    /// The same for the part above it.
-    range: usize,
+/// More than all places need together with those around them. A power of two makes the access faster.
+const ROOM: usize = 2048;
+
+impl Default for LevelRoom {
+    fn default() -> Self {
+        LevelRoom { levels: [0; ROOM], around: [0; ROOM], places: [0; 1024] }
+    }
 }
 
-impl Order {
-    pub fn new(size: TxSize, kind: TxType) -> Self {
-        Order {
-            class: Class::new(kind),
-            scan: scan_for(size),
-            width_log2: size.width_log2().min(5),
-            height_log2: size.height_log2().min(5),
+impl LevelRoom {
+    /// Finds out what is around each level. Returns the largest one.
+    fn fill(&mut self, levels: &[i32], spots: &[Spot], (size, class): (TxSize, Class)) -> u32 {
+        let height_log2 = size.height_log2().min(5);
+        let (mut largest, mut end) = (0, 0);
+        for ((level, spot), place) in levels.iter().zip(spots).zip(&mut self.places) {
+            let index = usize::from(spot.index);
+            let index = index + (index >> height_log2) * BORDER;
+            let level = level.unsigned_abs();
+            (largest, end) = (largest.max(level), end.max(index));
+            let level = level.min(15);
+            self.levels[index % ROOM] = (level | level.min(3) << 8) as u16;
+            *place = index as u16;
         }
+        let distances = distances(class, (1 << height_log2) + BORDER);
+        add_around(&mut self.levels, &mut self.around, end + 1, distances);
+        largest
     }
+}
 
-    /// The number of coefficients that can be written.
-    pub fn area_log2(&self) -> usize {
-        self.width_log2 + self.height_log2
+/// How far away the levels are that select the probabilities for a place. The first three belong to
+/// both contexts. `stride` is the distance between columns.
+fn distances(class: Class, stride: usize) -> [usize; 5] {
+    match class {
+        Class::Both => [1, stride, stride + 1, 2, 2 * stride],
+        Class::Rows => [1, stride, 2 * stride, 3 * stride, 4 * stride],
+        Class::Columns => [1, stride, 2, 3, 4],
     }
+}
 
-    #[inline(always)]
-    pub fn place(&self, i: usize) -> Place {
-        let range = |is_near: bool| if is_near { 7 } else { 14 };
-        match self.class {
-            Class::Both => {
-                let entry = usize::from(self.scan[i]);
-                Place {
-                    x: (entry & 1023) >> self.height_log2,
-                    y: entry & ((1 << self.height_log2) - 1),
-                    base: entry >> 10 & 31,
-                    range: range(entry >> 15 == 0),
-                }
-            }
-            Class::Rows => {
-                let x = i >> self.height_log2;
-                let y = i & ((1 << self.height_log2) - 1);
-                Place { x, y, base: 26 + 5 * x.min(2), range: range(x == 0) }
-            }
-            Class::Columns => {
-                let x = i & ((1 << self.width_log2) - 1);
-                let y = i >> self.width_log2;
-                Place { x, y, base: 26 + 5 * y.min(2), range: range(y == 0) }
-            }
-        }
-    }
+dispatch! {
+    /// Adds up the levels at some distances behind each of the first places, and removes all levels.
+    fn add_around(
+        levels: &mut [u16; ROOM],
+        around: &mut [u16; ROOM],
+        count: usize,
+        distances: [usize; 5],
+    ) = add_around_with;
+}
 
-    /// The index of a place in `Levels`.
-    #[inline(always)]
-    pub fn level_index(&self, place: Place) -> usize {
-        place.x * self.stride() + place.y
-    }
-
-    fn stride(&self) -> usize {
-        (1 << self.height_log2) + BORDER
-    }
-
-    /// Selects probabilities for a level that is not the last one: for the part up to 3, and for
-    /// the part above it.
-    #[inline(always)]
-    pub fn contexts(&self, i: usize, place: Place, levels: &Levels) -> (usize, usize) {
-        let (near, all) = levels.around(self.level_index(place), self.stride(), self.class);
-        let base = match self.class {
-            Class::Both if i == 0 => 0,
-            _ => ((all + 1) >> 1).min(4) + place.base,
-        };
-        (base, ((near + 1) >> 1).min(6) + if i == 0 { 0 } else { place.range })
-    }
-
-    /// The same for the last level. All others count as zero.
-    #[inline(always)]
-    pub fn last_contexts(&self, i: usize, place: Place) -> (usize, usize) {
-        match i {
-            0 => (0, 0),
-            _ => (self.last_context(i), place.range),
-        }
-    }
-
-    /// The context for the part of the last level up to 3. `i` is not 0.
-    #[inline(always)]
-    pub fn last_context(&self, i: usize) -> usize {
-        let area = 1 << self.area_log2();
-        1 + usize::from(i > area / 8) + usize::from(i > area / 4)
+#[inline(always)]
+fn add_around_with<S: Simd>(
+    simd: S,
+    levels: &mut [u16; ROOM],
+    around: &mut [u16; ROOM],
+    count: usize,
+    [a, b, c, d, e]: [usize; 5],
+) {
+    const N: usize = 16;
+    let simd = simd.eight();
+    let half = |sums: <S::Eight as Simd>::Shorts| (sums + simd.shorts(1)).shift_right_unsigned(1);
+    for start in (0..count).step_by(N) {
+        let load = |distance: usize| simd.load_shorts::<_, N>(&levels[start + distance..]);
+        let near = load(a) + load(b) + load(c);
+        let all = near + load(d) + load(e);
+        let near = half(near.and(simd.shorts(255))).min(simd.shorts(6));
+        let all = half(all.shift_right_unsigned(8)).min(simd.shorts(4));
+        (near + all.multiply(simd.shorts(256))).store::<_, N>(&mut around[start..]);
+        // The next places only need what is behind them.
+        levels[start..start + N].fill(0);
     }
 }
 
@@ -152,8 +138,7 @@ impl TypeContext {
 pub(super) struct CoefficientWriter<'a, S> {
     pub symbols: &'a mut S,
     pub cdfs: &'a mut Cdfs,
-    /// Room for levels. All are zero between two transforms.
-    pub levels: &'a mut Levels,
+    pub room: &'a mut LevelRoom,
 }
 
 impl<S: SymbolSink> CoefficientWriter<'_, S> {
@@ -178,13 +163,16 @@ impl<S: SymbolSink> CoefficientWriter<'_, S> {
         if let Some(context) = types {
             write_tx_type(self.symbols, self.cdfs, size, kind, context);
         }
-        let order = Order::new(size, kind);
-        self.write_count(levels.len(), size_context, is_chroma, &order);
-        self.write_sizes(levels, size_context, is_chroma, &order);
+        let class = Class::new(kind);
+        self.write_count(levels.len(), (size, class), is_chroma);
+        let largest = self.write_sizes(levels, (size, class), is_chroma);
 
         // Signs and very large levels follow in the opposite order.
         for (i, &level) in levels.iter().enumerate() {
-            self.levels.set(order.level_index(order.place(i)), 0);
+            if i > 0 && largest < 15 {
+                self.symbols.signs(&levels[i..]);
+                break;
+            }
             if level == 0 {
                 continue;
             }
@@ -202,10 +190,12 @@ impl<S: SymbolSink> CoefficientWriter<'_, S> {
     }
 
     /// Writes how many coefficients there are.
-    fn write_count(&mut self, count: usize, size_context: usize, is_chroma: usize, order: &Order) {
+    fn write_count(&mut self, count: usize, (size, class): (TxSize, Class), is_chroma: usize) {
         let coeffs = &mut self.cdfs.coeffs;
-        let context = usize::from(order.class != Class::Both);
-        let cdf: &mut [u16] = match order.area_log2() {
+        let context = usize::from(class != Class::Both);
+        // Only so many coefficients can be written.
+        let area_log2 = size.width_log2().min(5) + size.height_log2().min(5);
+        let cdf: &mut [u16] = match area_log2 {
             4 => &mut coeffs.eob_pt_16[is_chroma][context],
             5 => &mut coeffs.eob_pt_32[is_chroma][context],
             6 => &mut coeffs.eob_pt_64[is_chroma][context],
@@ -222,52 +212,53 @@ impl<S: SymbolSink> CoefficientWriter<'_, S> {
         let bits = (count - 1).ilog2();
         self.symbols.symbol(bits as usize + 1, cdf);
         let high = (count - 1) >> (bits - 1) & 1 == 1;
-        let cdf = &mut coeffs.eob_extra[size_context][is_chroma][bits as usize - 1];
+        let cdf = &mut coeffs.eob_extra[size_context(size)][is_chroma][bits as usize - 1];
         self.symbols.flag(high, cdf);
         let low = (count - 1) & ((1 << (bits - 1)) - 1);
         self.symbols.bits(low as u32, bits - 1);
     }
 
-    /// Writes the levels without their signs, up to 15 and from the last one to the first.
+    /// Writes the levels without their signs, up to 15 and from the last one to the first. Returns the
+    /// largest one.
     fn write_sizes(
         &mut self,
         levels: &[i32],
-        size_context: usize,
+        (size, class): (TxSize, Class),
         is_chroma: usize,
-        order: &Order,
-    ) {
+    ) -> u32 {
+        let spots = Places::new(size, class).spots;
+        let largest = self.room.fill(levels, spots, (size, class));
         let coeffs = &mut self.cdfs.coeffs;
+        let size_context = size_context(size);
+        let bases = &mut coeffs.coeff_base[size_context][is_chroma];
         let ranges = &mut coeffs.coeff_br[size_context.min(3)][is_chroma];
         let last = levels.len() - 1;
-        for (i, level) in levels.iter().enumerate().rev() {
+        for (i, (level, spot)) in levels.iter().zip(spots).enumerate().rev() {
             let level = level.unsigned_abs().min(15) as usize;
-            let place = order.place(i);
-            let range_context = if i == last {
+            let mut range = usize::from(spot.range);
+            if i == last {
                 // The last coefficient cannot be zero, so it has its own probabilities.
-                let (context, range_context) = order.last_contexts(i, place);
-                let cdf = &mut coeffs.coeff_base_eob[size_context][is_chroma][context];
+                let last = usize::from(spot.last);
+                let cdf = &mut coeffs.coeff_base_eob[size_context][is_chroma][last];
                 self.symbols.symbol(level.min(3) - 1, cdf);
-                range_context
             } else {
-                let (context, range_context) = order.contexts(i, place, self.levels);
-                let cdf = &mut coeffs.coeff_base[size_context][is_chroma][context];
-                self.symbols.symbol(level.min(3), cdf);
-                range_context
-            };
-            if level > 0 {
-                self.levels.set(order.level_index(place), level);
+                let place = usize::from(self.room.places[i % 1024]);
+                let [near, all] = self.room.around[place % ROOM].to_le_bytes().map(usize::from);
+                self.symbols.symbol(level.min(3), &mut bases[spot.context(all)]);
+                range += near;
             }
             // Up to four steps of up to 3 for the part above 3
             let mut rest = level.saturating_sub(3);
             for _ in 0..if level >= 3 { 4 } else { 0 } {
                 let part = rest.min(3);
-                self.symbols.symbol(part, &mut ranges[range_context]);
+                self.symbols.symbol(part, &mut ranges[range]);
                 rest -= part;
                 if part < 3 {
                     break;
                 }
             }
         }
+        largest
     }
 }
 
@@ -315,4 +306,43 @@ pub(super) fn summary(levels: &[i32]) -> u8 {
         Some(_) => 1,
     };
     total.min(63) as u8 | sign << 6
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encode::tests::Random;
+    use crate::simd::with_all_vectors;
+    use crate::tile::coefficients::Levels;
+
+    /// The sums for all places are the same as those that the decoder finds for one after the other.
+    #[test]
+    fn finds_what_is_around_levels() {
+        fn check<S: Simd>(simd: S, levels: &[u16; ROOM], distances: [usize; 5], sums: &[u16]) {
+            let (mut levels, mut around) = (*levels, [0; ROOM]);
+            add_around_with(simd, &mut levels, &mut around, sums.len(), distances);
+            assert!(around[..sums.len()] == *sums, "{distances:?} with {} lanes", S::LANES);
+            assert!(levels == [0; ROOM], "no levels are left");
+        }
+
+        let mut random = Random::new(1);
+        for i in 0..60 {
+            let class = [Class::Both, Class::Rows, Class::Columns][i % 3];
+            let size = [4, 8, 16, if class == Class::Both { 32 } else { 16 }][i % 4];
+            let (stride, share) = (size + BORDER, random.below(16));
+            let (mut levels, mut others) = ([0; ROOM], Levels::default());
+            for index in (0..size).flat_map(|x| (0..size).map(move |y| x * stride + y)) {
+                let level = if random.below(16) < share { random.below(16) } else { 0 };
+                others.set(index, level);
+                levels[index] = others.get(index);
+            }
+            let sums: Vec<u16> = (0..size * stride)
+                .map(|index| {
+                    let (near, all) = others.around(index, stride, class);
+                    (near.div_ceil(2).min(6) | all.div_ceil(2).min(4) << 8) as u16
+                })
+                .collect();
+            with_all_vectors!(check(&levels, distances(class, stride), &sums));
+        }
+    }
 }

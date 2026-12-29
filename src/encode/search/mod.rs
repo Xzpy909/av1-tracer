@@ -25,6 +25,7 @@ mod shares;
 mod transform;
 mod worth;
 
+use super::coefficients::LevelRoom;
 use super::costs::{BitCounter, LevelCosts, VectorCosts, PART_PRICE};
 use super::differences::Samples;
 use super::edges::{Edge, Edges};
@@ -42,7 +43,6 @@ use crate::pool::lock;
 use crate::predict::cfl::LumaChanges;
 use crate::predict::intra::{EdgeFilter, IntraMode, IntraPredictor};
 use crate::predict::known::KnownParts;
-use crate::tile::coefficients::Levels;
 use crate::tile::Partition;
 use contrast::Contrasts;
 use draft::Draft;
@@ -108,7 +108,7 @@ pub(super) struct Search<'a> {
     coder: TransformCoder,
     /// What is known about transforms.
     results: Results,
-    levels: Box<Levels>,
+    level_room: Box<LevelRoom>,
     /// Room for predicting color from luma.
     luma_changes: LumaChanges,
     /// Room for dividing colors into parts.
@@ -206,7 +206,7 @@ impl<'a> Search<'a> {
             blocks: Grid::default(),
             coder: TransformCoder::default(),
             results: Results::default(),
-            levels: Default::default(),
+            level_room: Default::default(),
             luma_changes: LumaChanges::default(),
             part_errors: Default::default(),
             candidates: Vec::new(),
@@ -279,14 +279,14 @@ impl<'a> Search<'a> {
     }
 
     /// Copies the samples that the decoder will get before the filters into the planes of the
-    /// frame, and returns what has been decided. The symbols are not there if the probabilities did
-    /// not adapt.
-    pub fn finish(&mut self, outputs: &mut [GridMut<u16>]) -> (Plan, Option<Recording>) {
+    /// frame, and returns what has been decided. There are only symbols if the probabilities adapt.
+    /// The next row uses the memory of another plan.
+    pub fn finish(&mut self, outputs: &mut [GridMut<u16>], mut other: Plan) -> (Plan, Recording) {
         for (samples, output) in self.planes.iter().zip(outputs) {
             output.rows().for_each(|row| output.copy_row(samples, row, samples.columns()));
         }
-        let recording = std::mem::take(&mut self.recording);
-        (std::mem::take(&mut self.plan), self.effort.adapts.then_some(recording))
+        other.clear();
+        (std::mem::replace(&mut self.plan, other), self.recording.take())
     }
 
     /// The number of superblocks in the row.
@@ -409,7 +409,7 @@ impl<'a> Search<'a> {
             cdfs: &mut self.cdfs,
             edges: &mut self.edges,
             surroundings: self.frame.surroundings(&self.tile_rows, &self.columns, &self.blocks),
-            levels: &mut self.levels,
+            level_room: &mut self.level_room,
             needs_filter: true,
         };
         writer.square(square, &mut self.plan.read_from(start));
@@ -765,7 +765,7 @@ impl<'a> Search<'a> {
             cdfs: &mut self.cdfs,
             edges: &mut self.edges,
             surroundings: self.frame.surroundings(&self.tile_rows, &self.columns, &self.blocks),
-            levels: &mut self.levels,
+            level_room: &mut self.level_room,
             needs_filter: false,
         });
         counter.parts()

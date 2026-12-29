@@ -25,6 +25,18 @@ pub(super) struct Spot {
     pub sum: u16,
 }
 
+impl Spot {
+    /// The context for the part of a level up to 3. `around` is what the levels around it add to
+    /// that, which makes no difference for the first one of most transforms.
+    #[inline(always)]
+    pub fn context(&self, around: usize) -> usize {
+        match usize::from(self.base / 16) {
+            0 => 0,
+            group => 5 * group - 4 + around,
+        }
+    }
+}
+
 /// The places of a transform.
 #[derive(Clone, Copy)]
 pub(super) struct Places {

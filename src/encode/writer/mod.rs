@@ -3,7 +3,7 @@
 mod inter;
 mod palette;
 
-use super::coefficients::{CoefficientWriter, TypeContext};
+use super::coefficients::{CoefficientWriter, LevelRoom, TypeContext};
 use super::edges::Edges;
 use super::frame::FrameContext;
 use super::plan::{parts, PlanReader, PlannedBlock, Square};
@@ -13,7 +13,6 @@ use crate::cdf::Cdfs;
 use crate::header::TxMode;
 use crate::predict::intra::IntraMode;
 use crate::tile::candidates::Surroundings;
-use crate::tile::coefficients::Levels;
 use crate::tile::modes::code_segment;
 use crate::tile::Partition;
 
@@ -26,8 +25,8 @@ pub(super) struct BlockWriter<'a, S> {
     pub edges: &'a mut Edges,
     /// The blocks written so far. Only inter frames need them.
     pub surroundings: Surroundings<'a>,
-    /// Room for levels, see `CoefficientWriter`.
-    pub levels: &'a mut Levels,
+    /// This is for `CoefficientWriter`.
+    pub level_room: &'a mut LevelRoom,
     /// Whether the directional filter of the superblock is still missing. It belongs to the first
     /// block with coefficients.
     pub needs_filter: bool,
@@ -278,7 +277,7 @@ impl<S: SymbolSink> BlockWriter<'_, S> {
                     let mut writer = CoefficientWriter {
                         symbols: self.symbols,
                         cdfs: self.cdfs,
-                        levels: self.levels,
+                        room: self.level_room,
                     };
                     let types = (plane == 0).then(|| TypeContext::new(block));
                     let contexts = self.edges.coefficient_contexts(block, plane, place, size);

@@ -23,6 +23,18 @@ pub(super) struct Plan {
     pub levels: Vec<i32>,
 }
 
+impl Plan {
+    /// Removes everything. The memory can be used again, because it takes long to get so much new
+    /// one.
+    pub fn clear(&mut self) {
+        self.partitions.clear();
+        self.blocks.clear();
+        self.palettes.clear();
+        self.transforms.clear();
+        self.levels.clear();
+    }
+}
+
 /// A block and how it is predicted.
 #[derive(Clone, Copy)]
 pub(super) struct PlannedBlock {
