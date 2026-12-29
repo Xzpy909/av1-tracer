@@ -169,6 +169,8 @@ pub(super) struct Quality {
     pub segment: u8,
     /// How much a squared error counts in each plane, if the weight is 1.
     pub usual_weights: [f32; 3],
+    /// How much more errors in luma count than the size of the steps says.
+    importance: f32,
     /// How much it counts on top of that if parts of luma lose contrast, and if they get more.
     pub contrast_weights: [f32; 2],
     /// The same for the current block. The price of a bit is always `BIT_PRICE`.
@@ -186,6 +188,8 @@ impl Quality {
         });
         let quantizers: Vec<_> = quantizers.collect();
         let usual_weights = usual_weights(sequence, header);
+        let is_text = kind.is_image() && header.intrabc;
+        let [luma, color] = if is_text { WEIGHTS_OF_TEXT } else { [1.0; 2] };
         // The weight between two segments, whose steps are both as far away from the best ones
         let step = |segment: usize| quantizers[segment][0].step();
         let limit = |i: usize| 1.0 / (step(i) * step(i + 1) * usual_weights[0]);
@@ -196,7 +200,8 @@ impl Quality {
             quantizers,
             limits,
             segment: 0,
-            usual_weights,
+            usual_weights: [0, 1, 2].map(|i| usual_weights[i] * if i == 0 { luma } else { color }),
+            importance: luma,
             contrast_weights: contrast_weights(kind),
             weights: [0.0; 3],
             estimate_prices: [0.0; 3],
@@ -221,7 +226,7 @@ impl Quality {
         let step = self.quantizers[usize::from(segment)][0].step();
         // The squared step, compared with the best one. The error grows with it, and the number of
         // bits goes down with its logarithm.
-        let ratio = step * step * self.weights[0];
+        let ratio = step * step * self.weights[0] / self.importance;
         ERROR * count as f32 * (ratio - 1.0 - ratio.ln())
     }
 
@@ -237,6 +242,11 @@ impl Quality {
         &self.quantizers[usize::from(self.segment)]
     }
 }
+
+/// How much more errors in luma and in color count in images with letters and symbols than in others
+/// with the same steps. So it is better to have larger steps there, and to choose the levels with
+/// more care.
+const WEIGHTS_OF_TEXT: [f32; 2] = [1.15, 0.93];
 
 fn quantizers(sequence: &SequenceHeader, quantization: &Quantization) -> Vec<Quantizer> {
     let bit_depth = sequence.info.bit_depth;
@@ -300,14 +310,18 @@ fn unit(bit_depth: u8) -> f32 {
 
 /// Chooses the steps for color.
 pub(super) fn quantization(sequence: &SequenceHeader, base_index: u8) -> Quantization {
-    let ratios = match sequence.info.layout {
+    with_color_steps(sequence, base_index, color_ratios(sequence))
+}
+
+/// Compares the squares of the usual steps for both color planes with those for luma.
+fn color_ratios(sequence: &SequenceHeader) -> [f32; 2] {
+    match sequence.info.layout {
         _ if is_rgb(sequence) => RGB_RATIOS,
         // If there are fewer samples than for luma, each of them is seen in a larger area.
         ChromaLayout::Yuv420 => [0.6; 2],
         ChromaLayout::Yuv422 => [0.83; 2],
         _ => [1.15; 2],
-    };
-    with_color_steps(sequence, base_index, ratios)
+    }
 }
 
 /// `ratios` compare the squares of the steps for both color planes with those for luma.
@@ -342,8 +356,9 @@ pub(super) fn image_quantization(
 ) -> Quantization {
     let Some(matrix_change) = matrix_change else {
         // These parts are most often letters and symbols, and their color has hard edges.
-        let usual = quantization(sequence, base_index);
-        return Quantization { matrix_levels: Some([10, 15, 15]), ..usual };
+        let ratios = color_ratios(sequence).map(|ratio| 1.07 * ratio);
+        let usual = with_color_steps(sequence, base_index, ratios);
+        return Quantization { matrix_levels: Some([13, 15, 15]), ..usual };
     };
     // The larger the steps are, the more it matters that at least the coarse structures are right.
     let luma = 16.0 - 2.0 * step_size(base_index, sequence.info.bit_depth).log2();
@@ -525,6 +540,12 @@ mod tests {
         let weights = quality.weights;
         assert!((weights[0] * step * step - 1.0).abs() < 1e-3);
         assert!(weights[1] > 1.3 * weights[0] && weights[1] == weights[2]);
+        // They count even more in text, which does not change what the best segments are.
+        header.intrabc = true;
+        let text = Quality::new(&sequence, &header, Kind::Screenshot);
+        assert!(text.weights[0] > 1.1 * weights[0] && text.weights[1] < weights[1]);
+        assert_eq!((text.segment, &text.limits), (quality.segment, &quality.limits));
+        assert!((text.mismatch(4, 64) / quality.mismatch(4, 64) - 1.0).abs() < 1e-3);
 
         for (quantizer, base) in (1..=255u8).flat_map(|i| [(i, i), (i, i.div_ceil(3)), (i, 255)]) {
             let segmentation = segmentation(quantizer, base, 8);

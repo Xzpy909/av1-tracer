@@ -13,25 +13,31 @@ use crate::threads::Threads;
 pub(super) struct Masking {
     /// How strongly texture does it, as a power of its variance.
     texture: f32,
-    /// The share of this that belongs to the texture around a block. One half is always for the
-    /// quarters of the block, and the rest is for the block as a whole.
+    /// This is added to each variance. Texture that is much weaker hides nothing.
+    weakest: f32,
+    /// The shares of this that belong to the quarters of a block and to the texture around it. The
+    /// rest is for the block as a whole.
+    quarters: f32,
     surroundings: f32,
     /// How much less errors count in white than in middle gray, and there than in black, as a power
     /// of 2.
     light: f32,
 }
 
-pub(super) const VIDEO: Masking = Masking { texture: 0.33, surroundings: 0.0, light: 0.3 };
+pub(super) const VIDEO: Masking =
+    Masking { texture: 0.33, weakest: 12.0, quarters: 0.5, surroundings: 0.0, light: 0.3 };
 /// For photos and drawings.
-pub(super) const PHOTO: Masking = Masking { texture: 0.35, surroundings: 0.2, light: 0.265 };
+pub(super) const PHOTO: Masking =
+    Masking { texture: 0.35, weakest: 12.0, quarters: 0.5, surroundings: 0.2, light: 0.265 };
 /// For images with letters and symbols.
-pub(super) const TEXT: Masking = Masking { texture: 0.3, surroundings: 0.0, light: 0.0 };
+pub(super) const TEXT: Masking =
+    Masking { texture: 0.35, weakest: 30.0, quarters: 0.2, surroundings: 0.15, light: 0.33 };
 
 impl Masking {
     /// The base 2 logarithm of how well errors are seen in texture with a certain variance.
     #[inline(always)]
     fn visibility(&self, variance: f32) -> f32 {
-        -self.texture * log2((variance + 12.0) / 112.0)
+        -self.texture * log2((variance + self.weakest) / (100.0 + self.weakest))
     }
 }
 
@@ -120,9 +126,11 @@ fn weigh_blocks<S: Simd>(
             let sum = sums[0][x] + sums[1][x] + sums[2][x] + sums[3][x];
             let squares = squares[0][x] + squares[1][x] + squares[2][x] + squares[3][x];
             let variance = variance(sum, squares, 64.0);
-            let in_all = (0.5 - masking.surroundings) * masking.visibility(variance);
+            let in_quarters = masking.quarters * log2(parts[x] / 4.0);
+            let share = 1.0 - masking.quarters - masking.surroundings;
+            let in_all = share * masking.visibility(variance);
             let light = masking.light * (1.0 - sum as f32 / (64.0 * 128.0));
-            let weight = (parts[x] / 4.0).sqrt() * exp2(in_all + light);
+            let weight = exp2(in_quarters + in_all + light);
             results[x] = Block { weight, variance };
         }
         blocks.copy_from_slice(&results[..blocks.len()]);
@@ -210,6 +218,20 @@ mod tests {
     }
 
     #[test]
+    fn weak_texture_hides_less_in_text() {
+        let mut picture = Grid::new(0..64, 0..64, 100);
+        for (row, column) in (0..64).flat_map(|row| (32..64).map(move |column| (row, column))) {
+            picture[(row, column)] = 100 + (row + column) as u16 % 2 * 10;
+        }
+        let original = part(&picture, 0, 0, 60);
+        let [photo, text] = [PHOTO, TEXT].map(|masking| {
+            let weights = weights(&original, masking, &Threads::new(1));
+            weights[(4, 0)] / weights[(4, 7)]
+        });
+        assert!(photo > 1.15 * text && text > 1.0, "{photo} and {text}");
+    }
+
+    #[test]
     fn errors_are_easier_to_see_in_dark_parts() {
         let mut picture = Grid::new(0..64, 0..64, 0);
         picture.fill(0..64, 16..32, 128);
@@ -219,10 +241,10 @@ mod tests {
             let weights = weights(&original, masking, &Threads::new(1));
             [0, 2, 4].map(|column| weights[(1, column)])
         };
-        let [black, gray, white] = row(VIDEO);
-        assert!(black > 1.2 * gray && gray > 1.2 * white);
-        assert!((black / gray - 0.3f32.exp2()).abs() < 0.001);
-        let [black, gray, white] = row(TEXT);
-        assert!(black == gray && gray == white);
+        for masking in [VIDEO, PHOTO, TEXT] {
+            let [black, gray, white] = row(masking);
+            assert!(black > gray && gray > white);
+            assert!((black / gray - masking.light.exp2()).abs() < 0.001);
+        }
     }
 }

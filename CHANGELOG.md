@@ -5,6 +5,7 @@
 ## Unreleased
 
 - Videos: 9 % less time at the default speed, 1 to 3 % smaller for 4 % more time from speed 5 on
+- Screenshots and comics with much text are 2 % smaller, and look as good as before
 
 ## 0.2.0 "Power Creep" (2026-12-28)
 

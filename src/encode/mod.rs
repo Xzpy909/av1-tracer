@@ -507,6 +507,8 @@ pub(crate) fn encode_image(
     let mut change = None;
     if let Some(repeats) = &repeats {
         repeats.raise_weights(&original, &mut weights, threads);
+        // With such weights, a quantizer would mean a bit less quality than for other images.
+        step *= 0.96;
     } else {
         let own = matrix_change(fine_texture(&original.planes()[0], &weights, bit_depth));
         // Strong matrices make most of the steps larger. This makes up for it, so that a quantizer
