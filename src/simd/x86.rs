@@ -556,7 +556,8 @@ macro_rules! instructions {
         half: $load_half:ident, $from_signed:ident, $from_unsigned:ident, $to_floats:ident,
         shorts: $load_shorts:ident, $load_rows:ident, $load_parts:ident, $sum_bytes:ident,
         rows: $bytes:ident, $repeat_byte:ident, $load_bytes:ident,
-        bytes: $block:ty, $load_block:ident, $find_closest:ident, $add_up_differences:ident,
+        bytes: $block:ty, $load_block:ident, $find_closest:ident,
+        differences: $add_up_differences:ident, $add_up_four_differences:ident,
     })*) => {$(
         impl Simd for $simd {
             const LANES: usize = $lanes;
@@ -714,6 +715,16 @@ macro_rules! instructions {
             ) -> u32 {
                 $add_up_differences(a, b, height)
             }
+
+            #[inline(always)]
+            fn add_up_four_differences<const W: usize>(
+                self,
+                block: Rows<u8, W>,
+                others: [Rows<u8, W>; 4],
+                height: usize,
+            ) -> [u32; 4] {
+                $add_up_four_differences(block, others, height)
+            }
         }
     )*};
 }
@@ -727,7 +738,8 @@ instructions! {
         half: _mm_loadl_epi64, _mm_cvtepi16_epi32, _mm_cvtepu16_epi32, _mm_cvtepi32_ps,
         shorts: load_shorts8, load_rows8, load_parts8, sum_bytes8,
         rows: Bytes16, repeat16, load16,
-        bytes: [__m128i; 4], load_block16, find_closest16, add_up_differences16,
+        bytes: [__m128i; 4], load_block16, find_closest16,
+        differences: add_up_differences16, add_up_four_differences16,
     }
     Ymm(8): Floats8, Ints8, Shorts16, Mask8 {
         eight: Ymm = Ymm(()),
@@ -738,7 +750,8 @@ instructions! {
         half: _mm_loadu_si128, _mm256_cvtepi16_epi32, _mm256_cvtepu16_epi32, _mm256_cvtepi32_ps,
         shorts: load_shorts16, load_rows16, load_parts16, sum_bytes16,
         rows: Bytes32, repeat32, load32,
-        bytes: [__m256i; 4], load_block32, find_closest32, add_up_differences32,
+        bytes: [__m256i; 4], load_block32, find_closest32,
+        differences: add_up_differences32, add_up_four_differences32,
     }
     Zmm(16): Floats16, Ints16, Shorts32, Mask16 {
         eight: Ymm = Ymm(()),
@@ -749,7 +762,8 @@ instructions! {
         half: _mm256_loadu_si256, _mm512_cvtepi16_epi32, _mm512_cvtepu16_epi32, _mm512_cvtepi32_ps,
         shorts: load_shorts32, load_rows32, load_parts32, sum_bytes32,
         rows: Bytes64, repeat64, load64,
-        bytes: [__m256i; 4], load_block32, find_closest32, add_up_differences32,
+        bytes: [__m256i; 4], load_block32, find_closest32,
+        differences: add_up_differences32, add_up_four_differences32,
     }
 }
 
@@ -1441,6 +1455,104 @@ fn add_up_differences32<const W: usize>(a: Rows<u8, W>, b: Rows<u8, W>, height: 
     }
     // The sums have less than 32 bits.
     sum8(Ints8(sum)) as u32
+}
+
+/// See [`Simd::add_up_four_differences`]. This works with 16 bytes at a time.
+#[inline(always)]
+fn add_up_four_differences16<const W: usize>(
+    block: Rows<u8, W>,
+    others: [Rows<u8, W>; 4],
+    height: usize,
+) -> [u32; 4] {
+    let mut sums = [run!(_mm_setzero_si128()); 4];
+    if W < 16 {
+        let (block, others) = (block.pairs(), others.map(Rows::pairs));
+        for y in 0..height / 2 {
+            let samples = load_pair(block[0].row(y), block[1].row(y));
+            for (sum, other) in sums.iter_mut().zip(&others) {
+                let other = load_pair(other[0].row(y), other[1].row(y));
+                *sum = run!(_mm_add_epi64(*sum, _mm_sad_epu8(samples, other)));
+            }
+        }
+        return add_halves(sums);
+    }
+    for y in 0..height {
+        for x in (0..W).step_by(16) {
+            let samples: &[u8; 16] = first(&block.row(y)[x..]);
+            let samples = run!(_mm_loadu_si128(samples.as_ptr().cast()));
+            for (sum, other) in sums.iter_mut().zip(&others) {
+                let other: &[u8; 16] = first(&other.row(y)[x..]);
+                let other = run!(_mm_loadu_si128(other.as_ptr().cast()));
+                *sum = run!(_mm_add_epi64(*sum, _mm_sad_epu8(samples, other)));
+            }
+        }
+    }
+    add_halves(sums)
+}
+
+/// The same for up to 32 bytes at a time.
+#[inline(always)]
+fn add_up_four_differences32<const W: usize>(
+    block: Rows<u8, W>,
+    others: [Rows<u8, W>; 4],
+    height: usize,
+) -> [u32; 4] {
+    if W < 16 {
+        return add_up_four_differences16(block, others, height);
+    }
+    let mut sums = [run!(_mm256_setzero_si256()); 4];
+    if W == 16 {
+        let (block, others) = (block.pairs(), others.map(Rows::pairs));
+        for y in 0..height / 2 {
+            let samples = load_two_rows(first(block[0].row(y)), first(block[1].row(y)));
+            for (sum, other) in sums.iter_mut().zip(&others) {
+                let other = load_two_rows(first(other[0].row(y)), first(other[1].row(y)));
+                *sum = run!(_mm256_add_epi64(*sum, _mm256_sad_epu8(samples, other)));
+            }
+        }
+    } else {
+        for y in 0..height {
+            for x in (0..W).step_by(32) {
+                let samples: &[u8; 32] = first(&block.row(y)[x..]);
+                let samples = run!(_mm256_loadu_si256(samples.as_ptr().cast()));
+                for (sum, other) in sums.iter_mut().zip(&others) {
+                    let other: &[u8; 32] = first(&other.row(y)[x..]);
+                    let other = run!(_mm256_loadu_si256(other.as_ptr().cast()));
+                    *sum = run!(_mm256_add_epi64(*sum, _mm256_sad_epu8(samples, other)));
+                }
+            }
+        }
+    }
+    let mut halves = [run!(_mm_setzero_si128()); 4];
+    for (half, sum) in halves.iter_mut().zip(sums) {
+        *half = run! {
+            _mm_add_epi64(_mm256_castsi256_si128(sum), _mm256_extracti128_si256::<1>(sum))
+        };
+    }
+    add_halves(halves)
+}
+
+/// Adds the upper half of each vector to the lower one. The sums have less than 32 bits.
+#[inline(always)]
+fn add_halves([a, b, c, d]: [__m128i; 4]) -> [u32; 4] {
+    let sums = run! {
+        let first = _mm_add_epi64(_mm_unpacklo_epi64(a, b), _mm_unpackhi_epi64(a, b));
+        let second = _mm_add_epi64(_mm_unpacklo_epi64(c, d), _mm_unpackhi_epi64(c, d));
+        let (first, second) = (_mm_castsi128_ps(first), _mm_castsi128_ps(second));
+        _mm_castps_si128(_mm_shuffle_ps::<0b10_00_10_00>(first, second))
+    };
+    let mut output = [0; 4];
+    Ints4(sums).store(&mut output);
+    output.map(|sum| sum as u32)
+}
+
+/// Loads two rows with 16 bytes.
+#[inline(always)]
+fn load_two_rows(a: &[u8; 16], b: &[u8; 16]) -> __m256i {
+    run! {
+        let (a, b) = (_mm_loadu_si128(a.as_ptr().cast()), _mm_loadu_si128(b.as_ptr().cast()));
+        _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(a), b)
+    }
 }
 
 /// Loads two rows with 4 or 8 bytes.

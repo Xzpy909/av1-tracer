@@ -236,6 +236,16 @@ impl<const L: usize> Simd for Portable<L> {
         }
         total
     }
+
+    #[inline(always)]
+    fn add_up_four_differences<const W: usize>(
+        self,
+        block: Rows<u8, W>,
+        others: [Rows<u8, W>; 4],
+        height: usize,
+    ) -> [u32; 4] {
+        others.map(|other| self.add_up_differences(block, other, height))
+    }
 }
 
 impl<const L: usize> Add for Vector<f32, L> {
@@ -855,10 +865,15 @@ mod tests {
         let mut samples = || (0..70 * 32).map(|_| random.below(256) as u8).collect::<Vec<_>>();
         let (a, b) = (samples(), samples());
         for height in [2, 8, 30] {
-            let (a, b) = (Rows::<_, W>::new((&a, 67), height), Rows::new((&b[3..], 70), height));
-            let rows = (0..height).map(|y| a.row(y).iter().zip(b.row(y)));
-            let sum = rows.flatten().map(|(a, &b)| u32::from(a.abs_diff(b))).sum();
-            assert_eq!(simd.add_up_differences(a, b, height), sum, "{W}x{height}");
+            let block = Rows::<_, W>::new((&a, 67), height);
+            let others = [3, 0, 70, 5].map(|start| Rows::new((&b[start..], 70), height));
+            let sums = others.map(|other| {
+                let rows = (0..height).map(|y| block.row(y).iter().zip(other.row(y)));
+                rows.flatten().map(|(a, &b)| u32::from(a.abs_diff(b))).sum()
+            });
+            assert_eq!(simd.add_up_differences(block, others[0], height), sums[0], "{W}x{height}");
+            let found = simd.add_up_four_differences(block, others, height);
+            assert_eq!(found, sums, "{W}x{height}");
         }
     }
 

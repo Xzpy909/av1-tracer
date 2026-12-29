@@ -1,7 +1,9 @@
 //! A rough idea of how things move from one frame to another. It is found in small copies of the
 //! frames, so that long distances are no problem.
 
-use super::pyramid::{difference, Pyramid, SmallPlane};
+use super::pyramid::{
+    difference_of_any_width, differences_of_any_width, Pyramid, Samples, SmallPlane,
+};
 use crate::block::Mv;
 use crate::grid::Grid;
 use crate::simd::{dispatch, Rows, Simd};
@@ -15,8 +17,10 @@ pub(super) type Guesses = Grid<Offset>;
 /// Blocks with so many samples on each side are compared, in copies of all sizes.
 const SIZE: usize = 8;
 
-/// How far the first search goes in each direction, in samples of the smallest copy.
-const RANGE: i32 = 16;
+/// How far the first search goes in each direction, in samples of the smallest copy: first not
+/// very far, and then everywhere if this has not found a place that costs at most this much.
+const RANGES: [i32; 2] = [4, 16];
+const GOOD_COST: u16 = 256;
 
 /// Finds out where the parts of a frame are in another one.
 pub(super) fn guess_motion(current: &Pyramid, reference: &Pyramid) -> Guesses {
@@ -80,95 +84,146 @@ pub(super) struct MovedBlock<'a> {
     pub prices: (f32, f32),
 }
 
-/// A search for the best place of a block in another frame, by whole samples.
-pub(super) struct WholeSamples<'a> {
-    block: MovedBlock<'a>,
-    /// The best place so far.
+/// The best place of a block in another frame, by whole samples.
+#[derive(Clone, Copy)]
+pub(super) struct FoundPlace {
     pub offset: Offset,
     pub cost: f32,
-    /// The last places, and the bits of what they cost. Many searches come to the same place more
-    /// than once.
-    places: [u32; LAST_PLACES],
-    costs: [u32; LAST_PLACES],
-    /// The number of all places so far.
-    count: usize,
+    /// What it costs if the block does not move.
+    pub cost_at_rest: f32,
+    /// The costs of the places around it: above and below, and to the left and to the right.
+    pub around: [[f32; 2]; 2],
 }
 
-/// How many places a search remembers. This is enough for all that it starts with.
-const LAST_PLACES: usize = 16;
+/// How many different places a search can start with. Many of them are often the same.
+const MOST_STARTS: usize = 12;
 
-/// Not a real place.
-const NOWHERE: u32 = 0x8000_8000;
+dispatch! {
+    /// Finds the best place of a block. The search starts at the best one of some places, and where
+    /// the block itself is. Then it goes step by step to better ones nearby.
+    pub(super) fn find_place(block: &MovedBlock, starts: &[Offset]) -> FoundPlace = find_place_with;
+}
 
-impl<'a> WholeSamples<'a> {
-    pub fn new(block: MovedBlock<'a>) -> Self {
-        WholeSamples {
-            block,
-            offset: (0, 0),
-            cost: f32::INFINITY,
-            places: [NOWHERE; LAST_PLACES],
-            costs: [0; LAST_PLACES],
-            count: 0,
+#[inline(always)]
+fn find_place_with(simd: impl Simd, block: &MovedBlock, starts: &[Offset]) -> FoundPlace {
+    // The first place is where the block itself is. The compiler turns the comparisons into vector
+    // instructions, because they always look at all places.
+    let (mut places, mut count) = ([(0, 0); MOST_STARTS], 1);
+    for &start in starts {
+        let mut is_known = count == MOST_STARTS;
+        for place in &places {
+            is_known |= *place == start;
+        }
+        if !is_known {
+            places[count] = start;
+            count += 1;
         }
     }
+    let mut steps = Steps { simd, block, offset: (0, 0), cost: f32::INFINITY };
+    let mut costs = [0.0; MOST_STARTS];
+    for (cost, &place) in costs.iter_mut().zip(&places[..count]) {
+        *cost = steps.attempt(place);
+    }
+    let mut around = [f32::INFINITY; 4];
+    for _ in 0..MAX_STEPS {
+        let offset = steps.offset;
+        around = steps.look_around(offset);
+        if steps.offset == offset {
+            break;
+        }
+    }
+    let [above, left, right, below] = around;
+    let around = [[above, below], [left, right]];
+    FoundPlace { offset: steps.offset, cost: steps.cost, cost_at_rest: costs[0], around }
+}
 
-    /// Looks at another place, and keeps it if it is better. Returns its cost.
-    pub fn attempt(&mut self, offset: Offset) -> f32 {
-        // No vector is longer than 16 bits.
-        let place = (offset.0 as u32) << 16 | offset.1 as u32 & 0xffff;
-        // The compiler turns this into vector instructions, because it always looks at all places.
-        let mut known = 0;
-        for (&other, &cost) in self.places.iter().zip(&self.costs) {
-            known |= if other == place { cost } else { 0 };
+/// A search for the best place of a block.
+struct Steps<'a, S: Simd> {
+    simd: S,
+    block: &'a MovedBlock<'a>,
+    /// The best place so far.
+    offset: Offset,
+    cost: f32,
+}
+
+impl<S: Simd> Steps<'_, S> {
+    /// Looks at a place, and keeps it if it is better. Returns its cost, which is infinite if the
+    /// place is too far out of the frame.
+    #[inline(always)]
+    fn attempt(&mut self, offset: Offset) -> f32 {
+        let block = self.block;
+        let mut cost = f32::INFINITY;
+        if block.is_inside(offset, 0) {
+            let (samples, other) = (block.samples(), block.samples_at(offset));
+            let difference = difference_of_any_width(self.simd, samples, other, block.size);
+            cost = block.price(difference, offset);
         }
-        // Everything costs something.
-        if known != 0 {
-            return f32::from_bits(known);
-        }
-        let cost = self.block.cost(offset);
-        let i = self.count % LAST_PLACES;
-        (self.places[i], self.costs[i]) = (place, cost.to_bits());
-        self.count += 1;
-        if cost < self.cost {
-            (self.offset, self.cost) = (offset, cost);
-        }
+        self.keep(offset, cost);
         cost
     }
 
-    /// Goes step by step to better places nearby. Returns the costs of the places around the best one:
-    /// above and below, and to the left and to the right.
-    pub fn improve(&mut self) -> [[f32; 2]; 2] {
-        let mut costs = [[f32::INFINITY; 2]; 2];
-        for _ in 0..MAX_STEPS {
-            let (y, x) = self.offset;
-            let above = self.attempt((y - 1, x));
-            let row = [self.attempt((y, x - 1)), self.attempt((y, x + 1))];
-            costs = [[above, self.attempt((y + 1, x))], row];
-            if self.offset == (y, x) {
-                break;
+    /// The same for the four places around another one: above, to the left, to the right and below.
+    #[inline(always)]
+    fn look_around(&mut self, (y, x): Offset) -> [f32; 4] {
+        let block = self.block;
+        let offsets = [(y - 1, x), (y, x - 1), (y, x + 1), (y + 1, x)];
+        let mut costs = [0.0; 4];
+        if block.is_inside((y, x), 1) {
+            let others = offsets.map(|offset| block.samples_at(offset));
+            let differences =
+                differences_of_any_width(self.simd, block.samples(), others, block.size);
+            for i in 0..4 {
+                costs[i] = block.price(differences[i], offsets[i]);
+                self.keep(offsets[i], costs[i]);
+            }
+        } else {
+            for i in 0..4 {
+                costs[i] = self.attempt(offsets[i]);
             }
         }
         costs
     }
+
+    #[inline(always)]
+    fn keep(&mut self, offset: Offset, cost: f32) {
+        if cost < self.cost {
+            (self.offset, self.cost) = (offset, cost);
+        }
+    }
 }
 
 impl MovedBlock<'_> {
-    /// The cost of a place, which is infinite if it is too far out of the frame.
-    fn cost(&self, offset: Offset) -> f32 {
-        let (offset_y, offset_x) = (offset.0 as isize, offset.1 as isize);
-        let (y, x) = (self.place.0 + offset_y, self.place.1 + offset_x);
+    /// Whether a place and so many more samples around it are in the other frame, or not too far
+    /// out of it.
+    #[inline(always)]
+    fn is_inside(&self, (y, x): Offset, more: usize) -> bool {
+        let place = (self.place.0 + y as isize, self.place.1 + x as isize);
         // The filters between samples need some more on each side.
-        if !self.reference.has_block((y, x), self.size, 8) {
-            return f32::INFINITY;
-        }
-        let samples = (self.current.tail(self.place.0, self.place.1), self.current.stride);
-        let other = (self.reference.tail(y, x), self.reference.stride);
+        self.reference.has_block(place, self.size, 8 + more)
+    }
+
+    /// The samples of the block.
+    #[inline(always)]
+    fn samples(&self) -> Samples<'_> {
+        (self.current.tail(self.place.0, self.place.1), self.current.stride)
+    }
+
+    /// The samples at a place in the other frame.
+    #[inline(always)]
+    fn samples_at(&self, (y, x): Offset) -> Samples<'_> {
+        let (row, column) = (self.place.0 + y as isize, self.place.1 + x as isize);
+        (self.reference.tail(row, column), self.reference.stride)
+    }
+
+    /// The cost of a difference between samples, and of the bits for the vector.
+    #[inline(always)]
+    fn price(&self, difference: u32, offset: Offset) -> f32 {
         let bits = |offset: i32, predicted: i16| {
             let difference = (offset - i32::from(predicted >> 3)).unsigned_abs();
             (1 + 2 * (difference + 1).ilog2()) as f32
         };
         let bits = bits(offset.0, self.predicted.row) + bits(offset.1, self.predicted.col);
-        difference(samples, other, self.size) as f32 * self.prices.0 + bits * self.prices.1
+        difference as f32 * self.prices.0 + bits * self.prices.1
     }
 }
 
@@ -303,11 +358,15 @@ impl<'a, S: Simd> Block<'a, S> {
 
     #[inline(always)]
     fn look_everywhere(&mut self, simd: S) {
-        for y in -RANGE..=RANGE {
-            for x in (-RANGE..RANGE).step_by(8) {
-                self.attempt::<8>(simd, (y, x));
+        for range in RANGES {
+            for y in -range..=range {
+                for x in (-range..range).step_by(8) {
+                    self.attempt::<8>(simd, (y, x));
+                }
             }
-            self.attempt::<1>(simd, (y, RANGE));
+            if self.cost <= GOOD_COST {
+                break;
+            }
         }
     }
 
@@ -354,6 +413,7 @@ impl<'a, S: Simd> Block<'a, S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encode::pyramid::difference;
     use crate::encode::tests::{part, rectangles, Random};
 
     /// Guesses that lead too far out of the frame are ignored.
@@ -365,6 +425,53 @@ mod tests {
             let found = compare_copies(plane, plane, Some(&Grid::new(0..4, 0..4, guess)));
             assert!(found.data().iter().all(|&offset| offset == (0, 0)));
         }
+    }
+
+    /// Finds blocks in a picture that has moved as a whole. The last guess is one step away.
+    #[test]
+    fn finds_places() {
+        let picture = rectangles(320, &mut Random::new(1));
+        let [current, reference] =
+            [(100, 100), (95, 107)].map(|(row, column)| part(&picture, row, column, 128));
+        for size in [(4, 8), (8, 4), (16, 16), (32, 64), (64, 32)] {
+            let block = MovedBlock {
+                place: (32, 40),
+                size,
+                current: &current.luma.planes[0],
+                reference: &reference.luma.planes[0],
+                predicted: Mv::new(8, -16),
+                prices: (1.0, 0.5),
+            };
+            let cost = |offset| {
+                block.price(difference(block.samples(), block.samples_at(offset), size), offset)
+            };
+            let found = find_place(&block, &[(0, 0), (1000, 0), (2, 9), (5, -8), (2, 9)]);
+            assert_eq!(found.offset, (5, -7), "{size:?}");
+            assert_eq!((found.cost, found.cost_at_rest), (cost((5, -7)), cost((0, 0))));
+            let around = [[cost((4, -7)), cost((6, -7))], [cost((5, -8)), cost((5, -6))]];
+            assert_eq!(found.around, around);
+        }
+    }
+
+    /// A search ends where a block would be too far out of the frame.
+    #[test]
+    fn places_have_limits() {
+        let frame = part(&Grid::new(0..64, 0..64, 100), 0, 0, 64);
+        let mut block = MovedBlock {
+            place: (0, 0),
+            size: (16, 16),
+            current: &frame.luma.planes[0],
+            reference: &frame.luma.planes[0],
+            predicted: Mv::ZERO,
+            prices: (1.0, 1.0),
+        };
+        let last = (-1000..0).find(|&y| block.is_inside((y, 0), 0)).unwrap();
+        block.predicted = Mv::new(8 * last, 0);
+        let found = find_place(&block, &[(last + 1, 0)]);
+        assert_eq!(found.offset, (last, 0));
+        let [[above, below], [left, right]] = found.around;
+        assert_eq!(above, f32::INFINITY);
+        assert!([below, left, right].iter().all(|&cost| cost >= found.cost && cost < 100.0));
     }
 
     /// The cost of a vector if it grows evenly with the distance from the best one.

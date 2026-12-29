@@ -7,7 +7,7 @@
 use super::frame::Original;
 use super::group::{steps, Step, BASE_LEVEL};
 use super::logarithm::{exp2, log2};
-use super::motion::{guess_motion, Guesses, MovedBlock, Offset, WholeSamples};
+use super::motion::{find_place, guess_motion, Guesses, MovedBlock, Offset};
 use super::pyramid::difference_from_average;
 use super::quality::geometric_average;
 use crate::block::Mv;
@@ -190,18 +190,16 @@ fn find_motion(
     guesses: &Guesses,
     (row, column): (usize, usize),
 ) -> (Offset, f32) {
-    let mut search = WholeSamples::new(MovedBlock {
+    let block = MovedBlock {
         place: ((row * SIZE) as isize, (column * SIZE) as isize),
         size: (SIZE, SIZE),
         current: &frame.luma.planes[0],
         reference: &other.luma.planes[0],
         predicted: Mv::ZERO,
         prices: (1.0, 2.0),
-    });
-    search.attempt((0, 0));
-    search.attempt(guesses[(row, column)]);
-    search.improve();
-    (search.offset, search.cost)
+    };
+    let found = find_place(&block, &[guesses[(row, column)]]);
+    (found.offset, found.cost)
 }
 
 /// Compares a block with the average of two others.

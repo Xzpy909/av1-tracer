@@ -95,7 +95,7 @@ impl Pyramid {
 }
 
 /// Samples, and the distance between their rows.
-type Samples<'a> = (&'a [u8], usize);
+pub(super) type Samples<'a> = (&'a [u8], usize);
 
 dispatch! {
     /// Drops the lowest bits of samples.
@@ -138,7 +138,7 @@ fn average_with(_: impl Simd, above: &[u8], below: &[u8], output: &mut [u8]) {
 }
 
 #[inline(always)]
-fn difference_of_any_width<S: Simd>(
+pub(super) fn difference_of_any_width<S: Simd>(
     simd: S,
     a: Samples,
     b: Samples,
@@ -151,6 +151,34 @@ fn difference_of_any_width<S: Simd>(
         32 => add_up::<S, 32>(simd, a, b, height),
         _ => add_up::<S, 64>(simd, a, b, height),
     }
+}
+
+/// The same for a block and four others.
+#[inline(always)]
+pub(super) fn differences_of_any_width<S: Simd>(
+    simd: S,
+    block: Samples,
+    others: [Samples; 4],
+    (width, height): (usize, usize),
+) -> [u32; 4] {
+    match width {
+        4 => add_up_four::<S, 4>(simd, block, others, height),
+        8 => add_up_four::<S, 8>(simd, block, others, height),
+        16 => add_up_four::<S, 16>(simd, block, others, height),
+        32 => add_up_four::<S, 32>(simd, block, others, height),
+        _ => add_up_four::<S, 64>(simd, block, others, height),
+    }
+}
+
+#[inline(always)]
+fn add_up_four<S: Simd, const W: usize>(
+    simd: S,
+    block: Samples,
+    others: [Samples; 4],
+    height: usize,
+) -> [u32; 4] {
+    let others = others.map(|other| Rows::new(other, height));
+    simd.add_up_four_differences(Rows::<_, W>::new(block, height), others, height)
 }
 
 #[inline(always)]

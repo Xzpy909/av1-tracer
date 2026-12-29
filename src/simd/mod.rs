@@ -138,6 +138,14 @@ pub(crate) trait Simd: Copy {
         b: Rows<u8, W>,
         height: usize,
     ) -> u32;
+
+    /// The same for a block and four others.
+    fn add_up_four_differences<const W: usize>(
+        self,
+        block: Rows<u8, W>,
+        others: [Rows<u8, W>; 4],
+        height: usize,
+    ) -> [u32; 4];
 }
 
 /// `Simd::LANES` floating point numbers.

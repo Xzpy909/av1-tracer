@@ -156,6 +156,16 @@ impl<S: Simd> Simd for Twice<S> {
     ) -> u32 {
         self.0.add_up_differences(a, b, height)
     }
+
+    #[inline(always)]
+    fn add_up_four_differences<const W: usize>(
+        self,
+        block: Rows<u8, W>,
+        others: [Rows<u8, W>; 4],
+        height: usize,
+    ) -> [u32; 4] {
+        self.0.add_up_four_differences(block, others, height)
+    }
 }
 
 impl<T: Add<Output = T>> Add for Twice<T> {

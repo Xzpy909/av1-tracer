@@ -5,7 +5,7 @@
 //! frames, after following the motion, has much less of it.
 
 use super::frame::Original;
-use super::motion::{guess_motion, refine, Guesses, MovedBlock, WholeSamples};
+use super::motion::{find_place, guess_motion, refine, Guesses, MovedBlock};
 use super::quality::squared_error;
 use crate::block::Mv;
 use crate::grid::{split_into_bands, Grid, GridMut};
@@ -101,23 +101,21 @@ impl Cleaner<'_> {
         guesses: &Guesses,
         buffers: &mut Buffers<u16>,
     ) -> Mv {
-        let mut search = WholeSamples::new(MovedBlock {
+        let block = MovedBlock {
             place: ((row * SIZE) as isize, (column * SIZE) as isize),
             size: (SIZE, SIZE),
             current: &self.original.luma.planes[0],
             reference: &other.luma.planes[0],
             predicted: Mv::ZERO,
             prices: (1.0, 8.0),
-        });
-        search.attempt((0, 0));
+        };
         let (last_row, last_column) = (guesses.rows().end - 1, guesses.columns().end - 1);
-        for row in [row.saturating_sub(1), row, row + 1] {
-            for column in [column.saturating_sub(1), column, column + 1] {
-                search.attempt(guesses[(row.min(last_row), column.min(last_column))]);
-            }
-        }
-        search.improve();
-        let start = Mv::new(search.offset.0 * 8, search.offset.1 * 8);
+        let around = [row.saturating_sub(1), row, row + 1].map(|row| {
+            [column.saturating_sub(1), column, column + 1]
+                .map(|column| guesses[(row.min(last_row), column.min(last_column))])
+        });
+        let offset = find_place(&block, around.as_flattened()).offset;
+        let start = Mv::new(offset.0 * 8, offset.1 * 8);
         let source = &self.original.planes()[0];
         let samples = source.tail(row * SIZE, column * SIZE);
         let mut predicted = [0; AREA];
