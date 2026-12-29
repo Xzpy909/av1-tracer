@@ -44,6 +44,14 @@ impl FrameQuality {
         FrameQuality { base, weights, noise: None }
     }
 
+    /// Takes other weights, but keeps the quantizer. The average of the weights goes up by a
+    /// factor.
+    pub fn change_weights(&mut self, mut weights: Grid<f32>, factor: f32) {
+        let factor = factor * geometric_average(&self.weights) / geometric_average(&weights);
+        weights.data_mut().iter_mut().for_each(|weight| *weight *= factor);
+        self.weights = weights;
+    }
+
     /// How much errors in some luma samples count on average. The position and the size are in
     /// units of 4 samples.
     pub fn average_weight(
@@ -169,8 +177,8 @@ pub(super) struct Quality {
     pub segment: u8,
     /// How much a squared error counts in each plane, if the weight is 1.
     pub usual_weights: [f32; 3],
-    /// How much more errors in luma count than the size of the steps says.
-    importance: f32,
+    /// What counts more or less than the size of the steps says.
+    preferences: Preferences,
     /// How much it counts on top of that if parts of luma lose contrast, and if they get more.
     pub contrast_weights: [f32; 2],
     /// The same for the current block. The price of a bit is always `BIT_PRICE`.
@@ -180,7 +188,13 @@ pub(super) struct Quality {
 }
 
 impl Quality {
-    pub fn new(sequence: &SequenceHeader, header: &FrameHeader, kind: Kind) -> Self {
+    /// `was_jpeg` is for images that were a JPEG file before.
+    pub fn new(
+        sequence: &SequenceHeader,
+        header: &FrameHeader,
+        kind: Kind,
+        was_jpeg: bool,
+    ) -> Self {
         let (segmentation, quantization) = (&header.segmentation, header.quantization);
         let quantizers = (0..=segmentation.last_active_segment).map(|segment| {
             let base_index = segmentation.quantizer_index(segment, quantization.base_index);
@@ -188,8 +202,12 @@ impl Quality {
         });
         let quantizers: Vec<_> = quantizers.collect();
         let usual_weights = usual_weights(sequence, header);
-        let is_text = kind.is_image() && header.intrabc;
-        let [luma, color] = if is_text { WEIGHTS_OF_TEXT } else { [1.0; 2] };
+        let preferences = match kind.is_image() {
+            true if header.intrabc => TEXT,
+            true if was_jpeg => FORMER_JPEG,
+            _ => USUAL,
+        };
+        let Preferences { luma, color, .. } = preferences;
         // The weight between two segments, whose steps are both as far away from the best ones
         let step = |segment: usize| quantizers[segment][0].step();
         let limit = |i: usize| 1.0 / (step(i) * step(i + 1) * usual_weights[0]);
@@ -201,7 +219,7 @@ impl Quality {
             limits,
             segment: 0,
             usual_weights: [0, 1, 2].map(|i| usual_weights[i] * if i == 0 { luma } else { color }),
-            importance: luma,
+            preferences,
             contrast_weights: contrast_weights(kind),
             weights: [0.0; 3],
             estimate_prices: [0.0; 3],
@@ -226,8 +244,14 @@ impl Quality {
         let step = self.quantizers[usize::from(segment)][0].step();
         // The squared step, compared with the best one. The error grows with it, and the number of
         // bits goes down with its logarithm.
-        let ratio = step * step * self.weights[0] / self.importance;
+        let ratio = step * step * self.weights[0] / self.preferences.luma;
         ERROR * count as f32 * (ratio - 1.0 - ratio.ln())
+    }
+
+    /// How much more errors count in an area of luma than in one with 8x8 samples, because of its
+    /// size. This is in units of 4 samples.
+    pub fn size_weight(&self, (width, height): (usize, usize)) -> f32 {
+        self.preferences.sizes[(width * height).ilog2() as usize]
     }
 
     /// The matrices for a plane of the current block.
@@ -243,10 +267,23 @@ impl Quality {
     }
 }
 
-/// How much more errors in luma and in color count in images with letters and symbols than in others
-/// with the same steps. So it is better to have larger steps there, and to choose the levels with
-/// more care.
-const WEIGHTS_OF_TEXT: [f32; 2] = [1.15, 0.93];
+/// What counts more or less in a kind of images than the size of the steps says.
+#[derive(Clone, Copy)]
+struct Preferences {
+    /// How much more errors in luma and in color count.
+    luma: f32,
+    color: f32,
+    /// How much more errors count in areas of luma with 16, 32, 64 … samples.
+    sizes: [f32; 9],
+}
+
+const USUAL: Preferences = Preferences { luma: 1.0, color: 1.0, sizes: [1.0; 9] };
+/// For images with letters and symbols. If errors count more, it is better to have larger steps, and
+/// to choose the levels with more care.
+const TEXT: Preferences = Preferences { luma: 1.15, color: 0.93, ..USUAL };
+/// For photos that were a JPEG file before. Small blocks keep more of what is left of the texture.
+const FORMER_JPEG: Preferences =
+    Preferences { sizes: [0.85, 0.92, 1.0, 1.08, 1.15, 1.23, 1.3, 1.5, 1.6], ..USUAL };
 
 fn quantizers(sequence: &SequenceHeader, quantization: &Quantization) -> Vec<Quantizer> {
     let bit_depth = sequence.info.bit_depth;
@@ -437,8 +474,14 @@ mod tests {
 
             // Parts that matter more often have smaller steps.
             let more = quality.weights.data().iter().map(|weight| weight * 4.0).collect();
-            let more = FrameQuality::new(10.0, Grid::from_data(0..3, 0..5, more), bit_depth);
-            assert!((step_size(more.base, bit_depth) - 5.0).abs() < 0.5);
+            let more = Grid::from_data(0..3, 0..5, more);
+            let finer = FrameQuality::new(10.0, more.clone(), bit_depth);
+            assert!((step_size(finer.base, bit_depth) - 5.0).abs() < 0.5);
+            // This is not so if the weights change later.
+            let mut changed = frame_quality(bit_depth);
+            changed.change_weights(more, 1.1);
+            assert_eq!(changed.base, quality.base);
+            assert!((changed.weights[(2, 1)] / quality.weights[(2, 1)] - 1.1).abs() < 1e-5);
         }
     }
 
@@ -517,7 +560,7 @@ mod tests {
         let sequence = sequence_header(&size, 10, ChromaLayout::Yuv420, ColorInfo::default());
         let mut header = key_frame_header(&sequence, size, 120);
         header.segmentation = segmentation(120, 120, 10);
-        let mut quality = Quality::new(&sequence, &header, Kind::Image);
+        let mut quality = Quality::new(&sequence, &header, Kind::Image, false);
         let step = quality.quantizers()[0].step();
         assert_eq!(quality.segment, 3);
         for (weight, segment) in [(100.0, 0), (1.9, 2), (0.51, 4), (0.26, 5), (0.01, 7)] {
@@ -542,10 +585,18 @@ mod tests {
         assert!(weights[1] > 1.3 * weights[0] && weights[1] == weights[2]);
         // They count even more in text, which does not change what the best segments are.
         header.intrabc = true;
-        let text = Quality::new(&sequence, &header, Kind::Screenshot);
+        let text = Quality::new(&sequence, &header, Kind::Screenshot, false);
         assert!(text.weights[0] > 1.1 * weights[0] && text.weights[1] < weights[1]);
         assert_eq!((text.segment, &text.limits), (quality.segment, &quality.limits));
         assert!((text.mismatch(4, 64) / quality.mismatch(4, 64) - 1.0).abs() < 1e-3);
+        // The size of blocks only matters in former JPEG files.
+        header.intrabc = false;
+        let former_jpeg = Quality::new(&sequence, &header, Kind::Image, true);
+        assert_eq!(former_jpeg.weights, weights);
+        assert_eq!([1, 4, 16].map(|size| quality.size_weight((size, size))), [1.0; 3]);
+        let sizes = [(1, 1), (1, 2), (2, 2), (4, 1), (4, 8), (8, 8), (16, 16)];
+        let sizes = sizes.map(|size| former_jpeg.size_weight(size));
+        assert!(sizes[2] == 1.0 && sizes.windows(2).all(|pair| pair[0] <= pair[1]), "{sizes:?}");
 
         for (quantizer, base) in (1..=255u8).flat_map(|i| [(i, i), (i, i.div_ceil(3)), (i, 255)]) {
             let segmentation = segmentation(quantizer, base, 8);

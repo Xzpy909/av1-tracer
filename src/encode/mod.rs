@@ -518,17 +518,25 @@ pub(crate) fn encode_image(
         step *= (own * if own < 0.0 { 0.05 } else { 0.015 }).exp();
         change = Some(own);
     }
-    let quality = FrameQuality::new(step, weights, bit_depth);
+    let mut quality = FrameQuality::new(step, weights, bit_depth);
+    let mut quantization = image_quantization(&sequence, quality.base, change);
+    if let Some(change) = change {
+        let quantizer = Quantizer::new(&quantization, 0, bit_depth);
+        original.jpeg_share = jpeg_share(&original.planes()[0], &quantizer);
+        if original.jpeg_share.is_some() {
+            let weights = visibility::weights(&original, visibility::FORMER_JPEG, threads);
+            // Many of the high frequencies are gone already, so larger steps do less harm there.
+            // With smaller ones for all the others, a quality means the same as for other photos.
+            quality.change_weights(weights, 1.12);
+            quantization = image_quantization(&sequence, quality.base, Some(change - 3.0));
+        }
+    }
     let mut header = key_frame_header(&sequence, size, quality.base);
     header.segmentation = segmentation(quality.base, quality.base, bit_depth);
-    header.quantization = image_quantization(&sequence, quality.base, change);
+    header.quantization = quantization;
     // This keeps more detail at the edges between blocks.
     header.loop_filter.sharpness = 7;
     header.intrabc = repeats.is_some();
-    if repeats.is_none() {
-        let quantizer = Quantizer::new(&header.quantization, 0, bit_depth);
-        original.jpeg_share = jpeg_share(&original.planes()[0], &quantizer);
-    }
     header.screen_content = repeats.is_some();
     // In former JPEG files, squares with only a few coefficients can also have few colors. But
     // palettes are of no use there.

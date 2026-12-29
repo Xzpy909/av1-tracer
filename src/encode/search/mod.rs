@@ -190,7 +190,12 @@ impl<'a> Search<'a> {
             known: KnownParts::new(frame.shifts(1), &frame.header.size),
             edges: Edges::default(),
             cdfs: Box::new(frame.cdfs.clone()),
-            quality: Quality::new(frame.sequence, frame.header, frame.effort.kind),
+            quality: Quality::new(
+                frame.sequence,
+                frame.header,
+                frame.effort.kind,
+                frame.jpeg_share.is_some(),
+            ),
             costs: LevelCosts::default(),
             vector_costs: VectorCosts::default(),
             plan: Plan::default(),
@@ -693,13 +698,16 @@ impl<'a> Search<'a> {
         let source = (source.tail(place.0, place.1), source.stride());
         let quality = &self.frame.quality;
         let factors = self.quality.contrast_weights;
-        let error = if plane == 0 && factors != [0.0; 2] {
+        let mut error = if plane == 0 && factors != [0.0; 2] {
             let mut small = [0.0; 2];
             let contrasts = self.contrasts.of_parts((row, column), (width, height), &mut small);
             quality.error_with_contrast(place, size, source, samples, contrasts, factors)
         } else {
             quality.error(self.frame.shifts(plane), place, size, source, samples)
         };
+        if plane == 0 {
+            error *= self.quality.size_weight((width, height));
+        }
         error * self.quality.usual_weights[plane]
     }
 

@@ -19,25 +19,50 @@ pub(super) struct Masking {
     /// rest is for the block as a whole.
     quarters: f32,
     surroundings: f32,
+    /// How much more errors count in smooth blocks and in those with strong texture than the power
+    /// says. It goes with the square of the logarithm.
+    extremes: f32,
     /// How much less errors count in white than in middle gray, and there than in black, as a power
     /// of 2.
     light: f32,
 }
 
-pub(super) const VIDEO: Masking =
-    Masking { texture: 0.33, weakest: 12.0, quarters: 0.5, surroundings: 0.0, light: 0.3 };
+pub(super) const VIDEO: Masking = Masking {
+    texture: 0.33,
+    weakest: 12.0,
+    quarters: 0.5,
+    surroundings: 0.0,
+    extremes: 0.0,
+    light: 0.3,
+};
 /// For photos and drawings.
 pub(super) const PHOTO: Masking =
-    Masking { texture: 0.35, weakest: 12.0, quarters: 0.5, surroundings: 0.2, light: 0.265 };
+    Masking { texture: 0.35, surroundings: 0.2, light: 0.265, ..VIDEO };
+/// For photos that were a JPEG file before. The weak texture that it had is gone, so what is smooth
+/// now has to stay smooth.
+pub(super) const FORMER_JPEG: Masking =
+    Masking { weakest: 6.4, quarters: 0.8, extremes: 0.0225, ..PHOTO };
 /// For images with letters and symbols.
-pub(super) const TEXT: Masking =
-    Masking { texture: 0.35, weakest: 30.0, quarters: 0.2, surroundings: 0.15, light: 0.33 };
+pub(super) const TEXT: Masking = Masking {
+    texture: 0.35,
+    weakest: 30.0,
+    quarters: 0.2,
+    surroundings: 0.15,
+    extremes: 0.0,
+    light: 0.33,
+};
 
 impl Masking {
+    /// The base 2 logarithm of how strong texture is, compared with a usual amount.
+    #[inline(always)]
+    fn strength(&self, variance: f32) -> f32 {
+        log2((variance + self.weakest) / (100.0 + self.weakest))
+    }
+
     /// The base 2 logarithm of how well errors are seen in texture with a certain variance.
     #[inline(always)]
     fn visibility(&self, variance: f32) -> f32 {
-        -self.texture * log2((variance + self.weakest) / (100.0 + self.weakest))
+        -self.texture * self.strength(variance)
     }
 }
 
@@ -129,8 +154,9 @@ fn weigh_blocks<S: Simd>(
             let in_quarters = masking.quarters * log2(parts[x] / 4.0);
             let share = 1.0 - masking.quarters - masking.surroundings;
             let in_all = share * masking.visibility(variance);
+            let extreme = masking.extremes * masking.strength(variance).powi(2);
             let light = masking.light * (1.0 - sum as f32 / (64.0 * 128.0));
-            let weight = exp2(in_quarters + in_all + light);
+            let weight = exp2(in_quarters + in_all + extreme + light);
             results[x] = Block { weight, variance };
         }
         blocks.copy_from_slice(&results[..blocks.len()]);
@@ -217,18 +243,30 @@ mod tests {
         assert!(first == second && second < next && next == near && near == far && far == last);
     }
 
-    #[test]
-    fn weak_texture_hides_less_in_text() {
-        let mut picture = Grid::new(0..64, 0..64, 100);
-        for (row, column) in (0..64).flat_map(|row| (32..64).map(move |column| (row, column))) {
-            picture[(row, column)] = 100 + (row + column) as u16 % 2 * 10;
+    /// Compares the weights of smooth parts and of those where the samples change by a certain amount
+    /// with a usual one.
+    fn row(masking: Masking, change: u16) -> [f32; 2] {
+        let mut picture = Grid::new(0..192, 0..192, 100);
+        for (row, column) in (0..192).flat_map(|row| (64..192).map(move |column| (row, column))) {
+            let change = if column < 128 { 20 } else { change };
+            picture[(row, column)] = 100 - change / 2 + (row + column) as u16 % 2 * change;
         }
-        let original = part(&picture, 0, 0, 60);
-        let [photo, text] = [PHOTO, TEXT].map(|masking| {
-            let weights = weights(&original, masking, &Threads::new(1));
-            weights[(4, 0)] / weights[(4, 7)]
-        });
-        assert!(photo > 1.15 * text && text > 1.0, "{photo} and {text}");
+        let weights = weights(&part(&picture, 0, 0, 192), masking, &Threads::new(1));
+        [3, 20].map(|column| weights[(4, column)] / weights[(4, 12)])
+    }
+
+    #[test]
+    fn weights_go_with_the_kind_of_image() {
+        let [smooth, weak] = row(PHOTO, 4);
+        let [_, strong] = row(PHOTO, 100);
+        assert!(smooth > weak && weak > 1.0 && strong < 1.0);
+        // In text, weak texture hides nearly nothing.
+        let text = row(TEXT, 4);
+        assert!(text[0] < 1.05 * text[1] && smooth > 1.1 * weak);
+        // Smooth parts of former JPEG files count more, and edges do not hide much more than
+        // texture.
+        assert!(row(FORMER_JPEG, 4)[0] > 1.1 * smooth);
+        assert!(row(FORMER_JPEG, 100)[1] > 1.1 * strong);
     }
 
     #[test]
@@ -241,7 +279,7 @@ mod tests {
             let weights = weights(&original, masking, &Threads::new(1));
             [0, 2, 4].map(|column| weights[(1, column)])
         };
-        for masking in [VIDEO, PHOTO, TEXT] {
+        for masking in [VIDEO, PHOTO, FORMER_JPEG, TEXT] {
             let [black, gray, white] = row(masking);
             assert!(black > gray && gray > white);
             assert!((black / gray - masking.light.exp2()).abs() < 0.001);
