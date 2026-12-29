@@ -37,10 +37,10 @@ Not supported:
 
 The encoder makes AVIF images and videos with 8, 10 and 12 bits, in all chroma layouts. dav1d and
 libaom decode its videos to exactly the frames that it expects, and libavif reads its images with
-everything in them, also gain maps. If all encoders get about the same time, videos with the same SSIMULACRA2 score
-are 5 to 10 % smaller than those from SVT-AV1 and libaom, photos are 2 to 7 % smaller than those
-from libaom with `tune=iq`, and screenshots 12 to 18 %. Videos with the same PSNR are larger, see
-[Speed and size of the encoder](encoder-benchmarks.md).
+everything in them, also gain maps. If all encoders get about the same time, videos with the same
+SSIMULACRA2 score are 15 to 25 % smaller than those from SVT-AV1 and libaom, photos are 5 to 11 %
+smaller than those from libaom with `tune=iq`, and screenshots 19 to 27 %. Videos with the same PSNR
+are often larger, see [Speed and size of the encoder](encoder-benchmarks.md).
 
 Videos can have the metadata of HDR10, HDR10+ and Dolby Vision. The encoder does not convert it from
 one Dolby Vision profile to another, and the decoder skips it.

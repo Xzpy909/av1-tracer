@@ -4,37 +4,56 @@ On x86-64, the encoder uses SSE4.1, AVX2 or AVX-512 for most of its work. It fin
 the processor has while it runs, so this needs no special build. On other processors, the compiler
 has to find vector instructions by itself. The results are always the same.
 
-At the default speed, encoding takes about 1 second per megapixel for photos on one thread, and 2
-for videos and screenshots. Flat drawings and photos of the stars take about 3 times as long as
-other photos, because they can have palettes. The table compares the encoder with others, which also
-have one thread. Each row has the speed level that takes about as long, or less, and shows how much
-smaller the files are with the same score. It is for 14 photos and drawings, 4 screenshots and 9
-clips that were not used while the encoder was developed. The clips have 65 frames with about
-640x270 pixels, and all encoders store them with 10 bits per sample. Images have 8.
+At the default speed, encoding takes about 1 second per megapixel for photos and videos on one
+thread, and 2 for screenshots. Flat drawings and photos of the stars take about 3 times as long as
+other photos, because they can have palettes.
+
+## Compared with other encoders
+
+Each row has our speed level that takes about as long as the other encoder, or less, and shows how
+much smaller the files are with the same score. In this table, only SVT-AV1 at preset 8 is faster
+than our fastest level. All of them have one thread.
 
 | Compared with | Our speed | Time | Same SSIMULACRA2 | Same Butteraugli | Same PSNR |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Photos and drawings (4:4:4): libaom, speed 6 | 5 | 0.79 times | -6.2 % | -11.3 % | -7.6 % |
-| Photos and drawings (4:4:4): libaom, speed 5 | 1 | 1.0 times | -5.5 % | -11.5 % | -8.3 % |
-| Photos and drawings (4:4:4): libaom, speed 3 | 0 | 0.71 times | -2.4 % | -8.9 % | -3.5 % |
-| Photos and drawings (4:4:4): libaom, speed 0 | 0 | 0.21 times | -1.5 % | -7.8 % | -2.0 % |
-| Photos and drawings (4:2:0): libaom, speed 6 | 5 | 0.78 times | -7.0 % | -10.8 % | -8.8 % |
-| Photos and drawings (4:2:0): libaom, speed 5 | 1 | 1.1 times | -6.3 % | -10.8 % | -8.5 % |
-| Photos and drawings (4:2:0): libaom, speed 3 | 0 | 0.80 times | -3.6 % | -7.6 % | -5.2 % |
-| Screenshots (4:4:4): libaom, speed 6 | 7 | 0.90 times | -15.3 % | -13.3 % | -17.3 % |
-| Screenshots (4:4:4): libaom, speed 5 | 2 | 0.97 times | -18.4 % | -21.6 % | -19.2 % |
-| Screenshots (4:4:4): libaom, speed 3 | 0 | 0.57 times | -12.3 % | -11.9 % | -10.5 % |
-| Videos: libaom, speed 4 | 2 | 0.93 times | -10.0 % | -8.8 % | +7.4 % |
-| Videos: libaom, speed 3 | 2 | 0.63 times | -7.6 % | -7.6 % | +11.2 % |
-| Videos: libaom, speed 2 | 1 | 0.54 times | -7.5 % | -7.8 % | +12.8 % |
-| Videos: SVT-AV1, preset 2 | 4 | 1.0 times | -4.8 % | -9.0 % | +13.1 % |
-| Videos: SVT-AV1, preset 0 | 1 | 0.86 times | -5.1 % | -9.2 % | +13.7 % |
+| Photos and drawings (4:4:4): libaom, speed 6 | 4 | 0.83 times | -10.0 % | -12.8 % | -10.6 % |
+| Photos and drawings (4:4:4): libaom, speed 5 | 1 | 0.85 times | -8.5 % | -12.4 % | -10.0 % |
+| Photos and drawings (4:4:4): libaom, speed 3 | 0 | 0.52 times | -5.1 % | -9.3 % | -3.8 % |
+| Photos and drawings (4:2:0): libaom, speed 6 | 4 | 0.83 times | -10.7 % | -11.3 % | -9.7 % |
+| Photos and drawings (4:2:0): libaom, speed 5 | 1 | 0.94 times | -9.2 % | -10.3 % | -9.0 % |
+| Photos and drawings (4:2:0): libaom, speed 3 | 0 | 0.59 times | -6.1 % | -6.5 % | -6.4 % |
+| Former JPEG photos (4:4:4): libaom, speed 6 | 3 | 0.99 times | -9.6 % | -11.8 % | -6.3 % |
+| Former JPEG photos (4:4:4): libaom, speed 5 | 2 | 0.36 times | -5.6 % | -8.2 % | -4.0 % |
+| Screenshots (4:4:4): libaom, speed 6 | 6 | 0.97 times | -26.8 % | -27.2 % | -29.4 % |
+| Screenshots (4:4:4): libaom, speed 5 | 2 | 0.84 times | -24.4 % | -25.2 % | -27.0 % |
+| Screenshots (4:4:4): libaom, speed 3 | 0 | 0.60 times | -18.9 % | -20.0 % | -20.1 % |
+| Small videos: SVT-AV1, preset 8 | 9 | 1.30 times | -23.1 % | -26.4 % | +0.4 % |
+| Small videos: SVT-AV1, preset 6 | 9 | 0.86 times | -17.2 % | -20.9 % | +7.6 % |
+| Small videos: SVT-AV1, preset 4 | 8 | 0.71 times | -15.0 % | -21.1 % | +9.5 % |
+| Small videos: SVT-AV1, preset 2 | 3 | 0.87 times | -15.1 % | -22.4 % | +7.4 % |
+| Small videos: libaom, speed 6 | 2 | 1.04 times | -25.1 % | -30.3 % | +1.0 % |
+| Small videos: libaom, speed 4 | 2 | 0.44 times | -17.6 % | -22.0 % | +9.7 % |
+| Large videos: SVT-AV1, preset 8 | 9 | 1.92 times | -32.8 % | -37.9 % | -14.4 % |
+| Large videos: SVT-AV1, preset 6 | 9 | 1.04 times | -19.1 % | -25.4 % | +0.8 % |
+| Large videos: SVT-AV1, preset 4 | 8 | 0.74 times | -14.6 % | -19.0 % | +5.7 % |
 
-These are libaom 3.15.3 and SVT-AV1 4.3.0. For images, libaom has the options `--allintra` and
+This is for 22 photos and drawings, 18 photos that were a JPEG file before and 10 screenshots, all
+with 0.3 to 0.5 megapixels, 15 small videos with 65 frames and about 640x360 pixels, and 8 large
+ones with 33 frames and up to 1920x1080 pixels. None of them were used while the encoder was
+developed. Images have 8 bits per sample, and all encoders store the videos with 10. The times are
+from a server with AVX-512. Without that, our encoder needs 3 to 4 % more. Of the videos, 6 small
+and 3 large ones are scenes from films. They gain less than the others: compared with preset 6,
+their files are 13 to 17 % smaller at speed 9 with the first two scores, and those of the others 19
+to 31 %. For large videos that are not films, speed 9 takes 1.2 times as long as preset 6.
+
+The others are libaom 3.15.3 and SVT-AV1 4.3.0. For images, libaom has the options `--allintra` and
 `--tune=iq`, which make it much better there. With `--tune=ssimulacra2`, its photos are another 3 %
 smaller at the same SSIMULACRA2 score, and about the same at the same Butteraugli score. For videos,
-both have their usual settings. Other tunings bring them at most 1 % at the same SSIMULACRA2 score
-and 3 % at the same Butteraugli score.
+both have their usual settings. Their other settings for quality bring at most 2 % at the same
+SSIMULACRA2 score and 3 % at the same Butteraugli score. Both have faster levels than ours. At speed
+9, libaom takes half as long for photos as our speed 9 and a fifth of the time for screenshots, but
+the files are 26 % larger and 3 times as large. For videos, SVT-AV1 at preset 10 takes about a third
+of the time of our speed 9, and its files are about twice as large.
 
 SSIMULACRA2 and Butteraugli (3-norm) measure how different pictures look to people, and PSNR measures
 the mean squared error. People see errors in smooth areas better than in texture, so the encoder
@@ -42,76 +61,59 @@ spends more bits there, although this makes the squared error larger. The number
 range of qualities (BD-rate). Screenshots, comics and other images with text or repeated patterns gain
 the most, because their blocks can have a palette, or be copied from another place in the image.
 
-Other measures judge the videos differently. At the default speed, they are 3 % smaller than those
-from libaom at speed 4 with the same PSNR-HVS, 4 % with the same CIEDE2000, and as large with the
-same MS-SSIM, but 10 % larger with the same VMAF. Compared with libaom at speed 3, which needs more
-time, they are 2 % larger with the same MS-SSIM and 16 % with the same VMAF.
+Other measures, which had no part in the development, judge the small videos like this:
 
-Larger videos gain about as much. With the same speed levels as in the table, four clips with
-1280x534 to 1920x800 pixels are 11 % smaller than those from libaom at speed 4, and 6 % smaller than
-those from SVT-AV1 at preset 2, if they have the same SSIMULACRA2 score. This takes about three
-quarters of the time. With the same PSNR, they are 13 and 16 % larger. Smaller versions of three of
-these clips were used while the encoder was developed.
+| Compared with | Our speed | Same VMAF | Same PSNR-HVS | Same MS-SSIM | Same CIEDE2000 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| SVT-AV1, preset 6 | 9 | +10.5 % | -9.5 % | -6.4 % | +0.8 % |
+| SVT-AV1, preset 4 | 8 | +12.0 % | -8.7 % | -4.4 % | +5.9 % |
+| libaom, speed 6 | 2 | -5.9 % | -16.3 % | -11.8 % | -4.7 % |
 
-Speeds 8 and 9 are for videos that have to be ready soon. For 6 clips with 33 frames and 1920x1080
-pixels, speed 8 takes 1.4 times as long as SVT-AV1 at preset 6. The files are 28 % smaller with the
-same SSIMULACRA2 score, 29 % with the same Butteraugli score, and 11 % with the same PSNR. Speed 9
-takes 2.1 times as long as preset 8, and its files are 40, 41 and 27 % smaller. For 8 clips with 0.1
-to 0.23 megapixels, it is 1.1 and 1.4 times as long. The files are 21 and 23 % smaller with the same
-SSIMULACRA2 score, 26 and 25 % with the same Butteraugli score, and 4 and 1 % larger with the same
-PSNR. Parts of these clips were used while the encoder was developed.
+This is from every fifth frame. VMAF only counts up to 97, because it hardly changes above that.
 
 Most photos were a JPEG file before. The encoder recognizes this, because most coefficients are zero
-in their squares of 8x8 samples, and it keeps as many of these zeros as possible. 9 photos that had
-been saved as a JPEG with quality 75 to 92 are smaller than those from libaom at speed 5, and take
-0.29 times as long at the default speed. They need 4 % less with the same SSIMULACRA2 score, 6 % with
-the same Butteraugli score and 5 % with the same PSNR. At speed 5, it is 6, 10 and 5 % less than from
-libaom at speed 6, in half the time. The qualities were from 60 to 98, and the photos were not used
-while the encoder was developed.
+in their squares of 8x8 samples, and it keeps as many of these zeros as possible.
+
+## Speed levels
 
 Compared with the default speed, the other levels need this much time on one thread, and make files
 with this size at the same quality:
 
-| Speed | Photos | | Screenshots | | Videos | |
+| Speed | Photos and drawings | | Screenshots | | Videos | |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0 | 6.0 times | -3.3 % | 1.9 times | -1.1 % | 4.4 times | -3.2 % |
-| 1 | 2.5 times | -2.0 % | 1.6 times | -1.1 % | 2.2 times | -2.1 % |
+| 0 | 3.2 times | -2.9 % | 1.7 times | -1.6 % | 5.1 times | -3.4 % |
+| 1 | 1.8 times | -2.0 % | 1.3 times | -0.8 % | 2.4 times | -2.4 % |
 | 2 | 1 | | 1 | | 1 | |
-| 3 | 0.63 times | +1.5 % | 0.80 times | +0.6 % | 0.64 times | +2.4 % |
-| 4 | 0.48 times | +2.5 % | 0.60 times | +1.9 % | 0.46 times | +4.8 % |
-| 5 | 0.34 times | +4.5 % | 0.45 times | +3.9 % | 0.35 times | +6.2 % |
-| 6 | 0.30 times | +6.0 % | 0.37 times | +5.4 % | 0.25 times | +8.8 % |
-| 7 | 0.27 times | +6.9 % | 0.31 times | +6.5 % | 0.19 times | +12.3 % |
-| 8 | 0.21 times | +9.0 % | 0.28 times | +8.0 % | 0.13 times | +15.7 % |
-| 9 | 0.20 times | +9.6 % | 0.25 times | +10.3 % | 0.10 times | +20.9 % |
+| 3 | 0.59 times | +1.5 % | 0.75 times | +0.2 % | 0.74 times | +1.6 % |
+| 4 | 0.40 times | +2.7 % | 0.60 times | +1.8 % | 0.59 times | +3.0 % |
+| 5 | 0.27 times | +5.1 % | 0.42 times | +2.6 % | 0.46 times | +4.5 % |
+| 6 | 0.21 times | +7.1 % | 0.34 times | +4.7 % | 0.34 times | +7.1 % |
+| 7 | 0.18 times | +9.5 % | 0.26 times | +6.1 % | 0.28 times | +9.7 % |
+| 8 | 0.13 times | +13.0 % | 0.23 times | +7.4 % | 0.18 times | +14.7 % |
+| 9 | 0.12 times | +14.4 % | 0.21 times | +11.0 % | 0.14 times | +19.1 % |
 
-The sizes are averages for the three scores from above. The images are 9 other photos with 0.25 to
-0.4 megapixels, at qualities from 60 to 90, and 12 other screenshots, at qualities from 40 to 90.
-The videos are 13 other clips with 10 to 33 frames and 0.1 to 0.23 megapixels, at quantizers 60 and
-130. These numbers are newer than those in the first table. Since then, the encoder has become
-faster, and the files are about as large as before at the same quality. The default speed needs 0.78
-times as long for videos, 0.73 times for screenshots, and 0.75 and 0.50 times for photos with a
-quality of 60 and 80.
+The sizes are averages for the three scores from above, with the same images and the small videos.
 
 The higher the quality is, the more there is to encode, but the less is worth trying. At the default
-speed, all qualities take about the same time, except for 100. For the same 9 photos, one thread of
-a server needs this many seconds per megapixel:
+speed, all qualities take about the same time, except for 100. For the 20 photos, one thread of a
+server needs this many seconds per megapixel:
 
 | Quality | Speed 2 | Speed 5 | Speed 7 | Speed 9 |
 | ---: | ---: | ---: | ---: | ---: |
-| 40 | 0.91 | 0.22 | 0.17 | 0.11 |
-| 60 | 1.00 | 0.30 | 0.22 | 0.16 |
-| 80 | 0.93 | 0.35 | 0.28 | 0.20 |
-| 90 | 0.88 | 0.39 | 0.32 | 0.28 |
-| 96 | 0.88 | 0.43 | 0.36 | 0.33 |
-| 100 | 1.28 | 0.56 | 0.59 | 0.49 |
+| 40 | 0.94 | 0.24 | 0.16 | 0.10 |
+| 60 | 1.20 | 0.28 | 0.19 | 0.13 |
+| 80 | 1.15 | 0.32 | 0.23 | 0.16 |
+| 90 | 1.14 | 0.33 | 0.26 | 0.21 |
+| 96 | 1.19 | 0.37 | 0.32 | 0.26 |
+| 100 | 1.54 | 0.72 | 0.68 | 0.54 |
 
-Nothing gets lost with a quality of 100. At the default speed, 7 of these photos are 2 % smaller
-then than those from libaom at speed 6 without any loss, and 16 % smaller than PNG files. It takes
-1.16 times as long as libaom. 8 screenshots are 29 % smaller than those from libaom and 27 % smaller
-than PNG files, and take about 1.6 times as long as libaom. Lossless WebP is better at this: its files
-are 14 % smaller for the photos, and 43 % for the screenshots. Some of these images were used while
-the encoder was developed.
+## Without any loss
+
+Nothing gets lost with a quality of 100. At the default speed, the 20 photos are 5 % smaller then
+than those from libaom at speed 6 without any loss, and 10 % smaller than PNG files. It takes 1.1
+times as long as libaom. The 10 screenshots are 35 % smaller than those from libaom and 21 % smaller
+than PNG files, and take 1.4 times as long as libaom. Lossless WebP is better at this: its files are
+13 % smaller for the photos, and 54 % for the screenshots.
 
 ## HDR
 
@@ -137,6 +139,17 @@ frames with 640 pixels per row. They are encoded at speed 5, and the film scenes
 at speeds 2 and 9. 4 of the 39 clips need up to 6 % more data than before. 27 of them were also used
 to find the right numbers. The 6 other scenes from films are 29, 25 and 35 % smaller, and the 6 other
 recordings 4, 3 and 6 %. All this comes from scores, and nobody has looked at it on an HDR screen yet.
+
+This is how the videos compare with those of other encoders. It is for the 12 clips in PQ that were
+not used to find the right numbers. SVT-AV1 got the colors, and libaom also `--deltaq-mode=5`, which
+is its mode for HDR:
+
+| Compared with | Our speed | Time | Same SSIMULACRA2 | Same Butteraugli | Same ColorVideoVDP | Same PSNR |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| SVT-AV1, preset 8 | 9 | 1.24 times | -27 % | -33 % | -34 % | +3 % |
+| SVT-AV1, preset 6 | 9 | 0.79 times | -21 % | -25 % | -39 % | +12 % |
+| SVT-AV1, preset 4 | 8 | 0.69 times | -17 % | -21 % | -37 % | +18 % |
+| libaom, speed 4, for HDR | 2 | 0.41 times | -20 % | -25 % | -28 % | +17 % |
 
 ## Two passes for a bitrate
 
