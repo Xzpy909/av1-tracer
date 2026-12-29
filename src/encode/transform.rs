@@ -111,6 +111,20 @@ impl ForwardTransform {
         self.size.width().min(32) * self.size.height().min(32)
     }
 
+    /// Estimates what it costs to transform an area with a DCT for each square in it. The squares
+    /// have 4, 8, 16 or 32 rows. Gives the results of `add_up_logarithms` with the given factor,
+    /// row after row. The differences come row after row too.
+    pub fn estimate_squares(
+        &mut self,
+        differences: &[i16],
+        size: (usize, usize),
+        height: usize,
+        factor: f32,
+        estimates: &mut [i32],
+    ) {
+        estimate_dcts(differences, size, height, factor, &mut self.between[..], estimates);
+    }
+
     /// Starts to transform the block with several types. These are the kernels for the columns.
     pub fn start_all(&mut self, kernels: KernelSet, differences: &[i16]) {
         let size = (self.size.width(), self.size.height());
@@ -164,6 +178,17 @@ dispatch! {
     fn transform_rows(
         kernel: Kernel, input: &[f32], size: (usize, usize), output: &mut [f32],
     ) = rows_of_any_width;
+
+    /// Transforms each square of an area with a DCT, and adds up estimates. `between` is room for a
+    /// row of squares.
+    fn estimate_dcts(
+        input: &[i16],
+        size: (usize, usize),
+        height: usize,
+        factor: f32,
+        between: &mut [f32],
+        estimates: &mut [i32],
+    ) = squares_of_any_size;
 
     /// Transforms the columns with several kernels.
     fn transform_columns_all_ways(
@@ -249,6 +274,50 @@ fn rows_of_any_width<S: Simd>(
         (16, _) => rows::<_, 16>(simd, kernel, input, height.min(32), scale, output),
         (32, _) => rows::<_, 32>(simd, kernel, input, height.min(32), scale, output),
         _ => rows::<_, 64>(simd, kernel, input, height.min(32), scale, output),
+    }
+}
+
+#[inline(always)]
+fn squares_of_any_size<S: Simd>(
+    simd: S,
+    input: &[i16],
+    size: (usize, usize),
+    height: usize,
+    factor: f32,
+    between: &mut [f32],
+    estimates: &mut [i32],
+) {
+    let factor = factor * SCALES[2 * height.ilog2() as usize - 4];
+    let (four, eight) = (simd.four(), simd.eight());
+    match height {
+        4 => estimated_squares::<_, 4>(four, input, size, factor, between, estimates),
+        8 => estimated_squares::<_, 8>(eight, input, size, factor, between, estimates),
+        16 => estimated_squares::<_, 16>(simd, input, size, factor, between, estimates),
+        _ => estimated_squares::<_, 32>(simd, input, size, factor, between, estimates),
+    }
+}
+
+#[inline(always)]
+fn estimated_squares<S: Simd, const N: usize>(
+    simd: S,
+    input: &[i16],
+    (width, height): (usize, usize),
+    factor: f32,
+    between: &mut [f32],
+    estimates: &mut [i32],
+) {
+    let rows = input.chunks(N * width).zip(estimates.chunks_mut(width / N));
+    for (input, estimates) in rows.take(height / N) {
+        columns::<_, N, 1>(simd, 1 << Kernel::Dct as u8, input, width, between);
+        for (square, estimate) in between.chunks_exact(N * N).zip(estimates) {
+            let mut sum = simd.ints(0);
+            for y in (0..N).step_by(S::LANES) {
+                for values in transform_part::<_, N>(simd, Kernel::Dct, &square[y..], N) {
+                    sum = sum + logarithms(simd, values * factor);
+                }
+            }
+            *estimate = sum.sum();
+        }
     }
 }
 
@@ -757,6 +826,35 @@ mod tests {
                 assert!(forward.results(0) == forward.results(1), "{size:?} {kind:?}");
                 assert_eq!(estimates[columns][rows], estimate, "{size:?} {kind:?}");
             }
+        }
+    }
+
+    #[test]
+    fn estimates_of_squares_match_transforms() {
+        let mut random = Random::new(3);
+        let differences: Vec<i16> = (0..4096).map(|_| random.below(2000) as i16 - 1000).collect();
+        for (width_log2, height_log2) in (3..=6).flat_map(|w| (2..=w.min(5)).map(move |h| (w, h))) {
+            with_all_vectors!(check_squares(width_log2, height_log2, &differences));
+        }
+    }
+
+    fn check_squares<S: Simd>(simd: S, width_log2: usize, height_log2: usize, input: &[i16]) {
+        let (width, height, factor) = (1 << width_log2, 1 << height_log2, 0.01);
+        let columns = width / height;
+        let input = &input[..width * width];
+        let mut forward = ForwardTransform::default();
+        let mut estimates = vec![0; columns * columns];
+        let between = &mut forward.between[..];
+        squares_of_any_size(simd, input, (width, width), height, factor, between, &mut estimates);
+        forward.start(TxSize::from_log2(height_log2, height_log2));
+        for (i, estimate) in estimates.into_iter().enumerate() {
+            let first = i / columns * height * width + i % columns * height;
+            let rows = (0..height).flat_map(|row| &input[first + row * width..][..height]);
+            let square: Vec<i16> = rows.copied().collect();
+            let expected = add_up_logarithms(forward.run(TxType::DctDct, &square, 0), factor);
+            // The numbers are multiplied in another order.
+            let most = (height * height) as u32;
+            assert!(estimate.abs_diff(expected) <= most, "{width} {height}: {estimate} {expected}");
         }
     }
 

@@ -28,8 +28,7 @@ impl Search<'_> {
         let area = self.block_area(&block, 0..self.planes.len());
         let mut comparison = self.compare(area, WHOLE, limit);
         if let Some(way) = copy {
-            let block = PlannedBlock { inter: Some(way.mode), ..block };
-            self.attempt(&mut comparison, (), |s, limit| s.encode_inter(block, way.bits, limit));
+            self.attempt(&mut comparison, (), |s, limit| s.encode_inter(block, &way, limit));
         }
         if copy.is_none_or(|copy| intra < FACTOR * copy.estimate) {
             self.attempt(&mut comparison, (), |s, limit| s.encode_intra(block, limit));
@@ -111,8 +110,7 @@ impl Search<'_> {
         let (mode, bits) = self.copy_mode(block, mv, predicted);
         self.predict_inter_apart(&PlannedBlock { inter: Some(mode), ..*block }, 0);
         let difference = self.estimate_apart(block);
-        let estimate = bits + difference * self.quality.estimate_prices[0];
-        Way { mode, bits, difference, estimate }
+        Way::new(mode, bits, difference, self.quality.estimate_prices[0])
     }
 
     /// The same if nothing gets lost. Gives nothing if this is not less than the limit.
@@ -144,9 +142,7 @@ impl Search<'_> {
                 return None;
             }
         }
-        let difference = sum as f32;
-        let estimate = mode_bits + difference * BIT_PRICE;
-        Some(Way { mode, bits: mode_bits, difference, estimate })
+        Some(Way::new(mode, mode_bits, sum as f32, BIT_PRICE))
     }
 
     /// The mode for a copy, and what the bits for it cost.

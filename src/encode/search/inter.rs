@@ -4,11 +4,11 @@ use super::memory::{self, Memory};
 use super::motion::FoundMotion;
 use super::prediction::{Predictor, Room};
 use super::results::Entry;
-use super::transform::Task;
+use super::transform::{SplitGains, Task};
 use super::{Search, Square, SUPERBLOCK_LOG2, WHOLE};
 use crate::block::{mode, BlockInfo, BlockSize, Mv, TxSize};
 use crate::encode::costs::PART_PRICE;
-use crate::encode::effort::{Effort, Rule};
+use crate::encode::effort::{Effort, KnownMotion, Rule, SkipMode};
 use crate::encode::estimate::{estimate, estimate_squares};
 use crate::encode::motion::{refine, Offset};
 use crate::encode::plan::{parts, InterMode, Mark, ModeContexts, PlannedBlock};
@@ -28,6 +28,16 @@ pub(super) struct Way {
     /// How much the luma samples are off.
     pub difference: f32,
     pub estimate: f32,
+    /// What each split of the luma transform saves, as far as this is known.
+    pub split_gains: SplitGains,
+}
+
+impl Way {
+    /// `price` is what a difference of 1 costs.
+    pub fn new(mode: InterMode, bits: f32, difference: f32, price: f32) -> Self {
+        let estimate = bits + difference * price;
+        Way { mode, bits, difference, estimate, split_gains: SplitGains::default() }
+    }
 }
 
 /// The order of some ways to predict a block. Each entry has the estimate of a way, and its number.
@@ -105,6 +115,8 @@ struct Single {
 
 /// Smaller transforms rarely make the cost lower than this part of it.
 const LEAST_SPLIT: f32 = 0.85;
+/// If the guess what a split saves is further from zero than this, there is no need to try it.
+const CLEAR_GAIN: f32 = 0.05;
 /// The color planes rarely cost less than this part of what they have cost with another prediction.
 const LEAST_COLOR: f32 = 0.8;
 
@@ -221,8 +233,7 @@ impl Search<'_> {
             if rank > 0 && way.estimate > limit {
                 break;
             }
-            let block = PlannedBlock { inter: Some(way.mode), ..block };
-            self.attempt(&mut comparison, (), |s, limit| s.encode_inter(block, way.bits, limit));
+            self.attempt(&mut comparison, (), |s, limit| s.encode_inter(block, way, limit));
         }
         self.inter.ways = ways;
         if is_intra_likely {
@@ -268,7 +279,14 @@ impl Search<'_> {
             }
             let block = PlannedBlock { inter: Some(way.mode), ..*block };
             self.predict_inter_apart(&block, 0);
-            way.estimate = way.bits + self.measure_transforms(&block);
+            let cost = match self.guess_splits(&block) {
+                Some((cost, gains)) => {
+                    way.split_gains = gains;
+                    cost
+                }
+                None => self.measure_transforms(&block),
+            };
+            way.estimate = way.bits + cost;
             if way.estimate < lowest {
                 lowest = way.estimate;
                 self.inter.best.0 = block.inter;
@@ -398,11 +416,14 @@ impl Search<'_> {
             };
             let common = self.count_common_parts(block, &known);
             self.add_way(block, common, known, ways);
-            let all_vectors = self.effort.close_vectors;
+            let known_motion = self.effort.known_motion;
+            let (all_vectors, few) =
+                (known_motion == KnownMotion::All, known_motion == KnownMotion::Few);
             let is_new = |ways: &[Way], mv: Mv| {
                 all_vectors || ways[first..].iter().all(|way| !is_close(way.mode.mv[0], mv))
             };
-            for index in (1..4).filter(|&i| i == 1 || candidates.count > i) {
+            let end = if few { 2 } else { 4 };
+            for index in (1..end).filter(|&i| i == 1 || candidates.count > i) {
                 let mv = candidates.vectors(index);
                 if is_new(ways, mv[0]) {
                     let way = InterMode { mode: mode::NEAR_MV, mv, index: index as u8, ..known };
@@ -416,7 +437,7 @@ impl Search<'_> {
                 let way = InterMode { mode: mode::GLOBAL_MV, mv, motion_modes: 1, ..known };
                 let common = self.count_common_parts(block, &way);
                 self.add_way(block, common, way, ways);
-            } else {
+            } else if !few {
                 let is_wrong = !all_vectors && mv[0] == Mv::ZERO && motion.is_moving();
                 if !is_wrong && is_new(ways, mv[0]) {
                     let way = InterMode { mode: mode::GLOBAL_MV, mv, ..known };
@@ -452,9 +473,13 @@ impl Search<'_> {
         if !self.frame.allows_skip_mode(block.size) {
             return false;
         }
-        self.effort.always_skip_mode || {
-            let mode = self.skip_mode(block);
-            self.difference(block, &mode) * self.quality.estimate_prices[0] < lowest
+        match self.effort.skip_mode {
+            SkipMode::Always => true,
+            SkipMode::IfBest => {
+                let mode = self.skip_mode(block);
+                self.difference(block, &mode) * self.quality.estimate_prices[0] < lowest
+            }
+            SkipMode::Never => false,
         }
     }
 
@@ -546,9 +571,9 @@ impl Search<'_> {
                 let bits = other_bits + count_bits(self, mode);
                 let difference =
                     if is_whole { way.difference } else { self.difference(block, &mode) };
-                let estimate = bits + difference * self.quality.estimate_prices[0];
-                if estimate < way.estimate {
-                    *way = Way { mode, bits, difference, estimate };
+                let other = Way::new(mode, bits, difference, self.quality.estimate_prices[0]);
+                if other.estimate < way.estimate {
+                    *way = other;
                 }
             }
         }
@@ -619,9 +644,9 @@ impl Search<'_> {
             });
             self.predict_inter_apart(&block, 0);
             let difference = self.estimate_apart(&block);
-            let estimate = bits + difference * self.quality.estimate_prices[0];
-            if estimate < way.estimate {
-                *way = Way { mode, bits, difference, estimate };
+            let other = Way::new(mode, bits, difference, self.quality.estimate_prices[0]);
+            if other.estimate < way.estimate {
+                *way = other;
             }
         }
     }
@@ -692,8 +717,7 @@ impl Search<'_> {
         };
         let known = ways.iter().find(is_same).map(|way| way.difference);
         let difference = known.unwrap_or_else(|| self.difference(block, &mode));
-        let estimate = bits + difference * self.quality.estimate_prices[0];
-        Way { mode, bits, difference, estimate }
+        Way::new(mode, bits, difference, self.quality.estimate_prices[0])
     }
 
     /// Whether a block is distorted like the whole frame.
@@ -778,14 +802,10 @@ impl Search<'_> {
         predictor.predict_plane(block, plane, &mut self.prediction[..], width);
     }
 
-    /// Encodes a block that is predicted from other frames. `mode_bits` is the cost of the mode.
-    /// Returns the cost, or infinity if it is more than the limit.
-    pub(super) fn encode_inter(
-        &mut self,
-        mut block: PlannedBlock,
-        mode_bits: f32,
-        limit: f32,
-    ) -> f32 {
+    /// Encodes a block that is predicted from other frames in a certain way. Returns the cost, or
+    /// infinity if it is more than the limit.
+    pub(super) fn encode_inter(&mut self, block: PlannedBlock, way: &Way, limit: f32) -> f32 {
+        let mut block = PlannedBlock { inter: Some(way.mode), ..block };
         let (start, edges) = (self.plan.mark(), self.edges);
         let planes = block.planes(self.planes.len());
         let skip_bits = [false, true].map(|skip| {
@@ -798,11 +818,12 @@ impl Search<'_> {
 
         self.predict_inter(&block, 0);
         let (place, size) = ((block.row, block.column), block.size.max_tx_size());
-        let luma_limit = self.limit_for_transforms(limit - mode_bits - skip_bits[0]);
-        let mut outcome = self.encode_tree(&mut block, place, size, 0, luma_limit);
+        let luma_limit = self.limit_for_transforms(limit - way.bits - skip_bits[0]);
+        let gains = &way.split_gains;
+        let mut outcome = self.encode_tree(&mut block, place, size, (0, gains), luma_limit);
         let costs = |outcome: &Outcome| {
             [outcome.cost() + skip_bits[0], outcome.first_error + skip_bits[1]]
-                .map(|cost| mode_bits + cost)
+                .map(|cost| way.bits + cost)
         };
         let luma = outcome;
         for plane in 1..planes {
@@ -911,19 +932,25 @@ impl Search<'_> {
     }
 
     /// Finds the best way to split a luma transform of an inter block, and adds the result to the
-    /// plan. `number` is 0 for the largest transform, and 1 to 4 for the parts of it. If the cost
-    /// is clearly more than the limit, it can be higher than necessary.
+    /// plan. `number` is 0 for the largest transform, and 1 to 4 for the parts of it. `gains` is what
+    /// it probably saves to split each of them. If the cost is clearly more than the limit, it can
+    /// be higher than necessary.
     fn encode_tree(
         &mut self,
         block: &mut PlannedBlock,
         place: (usize, usize),
         size: TxSize,
-        number: usize,
+        (number, gains): (usize, &SplitGains),
         limit: f32,
     ) -> Outcome {
-        let frame_size = &self.frame.header.size;
-        if place.0 >= frame_size.mi_rows || place.1 >= frame_size.mi_cols {
+        let end = self.frame.plane_end4(0);
+        if place.0 >= end.0 || place.1 >= end.1 {
             return Outcome::default();
+        }
+        let gain = if size == TxSize::T4x4 { f32::NEG_INFINITY } else { gains[number] };
+        if gain > CLEAR_GAIN {
+            block.tx_splits |= 1 << number;
+            return self.encode_parts(block, place, size, (number, gains), (limit, f32::INFINITY));
         }
         let depth = usize::from(number > 0);
         let (edges, start) = (self.edges, self.plan.mark());
@@ -933,25 +960,15 @@ impl Search<'_> {
         let is_cut = size.longer() == 4;
         let samples = size.width() * size.height();
         let can_split =
-            size != TxSize::T4x4 && self.effort.splits[depth].allows(whole.cost(), samples);
+            gain >= -CLEAR_GAIN && self.effort.splits[depth].allows(whole.cost(), samples);
         if !can_split || count == 0 && !is_cut || whole.cost() * LEAST_SPLIT > limit {
             return whole;
         }
 
         let (edges_after, middle) = (self.edges, self.plan.mark());
         self.edges = edges;
-        let bits = self.count_bits(|writer| writer.tx_split(block, place, size, depth, true));
-        let mut split = Outcome { bits, ..Outcome::default() };
-        for (i, (place, part)) in parts(place, size).enumerate() {
-            let limit = self.limit_for_transforms(limit.min(whole.cost()) - split.cost());
-            split.add(match depth {
-                0 => self.encode_tree(block, place, part, i + 1, limit),
-                _ => self.encode_part(block, place, part, limit),
-            });
-            if split.cost() >= whole.cost() {
-                break;
-            }
-        }
+        let limits = (limit.min(whole.cost()), whole.cost());
+        let split = self.encode_parts(block, place, size, (number, gains), limits);
         if split.cost() < whole.cost() {
             block.tx_splits |= 1 << number;
             self.plan.remove(start, middle);
@@ -963,6 +980,31 @@ impl Search<'_> {
         self.plan.truncate(middle);
         self.edges = edges_after;
         whole
+    }
+
+    /// The same for a transform that is split. This stops if the cost reaches the second limit.
+    fn encode_parts(
+        &mut self,
+        block: &mut PlannedBlock,
+        place: (usize, usize),
+        size: TxSize,
+        (number, gains): (usize, &SplitGains),
+        (limit, end): (f32, f32),
+    ) -> Outcome {
+        let depth = usize::from(number > 0);
+        let bits = self.count_bits(|writer| writer.tx_split(block, place, size, depth, true));
+        let mut split = Outcome { bits, ..Outcome::default() };
+        for (i, (place, part)) in parts(place, size).enumerate() {
+            let limit = self.limit_for_transforms(limit - split.cost());
+            split.add(match depth {
+                0 => self.encode_tree(block, place, part, (i + 1, gains), limit),
+                _ => self.encode_part(block, place, part, limit),
+            });
+            if split.cost() >= end {
+                break;
+            }
+        }
+        split
     }
 
     /// Encodes a luma transform that cannot be split any further.

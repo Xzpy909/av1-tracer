@@ -154,8 +154,8 @@ fn frame_bytes(bits_per_second: u64, (numerator, denominator): (u32, u32)) -> f6
 
 /// Looks at a video to find out how it can reach a bitrate.
 ///
-/// This takes about 0.6 times as long as to encode the video with the highest speed, whatever the speed in
-/// the settings is.
+/// This takes about 0.7 times as long as to encode the video with the highest speed, whatever the
+/// speed in the settings is.
 ///
 /// ```
 /// use av1_tracer::{ChromaLayout, ColorInfo, Encoder, EncoderSettings, FirstPass, Frame};
@@ -575,17 +575,18 @@ impl Measured {
 
 /// How large key frames and groups of each speed are compared with those of the first pass, if the
 /// steps are the same.
-const SPEED_RATIOS: [[f32; 2]; 10] = [
-    [0.95, 0.77],
-    [0.955, 0.78],
-    [0.96, 0.79],
-    [0.965, 0.8],
-    [0.97, 0.81],
-    [0.98, 0.815],
-    [0.98, 0.83],
-    [0.99, 0.85],
+const SPEED_RATIOS: [[f32; 2]; 11] = [
+    [0.945, 0.735],
+    [0.95, 0.745],
+    [0.955, 0.755],
+    [0.96, 0.765],
+    [0.97, 0.775],
+    [0.975, 0.78],
+    [0.98, 0.795],
+    [0.985, 0.815],
+    [0.995, 0.825],
     [0.995, 0.86],
-    [1.005, 0.905],
+    [0.99, 0.94],
 ];
 
 #[cfg(test)]

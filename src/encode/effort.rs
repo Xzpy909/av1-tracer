@@ -4,7 +4,7 @@ use crate::block::mode;
 use crate::header::{ALTREF_FRAME, BWDREF_FRAME, GOLDEN_FRAME, LAST_FRAME};
 
 /// The highest speed. The lowest one is 0.
-pub(super) const FASTEST: u8 = 9;
+pub(super) const FASTEST: u8 = 10;
 
 /// The speed of the first pass, which only finds out how much data a video needs. It is the highest
 /// one, but does even less for frames with reference frames.
@@ -39,6 +39,27 @@ impl Kind {
     }
 }
 
+/// Which motion that is already known from the blocks around a block, or from the whole frame, is
+/// tried for each reference frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum KnownMotion {
+    All,
+    /// No vectors that are close to others.
+    Different,
+    /// Only the first two of these vectors, and the motion of the whole frame if it is more than a
+    /// vector.
+    Few,
+}
+
+/// When to try the average of the two closest frames without any further details for a block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SkipMode {
+    Always,
+    /// If its estimate is lower than that of all other ways.
+    IfBest,
+    Never,
+}
+
 /// What the search for the best way to encode a frame looks at. The more this is, the smaller the
 /// files are, and the longer it takes.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -71,8 +92,7 @@ pub(super) struct Effort {
     /// Whether these combinations can have a new vector for one frame and a known one for the
     /// other.
     pub mixed_pairs: bool,
-    /// Whether to look at all known vectors. Otherwise, those that are close to others are left out.
-    pub close_vectors: bool,
+    pub known_motion: KnownMotion,
     /// For which reference frames to look for a vector between the samples.
     pub motion: Rule,
     /// How far from the best vector to look for a better one, step by step, in units of 1/8 sample.
@@ -89,9 +109,7 @@ pub(super) struct Effort {
     /// Which ways are measured with a transform, and then used to encode the block.
     pub measured_ways: Rule,
     pub tried_ways: Rule,
-    /// Whether to always try the average of the two closest frames without any further details.
-    /// Otherwise it must have the lowest estimate of all ways.
-    pub always_skip_mode: bool,
+    pub skip_mode: SkipMode,
     /// Whether to predict a block from the samples around it in frames with reference frames.
     pub intra: Rule,
     /// This also needs differences after the best prediction from other frames that are at least
@@ -108,7 +126,8 @@ pub(super) struct Effort {
     pub other_sizes: Rule,
     /// Whether to try transforms that are smaller by one step, and by two.
     pub sizes: [Rule; 2],
-    /// For how many directions of luma those that are close to them are compared too.
+    /// For how many directions of luma those that are close to them are compared too. If there are
+    /// none, only every second direction is compared at first, and then the two next to the best one.
     pub luma_directions: usize,
     /// The color modes that are compared besides that of luma.
     pub compared_color_modes: &'static [u8],
@@ -143,6 +162,8 @@ pub(super) struct Effort {
     /// Whether to split transforms of blocks that are predicted from other frames, for the first
     /// and the second time.
     pub splits: [Rule; 2],
+    /// Whether to guess first which of these splits help, and to try only what is not clear then.
+    pub guesses_splits: bool,
     /// Whether to find the errors of these blocks by comparing the samples that the decoder will
     /// get. Otherwise only those of the prediction are exact.
     pub exact_errors: bool,
@@ -227,7 +248,7 @@ impl Rule {
 
     /// Whether it is worth its time to do something for a block with a certain cost.
     pub fn allows(&self, cost: f32, samples: usize) -> bool {
-        logarithm(cost / samples as f32) > self.lowest
+        self.count > 0 && logarithm(cost / samples as f32) > self.lowest
     }
 }
 
@@ -252,7 +273,7 @@ impl Cleaning {
 
 /// The base 2 logarithm of a positive number. It is close enough for decisions, and the same on all
 /// systems.
-fn logarithm(value: f32) -> f32 {
+pub(super) fn logarithm(value: f32) -> f32 {
     let bits = value.to_bits();
     let exponent = (bits >> 23) as f32 - 127.0;
     let rest = f32::from_bits(bits & 0x7f_ffff | 0x3f80_0000) - 1.0;
@@ -276,7 +297,7 @@ const fn prices(usual: f32, whole: f32, quarters: f32, halves: f32) -> Prices {
 }
 
 /// The prices for each kind of frame. The first ones are for the lowest speed.
-const IMAGES: [Prices; 10] = [
+const IMAGES: [Prices; 11] = [
     prices(-4.0, -20.0, -7.0, -7.5),
     prices(-2.4, -5.0, -5.2, -6.0),
     prices(-1.8, -4.1, -4.3, -5.0),
@@ -287,8 +308,9 @@ const IMAGES: [Prices; 10] = [
     prices(3.2, -3.2, -3.1, -2.5),
     prices(4.1, -3.2, -2.9, -2.2),
     prices(4.1, -3.3, -2.2, -2.1),
+    prices(5.0, -3.3, -1.4, -1.6),
 ];
-const DRAWINGS: [Prices; 10] = [
+const DRAWINGS: [Prices; 11] = [
     prices(-4.0, -20.0, -9.0, -11.0),
     prices(-2.6, -7.5, -6.2, -8.5),
     prices(-2.2, -6.0, -4.6, -7.4),
@@ -299,8 +321,9 @@ const DRAWINGS: [Prices; 10] = [
     prices(1.0, -3.5, -3.2, -2.8),
     prices(1.3, -3.5, -3.0, -2.3),
     prices(1.8, -3.0, -2.6, -1.6),
+    prices(2.6, -3.0, -1.8, -1.0),
 ];
-const SCREENSHOTS: [Prices; 10] = [
+const SCREENSHOTS: [Prices; 11] = [
     prices(-4.0, -20.0, -11.0, -11.0),
     prices(-3.7, -7.0, -7.5, -8.5),
     prices(-3.3, -4.6, -6.0, -6.5),
@@ -311,9 +334,10 @@ const SCREENSHOTS: [Prices; 10] = [
     prices(4.7, -3.5, -3.6, -3.8),
     prices(5.9, -3.4, -3.2, -3.4),
     prices(5.9, -3.0, -2.6, -2.6),
+    prices(8.4, -3.0, -2.2, -1.8),
 ];
 /// The last prices for videos are for the first pass of the bitrate mode.
-const KEY_FRAMES: [Prices; 11] = [
+const KEY_FRAMES: [Prices; 12] = [
     prices(-4.0, -4.0, -3.0, -3.0),
     prices(-3.5, -4.0, -3.0, -3.0),
     prices(-2.5, -2.5, -2.9, -2.5),
@@ -324,9 +348,10 @@ const KEY_FRAMES: [Prices; 11] = [
     prices(0.3, 0.0, -1.0, 0.4),
     prices(0.4, 0.5, -0.8, 0.4),
     prices(1.2, 0.5, 0.1, 1.3),
+    prices(1.4, 0.5, 0.2, 1.5),
     prices(2.2, 0.5, 0.7, 2.3),
 ];
-const INTER_FRAMES: [Prices; 11] = [
+const INTER_FRAMES: [Prices; 12] = [
     prices(-8.0, -5.0, -2.5, -3.0),
     prices(-2.1, -3.5, -1.0, -1.5),
     prices(0.7, -2.8, -0.05, -0.3),
@@ -337,7 +362,8 @@ const INTER_FRAMES: [Prices; 11] = [
     prices(3.0, -1.1, 1.1, 2.5),
     prices(3.0, -1.4, 1.1, 4.2),
     prices(3.0, -1.0, 1.7, 4.5),
-    prices(4.5, -1.0, 2.6, 5.0),
+    prices(3.5, -1.5, 2.7, 4.5),
+    prices(4.5, -1.0, 2.7, 5.0),
 ];
 
 /// The logarithm of what a sample of a usual photo costs. This is for a rather low quality. With a
@@ -388,8 +414,8 @@ impl Effort {
         };
         let is_photo = kind == Kind::Image;
         let is_inter = matches!(kind, Kind::InterFrame | Kind::LeafFrame);
-        // What is different for the last two speeds in frames with reference frames
-        let is_fast = is_inter && speed >= 8;
+        // What is different for the last speeds in frames with reference frames
+        let (is_fast, is_fastest) = (is_inter && speed >= 8, is_inter && speed >= 10);
         let fast = |base: f32, change: f32| if is_fast { base + change } else { base };
         Effort {
             kind,
@@ -411,26 +437,39 @@ impl Effort {
             likely_references: rule(8.5, 1.0, 1.5, 2.0, 7),
             combined_references: rule(fast(11.5, 1.2), 1.0, 1.5, 2.0, 7),
             mixed_pairs: !is_fast,
-            close_vectors: !is_fast,
+            known_motion: match is_inter {
+                true if speed >= 10 => KnownMotion::Few,
+                true if speed >= 8 => KnownMotion::Different,
+                _ => KnownMotion::All,
+            },
             motion: rule(fast(12.4, 1.6), 1.6, 0.0, 4.0, 7),
             motion_rings: match speed {
                 0..3 => [&[2, 1], &[2, 1]],
                 3..6 => [&[2, 1], &[]],
-                _ => [&[2], &[]],
+                6..10 => [&[2], &[]],
+                _ => [&[], &[]],
             },
             pair_motion: rule(fast(14.2, -0.7), 1.8, 0.0, 16.0, if speed < 9 { 4 } else { 0 }),
             pair_rounds: if speed == 0 { 2 } else { 1 },
             pair_rings: if speed < 4 { &[4, 1] } else { &[4] },
             filters: rule(fast(8.2, -0.7), 1.0, 2.2, 12.0, 4),
-            motion_modes: rule(fast(11.0, -1.5), 1.5, 1.2, 4.0, 4),
+            motion_modes: rule(fast(11.0, -1.5), 1.5, 1.2, 4.0, if is_fastest { 0 } else { 4 }),
             measured_ways: {
                 let count = if is_fast { 1 } else { [8, 4][speed.min(1)] };
                 rule(8.0, 1.0, 0.8, 3.0, count)
             },
             tried_ways: rule(fast(4.0, 0.5), 0.6, 1.7, 10.0, 4),
-            always_skip_mode: !is_fast,
+            skip_mode: match speed {
+                0..8 => SkipMode::Always,
+                8..10 => SkipMode::IfBest,
+                _ => SkipMode::Never,
+            },
             intra: rule(fast(9.0, -1.5), 1.3, 0.0, 8.0, 1),
-            intra_differences: if is_fast { 0.55 } else { 0.0 },
+            intra_differences: match speed {
+                0..8 => 0.0,
+                8..10 => 0.55,
+                _ => 0.9,
+            },
             filter_intra: match kind {
                 Kind::KeyFrame => true,
                 Kind::Drawing | Kind::Screenshot => speed < 7,
@@ -438,34 +477,40 @@ impl Effort {
             },
             measured_modes: rule(if is_photo { 5.2 } else { 5.0 }, 0.4, 0.5, 20.0, 13),
             tried_modes: rule(3.0, 0.35, 0.6, 50.0, 6),
-            other_sizes: rule(0.5, 0.5, 0.8, 16.0, 6),
-            sizes: [
-                rule(if is_photo { 10.0 } else { 9.5 }, 1.2, 0.0, 1.0, 1),
-                rule(7.0, 1.0, 0.0, 1.0, 1),
-            ],
-            luma_directions: if is_photo && speed >= 5 { 1 } else { 2 },
+            other_sizes: rule(0.5, 0.5, 0.8, 16.0, if is_fastest { 0 } else { 6 }),
+            sizes: {
+                let count = if is_fastest { 0 } else { 1 };
+                let first = if is_photo { 10.0 } else { 9.5 };
+                [rule(first, 1.2, 0.0, 1.0, count), rule(7.0, 1.0, 0.0, 1.0, count)]
+            },
+            luma_directions: match kind {
+                Kind::Image if speed >= 5 => 1,
+                _ if is_fastest => 0,
+                _ => 2,
+            },
             compared_color_modes: match kind {
+                _ if is_fastest => &[mode::DC],
                 Kind::Image if speed >= 5 => &[mode::DC, mode::SMOOTH],
                 Kind::Image | Kind::Drawing | Kind::Screenshot if speed >= 2 => &COMMON_MODES,
                 _ => &ALL_MODES,
             },
             color_modes: rule(3.4, 0.2, 0.9, 20.0, 6),
-            color_rounds: [2, 1, 0, 0, 0, 0, 0, 0, 0, 0][speed],
+            color_rounds: [2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0][speed],
             lossless_angles: match speed {
                 0 => &[-3, -2, -1, 1, 2, 3],
                 1..3 => &[-2, 2],
                 _ => &[],
             },
-            lossless_alphas: [2, 1, 1, 1, 1, 0, 0, 0, 0, 0][speed],
-            lossless_halves: [6, 6, 6, 5, 5, 4, 4, 3, 3, 0][speed],
+            lossless_alphas: [2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0][speed],
+            lossless_halves: [6, 6, 6, 5, 5, 4, 4, 3, 3, 0, 0][speed],
             lossless_uneven: speed < 3,
             lossless_copies: if speed < 2 { 2 } else { 1 },
             sample_modes: match speed {
                 0..2 => [&SAMPLE_MODES; 2],
                 _ => [&[mode::DC, mode::V, mode::H], &[mode::DC]],
             },
-            sample_splits: [2, 2, 1, 1, 1, 0, 0, 0, 0, 0][speed],
-            tried_palettes: [8, 5, 3, 2, 2, 2, 1, 1, 1, 1][speed],
+            sample_splits: [2, 2, 1, 1, 1, 0, 0, 0, 0, 0, 0][speed],
+            tried_palettes: [8, 5, 3, 2, 2, 2, 1, 1, 1, 1, 1][speed],
             tried_types: match is_inter {
                 true => rule(7.8, 0.6, 1.0, 16.0, 4),
                 false => rule(4.0, 0.35, 1.0, 14.0, 4),
@@ -476,18 +521,19 @@ impl Effort {
                 rule(if is_inter { fast(10.0, 0.5) } else { 9.5 }, 1.0, 0.0, 1.0, 1),
                 rule(8.5, 1.0, 0.0, 1.0, 1),
             ],
+            guesses_splits: speed >= 2,
             exact_errors: !is_fast,
             adapts: !is_fast,
-            level_rows: [1, 1, 4, 4, 4, 4, 4, 4, 8, 8][speed],
-            level_step: [1, 1, 2, 2, 2, 4, 4, 4, 8, 8][speed],
+            level_rows: [1, 1, 4, 4, 4, 4, 4, 4, 8, 8, 8][speed],
+            level_step: [1, 1, 2, 2, 2, 4, 4, 4, 8, 8, 8][speed],
             direction_blocks: match kind {
                 Kind::Image | Kind::Drawing | Kind::Screenshot => {
-                    [1, 1, 2, 2, 2, 4, 4, 4, 8, 8][speed]
+                    [1, 1, 2, 2, 2, 4, 4, 4, 8, 8, 8][speed]
                 }
                 // The more others are predicted from a frame, the more its filters matter.
-                Kind::KeyFrame => [1, 1, 1, 1, 1, 1, 1, 1, 4, 4][speed],
-                Kind::InterFrame => [1, 1, 1, 1, 1, 2, 2, 2, 2, 2][speed],
-                Kind::LeafFrame => [1, 1, 1, 1, 1, 2, 4, 4, 4, 4][speed],
+                Kind::KeyFrame => [1, 1, 1, 1, 1, 1, 1, 1, 4, 4, 4][speed],
+                Kind::InterFrame => [1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 8][speed],
+                Kind::LeafFrame => [1, 1, 1, 1, 1, 2, 4, 4, 4, 4, 8][speed],
             },
             color_strengths: !is_fast,
             restoration: match kind {

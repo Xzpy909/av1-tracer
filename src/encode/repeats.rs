@@ -26,8 +26,13 @@ type Range = (usize, usize);
 const RANGE: Range = (64, 128);
 
 /// The same for each speed if nothing gets lost.
-const LOSSLESS_RANGES: [Range; 10] =
-    [(448, 512), (448, 512), (192, 256), (192, 256), (192, 256), RANGE, RANGE, RANGE, RANGE, RANGE];
+fn lossless_range(speed: u8) -> Range {
+    match speed {
+        0..2 => (448, 512),
+        2..5 => (192, 256),
+        _ => RANGE,
+    }
+}
 
 /// Vectors have to be shorter than this in each direction.
 pub(super) const MAX_OFFSET: usize = 2048;
@@ -74,7 +79,7 @@ impl Repeats {
         speed: Option<u8>,
         threads: &Threads,
     ) -> Option<Self> {
-        let range = speed.map_or(RANGE, |speed| LOSSLESS_RANGES[usize::from(speed)]);
+        let range = speed.map_or(RANGE, lossless_range);
         let repeats = Self::find_enough(original, range, &MIN_SHARES_LOSSLESS, threads)?;
         let cells = match speed {
             Some(_) => Cells::new(original.planes(), &original.picture.size, threads),

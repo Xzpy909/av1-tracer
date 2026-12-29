@@ -41,7 +41,7 @@ pub struct EncodeOptions {
     /// get about 5 % smaller at the same quality. This is not the default, because many other
     /// decoders round 10 bits down when they show an image with 8, and lose most of that again.
     pub bit_depth: Option<u8>,
-    /// How fast to encode, from 0 to 9. With 0, files get as small as possible, and each step needs
+    /// How fast to encode, from 0 to 10. With 0, files get as small as possible, and each step needs
     /// less time and a bit more data for the same quality. The default is 2.
     pub speed: u8,
     /// How to turn the image into another version, usually for HDR screens. Programs that do not know

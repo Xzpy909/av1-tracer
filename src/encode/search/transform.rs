@@ -6,19 +6,20 @@ use crate::block::{mode, TxSize};
 use crate::encode::coefficients::{summary, TypeContext};
 use crate::encode::costs::{LevelCosts, TypeCosts};
 use crate::encode::differences::subtract;
-use crate::encode::effort::Effort;
+use crate::encode::effort::{logarithm, Effort};
 use crate::encode::levels::{Choice, LevelChooser};
 use crate::encode::matrix::{Matrices, Matrix};
 use crate::encode::places::{Places, Spot};
 use crate::encode::plan::{PlannedBlock, PlannedTransform};
 use crate::encode::quality::BIT_PRICE;
-use crate::encode::quantizer::{Quantizer, DIGITS};
+use crate::encode::quantizer::{Quantizer, DIGITS, SCALE};
 use crate::encode::transform::{ForPairs, ForwardTransform, KernelSet, KINDS};
 use crate::predict::cfl::luma_end;
 use crate::predict::intra::{EdgeFilter, IntraPredictor};
 use crate::simd::Aligned;
 use crate::tile::coefficients::{type_for_mode, Class};
 use crate::transform::{Coefficients, Transform, TxType};
+use std::f32::consts::LN_2;
 use std::ops::Range;
 
 /// Room for the steps of a transform.
@@ -35,6 +36,28 @@ pub(super) struct TransformCoder {
 
 /// Another type than the first ones rarely makes the cost lower than this part of it.
 const LEAST_SHARE: f32 = 0.9;
+
+/// What it probably saves to split the luma transform of a block, and each quarter of it. These are
+/// logarithms of the cost without the split compared with the cost with it, or 0 if nothing is
+/// known.
+pub(super) type SplitGains = [f32; 5];
+
+/// How to find these from the estimates of the DCT, for transforms with 8, 16, 32 and 64 rows. The
+/// second rule is for the parts of a split transform. The numbers come from the real costs in many
+/// videos.
+const SPLIT_RULES: [[SplitRule; 2]; 4] = [
+    [[-0.162, 0.015, -0.577], [-0.589, 0.075, -0.702]],
+    [[-0.036, 0.004, -0.533], [-0.316, 0.038, -0.627]],
+    [[-0.106, 0.014, -0.508], [-0.066, 0.008, -0.554]],
+    [[-0.106, 0.014, -0.508]; 2],
+];
+
+/// A number, and the factors for the logarithms of the estimate for a transform, and of how the
+/// estimate for its parts compares with that.
+type SplitRule = [f32; 3];
+
+/// The usual cost of transforms with an estimate of 0, and how much it rises with that.
+const GUESSED_COST: [f32; 2] = [0.5, 0.1];
 
 /// The types with which the forward transform has been done.
 #[derive(Clone, Copy)]
@@ -247,6 +270,41 @@ impl Search<'_> {
             sum += self.results.entry(number).measured;
         }
         sum
+    }
+
+    /// Guesses how to split the luma transform of a block that is predicted from other frames, with
+    /// quick estimates of what the DCT costs. The prediction is in `self.prediction`. Returns the
+    /// cost, and what each split saves. This is only possible for squares inside of the frame.
+    pub(super) fn guess_splits(&mut self, block: &PlannedBlock) -> Option<(f32, SplitGains)> {
+        let size = block.size.max_tx_size();
+        let (width, end) = (size.width(), self.frame.plane_end4(0));
+        let is_square = block.size.width() == block.size.height();
+        let is_inside =
+            block.row + size.height4() <= end.0 && block.column + size.width4() <= end.1;
+        if !self.effort.guesses_splits || width == 4 || !is_square || !is_inside {
+            return None;
+        }
+        let source = &self.frame.source[0];
+        let source = (source.tail(block.row * 4, block.column * 4), source.stride());
+        self.coder.subtract(source, (&self.prediction[..], width), size);
+        let quantizer = &self.quality.quantizers()[0];
+        let [[whole, ..], quarters, small] =
+            [0, 1, 2].map(|depth| self.coder.estimate_squares(size, depth, quantizer));
+
+        let log2 = size.width_log2();
+        let mut gains = [0.0; 5];
+        let mut parts = 0.0;
+        for (i, quarter) in quarters[..4].iter().enumerate() {
+            let first = i / 2 * 8 + i % 2 * 2;
+            let split = [0, 1, 4, 5].iter().map(|place| small[first + place]).sum();
+            if width > 8 {
+                gains[i + 1] = split_gain(SPLIT_RULES[log2 - 4][1], *quarter, split);
+            }
+            parts += if gains[i + 1] > 0.0 { split } else { *quarter };
+        }
+        gains[0] = split_gain(SPLIT_RULES[log2 - 3][0], whole, parts);
+        let bits = if gains[0] > 0.0 { parts } else { whole };
+        Some((GUESSED_COST[0] + GUESSED_COST[1] * bits, gains))
     }
 
     /// Prepares to find the best type and levels for a transform. The color planes have a certain
@@ -465,6 +523,22 @@ impl Ranking {
     }
 }
 
+/// What it probably saves to split a transform, given the estimates for it and for its parts.
+fn split_gain([base, whole_factor, change_factor]: SplitRule, whole: f32, parts: f32) -> f32 {
+    let [whole, parts] = [whole, parts].map(|estimate| logarithm(estimate + 1.0));
+    base + whole_factor * whole + change_factor * (parts - whole)
+}
+
+/// The sum of the squares of some values, whose number can be divided by 16. All processors add
+/// them up in the same order.
+fn add_up_squares(values: &[f32]) -> f32 {
+    let mut sums = [0.0; 16];
+    for values in values.chunks_exact(16) {
+        sums.iter_mut().zip(values).for_each(|(sum, value)| *sum += value * value);
+    }
+    sums.iter().sum()
+}
+
 impl TransformCoder {
     /// Finds the differences between an area and its prediction.
     pub(super) fn subtract(
@@ -476,6 +550,32 @@ impl TransformCoder {
         let size = (size.width(), size.height());
         self.energy = subtract(samples, predicted, size, &mut self.differences[..]);
         self.transformed = Transformed::No;
+    }
+
+    /// Estimates what the DCT of the differences in a square costs, in bits. `depth` tells how often
+    /// it is split into quarters. Gives the estimates for all parts, row after row.
+    fn estimate_squares(&mut self, size: TxSize, depth: usize, quantizer: &Quantizer) -> [f32; 16] {
+        let differences = &self.differences[..size.width() * size.height()];
+        let factor = quantizer.estimate_factor();
+        let mut estimates = [0; 16];
+        let mut lost = 0.0;
+        match size.width() >> depth {
+            64 => {
+                // This has only the coefficients for low frequencies. The others count as if they
+                // were small.
+                self.forward.start(size);
+                let coefficients = self.forward.run(TxType::DctDct, differences, 0);
+                let kept = add_up_squares(coefficients);
+                lost = (SCALE * self.energy - kept).max(0.0) * factor * factor / LN_2;
+                estimates[0] = quantizer.estimate(coefficients);
+            }
+            width @ 4.. => {
+                let size = (size.width(), size.height());
+                self.forward.estimate_squares(differences, size, width, factor, &mut estimates);
+            }
+            _ => {}
+        }
+        estimates.map(|estimate| estimate as f32 / (1 << DIGITS) as f32 + lost)
     }
 
     /// Transforms the differences with all types that could be good, and finds the best ones with

@@ -92,7 +92,7 @@ pub struct EncoderSettings {
     /// the frames, but at least 10. This makes videos about 5 % smaller at the same quality than
     /// with 8, because less is lost by rounding.
     pub bit_depth: Option<u8>,
-    /// How fast to encode, from 0 to 9. With 0, files get as small as possible, and each step needs
+    /// How fast to encode, from 0 to 10. With 0, files get as small as possible, and each step needs
     /// less time and a bit more data for the same quality. The default is 2.
     pub speed: u8,
     /// The largest number of frames from one key frame to the next. Players can only start at key
@@ -654,7 +654,7 @@ pub(crate) fn count_superblocks(width: usize, height: usize) -> usize {
 
 pub(crate) fn check_speed(speed: u8) -> Result<(), EncodeError> {
     if speed > FASTEST {
-        return Err(EncodeError::Invalid("the speed must be from 0 to 9"));
+        return Err(EncodeError::Invalid("the speed must be from 0 to 10"));
     }
     Ok(())
 }
@@ -932,7 +932,7 @@ pub(crate) mod tests {
                 for layout in ALL_LAYOUTS {
                     let frame = test_frame(width, height, bit_depth, layout);
                     for quantizer in [1, 60, 130, 255] {
-                        let speed = random.below(10) as u8;
+                        let speed = random.below(11) as u8;
                         let settings = EncoderSettings { speed, ..settings(quantizer) };
                         check(std::slice::from_ref(&frame), settings);
                     }
@@ -1093,7 +1093,7 @@ pub(crate) mod tests {
                 for layout in ALL_LAYOUTS {
                     let frame = text_frame(size, bit_depth, layout);
                     for quantizer in [1, 90, 200] {
-                        check_image(&frame, quantizer, random.below(10) as u8, Tools::Palettes);
+                        check_image(&frame, quantizer, random.below(11) as u8, Tools::Palettes);
                     }
                 }
             }
@@ -1124,7 +1124,7 @@ pub(crate) mod tests {
                     })
                     .collect();
                 for quantizer in [20, 100] {
-                    let speed = random.below(10) as u8;
+                    let speed = random.below(11) as u8;
                     check(&frames, EncoderSettings { speed, ..settings(quantizer) });
                 }
             }
@@ -1153,7 +1153,7 @@ pub(crate) mod tests {
             for bit_depth in [8, 10, 12] {
                 for layout in ALL_LAYOUTS {
                     let frame = page_frame(size, bit_depth, layout);
-                    let (quantizer, speed) = (quantizers.next().unwrap(), random.below(10) as u8);
+                    let (quantizer, speed) = (quantizers.next().unwrap(), random.below(11) as u8);
                     check_image(&frame, quantizer, speed, Tools::Copies);
                 }
             }
@@ -1181,7 +1181,7 @@ pub(crate) mod tests {
                 for layout in ALL_LAYOUTS {
                     let frame = jpeg_frame(size, bit_depth, layout);
                     for quantizer in [1, 60, 130] {
-                        let speed = random.below(10) as u8;
+                        let speed = random.below(11) as u8;
                         check_image(&frame, quantizer, speed, Tools::JpegSquares);
                     }
                 }
@@ -1236,7 +1236,7 @@ pub(crate) mod tests {
             for (i, layout) in ALL_LAYOUTS.into_iter().enumerate() {
                 let frames = page_video((210, 130), bit_depth, layout);
                 let settings = EncoderSettings {
-                    speed: [0, 2, 7, 9][i],
+                    speed: [0, 2, 7, FASTEST][i],
                     bit_depth: Some(bit_depth),
                     screen_content: Some(true),
                     ..settings(quantizers.next().unwrap())
@@ -1407,7 +1407,7 @@ pub(crate) mod tests {
             for ((bit_depth, layout), quantizers) in formats {
                 let frames = test_video(size, bit_depth, layout, count);
                 for quantizer in quantizers {
-                    let speed = random.below(10) as u8;
+                    let speed = random.below(11) as u8;
                     let settings =
                         EncoderSettings { key_distance: 18, speed, ..settings(quantizer) };
                     check(&frames, settings);

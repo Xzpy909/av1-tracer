@@ -74,6 +74,10 @@ pub(super) fn jpeg_sizes(block: BlockSize) -> impl Iterator<Item = TxSize> {
 /// The modes without a direction.
 const PLAIN_MODES: [u8; 5] = [mode::DC, mode::SMOOTH, mode::SMOOTH_V, mode::SMOOTH_H, mode::PAETH];
 
+/// The others, ordered by their angles.
+const DIRECTIONS: [u8; 8] =
+    [mode::D45, mode::D67, mode::V, mode::D113, mode::D135, mode::D157, mode::H, mode::D203];
+
 impl Search<'_> {
     /// Finds the best mode, transform size and levels for the luma samples of a block, after
     /// `rank_luma_modes`. Returns the cost, or infinity if it is more than the limit.
@@ -214,6 +218,23 @@ impl Search<'_> {
             }
         }
         let first_direction = candidates.len();
+        if self.effort.luma_directions == 0 {
+            // Every second direction, and then those next to the best one
+            for mode in DIRECTIONS.into_iter().step_by(2) {
+                add(self, candidates, IntraMode { mode, ..IntraMode::default() });
+            }
+            let ranks = 0..DIRECTIONS.len() / 2;
+            let estimate = |i: &usize| candidates[first_direction + i].estimate;
+            let best = ranks.min_by(|a, b| estimate(a).total_cmp(&estimate(b))).unwrap_or(0) * 2;
+            for place in [best.checked_sub(1), Some(best + 1)].into_iter().flatten() {
+                add(
+                    self,
+                    candidates,
+                    IntraMode { mode: DIRECTIONS[place], ..IntraMode::default() },
+                );
+            }
+            return;
+        }
         for mode in mode::V..=mode::D67 {
             add(self, candidates, IntraMode { mode, ..IntraMode::default() });
         }

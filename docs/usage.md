@@ -295,7 +295,7 @@ This was checked with FFmpeg and dav1d, which find the right metadata at each fr
 
 ## Speed
 
-`EncoderSettings::speed` and `avif::EncodeOptions::speed` are numbers from 0 to 9. With 0, files get
+`EncoderSettings::speed` and `avif::EncodeOptions::speed` are numbers from 0 to 10. With 0, files get
 as small as possible. Each step needs less time, and a bit more data for the same quality. The default
 is 2. [Speed and size of the encoder](encoder-benchmarks.md#speed-levels) shows the difference.
 
