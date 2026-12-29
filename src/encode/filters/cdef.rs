@@ -3,8 +3,8 @@
 use super::Filters;
 use crate::encode::quality::{BIT_PRICE, WEIGHT_SIZE};
 use crate::filter::cdef::{
-    add_blocks, add_primary, add_secondary, change, mark_outside, neighbors, Block, Constraint,
-    Filter, Kernel, CLARITIES,
+    add_blocks, add_primary, add_secondary, change, find_directions, mark_outside, neighbors,
+    Block, Constraint, Filter, Kernel, CLARITIES,
 };
 use crate::filter::CodedFrame;
 use crate::grid::Grid;
@@ -154,9 +154,7 @@ impl Filters<'_> {
         let mut is_measured = |i: usize| (i + i / 8 * (step / 2)) % step == 0;
         blocks.retain(|_| number.next().is_some_and(&mut is_measured));
         let share = count as f32 / blocks.len() as f32;
-        for block in blocks.iter_mut() {
-            block.find_direction(&planes[0], frame.sequence.info.bit_depth);
-        }
+        find_directions(blocks, &planes[0], frame.sequence.info.bit_depth);
         let mut sums = [[0.0; LUMA.len()]; 2];
         let measured = if self.effort.color_strengths { planes.len() } else { 1 };
         for (plane, (samples, filters)) in planes.iter().zip(filters).enumerate().take(measured) {
@@ -169,7 +167,7 @@ impl Filters<'_> {
                 let (y, x) = block.place(shifts);
                 let source = (self.source[plane].tail(y, x), self.source[plane].stride());
                 let place = samples.index(y, x);
-                let kernels = &filters.kernels[block.clarity()];
+                let kernels = &filters.kernels[block.clarity];
                 let direction = filters.along.direction(block);
                 let results = match shifts.0 {
                     0 => {
@@ -474,20 +472,22 @@ mod tests {
         // The last argument is only there to choose the width.
         fn check<S: Simd, const W: usize>(
             simd: S,
-            kernel: impl Fn((u8, u8)) -> Kernel,
+            (kernel, direction): (impl Fn((u8, u8)) -> Kernel, usize),
             source: &[u16],
             input: &[u16],
             (height, is_luma): (usize, bool),
             _: [(); W],
         ) {
-            let (kernels, direction) = (Kernels::new(is_luma, &kernel), kernel((1, 0)).direction);
+            let kernels = Kernels::new(is_luma, &kernel);
             let rows = Rows::<_, W>::new((source, 9), height);
             let input = (input, STRIDE);
             let results = try_block(simd, &kernels, direction, rows, input, PLACE, height);
             for (&strength, result) in strengths(is_luma).iter().zip(results.outputs) {
+                let direction = if strength.0 > 0 { direction } else { 0 };
                 let (mut samples, mut squares, mut error) = (0, 0, 0);
                 for (y, x) in (0..height).flat_map(|y| (0..W).map(move |x| (y, x))) {
-                    let sample = slow_filter(&kernel(strength), input.0, PLACE + y * STRIDE + x);
+                    let place = PLACE + y * STRIDE + x;
+                    let sample = slow_filter(&kernel(strength), direction, input.0, place);
                     let sample = i32::from(sample);
                     samples += sample;
                     squares += sample * sample;
@@ -514,14 +514,19 @@ mod tests {
             let (damping, direction) = (3 + random.below(4) as u8, random.below(8));
             let kernel = |(primary, secondary): (u8, u8)| {
                 let strengths = [primary, secondary].map(|v| i32::from(v) << (bit_depth - 8));
-                let direction = if primary > 0 { direction } else { 0 };
-                Kernel::new(strengths, damping, bit_depth, direction)
+                Kernel::new(strengths, damping, bit_depth)
             };
             let input = surroundings(bit_depth, &mut random);
             let source: Vec<_> = (0..72).map(|_| random.below(1 << bit_depth) as u16).collect();
-            with_all_vectors!(check(kernel, &source, &input, (8, true), [(); 8]));
-            with_all_vectors!(check(kernel, &source, &input, (8, false), [(); 8]));
-            with_all_vectors!(check(kernel, &source, &input, ([4, 8][i % 2], false), [(); 4]));
+            with_all_vectors!(check((kernel, direction), &source, &input, (8, true), [(); 8]));
+            with_all_vectors!(check((kernel, direction), &source, &input, (8, false), [(); 8]));
+            with_all_vectors!(check(
+                (kernel, direction),
+                &source,
+                &input,
+                ([4, 8][i % 2], false),
+                [(); 4]
+            ));
         }
     }
 }

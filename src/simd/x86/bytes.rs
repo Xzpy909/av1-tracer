@@ -11,16 +11,30 @@ operators! {
     Add::add for Bytes16 = _mm_add_epi8;
     Add::add for Bytes32 = _mm256_add_epi8;
     Add::add for Bytes64 = _mm512_add_epi8;
+    Sub::sub for Bytes16 = _mm_sub_epi8;
+    Sub::sub for Bytes32 = _mm256_sub_epi8;
+    Sub::sub for Bytes64 = _mm512_sub_epi8;
 }
 
 macro_rules! bytes {
     ($($bytes:ident, $shorts:ident {
-        rows: $store_rows:ident,
-        limits: $max:ident, $min:ident, $reduce:ident, $add_signed:ident, $set:ident, $set_pair:ident,
-        bits: $or:ident, $and:ident, $xor:ident, $shift:ident,
-        zero: $negate_where_zero:ident,
+        memory: $load:ident, $store_rows:ident, $store_start:ident,
+        limits: $add:ident, $subtract:ident, $min:ident, $max:ident,
+        unsigned: $min_unsigned:ident, $reduce:ident, $average:ident, $shift:ident,
+        signs: $abs:ident, $negate_with:ident,
+        bits: $and:ident, $set:ident, $set_pair:ident,
         pairs: $low:ident, $high:ident, $multiply:ident, $pack:ident,
     })*) => {$(
+        impl $bytes {
+            /// Loads as many bytes as there is room for.
+            #[inline(always)]
+            pub(super) fn load<T: Short>(values: &[T]) -> Self {
+                assert!(T::IS_BYTE);
+                let values: &[T; size_of::<Self>()] = first(values);
+                run!($bytes($load(values.as_ptr().cast())))
+            }
+        }
+
         impl Bytes for $bytes {
             type Shorts = $shorts;
 
@@ -30,8 +44,33 @@ macro_rules! bytes {
             }
 
             #[inline(always)]
-            fn store_rows<T: Short, const W: usize>(self, rows: &mut RowsMut<T, W>, y: usize) {
+            fn store_start<T: Short>(self, output: &mut [T]) {
+                assert!(T::IS_BYTE && output.len() <= size_of::<Self>());
+                run!($store_start(self.0, output.as_mut_ptr().cast(), output.len()));
+            }
+
+            #[inline(always)]
+            fn store_rows<T: Short, const W: usize, const B: usize>(
+                self,
+                rows: &mut RowsMut<T, W, B>,
+                y: usize,
+            ) {
                 $store_rows(self, rows, y);
+            }
+
+            #[inline(always)]
+            fn add_and_limit(self, other: Self) -> Self {
+                run!($bytes($add(self.0, other.0)))
+            }
+
+            #[inline(always)]
+            fn subtract_and_limit(self, other: Self) -> Self {
+                run!($bytes($subtract(self.0, other.0)))
+            }
+
+            #[inline(always)]
+            fn abs(self) -> Self {
+                run!($bytes($abs(self.0)))
             }
 
             #[inline(always)]
@@ -45,17 +84,17 @@ macro_rules! bytes {
             }
 
             #[inline(always)]
+            fn min_unsigned(self, other: Self) -> Self {
+                run!($bytes($min_unsigned(self.0, other.0)))
+            }
+
+            #[inline(always)]
             fn reduce(self, other: Self) -> Self {
                 run!($bytes($reduce(self.0, other.0)))
             }
 
             #[inline(always)]
-            fn or(self, other: Self) -> Self {
-                run!($bytes($or(self.0, other.0)))
-            }
-
-            #[inline(always)]
-            fn shift_right(self, bits: u32) -> Self {
+            fn shift_right_unsigned(self, bits: u32) -> Self {
                 run! {
                     // The bits that come from the next byte are removed.
                     let shifted = $shift(self.0, _mm_cvtsi32_si128(bits as i32));
@@ -64,16 +103,18 @@ macro_rules! bytes {
             }
 
             #[inline(always)]
-            fn negate_where_zero(self, other: Self) -> Self {
-                $negate_where_zero(self, other)
+            fn average(self, other: Self) -> Self {
+                run!($bytes($average(self.0, other.0)))
             }
 
             #[inline(always)]
-            fn add_signed(self, other: Self) -> Self {
-                run! {
-                    let middle = $set(-128);
-                    $bytes($xor($add_signed($xor(self.0, middle), other.0), middle))
-                }
+            fn negate_with(self, other: Self) -> Self {
+                $negate_with(self, other)
+            }
+
+            #[inline(always)]
+            fn and(self, mask: Self) -> Self {
+                run!($bytes($and(self.0, mask.0)))
             }
 
             #[inline(always)]
@@ -91,26 +132,27 @@ macro_rules! bytes {
 }
 bytes! {
     Bytes16, Shorts8 {
-        rows: store_rows16,
-        limits: _mm_max_epu8, _mm_min_epu8, _mm_subs_epu8, _mm_adds_epi8, _mm_set1_epi8, _mm_set1_epi16,
-        bits: _mm_or_si128, _mm_and_si128, _mm_xor_si128, _mm_srl_epi16,
-        zero: negate_where_zero16,
+        memory: _mm_loadu_si128, store_rows16, store_start16,
+        limits: _mm_adds_epi8, _mm_subs_epi8, _mm_min_epi8, _mm_max_epi8,
+        unsigned: _mm_min_epu8, _mm_subs_epu8, _mm_avg_epu8, _mm_srl_epi16,
+        signs: _mm_abs_epi8, negate_with16,
+        bits: _mm_and_si128, _mm_set1_epi8, _mm_set1_epi16,
         pairs: _mm_unpacklo_epi8, _mm_unpackhi_epi8, _mm_maddubs_epi16, _mm_packs_epi16,
     }
     Bytes32, Shorts16 {
-        rows: store_rows32,
-        limits: _mm256_max_epu8, _mm256_min_epu8, _mm256_subs_epu8, _mm256_adds_epi8, _mm256_set1_epi8,
-            _mm256_set1_epi16,
-        bits: _mm256_or_si256, _mm256_and_si256, _mm256_xor_si256, _mm256_srl_epi16,
-        zero: negate_where_zero32,
+        memory: _mm256_loadu_si256, store_rows32, store_start32,
+        limits: _mm256_adds_epi8, _mm256_subs_epi8, _mm256_min_epi8, _mm256_max_epi8,
+        unsigned: _mm256_min_epu8, _mm256_subs_epu8, _mm256_avg_epu8, _mm256_srl_epi16,
+        signs: _mm256_abs_epi8, negate_with32,
+        bits: _mm256_and_si256, _mm256_set1_epi8, _mm256_set1_epi16,
         pairs: _mm256_unpacklo_epi8, _mm256_unpackhi_epi8, _mm256_maddubs_epi16, _mm256_packs_epi16,
     }
     Bytes64, Shorts32 {
-        rows: store_rows64,
-        limits: _mm512_max_epu8, _mm512_min_epu8, _mm512_subs_epu8, _mm512_adds_epi8, _mm512_set1_epi8,
-            _mm512_set1_epi16,
-        bits: _mm512_or_si512, _mm512_and_si512, _mm512_xor_si512, _mm512_srl_epi16,
-        zero: negate_where_zero64,
+        memory: _mm512_loadu_si512, store_rows64, store_start64,
+        limits: _mm512_adds_epi8, _mm512_subs_epi8, _mm512_min_epi8, _mm512_max_epi8,
+        unsigned: _mm512_min_epu8, _mm512_subs_epu8, _mm512_avg_epu8, _mm512_srl_epi16,
+        signs: _mm512_abs_epi8, negate_with64,
+        bits: _mm512_and_si512, _mm512_set1_epi8, _mm512_set1_epi16,
         pairs: _mm512_unpacklo_epi8, _mm512_unpackhi_epi8, _mm512_maddubs_epi16, _mm512_packs_epi16,
     }
 }
@@ -131,24 +173,37 @@ pub(super) fn repeat64(value: u8) -> Bytes64 {
 }
 
 #[inline(always)]
-pub(super) fn load16<T: Short, const W: usize>(rows: Rows<T, W>, y: usize) -> Bytes16 {
+pub(super) fn load16<T: Short, const W: usize, const B: usize>(
+    rows: Rows<T, W, B>,
+    y: usize,
+) -> Bytes16 {
     Bytes16(load_16_bytes(rows, y))
 }
 
 #[inline(always)]
-pub(super) fn load32<T: Short, const W: usize>(rows: Rows<T, W>, y: usize) -> Bytes32 {
+pub(super) fn load32<T: Short, const W: usize, const B: usize>(
+    rows: Rows<T, W, B>,
+    y: usize,
+) -> Bytes32 {
     let (first, second) = (load_16_bytes(rows, y), load_16_bytes(rows, y + 16 / W));
     run!(Bytes32(_mm256_set_m128i(second, first)))
 }
 
 #[inline(always)]
-pub(super) fn load64<T: Short, const W: usize>(rows: Rows<T, W>, y: usize) -> Bytes64 {
+pub(super) fn load64<T: Short, const W: usize, const B: usize>(
+    rows: Rows<T, W, B>,
+    y: usize,
+) -> Bytes64 {
     let (first, second) = (load32(rows, y), load32(rows, y + 32 / W));
     run!(Bytes64(_mm512_inserti64x4::<1>(_mm512_castsi256_si512(first.0), second.0)))
 }
 
 #[inline(always)]
-fn store_rows16<T: Short, const W: usize>(values: Bytes16, rows: &mut RowsMut<T, W>, y: usize) {
+fn store_rows16<T: Short, const W: usize, const B: usize>(
+    values: Bytes16,
+    rows: &mut RowsMut<T, W, B>,
+    y: usize,
+) {
     assert!(T::IS_BYTE && (W == 4 || W == 8));
     let mut values = values.0;
     for y in y..y + 16 / W {
@@ -166,7 +221,11 @@ fn store_rows16<T: Short, const W: usize>(values: Bytes16, rows: &mut RowsMut<T,
 }
 
 #[inline(always)]
-fn store_rows32<T: Short, const W: usize>(values: Bytes32, rows: &mut RowsMut<T, W>, y: usize) {
+fn store_rows32<T: Short, const W: usize, const B: usize>(
+    values: Bytes32,
+    rows: &mut RowsMut<T, W, B>,
+    y: usize,
+) {
     let (first, second) =
         run!((_mm256_castsi256_si128(values.0), _mm256_extracti128_si256::<1>(values.0)));
     store_rows16(Bytes16(first), rows, y);
@@ -174,33 +233,87 @@ fn store_rows32<T: Short, const W: usize>(values: Bytes32, rows: &mut RowsMut<T,
 }
 
 #[inline(always)]
-fn store_rows64<T: Short, const W: usize>(values: Bytes64, rows: &mut RowsMut<T, W>, y: usize) {
+fn store_rows64<T: Short, const W: usize, const B: usize>(
+    values: Bytes64,
+    rows: &mut RowsMut<T, W, B>,
+    y: usize,
+) {
     let (first, second) =
         run!((_mm512_castsi512_si256(values.0), _mm512_extracti64x4_epi64::<1>(values.0)));
     store_rows32(Bytes32(first), rows, y);
     store_rows32(Bytes32(second), rows, y + 32 / W);
 }
 
+/// Stores the first bytes of a vector. Their number is a multiple of 4.
+///
+/// # Safety
+///
+/// There has to be room for them.
 #[inline(always)]
-fn negate_where_zero16(values: Bytes16, others: Bytes16) -> Bytes16 {
-    run! {
-        let mask = _mm_cmpeq_epi8(others.0, _mm_setzero_si128());
-        Bytes16(_mm_sub_epi8(_mm_xor_si128(values.0, mask), mask))
+pub(super) unsafe fn store_start16(mut values: __m128i, mut output: *mut u8, count: usize) {
+    if count == 16 {
+        return _mm_storeu_si128(output.cast(), values);
+    }
+    if count & 8 != 0 {
+        _mm_storel_epi64(output.cast(), values);
+        values = _mm_unpackhi_epi64(values, values);
+        output = output.add(8);
+    }
+    if count & 4 != 0 {
+        _mm_storeu_si32(output.cast(), values);
     }
 }
 
+/// The same for a larger vector.
+///
+/// # Safety
+///
+/// There has to be room for the bytes.
 #[inline(always)]
-fn negate_where_zero32(values: Bytes32, others: Bytes32) -> Bytes32 {
-    run! {
-        let mask = _mm256_cmpeq_epi8(others.0, _mm256_setzero_si256());
-        Bytes32(_mm256_sub_epi8(_mm256_xor_si256(values.0, mask), mask))
+pub(super) unsafe fn store_start32(values: __m256i, output: *mut u8, count: usize) {
+    if count == 32 {
+        return _mm256_storeu_si256(output.cast(), values);
     }
+    let first = _mm256_castsi256_si128(values);
+    if count <= 16 {
+        return store_start16(first, output, count);
+    }
+    _mm_storeu_si128(output.cast(), first);
+    store_start16(_mm256_extracti128_si256::<1>(values), output.add(16), count - 16);
+}
+
+/// The same for the largest vector.
+///
+/// # Safety
+///
+/// There has to be room for the bytes.
+#[inline(always)]
+pub(super) unsafe fn store_start64(values: __m512i, output: *mut u8, count: usize) {
+    if count == 64 {
+        return _mm512_storeu_si512(output.cast(), values);
+    }
+    let first = _mm512_castsi512_si256(values);
+    if count <= 32 {
+        return store_start32(first, output, count);
+    }
+    _mm256_storeu_si256(output.cast(), first);
+    store_start32(_mm512_extracti64x4_epi64::<1>(values), output.add(32), count - 32);
 }
 
 #[inline(always)]
-fn negate_where_zero64(values: Bytes64, others: Bytes64) -> Bytes64 {
+fn negate_with16(values: Bytes16, others: Bytes16) -> Bytes16 {
+    run!(Bytes16(_mm_sign_epi8(values.0, others.0)))
+}
+
+#[inline(always)]
+fn negate_with32(values: Bytes32, others: Bytes32) -> Bytes32 {
+    run!(Bytes32(_mm256_sign_epi8(values.0, others.0)))
+}
+
+#[inline(always)]
+fn negate_with64(values: Bytes64, others: Bytes64) -> Bytes64 {
     run! {
-        let mask = _mm512_testn_epi8_mask(others.0, others.0);
+        let mask = _mm512_movepi8_mask(others.0);
         Bytes64(_mm512_mask_sub_epi8(values.0, mask, _mm512_setzero_si512(), values.0))
     }
 }

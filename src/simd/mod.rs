@@ -18,7 +18,9 @@ mod twice;
 mod x86;
 
 pub(crate) use portable::Portable;
-pub(crate) use rows::{Lines, LinesMut, Offset, Rows, RowsMut, Surroundings};
+pub(crate) use rows::{
+    Distances, Lines, LinesAround, LinesMut, Offset, Rows, RowsMut, Strip, StripMut, Surroundings,
+};
 #[cfg(target_arch = "x86_64")]
 pub(crate) use split::split_four;
 use std::ops::{Add, Deref, DerefMut, Mul, Neg, Sub};
@@ -47,6 +49,8 @@ pub fn vector_instructions() -> Option<&'static str> {
 pub(crate) trait Simd: Copy {
     /// The number of 32-bit numbers in a vector.
     const LANES: usize;
+    /// Whether [`Shorts::arrange`] is fast.
+    const CAN_ARRANGE: bool;
     type Floats: Floats<Ints = Self::Ints>;
     type Ints: Ints<Shorts = Self::Shorts, Mask = Self::Mask>;
     type Shorts: Shorts<Ints = Self::Ints>;
@@ -95,15 +99,23 @@ pub(crate) trait Simd: Copy {
     ) -> Self::Shorts;
     /// Repeats a number.
     fn bytes(self, value: u8) -> Self::Bytes;
+    /// Loads as many bytes as the vector has room for.
+    fn load_bytes<T: Short>(self, values: &[T]) -> Self::Bytes;
     /// The same as [`load_rows`](Self::load_rows) for a vector of bytes, which has twice as many.
-    fn load_rows_of_bytes<T: Short, const W: usize>(
+    fn load_rows_of_bytes<T: Short, const W: usize, const B: usize>(
         self,
-        rows: Rows<T, W>,
+        rows: Rows<T, W, B>,
         y: usize,
     ) -> Self::Bytes;
+    /// Loads as many numbers as the vector has room for.
+    fn load_line<T: Short>(self, values: &[T]) -> Self::Shorts;
     /// Loads as many rows as the vector has room for, one after the other. `y` is the first one, and
     /// `W` is 4 or 8.
-    fn load_rows<T: Short, const W: usize>(self, rows: Rows<T, W>, y: usize) -> Self::Shorts;
+    fn load_rows<T: Short, const W: usize, const B: usize>(
+        self,
+        rows: Rows<T, W, B>,
+        y: usize,
+    ) -> Self::Shorts;
     /// Loads 8 numbers from each of several places, as many as the vector has room for.
     fn load_parts<T: Short>(self, parts: &[&[T; 8]]) -> Self::Shorts;
 
@@ -213,8 +225,15 @@ pub(crate) trait Shorts: Copy + Add<Output = Self> + Sub<Output = Self> {
 
     /// Stores the first `N` numbers, see [`Simd::load_shorts`].
     fn store<T: Short, const N: usize>(self, output: &mut [T]);
+    /// Stores as many of the first numbers as there is room for. This is a multiple of 4. The
+    /// numbers in memory have 16 bits.
+    fn store_start<T: Short>(self, output: &mut [T]);
     /// Stores several rows, see [`Simd::load_rows`].
-    fn store_rows<T: Short, const W: usize>(self, rows: &mut RowsMut<T, W>, y: usize);
+    fn store_rows<T: Short, const W: usize, const B: usize>(
+        self,
+        rows: &mut RowsMut<T, W, B>,
+        y: usize,
+    );
     fn clamp(self, lowest: i16, highest: i16) -> Self;
     /// Divides by a power of two, and rounds down.
     fn shift_right(self, bits: u32) -> Self;
@@ -251,29 +270,43 @@ pub(crate) trait Shorts: Copy + Add<Output = Self> + Sub<Output = Self> {
     fn multiply_high(self, other: Self) -> Self;
 }
 
-/// Four times as many bytes as `Simd::LANES`. They are numbers from 0 to 255, unless something else is
-/// said, and the upper bits of sums that are too large are lost.
-pub(crate) trait Bytes: Copy + Add<Output = Self> {
+/// Four times as many whole numbers with 8 bits as `Simd::LANES`. If a sum is too large, its upper
+/// bits are lost.
+pub(crate) trait Bytes: Copy + Add<Output = Self> + Sub<Output = Self> {
     type Shorts: Shorts;
 
-    /// Turns two vectors of numbers from -128 to 127 into one, for those that [`mix`](Self::mix)
-    /// gives.
+    /// Turns two vectors into one, for those that [`mix`](Self::mix) gives. Numbers that need more
+    /// than 8 bits become the closest one that does not.
     fn pack(values: [Self::Shorts; 2]) -> Self;
+    /// Stores as many of the first bytes as there is room for. This is a multiple of 4.
+    fn store_start<T: Short>(self, output: &mut [T]);
     /// Stores several rows, see [`Simd::load_rows_of_bytes`].
-    fn store_rows<T: Short, const W: usize>(self, rows: &mut RowsMut<T, W>, y: usize);
+    fn store_rows<T: Short, const W: usize, const B: usize>(
+        self,
+        rows: &mut RowsMut<T, W, B>,
+        y: usize,
+    );
+    /// Adds numbers. If a sum needs more than 8 bits, the result is the closest number that does not.
+    fn add_and_limit(self, other: Self) -> Self;
+    /// The same for the difference.
+    fn subtract_and_limit(self, other: Self) -> Self;
+    fn abs(self) -> Self;
     fn min(self, other: Self) -> Self;
     fn max(self, other: Self) -> Self;
-    /// Subtracts numbers. The result is zero if it would be below.
+    /// The same for numbers from 0 to 255.
+    fn min_unsigned(self, other: Self) -> Self;
+    /// Subtracts numbers from 0 to 255. The result is zero if it would be below.
     fn reduce(self, other: Self) -> Self;
-    fn or(self, other: Self) -> Self;
-    /// Divides by a power of two, and rounds down.
-    fn shift_right(self, bits: u32) -> Self;
-    /// Negates the numbers where the others are zero.
-    fn negate_where_zero(self, other: Self) -> Self;
-    /// Adds numbers from -128 to 127, and limits the sums.
-    fn add_signed(self, other: Self) -> Self;
-    /// Multiplies the numbers of both vectors with a factor each, and adds the products. These numbers
-    /// are from -128 to 127. The results are in an order that only [`pack`](Self::pack) knows.
+    /// Divides numbers from 0 to 255 by a power of two, and rounds down.
+    fn shift_right_unsigned(self, bits: u32) -> Self;
+    /// The numbers in the middle between those of both vectors, which are from 0 to 255. If there are
+    /// two, it is the larger one.
+    fn average(self, other: Self) -> Self;
+    /// Negates the numbers where the others are negative. They must be zero where those are.
+    fn negate_with(self, other: Self) -> Self;
+    fn and(self, mask: Self) -> Self;
+    /// Multiplies the numbers of both vectors with a factor each, and adds the products. The results
+    /// are in an order that only [`pack`](Self::pack) knows.
     fn mix(self, other: Self, factors: [u8; 2]) -> [Self::Shorts; 2];
 }
 

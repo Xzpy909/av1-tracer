@@ -387,7 +387,7 @@ fn same8(part: __m128i) -> __m128i {
 
 macro_rules! shorts {
     ($($shorts:ident, $ints:ident {
-        store: $store:ident, $store_rows:ident,
+        store: $store:ident, $store_rows:ident, $store_start:ident,
         limits: $max:ident, $min:ident, $set:ident,
         unsigned: $min_unsigned:ident, $reduce:ident,
         others: $shift:ident, $shift_unsigned:ident, $abs:ident, $negate_with:ident,
@@ -406,7 +406,18 @@ macro_rules! shorts {
             }
 
             #[inline(always)]
-            fn store_rows<T: Short, const W: usize>(self, rows: &mut RowsMut<T, W>, y: usize) {
+            fn store_start<T: Short>(self, output: &mut [T]) {
+                assert!(size_of::<T>() == 2 && 2 * output.len() <= size_of::<Self>());
+                // The array has twice as many bytes as numbers, and all of them are in the vector.
+                run!($store_start(self.0, output.as_mut_ptr().cast(), 2 * output.len()));
+            }
+
+            #[inline(always)]
+            fn store_rows<T: Short, const W: usize, const B: usize>(
+                self,
+                rows: &mut RowsMut<T, W, B>,
+                y: usize,
+            ) {
                 $store_rows(self, rows, y);
             }
 
@@ -504,7 +515,7 @@ macro_rules! shorts {
 }
 shorts! {
     Shorts8, Ints4 {
-        store: store_shorts8, store_rows8,
+        store: store_shorts8, store_rows8, store_start16,
         limits: _mm_max_epi16, _mm_min_epi16, _mm_set1_epi16,
         unsigned: _mm_min_epu16, _mm_subs_epu16,
         others: _mm_sra_epi16, _mm_srl_epi16, _mm_abs_epi16, negate_with8,
@@ -514,7 +525,7 @@ shorts! {
         multiply: _mm_madd_epi16, _mm_mulhrs_epi16, _mm_mullo_epi16,
     }
     Shorts16, Ints8 {
-        store: store_shorts16, store_rows16,
+        store: store_shorts16, store_rows16, store_start32,
         limits: _mm256_max_epi16, _mm256_min_epi16, _mm256_set1_epi16,
         unsigned: _mm256_min_epu16, _mm256_subs_epu16,
         others: _mm256_sra_epi16, _mm256_srl_epi16, _mm256_abs_epi16, negate_with16,
@@ -524,7 +535,7 @@ shorts! {
         multiply: _mm256_madd_epi16, _mm256_mulhrs_epi16, _mm256_mullo_epi16,
     }
     Shorts32, Ints16 {
-        store: store_shorts32, store_rows32,
+        store: store_shorts32, store_rows32, store_start64,
         limits: _mm512_max_epi16, _mm512_min_epi16, _mm512_set1_epi16,
         unsigned: _mm512_min_epu16, _mm512_subs_epu16,
         others: _mm512_sra_epi16, _mm512_srl_epi16, _mm512_abs_epi16, negate_with32,
@@ -539,7 +550,7 @@ macro_rules! instructions {
     ($($simd:ident($lanes:literal): $floats:ident, $ints:ident, $shorts:ident, $mask:ident {
         eight: $eight:ty = $make_eight:expr,
         repeat: $repeat_floats:ident,
-        set: $set_float:ident, $set_int:ident,
+        set: $set_float:ident, $set_int:ident, $set_short:ident,
         load: $load_floats:ident, $load_ints:ident,
         quarter: $load_quarter:ident, $from_bytes:ident,
         half: $load_half:ident, $from_signed:ident, $from_unsigned:ident, $to_floats:ident,
@@ -549,6 +560,7 @@ macro_rules! instructions {
     })*) => {$(
         impl Simd for $simd {
             const LANES: usize = $lanes;
+            const CAN_ARRANGE: bool = true;
             type Floats = $floats;
             type Ints = $ints;
             type Shorts = $shorts;
@@ -621,6 +633,11 @@ macro_rules! instructions {
             }
 
             #[inline(always)]
+            fn shorts(self, value: i16) -> $shorts {
+                run!($shorts($set_short(value)))
+            }
+
+            #[inline(always)]
             fn load_shorts<T: Short, const N: usize>(self, values: &[T]) -> $shorts {
                 let values: &[T; N] = first(values);
                 $load_shorts(values)
@@ -641,16 +658,30 @@ macro_rules! instructions {
             }
 
             #[inline(always)]
-            fn load_rows_of_bytes<T: Short, const W: usize>(
+            fn load_bytes<T: Short>(self, values: &[T]) -> $bytes {
+                <$bytes>::load(values)
+            }
+
+            #[inline(always)]
+            fn load_rows_of_bytes<T: Short, const W: usize, const B: usize>(
                 self,
-                rows: Rows<T, W>,
+                rows: Rows<T, W, B>,
                 y: usize,
             ) -> $bytes {
                 $load_bytes(rows, y)
             }
 
             #[inline(always)]
-            fn load_rows<T: Short, const W: usize>(self, rows: Rows<T, W>, y: usize) -> $shorts {
+            fn load_line<T: Short>(self, values: &[T]) -> $shorts {
+                self.load_shorts::<T, { size_of::<$shorts>() / 2 }>(values)
+            }
+
+            #[inline(always)]
+            fn load_rows<T: Short, const W: usize, const B: usize>(
+                self,
+                rows: Rows<T, W, B>,
+                y: usize,
+            ) -> $shorts {
                 $load_rows(rows, y)
             }
 
@@ -690,7 +721,7 @@ instructions! {
     Xmm(4): Floats4, Ints4, Shorts8, Mask4 {
         eight: Twice<Xmm> = Twice(Xmm(()), Xmm(())),
         repeat: repeat_floats4,
-        set: _mm_set1_ps, _mm_set1_epi32,
+        set: _mm_set1_ps, _mm_set1_epi32, _mm_set1_epi16,
         load: _mm_loadu_ps, _mm_loadu_si128,
         quarter: _mm_loadu_si32, _mm_cvtepu8_epi32,
         half: _mm_loadl_epi64, _mm_cvtepi16_epi32, _mm_cvtepu16_epi32, _mm_cvtepi32_ps,
@@ -701,7 +732,7 @@ instructions! {
     Ymm(8): Floats8, Ints8, Shorts16, Mask8 {
         eight: Ymm = Ymm(()),
         repeat: repeat_floats8,
-        set: _mm256_set1_ps, _mm256_set1_epi32,
+        set: _mm256_set1_ps, _mm256_set1_epi32, _mm256_set1_epi16,
         load: _mm256_loadu_ps, _mm256_loadu_si256,
         quarter: _mm_loadl_epi64, _mm256_cvtepu8_epi32,
         half: _mm_loadu_si128, _mm256_cvtepi16_epi32, _mm256_cvtepu16_epi32, _mm256_cvtepi32_ps,
@@ -712,7 +743,7 @@ instructions! {
     Zmm(16): Floats16, Ints16, Shorts32, Mask16 {
         eight: Ymm = Ymm(()),
         repeat: repeat_floats16,
-        set: _mm512_set1_ps, _mm512_set1_epi32,
+        set: _mm512_set1_ps, _mm512_set1_epi32, _mm512_set1_epi16,
         load: _mm512_loadu_ps, _mm512_loadu_si512,
         quarter: _mm_loadu_si128, _mm512_cvtepu8_epi32,
         half: _mm256_loadu_si256, _mm512_cvtepi16_epi32, _mm512_cvtepu16_epi32, _mm512_cvtepi32_ps,
@@ -932,7 +963,7 @@ fn load_shorts32<T: Short, const N: usize>(values: &[T; N]) -> Shorts32 {
 }
 
 #[inline(always)]
-fn load_rows8<T: Short, const W: usize>(rows: Rows<T, W>, y: usize) -> Shorts8 {
+fn load_rows8<T: Short, const W: usize, const B: usize>(rows: Rows<T, W, B>, y: usize) -> Shorts8 {
     if W == 8 {
         return load_shorts8(rows.row(y));
     }
@@ -944,7 +975,10 @@ fn load_rows8<T: Short, const W: usize>(rows: Rows<T, W>, y: usize) -> Shorts8 {
 }
 
 #[inline(always)]
-fn load_rows16<T: Short, const W: usize>(rows: Rows<T, W>, y: usize) -> Shorts16 {
+fn load_rows16<T: Short, const W: usize, const B: usize>(
+    rows: Rows<T, W, B>,
+    y: usize,
+) -> Shorts16 {
     if T::IS_BYTE {
         return run!(Shorts16(_mm256_cvtepu8_epi16(load_16_bytes(rows, y))));
     }
@@ -952,7 +986,10 @@ fn load_rows16<T: Short, const W: usize>(rows: Rows<T, W>, y: usize) -> Shorts16
 }
 
 #[inline(always)]
-fn load_rows32<T: Short, const W: usize>(rows: Rows<T, W>, y: usize) -> Shorts32 {
+fn load_rows32<T: Short, const W: usize, const B: usize>(
+    rows: Rows<T, W, B>,
+    y: usize,
+) -> Shorts32 {
     if T::IS_BYTE {
         let (first, second) = (load_16_bytes(rows, y), load_16_bytes(rows, y + 16 / W));
         return run!(Shorts32(_mm512_cvtepu8_epi16(_mm256_set_m128i(second, first))));
@@ -962,7 +999,7 @@ fn load_rows32<T: Short, const W: usize>(rows: Rows<T, W>, y: usize) -> Shorts32
 
 /// Loads 8 bytes from one or two rows.
 #[inline(always)]
-fn load_bytes<T: Short, const W: usize>(rows: Rows<T, W>, y: usize) -> __m128i {
+fn load_bytes<T: Short, const W: usize, const B: usize>(rows: Rows<T, W, B>, y: usize) -> __m128i {
     assert!(T::IS_BYTE);
     match W {
         8 => run!(_mm_loadl_epi64(rows.row(y).as_ptr().cast())),
@@ -976,7 +1013,10 @@ fn load_bytes<T: Short, const W: usize>(rows: Rows<T, W>, y: usize) -> __m128i {
 
 /// The same for 16 bytes.
 #[inline(always)]
-fn load_16_bytes<T: Short, const W: usize>(rows: Rows<T, W>, y: usize) -> __m128i {
+fn load_16_bytes<T: Short, const W: usize, const B: usize>(
+    rows: Rows<T, W, B>,
+    y: usize,
+) -> __m128i {
     let (first, second) = (load_bytes(rows, y), load_bytes(rows, y + 8 / W));
     run!(_mm_unpacklo_epi64(first, second))
 }
@@ -1083,7 +1123,11 @@ fn join16(first: Shorts16, second: Shorts16) -> Shorts32 {
 }
 
 #[inline(always)]
-fn store_rows8<T: Short, const W: usize>(values: Shorts8, rows: &mut RowsMut<T, W>, y: usize) {
+fn store_rows8<T: Short, const W: usize, const B: usize>(
+    values: Shorts8,
+    rows: &mut RowsMut<T, W, B>,
+    y: usize,
+) {
     store_shorts8(values, rows.row(y));
     if W == 4 {
         let second = run!(Shorts8(_mm_unpackhi_epi64(values.0, values.0)));
@@ -1092,13 +1136,21 @@ fn store_rows8<T: Short, const W: usize>(values: Shorts8, rows: &mut RowsMut<T, 
 }
 
 #[inline(always)]
-fn store_rows16<T: Short, const W: usize>(values: Shorts16, rows: &mut RowsMut<T, W>, y: usize) {
+fn store_rows16<T: Short, const W: usize, const B: usize>(
+    values: Shorts16,
+    rows: &mut RowsMut<T, W, B>,
+    y: usize,
+) {
     store_rows8(run!(Shorts8(_mm256_castsi256_si128(values.0))), rows, y);
     store_rows8(run!(Shorts8(_mm256_extracti128_si256::<1>(values.0))), rows, y + 8 / W);
 }
 
 #[inline(always)]
-fn store_rows32<T: Short, const W: usize>(values: Shorts32, rows: &mut RowsMut<T, W>, y: usize) {
+fn store_rows32<T: Short, const W: usize, const B: usize>(
+    values: Shorts32,
+    rows: &mut RowsMut<T, W, B>,
+    y: usize,
+) {
     store_rows16(run!(Shorts16(_mm512_castsi512_si256(values.0))), rows, y);
     store_rows16(run!(Shorts16(_mm512_extracti64x4_epi64::<1>(values.0))), rows, y + 16 / W);
 }

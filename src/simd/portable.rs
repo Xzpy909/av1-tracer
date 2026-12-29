@@ -24,10 +24,11 @@ macro_rules! vector {
 
 impl<const L: usize> Simd for Portable<L> {
     const LANES: usize = L;
+    const CAN_ARRANGE: bool = false;
     type Floats = Vector<f32, L>;
     type Ints = Vector<i32, L>;
     type Shorts = Vector<[i16; 2], L>;
-    type Bytes = Vector<[u8; 4], L>;
+    type Bytes = Vector<[i8; 4], L>;
     type Mask = Vector<bool, L>;
     type Block = [[u8; 8]; 8];
     type Four = Portable<4>;
@@ -123,26 +124,48 @@ impl<const L: usize> Simd for Portable<L> {
 
     #[inline(always)]
     fn bytes(self, value: u8) -> Self::Bytes {
-        Vector([[value; 4]; L])
+        Vector([[value as i8; 4]; L])
     }
 
     #[inline(always)]
-    fn load_rows_of_bytes<T: Short, const W: usize>(
-        self,
-        rows: Rows<T, W>,
-        y: usize,
-    ) -> Self::Bytes {
+    fn load_bytes<T: Short>(self, values: &[T]) -> Self::Bytes {
         let mut result = [[0; 4]; L];
-        for (i, output) in result.as_flattened_mut().chunks_exact_mut(W).enumerate() {
-            for (output, value) in output.iter_mut().zip(rows.row(y + i)) {
-                *output = value.to_i16() as u8;
-            }
+        for (output, value) in result.as_flattened_mut().iter_mut().zip(&values[..4 * L]) {
+            *output = value.to_i16() as i8;
         }
         Vector(result)
     }
 
     #[inline(always)]
-    fn load_rows<T: Short, const W: usize>(self, rows: Rows<T, W>, y: usize) -> Self::Shorts {
+    fn load_rows_of_bytes<T: Short, const W: usize, const B: usize>(
+        self,
+        rows: Rows<T, W, B>,
+        y: usize,
+    ) -> Self::Bytes {
+        let mut result = [[0; 4]; L];
+        for (i, output) in result.as_flattened_mut().chunks_exact_mut(W).enumerate() {
+            for (output, value) in output.iter_mut().zip(rows.row(y + i)) {
+                *output = value.to_i16() as i8;
+            }
+        }
+        cut(Vector(result))
+    }
+
+    #[inline(always)]
+    fn load_line<T: Short>(self, values: &[T]) -> Self::Shorts {
+        let mut result = [[0; 2]; L];
+        for (number, value) in result.as_flattened_mut().iter_mut().zip(&values[..2 * L]) {
+            *number = value.to_i16();
+        }
+        Vector(result)
+    }
+
+    #[inline(always)]
+    fn load_rows<T: Short, const W: usize, const B: usize>(
+        self,
+        rows: Rows<T, W, B>,
+        y: usize,
+    ) -> Self::Shorts {
         let mut result = [[0; 2]; L];
         for (i, numbers) in result.as_flattened_mut().chunks_exact_mut(W).enumerate() {
             for (number, value) in numbers.iter_mut().zip(rows.row(y + i)) {
@@ -436,10 +459,17 @@ impl<const L: usize> Ints for Vector<i32, L> {
     }
 }
 
+/// The compiler finds vectors only for short chains of steps, and makes slow code for longer ones.
+/// This cuts them.
+#[inline(always)]
+fn cut<T: Copy, const L: usize>(vector: Vector<T, L>) -> Vector<T, L> {
+    std::hint::black_box(vector)
+}
+
 /// Computes each byte of a vector.
 macro_rules! bytes {
     (|$i:ident, $j:ident| $value:expr) => {{
-        let mut result = [[0u8; 4]; L];
+        let mut result = [[0i8; 4]; L];
         for $i in 0..L {
             for $j in 0..4 {
                 result[$i][$j] = $value;
@@ -449,15 +479,30 @@ macro_rules! bytes {
     }};
 }
 
-impl<const L: usize> Add for Vector<[u8; 4], L> {
+/// Computes each byte from those of two vectors.
+macro_rules! bytes_of_both {
+    ($first:ident, $second:ident, $function:expr) => {
+        bytes!(|i, j| $function($first.0[i][j], $second.0[i][j]))
+    };
+}
+
+impl<const L: usize> Add for Vector<[i8; 4], L> {
     type Output = Self;
     #[inline(always)]
     fn add(self, other: Self) -> Self {
-        bytes!(|i, j| self.0[i][j].wrapping_add(other.0[i][j]))
+        bytes_of_both!(self, other, i8::wrapping_add)
     }
 }
 
-impl<const L: usize> Bytes for Vector<[u8; 4], L> {
+impl<const L: usize> Sub for Vector<[i8; 4], L> {
+    type Output = Self;
+    #[inline(always)]
+    fn sub(self, other: Self) -> Self {
+        bytes_of_both!(self, other, i8::wrapping_sub)
+    }
+}
+
+impl<const L: usize> Bytes for Vector<[i8; 4], L> {
     type Shorts = Vector<[i16; 2], L>;
 
     #[inline(always)]
@@ -465,74 +510,97 @@ impl<const L: usize> Bytes for Vector<[u8; 4], L> {
         // The first vector has the upper two bytes of each group.
         bytes!(|i, j| {
             let values = if j < 2 { &first } else { &second };
-            values.0[i][j % 2].clamp(-128, 127) as u8
+            values.0[i][j % 2].clamp(-128, 127) as i8
         })
     }
 
     #[inline(always)]
-    fn store_rows<T: Short, const W: usize>(self, rows: &mut RowsMut<T, W>, y: usize) {
+    fn store_start<T: Short>(self, output: &mut [T]) {
+        assert!(output.len() <= 4 * L);
+        for (output, &value) in output.iter_mut().zip(self.0.as_flattened()) {
+            *output = T::from_i16((value as u8).into());
+        }
+    }
+
+    #[inline(always)]
+    fn store_rows<T: Short, const W: usize, const B: usize>(
+        self,
+        rows: &mut RowsMut<T, W, B>,
+        y: usize,
+    ) {
         for (i, values) in self.0.as_flattened().chunks_exact(W).enumerate() {
             for (output, &value) in rows.row(y + i).iter_mut().zip(values) {
-                *output = T::from_i16(value.into());
+                *output = T::from_i16((value as u8).into());
             }
         }
     }
 
     #[inline(always)]
+    fn add_and_limit(self, other: Self) -> Self {
+        bytes_of_both!(self, other, i8::saturating_add)
+    }
+
+    #[inline(always)]
+    fn subtract_and_limit(self, other: Self) -> Self {
+        bytes_of_both!(self, other, i8::saturating_sub)
+    }
+
+    #[inline(always)]
+    fn abs(self) -> Self {
+        bytes!(|i, j| self.0[i][j].wrapping_abs())
+    }
+
+    #[inline(always)]
     fn min(self, other: Self) -> Self {
-        bytes!(|i, j| self.0[i][j].min(other.0[i][j]))
+        cut(bytes_of_both!(self, other, Ord::min))
     }
 
     #[inline(always)]
     fn max(self, other: Self) -> Self {
-        bytes!(|i, j| self.0[i][j].max(other.0[i][j]))
+        cut(bytes_of_both!(self, other, Ord::max))
+    }
+
+    #[inline(always)]
+    fn min_unsigned(self, other: Self) -> Self {
+        bytes_of_both!(self, other, |a, b| (a as u8).min(b as u8) as i8)
     }
 
     #[inline(always)]
     fn reduce(self, other: Self) -> Self {
-        bytes!(|i, j| self.0[i][j].saturating_sub(other.0[i][j]))
+        bytes_of_both!(self, other, |a, b| (a as u8).saturating_sub(b as u8) as i8)
     }
 
     #[inline(always)]
-    fn or(self, other: Self) -> Self {
-        bytes!(|i, j| self.0[i][j] | other.0[i][j])
+    fn shift_right_unsigned(self, bits: u32) -> Self {
+        bytes!(|i, j| (self.0[i][j] as u8 >> bits) as i8)
     }
 
     #[inline(always)]
-    fn shift_right(self, bits: u32) -> Self {
-        bytes!(|i, j| self.0[i][j] >> bits)
+    fn average(self, other: Self) -> Self {
+        let average = |a, b| (u16::from(a as u8) + u16::from(b as u8)).div_ceil(2) as i8;
+        bytes_of_both!(self, other, average)
     }
 
     #[inline(always)]
-    fn negate_where_zero(self, other: Self) -> Self {
-        bytes!(|i, j| {
-            let value = self.0[i][j];
-            if other.0[i][j] == 0 {
-                value.wrapping_neg()
-            } else {
-                value
-            }
-        })
+    fn negate_with(self, other: Self) -> Self {
+        let negate = |a: i8, b: i8| if b < 0 { a.wrapping_neg() } else { a };
+        cut(bytes_of_both!(self, other, negate))
     }
 
     #[inline(always)]
-    fn add_signed(self, other: Self) -> Self {
-        bytes!(|i, j| self.0[i][j].saturating_add_signed(other.0[i][j] as i8))
+    fn and(self, mask: Self) -> Self {
+        bytes_of_both!(self, mask, |a, b| a & b)
     }
 
     #[inline(always)]
     fn mix(self, other: Self, factors: [u8; 2]) -> [Self::Shorts; 2] {
         let [first, second] = factors.map(i16::from);
-        let mut results = [Vector([[0; 2]; L]); 2];
-        for (half, result) in results.iter_mut().enumerate() {
-            for i in 0..L {
-                for j in 0..2 {
-                    let [one, other] = [self, other].map(|v| i16::from(v.0[i][2 * half + j] as i8));
-                    result.0[i][j] = one * first + other * second;
-                }
-            }
-        }
-        results
+        let mix = |a: i8, b: i8| i16::from(a) * first + i16::from(b) * second;
+        let (a, b) = (self.0, other.0);
+        [
+            cut(vector!(|i| [mix(a[i][0], b[i][0]), mix(a[i][1], b[i][1])])),
+            cut(vector!(|i| [mix(a[i][2], b[i][2]), mix(a[i][3], b[i][3])])),
+        ]
     }
 }
 
@@ -585,7 +653,19 @@ impl<const L: usize> Shorts for Vector<[i16; 2], L> {
     }
 
     #[inline(always)]
-    fn store_rows<T: Short, const W: usize>(self, rows: &mut RowsMut<T, W>, y: usize) {
+    fn store_start<T: Short>(self, output: &mut [T]) {
+        assert!(!T::IS_BYTE && output.len() <= 2 * L);
+        for (output, &number) in output.iter_mut().zip(self.0.as_flattened()) {
+            *output = T::from_i16(number);
+        }
+    }
+
+    #[inline(always)]
+    fn store_rows<T: Short, const W: usize, const B: usize>(
+        self,
+        rows: &mut RowsMut<T, W, B>,
+        y: usize,
+    ) {
         for (i, numbers) in self.0.as_flattened().chunks_exact(W).enumerate() {
             for (value, &number) in rows.row(y + i).iter_mut().zip(numbers) {
                 *value = T::from_i16(number);
@@ -657,7 +737,7 @@ impl<const L: usize> Shorts for Vector<[i16; 2], L> {
             let sign = b >> 15;
             *a = (*a ^ sign).wrapping_sub(sign);
         }
-        Vector(result)
+        cut(Vector(result))
     }
 
     #[inline(always)]

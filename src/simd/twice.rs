@@ -9,6 +9,7 @@ pub(crate) struct Twice<T>(pub T, pub T);
 
 impl<S: Simd> Simd for Twice<S> {
     const LANES: usize = 2 * S::LANES;
+    const CAN_ARRANGE: bool = S::CAN_ARRANGE;
     type Floats = Twice<S::Floats>;
     type Ints = Twice<S::Ints>;
     type Shorts = Twice<S::Shorts>;
@@ -98,17 +99,31 @@ impl<S: Simd> Simd for Twice<S> {
     }
 
     #[inline(always)]
-    fn load_rows_of_bytes<T: Short, const W: usize>(
-        self,
-        rows: Rows<T, W>,
-        y: usize,
-    ) -> Self::Bytes {
-        let first = self.0.load_rows_of_bytes(rows, y);
-        Twice(first, self.1.load_rows_of_bytes(rows, y + 16 / W))
+    fn load_bytes<T: Short>(self, values: &[T]) -> Self::Bytes {
+        Twice(self.0.load_bytes(values), self.1.load_bytes(&values[4 * S::LANES..]))
     }
 
     #[inline(always)]
-    fn load_rows<T: Short, const W: usize>(self, rows: Rows<T, W>, y: usize) -> Self::Shorts {
+    fn load_rows_of_bytes<T: Short, const W: usize, const B: usize>(
+        self,
+        rows: Rows<T, W, B>,
+        y: usize,
+    ) -> Self::Bytes {
+        let first = self.0.load_rows_of_bytes(rows, y);
+        Twice(first, self.1.load_rows_of_bytes(rows, y + 4 * S::LANES / W))
+    }
+
+    #[inline(always)]
+    fn load_line<T: Short>(self, values: &[T]) -> Self::Shorts {
+        Twice(self.0.load_line(values), self.1.load_line(&values[2 * S::LANES..]))
+    }
+
+    #[inline(always)]
+    fn load_rows<T: Short, const W: usize, const B: usize>(
+        self,
+        rows: Rows<T, W, B>,
+        y: usize,
+    ) -> Self::Shorts {
         Twice(self.0.load_rows(rows, y), self.1.load_rows(rows, y + 2 * S::LANES / W))
     }
 
@@ -338,7 +353,20 @@ impl<T: Shorts> Shorts for Twice<T> {
     }
 
     #[inline(always)]
-    fn store_rows<S: Short, const W: usize>(self, rows: &mut RowsMut<S, W>, y: usize) {
+    fn store_start<S: Short>(self, output: &mut [S]) {
+        let (first, last) = output.split_at_mut(output.len().min(8));
+        self.0.store_start(first);
+        if !last.is_empty() {
+            self.1.store_start(last);
+        }
+    }
+
+    #[inline(always)]
+    fn store_rows<S: Short, const W: usize, const B: usize>(
+        self,
+        rows: &mut RowsMut<S, W, B>,
+        y: usize,
+    ) {
         self.0.store_rows(rows, y);
         self.1.store_rows(rows, y + 8 / W);
     }
@@ -461,9 +489,37 @@ impl<T: Bytes> Bytes for Twice<T> {
     }
 
     #[inline(always)]
-    fn store_rows<S: Short, const W: usize>(self, rows: &mut RowsMut<S, W>, y: usize) {
+    fn store_start<S: Short>(self, output: &mut [S]) {
+        let (first, last) = output.split_at_mut(output.len().min(16));
+        self.0.store_start(first);
+        if !last.is_empty() {
+            self.1.store_start(last);
+        }
+    }
+
+    #[inline(always)]
+    fn store_rows<S: Short, const W: usize, const B: usize>(
+        self,
+        rows: &mut RowsMut<S, W, B>,
+        y: usize,
+    ) {
         self.0.store_rows(rows, y);
         self.1.store_rows(rows, y + 16 / W);
+    }
+
+    #[inline(always)]
+    fn add_and_limit(self, other: Self) -> Self {
+        Twice(self.0.add_and_limit(other.0), self.1.add_and_limit(other.1))
+    }
+
+    #[inline(always)]
+    fn subtract_and_limit(self, other: Self) -> Self {
+        Twice(self.0.subtract_and_limit(other.0), self.1.subtract_and_limit(other.1))
+    }
+
+    #[inline(always)]
+    fn abs(self) -> Self {
+        Twice(self.0.abs(), self.1.abs())
     }
 
     #[inline(always)]
@@ -477,28 +533,33 @@ impl<T: Bytes> Bytes for Twice<T> {
     }
 
     #[inline(always)]
+    fn min_unsigned(self, other: Self) -> Self {
+        Twice(self.0.min_unsigned(other.0), self.1.min_unsigned(other.1))
+    }
+
+    #[inline(always)]
     fn reduce(self, other: Self) -> Self {
         Twice(self.0.reduce(other.0), self.1.reduce(other.1))
     }
 
     #[inline(always)]
-    fn or(self, other: Self) -> Self {
-        Twice(self.0.or(other.0), self.1.or(other.1))
+    fn shift_right_unsigned(self, bits: u32) -> Self {
+        Twice(self.0.shift_right_unsigned(bits), self.1.shift_right_unsigned(bits))
     }
 
     #[inline(always)]
-    fn shift_right(self, bits: u32) -> Self {
-        Twice(self.0.shift_right(bits), self.1.shift_right(bits))
+    fn average(self, other: Self) -> Self {
+        Twice(self.0.average(other.0), self.1.average(other.1))
     }
 
     #[inline(always)]
-    fn negate_where_zero(self, other: Self) -> Self {
-        Twice(self.0.negate_where_zero(other.0), self.1.negate_where_zero(other.1))
+    fn negate_with(self, other: Self) -> Self {
+        Twice(self.0.negate_with(other.0), self.1.negate_with(other.1))
     }
 
     #[inline(always)]
-    fn add_signed(self, other: Self) -> Self {
-        Twice(self.0.add_signed(other.0), self.1.add_signed(other.1))
+    fn and(self, mask: Self) -> Self {
+        Twice(self.0.and(mask.0), self.1.and(mask.1))
     }
 
     #[inline(always)]

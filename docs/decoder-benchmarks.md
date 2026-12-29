@@ -181,6 +181,27 @@ because the thread that reads the data is the slowest part there. The gain is ab
 AVX-512. The decoder also needs about 40 % less memory for these videos. Photos with 8 bits became 2 to
 6 % faster, and videos with 10 bits stayed as they were.
 
+### The directional filter, and a trial with assembly
+
+Much of dav1d's speed comes from hand-written assembly. A trial with the directional filter (CDEF)
+showed what our own would bring. The version in Rust became leaner first: it filters whole rows of
+blocks at once, both color planes together. Then the same steps were written in assembly for AVX2.
+This is how fast both are, compared with the filter before, for nine videos on one thread:
+
+| | The filter | Whole videos |
+| --- | ---: | ---: |
+| Leaner version in Rust | 1.28 times | 1.03 times |
+| The same steps in assembly | 1.26 times | 1.03 times |
+
+The compiler already needs about as few instructions as the assembly, so av1-tracer stays without it.
+For videos with 8 bits, the filter is now faster than that of dav1d. With 10 bits, dav1d is still
+faster, mostly because it draws right into the frame, and av1-tracer copies finished rows there. On
+four threads, videos gain less than 1 %, because the thread that reads the data is the slowest part.
+
+Processors without these vector instructions, such as those from ARM, now have their own way to find
+the direction of a block. Counted in an emulator, the filter needs a third of the instructions on ARM.
+Videos are 1.12 times as fast as before if a processor from Intel uses this way too, with SSE2 only.
+
 ## Older numbers from a desktop computer
 
 These were measured before the comparison above, with other videos in 1920x1080. They are frames per

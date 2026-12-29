@@ -1,23 +1,38 @@
 //! Blocks in larger arrays, whose size is checked only once.
 
 use std::marker::PhantomData;
+use std::ptr::{null, null_mut};
 use std::slice;
 
-/// The rows of a block. Each has `W` values.
+/// The rows of a block. Each has `W` values. If there are two blocks, the rows of the second one come
+/// after those of the first one.
 #[derive(Clone, Copy)]
-pub(crate) struct Rows<'a, T, const W: usize> {
-    start: *const T,
+pub(crate) struct Rows<'a, T, const W: usize, const BLOCKS: usize = 1> {
+    starts: [*const T; BLOCKS],
     stride: usize,
     height: usize,
     values: PhantomData<&'a [T]>,
 }
 
 /// The same for a block that can change.
-pub(crate) struct RowsMut<'a, T, const W: usize> {
-    start: *mut T,
+pub(crate) struct RowsMut<'a, T, const W: usize, const BLOCKS: usize = 1> {
+    starts: [*mut T; BLOCKS],
     stride: usize,
     height: usize,
     values: PhantomData<&'a mut [T]>,
+}
+
+/// Which block a row belongs to, and its number there. All blocks have the same height.
+macro_rules! find_row {
+    ($rows:ident, $y:ident) => {{
+        assert!(BLOCKS <= 2 && $y < BLOCKS * $rows.height);
+        // The compiler only keeps `starts` out of memory if all indices are constant.
+        if BLOCKS == 2 && $y >= $rows.height {
+            $rows.starts[BLOCKS - 1].add(($y - $rows.height) * $rows.stride)
+        } else {
+            $rows.starts[0].add($y * $rows.stride)
+        }
+    }};
 }
 
 /// Whether an array is large enough for a block. `stride` is the distance between its rows.
@@ -35,52 +50,74 @@ impl<'a, T, const W: usize> Rows<'a, T, W> {
     #[inline(always)]
     pub fn new((values, stride): (&'a [T], usize), height: usize) -> Self {
         assert!(is_large_enough(values.len(), stride, W, height));
-        Rows { start: values.as_ptr(), stride, height, values: PhantomData }
-    }
-
-    #[inline(always)]
-    pub fn row(&self, y: usize) -> &'a [T; W] {
-        assert!(y < self.height);
-        // SAFETY: `new` checked that all rows are in the array, which lives long enough.
-        unsafe { &*self.start.add(y * self.stride).cast() }
+        Rows { starts: [values.as_ptr()], stride, height, values: PhantomData }
     }
 
     /// The first row of each pair, and the second one. A last row that is alone is left out.
     #[inline(always)]
     pub fn pairs(self) -> [Self; 2] {
         // These are some of the same rows, so they are in the array too.
-        let starts = [self.start, self.start.wrapping_add(self.stride)];
+        let starts = [self.starts[0], self.starts[0].wrapping_add(self.stride)];
         let (stride, height) = (self.stride.wrapping_mul(2), self.height / 2);
-        starts.map(|start| Rows { start, stride, height, ..self })
+        starts.map(|start| Rows { starts: [start], stride, height, ..self })
     }
 }
 
 #[allow(unsafe_code)]
+impl<'a, T, const W: usize, const BLOCKS: usize> Rows<'a, T, W, BLOCKS> {
+    #[inline(always)]
+    pub fn row(&self, y: usize) -> &'a [T; W] {
+        // SAFETY: `new` checked that all rows are in the array, which lives long enough.
+        unsafe { &*find_row!(self, y).cast() }
+    }
+}
+
 impl<'a, T, const W: usize> RowsMut<'a, T, W> {
     #[inline(always)]
     pub fn new((values, stride): (&'a mut [T], usize), height: usize) -> Self {
         assert!(is_large_enough(values.len(), stride, W, height));
-        RowsMut { start: values.as_mut_ptr(), stride, height, values: PhantomData }
-    }
-
-    #[inline(always)]
-    pub fn row(&mut self, y: usize) -> &mut [T; W] {
-        assert!(y < self.height);
-        // SAFETY: `new` checked that all rows are in the array. There cannot be a reference to
-        // another row, because that would still borrow `self`.
-        unsafe { &mut *self.start.add(y * self.stride).cast() }
+        RowsMut { starts: [values.as_mut_ptr()], stride, height, values: PhantomData }
     }
 
     /// The block for reading.
     #[inline(always)]
     pub fn as_rows(&self) -> Rows<'_, T, W> {
-        Rows { start: self.start, stride: self.stride, height: self.height, values: PhantomData }
+        let RowsMut { starts: [start], stride, height, .. } = *self;
+        Rows { starts: [start], stride, height, values: PhantomData }
+    }
+}
+
+#[allow(unsafe_code)]
+impl<T, const W: usize, const BLOCKS: usize> RowsMut<'_, T, W, BLOCKS> {
+    #[inline(always)]
+    pub fn row(&mut self, y: usize) -> &mut [T; W] {
+        // SAFETY: `new` checked that all rows are in their array. There cannot be a reference
+        // to another row, because that would still borrow `self`.
+        unsafe { &mut *find_row!(self, y).cast() }
     }
 }
 
 /// A block with the 2 rows and columns around it on each side.
-pub(crate) struct Surroundings<'a, T, const W: usize> {
-    block: Rows<'a, T, W>,
+pub(crate) struct Surroundings<'a, T, const W: usize, const BLOCKS: usize = 1> {
+    block: Rows<'a, T, W, BLOCKS>,
+}
+
+/// Whether an array has a block at a place, and 2 rows and columns around it.
+#[inline(always)]
+fn has_surroundings(
+    length: usize,
+    stride: usize,
+    place: usize,
+    width: usize,
+    height: usize,
+) -> bool {
+    (stride.checked_mul(2))
+        .and_then(|rows| Some((rows.checked_add(2)?, rows.checked_add(width)?.checked_add(2)?)))
+        .is_some_and(|(before, behind)| {
+            place >= before
+                && place <= length
+                && is_large_enough(length - place, stride, behind, height)
+        })
 }
 
 /// A distance of up to 2 rows and 2 columns.
@@ -101,39 +138,156 @@ impl Offset {
         Offset { y: -self.y, x: -self.x }
     }
 
+    /// How far this is in an array.
+    #[inline(always)]
+    fn in_rows(self, stride: usize) -> isize {
+        (self.y * stride as isize).wrapping_add(self.x)
+    }
+
     #[cfg(test)]
     pub fn position(self) -> (isize, isize) {
         (self.y, self.x)
     }
 }
 
+/// How far some offsets are in arrays with the same distance between rows. This saves a
+/// multiplication each time.
+pub(crate) struct Distances<const N: usize, const M: usize> {
+    stride: usize,
+    distances: [[isize; M]; N],
+}
+
+impl<const N: usize, const M: usize> Distances<N, M> {
+    #[inline(always)]
+    pub fn new(stride: usize, offsets: &[[Offset; M]; N]) -> Self {
+        let mut distances = [[0; M]; N];
+        for (distances, offsets) in distances.iter_mut().zip(offsets) {
+            for (distance, offset) in distances.iter_mut().zip(offsets) {
+                *distance = offset.in_rows(stride);
+            }
+        }
+        Distances { stride, distances }
+    }
+}
+
 impl<'a, T: Copy, const W: usize> Surroundings<'a, T, W> {
     /// `place` is where the block starts in the array.
     #[inline(always)]
-    pub fn new((values, stride): (&'a [T], usize), place: usize, height: usize) -> Self {
-        let is_inside = (stride.checked_mul(2))
-            .and_then(|rows| Some((rows.checked_add(2)?, rows.checked_add(W + 2)?)))
-            .is_some_and(|(before, behind)| {
-                place >= before
-                    && place <= values.len()
-                    && is_large_enough(values.len() - place, stride, behind, height)
-            });
-        assert!(is_inside);
-        Surroundings { block: Rows::new((&values[place..], stride), height) }
+    pub fn new(values: (&'a [T], usize), place: usize, height: usize) -> Self {
+        Strip::new([values], place, W, height).block(0)
     }
+}
 
+impl<'a, T: Copy, const W: usize, const BLOCKS: usize> Surroundings<'a, T, W, BLOCKS> {
     /// The block itself.
     #[inline(always)]
-    pub fn block(&self) -> Rows<'a, T, W> {
+    pub fn block(&self) -> Rows<'a, T, W, BLOCKS> {
         self.block
     }
 
     /// The samples at a distance from those of the block.
     #[inline(always)]
-    pub fn at(&self, offset: Offset) -> Rows<'a, T, W> {
-        let distance = (offset.y * self.block.stride as isize).wrapping_add(offset.x);
-        // `new` checked that these rows are in the array too, for all distances there are.
-        Rows { start: self.block.start.wrapping_offset(distance), ..self.block }
+    pub fn at(&self, offset: Offset) -> Rows<'a, T, W, BLOCKS> {
+        self.moved(offset.in_rows(self.block.stride))
+    }
+
+    /// The samples at one of the distances from those of the block, and those as far away on the
+    /// other side.
+    #[inline(always)]
+    pub fn on_both_sides<const N: usize, const M: usize>(
+        &self,
+        distances: &Distances<N, M>,
+        (row, column): (usize, usize),
+    ) -> [Rows<'a, T, W, BLOCKS>; 2] {
+        assert!(distances.stride == self.block.stride);
+        let distance = distances.distances[row][column];
+        [self.moved(distance), self.moved(distance.wrapping_neg())]
+    }
+
+    /// The rows at the distance that an offset has here.
+    #[inline(always)]
+    fn moved(&self, distance: isize) -> Rows<'a, T, W, BLOCKS> {
+        // `Strip::new` checked that these rows are in the arrays too, for all offsets there are.
+        let mut rows = self.block;
+        for start in &mut rows.starts {
+            *start = start.wrapping_offset(distance);
+        }
+        rows
+    }
+}
+
+/// Some rows of one or two arrays, and what is up to 2 rows and columns around them. Blocks that are
+/// next to each other in the rows can be taken without another look at the size of the arrays.
+pub(crate) struct Strip<'a, T, const ARRAYS: usize> {
+    starts: [*const T; ARRAYS],
+    stride: usize,
+    width: usize,
+    height: usize,
+    values: PhantomData<&'a [T]>,
+}
+
+/// The same for rows that can change, without anything around them.
+pub(crate) struct StripMut<'a, T, const ARRAYS: usize> {
+    starts: [*mut T; ARRAYS],
+    stride: usize,
+    width: usize,
+    height: usize,
+    values: PhantomData<&'a mut [T]>,
+}
+
+impl<'a, T, const ARRAYS: usize> Strip<'a, T, ARRAYS> {
+    /// Takes the rows at the same place in each array. The distance between rows is the same too.
+    #[inline(always)]
+    pub fn new(
+        arrays: [(&'a [T], usize); ARRAYS],
+        place: usize,
+        width: usize,
+        height: usize,
+    ) -> Self {
+        let stride = arrays[0].1;
+        let mut starts = [null(); ARRAYS];
+        for (start, (values, distance)) in starts.iter_mut().zip(arrays) {
+            let is_inside = has_surroundings(values.len(), stride, place, width, height);
+            assert!(distance == stride && is_inside);
+            *start = values[place..].as_ptr();
+        }
+        Strip { starts, stride, width, height, values: PhantomData }
+    }
+
+    /// The block that starts at a column.
+    #[inline(always)]
+    pub fn block<const W: usize>(&self, column: usize) -> Surroundings<'a, T, W, ARRAYS> {
+        assert!(column < self.width && self.width - column >= W);
+        let Strip { mut starts, stride, height, values, .. } = *self;
+        for start in &mut starts {
+            *start = start.wrapping_add(column);
+        }
+        Surroundings { block: Rows { starts, stride, height, values } }
+    }
+}
+
+impl<'a, T, const ARRAYS: usize> StripMut<'a, T, ARRAYS> {
+    /// Takes the rows at the start of each array. The distance between rows is the same.
+    #[inline(always)]
+    pub fn new(arrays: [(&'a mut [T], usize); ARRAYS], width: usize, height: usize) -> Self {
+        let stride = arrays[0].1;
+        let mut starts = [null_mut(); ARRAYS];
+        for (start, (values, distance)) in starts.iter_mut().zip(arrays) {
+            assert!(distance == stride && is_large_enough(values.len(), stride, width, height));
+            *start = values.as_mut_ptr();
+        }
+        StripMut { starts, stride, width, height, values: PhantomData }
+    }
+
+    /// The block that starts at a column.
+    #[inline(always)]
+    pub fn block<const W: usize>(&mut self, column: usize) -> RowsMut<'_, T, W, ARRAYS> {
+        assert!(column < self.width && self.width - column >= W);
+        let StripMut { mut starts, stride, height, .. } = *self;
+        for start in &mut starts {
+            *start = start.wrapping_add(column);
+        }
+        RowsMut { starts, stride, height, values: PhantomData }
     }
 }
 
@@ -171,6 +325,39 @@ impl<'a, T> Lines<'a, T> {
         assert!(number < self.count);
         // SAFETY: `new` checked that all lines are in the array, which lives long enough.
         unsafe { slice::from_raw_parts(self.start.add(number * self.stride), self.length) }
+    }
+}
+
+/// Lines of values with the 2 lines above and below them, and the 2 values on both sides.
+pub(crate) struct LinesAround<'a, T> {
+    lines: Lines<'a, T>,
+}
+
+impl<'a, T> LinesAround<'a, T> {
+    /// `place` is where the first line starts in the array.
+    #[inline(always)]
+    pub fn new(
+        (values, stride): (&'a [T], usize),
+        place: usize,
+        length: usize,
+        count: usize,
+    ) -> Self {
+        assert!(has_surroundings(values.len(), stride, place, length, count));
+        LinesAround { lines: Lines::new((&values[place..], stride), length, count) }
+    }
+
+    /// The values at a distance from those of the lines.
+    #[inline(always)]
+    pub fn at(&self, offset: Offset) -> Lines<'a, T> {
+        let Lines { start, stride, length, count, values } = self.lines;
+        // `new` checked that these lines are in the array too, for all distances there are.
+        Lines {
+            start: start.wrapping_offset(offset.in_rows(stride)),
+            stride,
+            length,
+            count,
+            values,
+        }
     }
 }
 
@@ -215,6 +402,78 @@ mod tests {
         let mut lines = LinesMut::new((&mut values, 10), 3, 3);
         lines.line(1)[2] = 7;
         assert_eq!(values[10..14], [10, 11, 7, 13]);
+    }
+
+    /// The arrays have rows of 10 values. The second one is 100 higher.
+    fn arrays() -> [Vec<usize>; 2] {
+        [0, 100].map(|start| (start..start + 60).collect())
+    }
+
+    #[test]
+    fn blocks_are_found_in_strips() {
+        const OFFSETS: [[Offset; 2]; 1] = [[Offset::new(0, 1), Offset::new(-1, 2)]];
+        let arrays = arrays();
+        let strip = Strip::new(arrays.each_ref().map(|array| (&array[..], 10)), 22, 6, 2);
+        let input = strip.block::<3>(3);
+        // The rows of the first array come first.
+        let first = |rows: Rows<usize, 3, 2>| [0, 1, 2, 3].map(|y| rows.row(y)[0]);
+        assert_eq!(first(input.block()), [25, 35, 125, 135]);
+        assert_eq!(first(input.at(Offset::new(2, -2))), [43, 53, 143, 153]);
+        let sides = input.on_both_sides(&Distances::new(10, &OFFSETS), (0, 1));
+        assert_eq!(sides.map(first), [[17, 27, 117, 127], [33, 43, 133, 143]]);
+    }
+
+    #[test]
+    fn strips_can_change() {
+        let mut arrays = arrays();
+        let mut strip = StripMut::new(arrays.each_mut().map(|array| (&mut array[..], 10)), 6, 2);
+        strip.block::<3>(3).row(1)[2] = 1;
+        strip.block::<3>(3).row(2)[0] = 2;
+        assert_eq!([arrays[0][15], arrays[1][3]], [1, 2]);
+    }
+
+    #[test]
+    fn lines_have_surroundings() {
+        let [values, _] = arrays();
+        let lines = LinesAround::new((&values, 10), 22, 5, 2);
+        assert_eq!(lines.at(Offset::new(0, 0)).line(1), [32, 33, 34, 35, 36]);
+        assert_eq!(lines.at(Offset::new(2, -1)).line(1), [51, 52, 53, 54, 55]);
+    }
+
+    #[test]
+    #[should_panic]
+    fn there_must_be_columns_before_a_strip() {
+        Strip::new([(&[0; 60], 10)], 21, 6, 2);
+    }
+
+    #[test]
+    #[should_panic]
+    fn there_must_be_rows_behind_a_strip() {
+        Strip::new([(&[0; 60], 10)], 22, 6, 3);
+    }
+
+    #[test]
+    #[should_panic]
+    fn all_arrays_must_have_room_for_a_strip() {
+        StripMut::new([(&mut [0; 60], 10), (&mut [0; 15], 10)], 6, 2);
+    }
+
+    #[test]
+    #[should_panic]
+    fn blocks_must_be_in_the_strip() {
+        Strip::new([(&[0; 60], 10)], 22, 6, 2).block::<3>(4);
+    }
+
+    #[test]
+    #[should_panic]
+    fn changed_blocks_must_be_in_the_strip() {
+        StripMut::new([(&mut [0; 60], 10)], 6, 2).block::<3>(4);
+    }
+
+    #[test]
+    #[should_panic]
+    fn lines_need_room_for_their_surroundings() {
+        LinesAround::new((&[0; 60], 10), 22, 7, 2);
     }
 
     #[test]
