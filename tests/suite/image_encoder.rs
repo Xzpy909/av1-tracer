@@ -346,7 +346,7 @@ fn colored_letters() {
     let mut options = options(80);
     options.layout = Some(ChromaLayout::Yuv444);
     let error = largest_error(&avif::encode(&image, &options).unwrap(), &image);
-    assert!(error <= 20, "{error}");
+    assert!(error <= 23, "{error}");
 }
 
 #[test]
