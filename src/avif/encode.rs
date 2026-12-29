@@ -9,7 +9,7 @@ use crate::encode::{
     DEFAULT_SPEED,
 };
 use crate::error::EncodeError;
-use crate::frame::{all_bits, Frame};
+use crate::frame::{all_bits, Picture};
 use crate::grid::Grid;
 use crate::header::{ChromaLayout, ColorInfo, FrameSize, StreamInfo};
 use crate::threads::Threads;
@@ -157,7 +157,7 @@ pub(super) fn check_image(image: &Image) -> Result<(), EncodeError> {
     Ok(())
 }
 
-fn encode_samples<T: Copy + PartialEq + Into<f32> + Sync>(
+fn encode_samples<T: Copy + Default + PartialEq + Into<f32> + Sync>(
     samples: &[T],
     image: &Image,
     options: &EncodeOptions,
@@ -271,7 +271,7 @@ fn encode_samples<T: Copy + PartialEq + Into<f32> + Sync>(
 }
 
 /// Encodes the image of a gain map. It has its own number of bits.
-fn encode_map<T: Copy + PartialEq + Into<f32> + Sync>(
+fn encode_map<T: Copy + Default + PartialEq + Into<f32> + Sync>(
     samples: &[T],
     gain_map: &GainMap,
     options: &EncodeOptions,
@@ -312,8 +312,8 @@ fn encode_planes(
     progress: &ImageProgress,
 ) -> Result<(StreamInfo, Vec<u8>), EncodeError> {
     let size = FrameSize::new(image.width as usize, image.height as usize);
-    let frame = Frame::from_planes(size, bit_depth, layout, color, planes);
-    encode_image(&frame, step, speed, threads, progress)
+    let picture = Picture::from_planes(size, bit_depth, layout, color, planes);
+    encode_image(picture, step, speed, threads, progress)
 }
 
 /// The bits per sample of an image, as far as a file can store them.

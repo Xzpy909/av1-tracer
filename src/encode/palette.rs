@@ -525,7 +525,7 @@ pub(super) fn few_colors(original: &Original, threads: &Threads) -> f32 {
     /// The size of the parts to look at.
     const SIZE: usize = 16;
     /// So many colors can be in such a part.
-    const COLORS: usize = 12;
+    const COLORS: u32 = 12;
     let samples = &original.planes()[0];
     // Colors count as the same if they would be with 8 bits.
     let last_bits = original.picture.bit_depth - 8;
@@ -654,29 +654,38 @@ fn has_background(square: Rows<u16, SHAPE_SIZE>) -> bool {
 }
 
 /// Whether a square has few colors, and a high contrast between them. The last bits of the samples
-/// do not count.
+/// do not count, so that there are 256 colors at most.
 fn is_simple(
     samples: &Grid<u16>,
     (y, x): (usize, usize),
     size: usize,
-    max_colors: usize,
+    max_colors: u32,
     last_bits: u8,
 ) -> bool {
-    const MIN_CONTRAST: u16 = 32;
-    let mut colors: Vec<u16> = Vec::with_capacity(max_colors);
-    for y in y..y + size {
+    const MIN_CONTRAST: usize = 32;
+    // This is 1 for each color in the square.
+    let mut colors = [0; 256];
+    for (i, y) in (y..y + size).enumerate() {
         for sample in samples.row(y, x..x + size) {
-            let color = sample >> last_bits;
-            if !colors.contains(&color) {
-                if colors.len() == max_colors {
-                    return false;
-                }
-                colors.push(color);
-            }
+            colors[usize::from((sample >> last_bits) as u8)] = 1;
+        }
+        // Most squares in photos have too many colors after a few rows.
+        if (i + 1).is_power_of_two() && count_colors(&colors) > max_colors {
+            return false;
         }
     }
-    let (min, max) = (colors.iter().min(), colors.iter().max());
-    max.zip(min).is_some_and(|(max, min)| max - min >= MIN_CONTRAST)
+    let first = colors.iter().position(|&color| color > 0);
+    let last = colors.iter().rposition(|&color| color > 0);
+    first.zip(last).is_some_and(|(first, last)| last - first >= MIN_CONTRAST)
+}
+
+/// Adds up numbers that are 0 or 1.
+fn count_colors(colors: &[u8; 256]) -> u32 {
+    let mut sums = [0; 16];
+    for colors in colors.as_chunks::<16>().0 {
+        sums.iter_mut().zip(colors).for_each(|(sum, color)| *sum += color);
+    }
+    sums.into_iter().map(u32::from).sum()
 }
 
 #[cfg(test)]

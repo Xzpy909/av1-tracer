@@ -103,27 +103,26 @@ pub(super) struct Filters<'a> {
     pub quality: &'a FrameQuality,
     pub effort: &'a Effort,
     pub threads: &'a Threads,
+    /// Whether someone needs the filtered samples. Nobody does after an image, because no other
+    /// frame is predicted from it.
+    pub needs_samples: bool,
 }
 
 /// The number of rows that a thread filters at once, in units of 4 luma samples.
 const BAND: usize = 16;
 
 impl Filters<'_> {
-    /// Chooses the filters, puts their settings into the header, and runs them. The planes come
-    /// from `with_border`. Returns the filters, and the final planes, which can still have a border.
+    /// Chooses the filters, puts their settings into the header, and runs them if someone needs the
+    /// samples. The planes come from `with_border`. Returns the filters, and the final planes, which
+    /// can still have a border.
     pub fn run(
         &self,
         header: &mut FrameHeader,
         cdfs: &Cdfs,
         mut planes: Vec<Grid<u16>>,
     ) -> (ChosenFilters, Vec<Grid<u16>>) {
-        if header.lossless[0] {
+        if header.lossless[0] || header.intrabc {
             return (ChosenFilters::none(&header.size), planes);
-        }
-        if header.intrabc {
-            let chosen = ChosenFilters::none(&header.size);
-            let copies = self.filter_directions(header, &chosen.cdef, &planes);
-            return (chosen, copies);
         }
         self.choose_levels(header, &planes);
         self.smooth_edges(header, &mut planes);
@@ -133,7 +132,9 @@ impl Filters<'_> {
             let restoration = self.restore(header, cdfs, &planes, &mut filtered);
             return (ChosenFilters { cdef, restoration }, filtered);
         }
-        self.filter_directions_in_place(header, &cdef, &mut planes);
+        if self.needs_samples {
+            self.filter_directions_in_place(header, &cdef, &mut planes);
+        }
         (ChosenFilters { cdef, restoration: Vec::new() }, planes)
     }
 

@@ -52,7 +52,15 @@ pub(super) struct Original {
     pub progress: Option<ImageProgress>,
 }
 
+/// The width and height of a plane that is filled up to whole superblocks. The shifts say how much
+/// smaller it is than luma.
+pub(crate) fn filled_size(size: &FrameSize, (shift_x, shift_y): (usize, usize)) -> (usize, usize) {
+    let filled = |blocks: usize| (blocks * 4).next_multiple_of(SUPERBLOCK);
+    (filled(size.mi_cols) >> shift_x, filled(size.mi_rows) >> shift_y)
+}
+
 impl Original {
+    #[cfg(test)]
     pub fn new(frame: &Frame, threads: &Threads) -> Self {
         let conversion =
             frame.conversion(frame.bit_depth()).expect("frames have a valid bit depth");
@@ -63,9 +71,8 @@ impl Original {
     pub fn converted(frame: &Frame, conversion: &Conversion, threads: &Threads) -> Self {
         let size = FrameSize::new(frame.width(), frame.height());
         let planes = frame.planes().enumerate().map(|(i, plane)| {
-            let (shift_x, shift_y) = if i > 0 { frame.layout().shifts() } else { (0, 0) };
-            let height = (size.mi_rows * 4).next_multiple_of(64) >> shift_y;
-            let width = (size.mi_cols * 4).next_multiple_of(64) >> shift_x;
+            let shifts = if i > 0 { frame.layout().shifts() } else { (0, 0) };
+            let (width, height) = filled_size(&size, shifts);
             let mut output = Grid::new(0..height, 0..width, 0);
             threads.fill_rows(output.data_mut(), width, SUPERBLOCK, |y, row| {
                 let samples = plane.row(y.min(plane.height() - 1));
@@ -87,7 +94,8 @@ impl Original {
         Self::from_picture(Picture::from_planes(size, bit_depth, layout, color, planes), threads)
     }
 
-    fn from_picture(picture: Picture, threads: &Threads) -> Self {
+    /// Takes a picture whose planes have the size that `filled_size` gives.
+    pub fn from_picture(picture: Picture, threads: &Threads) -> Self {
         let luma = Pyramid::new(&picture.planes()[0], &picture.size, picture.bit_depth, threads);
         Original {
             picture,
@@ -370,7 +378,9 @@ pub(super) fn encode_frame(
     };
     let SearchedFrame { planes, grids, tiles } = search_frame(&context, threads);
     let weights = usual_weights(sequence, &header);
-    let filters = Filters { sequence, source, grids, weights, quality, effort, threads };
+    let needs_samples = !sequence.info.still_picture;
+    let filters =
+        Filters { sequence, source, grids, weights, quality, effort, threads, needs_samples };
     let mut filtered_header = header.clone();
     let (chosen, planes) = filters.run(&mut filtered_header, context.cdfs, planes);
     let blocks = filters.grids.blocks;

@@ -21,8 +21,9 @@ const HORIZONTAL: usize = 1;
 pub(in crate::encode) type UnitFilters = Grid<Option<WienerFilter>>;
 
 impl Filters<'_> {
-    /// Finds the filters that bring the frame closest to the source, and runs them. `deblocked` is
-    /// the frame before the directional filter. Returns the filters of each plane.
+    /// Finds the filters that bring the frame closest to the source, and puts their results into the
+    /// planes if someone needs them. `deblocked` is the frame before the directional filter. Returns
+    /// the filters of each plane.
     pub(super) fn restore(
         &self,
         header: &mut FrameHeader,
@@ -44,6 +45,14 @@ impl Filters<'_> {
         search.find_filters(&bands);
         let results = self.threads.in_parallel(bands.clone(), |band| search.restore_band(band));
         let chosen = search.choose(cdfs, &bands, &results);
+        for (restoration, filters) in header.restoration.iter_mut().zip(&chosen) {
+            if filters.data().iter().any(Option::is_some) {
+                restoration.kind = RestorationKind::Wiener;
+            }
+        }
+        if !self.needs_samples {
+            return chosen;
+        }
         let units = search.units;
         let outputs = planes.iter_mut().enumerate().flat_map(|(plane, output)| {
             let height = (BAND * 4) >> self.sequence.shifts(plane).1;
@@ -65,11 +74,6 @@ impl Filters<'_> {
                 }
             },
         );
-        for (restoration, filters) in header.restoration.iter_mut().zip(&chosen) {
-            if filters.data().iter().any(Option::is_some) {
-                restoration.kind = RestorationKind::Wiener;
-            }
-        }
         chosen
     }
 }

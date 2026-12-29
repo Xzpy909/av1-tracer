@@ -46,7 +46,7 @@ mod zones;
 
 use crate::decoder::default_threads;
 use crate::error::EncodeError;
-use crate::frame::{check_bit_depth, Frame};
+use crate::frame::{check_bit_depth, Frame, Picture};
 use crate::grid::Grid;
 use crate::header::{
     BlockDeltas, Cdef, Choice, ChromaLayout, ColorInfo, FilmGrain, FrameHeader, FrameSize,
@@ -58,6 +58,7 @@ use crate::threads::Threads;
 use bits::write_obu;
 pub(crate) use effort::DEFAULT_SPEED;
 use effort::{Cleaning, FASTEST};
+pub(crate) use frame::filled_size;
 use frame::{encode_frame, Original, Sources};
 use group::{Slots, GROUP_SIZE};
 pub use hdr::{ContentLight, DolbyVision, Hdr10Plus, MasteringDisplay};
@@ -467,20 +468,20 @@ fn order_hint(sequence: &SequenceHeader, number: usize) -> u32 {
     number as u32 & ((1 << sequence.order_hint_bits) - 1)
 }
 
-/// Encodes a frame as a single image, like those in AVIF files. The steps between levels usually
-/// have about the size `step`, see `step_size`. Without it, nothing gets lost. This is not possible
-/// if the color planes are smaller than luma. Gives the facts about the image that a file has to
-/// repeat, and the data.
+/// Encodes a single image, like those in AVIF files. The planes have the size that `filled_size`
+/// gives. The steps between levels usually have about the size `step`, see `step_size`. Without it,
+/// nothing gets lost. This is not possible if the color planes are smaller than luma. Gives the facts
+/// about the image that a file has to repeat, and the data.
 pub(crate) fn encode_image(
-    frame: &Frame,
+    picture: Picture,
     step: Option<f32>,
     speed: u8,
     threads: &Threads,
     progress: &ImageProgress,
 ) -> Result<(StreamInfo, Vec<u8>), EncodeError> {
-    let size = FrameSize::new(frame.width(), frame.height());
-    check_color(frame.layout(), &frame.color())?;
-    let sequence = sequence_header(&size, frame.bit_depth(), frame.layout(), frame.color());
+    let Picture { size, bit_depth, layout, color, .. } = picture;
+    check_color(layout, &color)?;
+    let sequence = sequence_header(&size, bit_depth, layout, color);
     let sequence = SequenceHeader {
         info: StreamInfo { still_picture: true, ..sequence.info },
         reduced_still_picture: true,
@@ -494,8 +495,7 @@ pub(crate) fn encode_image(
     };
     let mut data = Vec::new();
     write_obu(ObuKind::SequenceHeader, &headers::write_sequence(&sequence), &mut data);
-    let mut original = Original::new(frame, threads);
-    let bit_depth = frame.bit_depth();
+    let mut original = Original::from_picture(picture, threads);
     let Some(mut step) = step else {
         data.extend(lossless_frame(original, &sequence, size, speed, threads, progress)?);
         return Ok((sequence.info, data));
@@ -1209,11 +1209,8 @@ pub(crate) mod tests {
         let original = Original::new(&frame, threads);
         let [aligned, shifted] = [0, 4].map(|start| {
             let part = part(&original.planes()[0], start, start, 256);
-            let frame = Frame { picture: Arc::new(part.picture) };
-            encode_image(&frame, Some(step_size(30, 8)), 7, threads, &ImageProgress::default())
-                .unwrap()
-                .1
-                .len()
+            let step = Some(step_size(30, 8));
+            encode_image(part.picture, step, 7, threads, &ImageProgress::default()).unwrap().1.len()
         });
         assert!(aligned * 10 < shifted * 9, "{aligned} of {shifted}");
     }
@@ -1392,7 +1389,8 @@ pub(crate) mod tests {
         let frame = test_frame(300, 200, 8, ChromaLayout::Yuv444);
         let (step, threads) = (step_size(100, 8), &Threads::new(2));
         let sizes = [0, FASTEST].map(|speed| {
-            encode_image(&frame, Some(step), speed, threads, &ImageProgress::default())
+            let picture = Original::new(&frame, threads).picture;
+            encode_image(picture, Some(step), speed, threads, &ImageProgress::default())
                 .unwrap()
                 .1
                 .len()

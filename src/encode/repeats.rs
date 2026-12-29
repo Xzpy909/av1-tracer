@@ -37,6 +37,8 @@ const MIN_SHARES: [(usize, f32); 2] = [(8, 0.02), (4, 0.045)];
 const MIN_SHARES_LOSSLESS: [(usize, f32); 2] = [(8, 0.001), (4, 0.001)];
 /// There can be even fewer in large images, but not less than so many squares.
 const MIN_COUNT: usize = 500;
+/// How much a copy has to save in a square to count for this, in images with 8 bits.
+const MIN_SAVED: u16 = 200;
 
 /// How much the weight of a square depends on how many others are copied from it.
 const IMPORTANCE_POWER: f32 = 0.7;
@@ -86,19 +88,20 @@ impl Repeats {
         threads: &Threads,
     ) -> Option<Self> {
         let plane = &original.luma.planes[0];
-        let find = |step: usize| {
-            (find_similar(plane, range, step, threads), find_equal(plane, step, threads))
-        };
         let count =
             (plane.width / SIZE / MIN_SHARES[0].0) * (plane.height / SIZE / MIN_SHARES[0].0);
         let factor = 1 << ((count / MIN_COUNT).max(1).ilog2() / 2);
         for (step, min_share) in min_shares.iter().map(|&(step, share)| (step * factor, share)) {
-            let (similar, equal) = find(step);
-            if share_of_repeats(original, [&similar, &equal], step) < min_share {
+            let costs = usual_costs(original, step, threads);
+            let limit = |square| most_difference(costs[square], original.picture.bit_depth);
+            let similar = find_similar(plane, range, step, limit, threads);
+            let equal = find_equal(plane, step, threads);
+            if share_of_repeats(original, &costs, [&similar, &equal], step) < min_share {
                 return None;
             }
         }
-        let (similar, equal) = find(1);
+        let similar = find_similar(plane, range, 1, |_| i16::MAX, threads);
+        let equal = find_equal(plane, 1, threads);
         Some(Repeats { similar, equal, cells: Cells::default() })
     }
 
@@ -143,8 +146,8 @@ impl Repeats {
         let place = |square: (usize, usize)| self.equal[square].or(self.similar[square]);
         let shares = threads.in_parallel(rows.clone().collect(), |row| {
             let share = |column: usize| {
-                let (all, saved) = compare(original, (row, column), place((row, column)));
-                saved / all.max(1.0)
+                let cost = usual_cost(original, (row, column));
+                saved_by_copy(original, (row, column), place((row, column)), cost) / cost.max(1.0)
             };
             columns.clone().map(share).collect::<Vec<_>>()
         });
@@ -175,32 +178,50 @@ fn spread(output: &mut Grid<f32>, (row, column): (usize, usize), offset: Offset,
 }
 
 /// How much of the data of an image is not needed with copies, if only those squares count where
-/// they save a lot. The places are for one of `step` rows and columns.
-fn share_of_repeats(original: &Original, [similar, equal]: [&Places; 2], step: usize) -> f32 {
-    let min_saved = f32::from(200u16 << (original.picture.bit_depth - 8));
-    let (mut all, mut copied) = (0.0, 0.0);
+/// they save a lot. The costs and places are for one of `step` rows and columns.
+fn share_of_repeats(
+    original: &Original,
+    costs: &Grid<f32>,
+    [similar, equal]: [&Places; 2],
+    step: usize,
+) -> f32 {
+    let min_saved = f32::from(MIN_SAVED << (original.picture.bit_depth - 8));
+    let mut copied = 0.0;
     for (row, column) in similar.rows().flat_map(|row| similar.columns().map(move |c| (row, c))) {
         let place = equal[(row, column)].or(similar[(row, column)]);
-        let (usual, saved) = compare(original, (row * step, column * step), place);
-        all += usual;
+        let cost = costs[(row, column)];
+        let saved = saved_by_copy(original, (row * step, column * step), place, cost);
         copied += (saved - min_saved).max(0.0);
     }
-    copied / all.max(1.0)
+    copied / costs.data().iter().sum::<f32>().max(1.0)
 }
 
-/// Estimates how much data a square needs without a copy, and how much of this a copy saves.
-fn compare(
-    original: &Original,
-    (row, column): (usize, usize),
-    offset: Option<Offset>,
-) -> (f32, f32) {
+/// The most that the samples of a square can differ from others in an image with 8 bits, so that a
+/// copy is likely to save enough.
+fn most_difference(usual_cost: f32, bit_depth: u8) -> i16 {
+    let usual_cost = usual_cost / f32::from(1u16 << (bit_depth - 8));
+    ((usual_cost - f32::from(MIN_SAVED)) * 0.75) as i16
+}
+
+/// Estimates how much data squares need without copies, for one of `step` rows and columns.
+fn usual_costs(original: &Original, step: usize, threads: &Threads) -> Grid<f32> {
+    let plane = &original.luma.planes[0];
+    let [rows, columns] = [plane.height, plane.width].map(|size| size.div_ceil(SIZE * step));
+    let costs = threads.in_parallel((0..rows).collect(), |row| {
+        let cost = |column: usize| usual_cost(original, (row * step, column * step));
+        (0..columns).map(cost).collect::<Vec<_>>()
+    });
+    Grid::from_data(0..rows, 0..columns, costs.concat())
+}
+
+/// Estimates how much data a square needs without a copy.
+fn usual_cost(original: &Original, (row, column): (usize, usize)) -> f32 {
     let luma = &original.planes()[0];
     let bit_depth = original.picture.bit_depth;
     let (y, x) = (row * SIZE, column * SIZE);
-    let estimate = |other: &[u16], stride: usize| {
-        let samples = (luma.tail(y, x), luma.stride());
-        estimate(samples, (other, stride), (SIZE, SIZE), bit_depth)
-    };
+    let samples = (luma.tail(y, x), luma.stride());
+    let estimate =
+        |predicted: &[u16]| estimate(samples, (predicted, SIZE), (SIZE, SIZE), bit_depth);
     let mut predictor =
         IntraPredictor::new(SIZE.ilog2() as usize, SIZE.ilog2() as usize, bit_depth);
     let above = if row > 0 { (luma.columns().end - x).min(2 * SIZE) } else { 0 };
@@ -208,28 +229,50 @@ fn compare(
     let modes = (mode::DC..=mode::PAETH).map(|mode| {
         let mut output = [0; SIZE * SIZE];
         predictor.run(IntraMode { mode, ..IntraMode::default() }, || None, &mut output, SIZE);
-        estimate(&output, SIZE)
+        estimate(&output)
     });
     let lines = (y..y + SIZE).map(|y| luma.row(y, x..x + SIZE).iter().map(|&s| u32::from(s)));
     let average = lines.flatten().sum::<u32>() / (SIZE * SIZE) as u32;
-    let usual = modes.fold(estimate(&[average as u16; SIZE * SIZE], SIZE), f32::min);
-    let rest = offset.map_or(usual, |(down, right)| {
-        let place = (y.wrapping_add_signed(down as isize), x.wrapping_add_signed(right as isize));
-        estimate(luma.tail(place.0, place.1), luma.stride())
-    });
-    // The encoder has more ways to do without copies than those above.
-    (usual, (usual - 2.0 * rest).max(0.0))
+    modes.fold(estimate(&[average as u16; SIZE * SIZE]), f32::min)
+}
+
+/// Estimates how much of the usual cost of a square a copy saves.
+fn saved_by_copy(
+    original: &Original,
+    (row, column): (usize, usize),
+    offset: Option<Offset>,
+    usual_cost: f32,
+) -> f32 {
+    let Some((down, right)) = offset else { return 0.0 };
+    let luma = &original.planes()[0];
+    let (y, x) = (row * SIZE, column * SIZE);
+    let place = (y.wrapping_add_signed(down as isize), x.wrapping_add_signed(right as isize));
+    let [samples, copy] =
+        [(y, x), place].map(|(row, column)| (luma.tail(row, column), luma.stride()));
+    let rest = estimate(samples, copy, (SIZE, SIZE), original.picture.bit_depth);
+    // The encoder has more ways to do without copies than those for the usual cost.
+    (usual_cost - 2.0 * rest).max(0.0)
 }
 
 /// Finds the most similar place that is not far away, for one of `step` squares in each direction.
-fn find_similar(plane: &SmallPlane, range: Range, step: usize, threads: &Threads) -> Places {
+/// Their samples have to differ by less than the limit for the square.
+fn find_similar(
+    plane: &SmallPlane,
+    range: Range,
+    step: usize,
+    limit: impl Fn((usize, usize)) -> i16 + Sync,
+    threads: &Threads,
+) -> Places {
     let size = SIZE * step;
     let (rows, columns) = (plane.height.div_ceil(size), plane.width.div_ceil(size));
     let found = threads.in_parallel((0..rows).collect(), |row| {
         let Some(area) = SearchArea::new(plane, range, row * size) else {
             return vec![None; columns];
         };
-        let find = |column: usize| Square::new(plane, row * size, column * size).look_around(&area);
+        let find = |column: usize| {
+            let square = Square::new(plane, row * size, column * size);
+            square.look_around(&area, limit((row, column)))
+        };
         (0..columns).map(find).collect()
     });
     Grid::from_data(0..rows, 0..columns, found.concat())
@@ -376,15 +419,19 @@ impl<'a> Square<'a> {
         end.min(self.plane.width)
     }
 
-    /// Finds the most similar place that is not far away.
-    fn look_around(&self, area: &SearchArea) -> Option<Offset> {
+    /// Finds the most similar place that is not far away. The samples there have to differ by less
+    /// than the limit.
+    fn look_around(&self, area: &SearchArea, limit: i16) -> Option<Offset> {
+        if limit <= 0 {
+            return None;
+        }
         let lines = |i: usize| self.plane.tail((self.row + i) as isize, self.column as isize);
         let square = std::array::from_fn(|i| std::array::from_fn(|x| lines(i)[x].into()));
         let mut sums = vec![[0; PLACES]; (2 * area.reach + 1).div_ceil(PLACES)];
         let first = self.column.saturating_sub(area.reach);
         let mut best = None;
         // A copy is of no use if a line next to the square predicts it just as well.
-        let mut lowest = self.difference_to_lines(&square);
+        let mut lowest = self.difference_to_lines(&square).min(limit);
         for y in area.rows.clone() {
             if lowest == 0 {
                 break;
@@ -728,7 +775,7 @@ mod tests {
         });
         let plane = &original.luma.planes[0];
         assert!(find_equal(plane, 1, &Threads::new(2)).data().iter().all(Option::is_none));
-        let places = find_similar(plane, RANGE, 1, &Threads::new(2));
+        let places = find_similar(plane, RANGE, 1, |_| i16::MAX, &Threads::new(2));
         for (row, column) in (0..16).flat_map(|row| (1..48).map(move |column| (row, column))) {
             let expected = (row >= 8).then_some((-64, -5));
             assert_eq!(places[(row, column)], expected, "{row}, {column}");
