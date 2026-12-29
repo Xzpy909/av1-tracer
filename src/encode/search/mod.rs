@@ -25,7 +25,7 @@ mod shares;
 mod transform;
 mod worth;
 
-use super::costs::{BitCounter, LevelCosts, Rehearsal, VectorCosts, PART_PRICE};
+use super::costs::{BitCounter, LevelCosts, VectorCosts, PART_PRICE};
 use super::differences::Samples;
 use super::edges::{Edge, Edges};
 use super::effort::Effort;
@@ -33,6 +33,7 @@ use super::frame::FrameContext;
 use super::palette::PartErrors;
 use super::plan::{Mark, Plan, PlannedBlock, Square};
 use super::quality::Quality;
+use super::symbol::Recording;
 use super::writer::BlockWriter;
 use crate::block::{BlockInfo, BlockSize, TxSize};
 use crate::cdf::Cdfs;
@@ -99,6 +100,8 @@ pub(super) struct Search<'a> {
     costs: LevelCosts,
     vector_costs: VectorCosts,
     plan: Plan,
+    /// The symbols of the superblocks so far, if the probabilities adapt.
+    recording: Recording,
     /// The blocks that are decided, if there are reference frames. The rows above are there too.
     blocks: Grid<BlockInfo>,
 
@@ -199,6 +202,7 @@ impl<'a> Search<'a> {
             costs: LevelCosts::default(),
             vector_costs: VectorCosts::default(),
             plan: Plan::default(),
+            recording: Recording::default(),
             blocks: Grid::default(),
             coder: TransformCoder::default(),
             results: Results::default(),
@@ -275,12 +279,14 @@ impl<'a> Search<'a> {
     }
 
     /// Copies the samples that the decoder will get before the filters into the planes of the
-    /// frame, and returns what has been decided.
-    pub fn finish(&mut self, outputs: &mut [GridMut<u16>]) -> Plan {
+    /// frame, and returns what has been decided. The symbols are not there if the probabilities did
+    /// not adapt.
+    pub fn finish(&mut self, outputs: &mut [GridMut<u16>]) -> (Plan, Option<Recording>) {
         for (samples, output) in self.planes.iter().zip(outputs) {
             output.rows().for_each(|row| output.copy_row(samples, row, samples.columns()));
         }
-        std::mem::take(&mut self.plan)
+        let recording = std::mem::take(&mut self.recording);
+        (std::mem::take(&mut self.plan), self.effort.adapts.then_some(recording))
     }
 
     /// The number of superblocks in the row.
@@ -396,14 +402,15 @@ impl<'a> Search<'a> {
 
         // Lets the probabilities adapt to what has been decided.
         let after = std::mem::replace(&mut self.edges, edges);
+        self.recording.start_superblock(&self.cdfs);
         let mut writer = BlockWriter {
             frame: self.frame,
-            symbols: &mut Rehearsal,
+            symbols: &mut self.recording,
             cdfs: &mut self.cdfs,
             edges: &mut self.edges,
             surroundings: self.frame.surroundings(&self.tile_rows, &self.columns, &self.blocks),
             levels: &mut self.levels,
-            needs_filter: false,
+            needs_filter: true,
         };
         writer.square(square, &mut self.plan.read_from(start));
         // Without any loss, `after` knows nothing about the coefficients.

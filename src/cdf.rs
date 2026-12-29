@@ -5,19 +5,19 @@ use crate::tables::mode_cdfs::MODES;
 
 /// A row with the probabilities of one symbol, or a collection of such rows.
 trait Rows {
-    /// Sets the number at the end of each row, which counts how often it was used, to zero.
-    fn reset_counters(&mut self);
+    /// Does something with each row.
+    fn for_each(&mut self, work: &mut impl FnMut(&mut [u16]));
 }
 
 impl<const N: usize> Rows for [u16; N] {
-    fn reset_counters(&mut self) {
-        self[N - 1] = 0;
+    fn for_each(&mut self, work: &mut impl FnMut(&mut [u16])) {
+        work(self);
     }
 }
 
 impl<T: Rows, const N: usize> Rows for [T; N] {
-    fn reset_counters(&mut self) {
-        self.iter_mut().for_each(T::reset_counters);
+    fn for_each(&mut self, work: &mut impl FnMut(&mut [u16])) {
+        self.iter_mut().for_each(|rows| rows.for_each(work));
     }
 }
 
@@ -30,8 +30,8 @@ macro_rules! rows {
         }
 
         impl Rows for $name {
-            fn reset_counters(&mut self) {
-                $(self.$field.reset_counters();)*
+            fn for_each(&mut self, work: &mut impl FnMut(&mut [u16])) {
+                $(self.$field.for_each(work);)*
             }
         }
     };
@@ -164,8 +164,59 @@ impl Cdfs {
         Cdfs { modes: MODES.clone(), coeffs: COEFFS[set].clone() }
     }
 
+    fn for_each(&mut self, mut work: impl FnMut(&mut [u16])) {
+        self.modes.for_each(&mut work);
+        self.coeffs.for_each(&mut work);
+    }
+
+    /// Sets the number at the end of each row, which counts how often it was used, to zero.
     pub fn reset_counters(&mut self) {
-        self.modes.reset_counters();
-        self.coeffs.reset_counters();
+        self.for_each(|row| row[row.len() - 1] = 0);
+    }
+
+    /// Where the numbers start in memory.
+    pub fn address(&self) -> usize {
+        std::ptr::from_ref(self).addr()
+    }
+
+    /// The place of a row that starts at an address, for [`to_list`](Self::to_list).
+    #[inline(always)]
+    pub fn place(row: &[u16], address: usize) -> usize {
+        (row.as_ptr().addr() - address) / size_of::<u16>()
+    }
+
+    /// Copies all numbers into a list, in the order that they have in memory.
+    pub fn to_list(&self) -> Vec<u16> {
+        let mut list = vec![0; size_of::<Self>() / size_of::<u16>()];
+        let mut copy = Box::new(self.clone());
+        let address = copy.address();
+        copy.for_each(|row| list[Self::place(row, address)..][..row.len()].copy_from_slice(row));
+        list
+    }
+
+    /// Takes all numbers from such a list.
+    pub fn take_from(&mut self, list: &[u16]) {
+        let address = self.address();
+        self.for_each(|row| row.copy_from_slice(&list[Self::place(row, address)..][..row.len()]));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lists_have_all_numbers() {
+        let cdfs = Cdfs::new(0);
+        let list = cdfs.to_list();
+        let row = &cdfs.coeffs.coeff_br[4][1][20];
+        assert_eq!(list[Cdfs::place(row, cdfs.address())..][..row.len()], *row);
+
+        let mut others = Cdfs::new(255);
+        assert!(others.to_list() != list);
+        others.take_from(&list);
+        assert!(others.to_list() == list);
+        assert_eq!(others.coeffs.coeff_br, cdfs.coeffs.coeff_br);
+        assert_eq!(others.modes.skip, cdfs.modes.skip);
     }
 }

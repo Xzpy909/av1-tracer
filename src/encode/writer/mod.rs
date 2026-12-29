@@ -15,7 +15,7 @@ use crate::predict::intra::IntraMode;
 use crate::tile::candidates::Surroundings;
 use crate::tile::coefficients::Levels;
 use crate::tile::modes::code_segment;
-use crate::tile::{split_probability, Partition};
+use crate::tile::Partition;
 
 /// Writes what is known about blocks. With another receiver for the symbols, this can also count
 /// how many bits something takes, or let the probabilities adapt.
@@ -65,8 +65,7 @@ impl<S: SymbolSink> BlockWriter<'_, S> {
         if has_rows && has_columns {
             self.symbols.symbol(partition as usize, cdf);
         } else {
-            let is_split = partition == Partition::Split;
-            self.symbols.flag_with(is_split, split_probability(cdf, has_columns));
+            self.symbols.split_at_edge(partition == Partition::Split, cdf, has_columns);
         }
     }
 

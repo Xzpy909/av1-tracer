@@ -5,7 +5,7 @@ use super::filters::{with_border, BlockGrids, ChosenFilters};
 use super::frame::FrameContext;
 use super::plan::{Plan, Square};
 use super::search::{RowEnd, Search, SUPERBLOCK, SUPERBLOCK_LOG2};
-use super::symbol::{Gap, SymbolEncoder, SymbolList, SymbolSink};
+use super::symbol::{Gap, Recording, SymbolEncoder, SymbolList, SymbolSink};
 use super::writer::BlockWriter;
 use crate::cdf::Cdfs;
 use crate::grid::{split_into_bands, Grid, GridMut};
@@ -64,14 +64,15 @@ fn search_tile(
 ) -> (BlockGrids, ListedTile) {
     let starts: Vec<usize> = rows.clone().step_by(SUPERBLOCK).collect();
     let ends: Vec<Mutex<RowEnd>> = starts.iter().map(|_| Mutex::default()).collect();
-    let plans: Vec<Mutex<Option<Plan>>> = starts.iter().map(|_| Mutex::default()).collect();
+    type Finished = Mutex<Option<(Plan, Option<Recording>)>>;
+    let finished: Vec<Finished> = starts.iter().map(|_| Mutex::default()).collect();
     let listing = Mutex::new(Listing::new(frame, &rows, &columns));
     // Lists the rows that are finished, except if another thread does so already.
     let list_rows = || {
         while let Ok(mut listing) = listing.try_lock() {
-            let plan = plans.get(listing.finished).and_then(|plan| lock(plan).take());
-            let Some(plan) = plan else { break };
-            listing.add_row(&plan);
+            let row = finished.get(listing.finished).and_then(|row| lock(row).take());
+            let Some((plan, recording)) = row else { break };
+            listing.add_row(&plan, recording.as_ref());
         }
     };
     // Those that have finished a row can go through another one.
@@ -92,7 +93,7 @@ fn search_tile(
             progress.add_superblock();
         }
         if search.is_finished() {
-            *lock(&plans[i]) = Some(search.finish(&mut lock(&outputs[i])));
+            *lock(&finished[i]) = Some(search.finish(&mut lock(&outputs[i])));
             lock(&unused).push(search);
             list_rows();
         } else {
@@ -101,9 +102,12 @@ fn search_tile(
     });
     // The last rows can be missing if another thread was still busy with the ones before.
     list_rows();
-    let Listing { finished, grids, symbols, cdfs, .. } =
+    let Listing { finished, grids, symbols, mut cdfs, all_cdfs, .. } =
         listing.into_inner().expect("a panic would have ended this function");
     assert_eq!(finished, starts.len());
+    if let Some(list) = all_cdfs {
+        cdfs.take_from(&list);
+    }
     (grids, ListedTile { rows, columns, symbols, cdfs })
 }
 
@@ -117,6 +121,9 @@ struct Listing<'a> {
     grids: BlockGrids,
     symbols: SymbolList,
     cdfs: Box<Cdfs>,
+    /// All probabilities as a list, if there are recordings. Then these adapt instead of the ones
+    /// above.
+    all_cdfs: Option<Vec<u16>>,
     levels: Box<Levels>,
     /// The lower edges of the last row, for each superblock.
     above: Vec<Edge>,
@@ -132,13 +139,20 @@ impl<'a> Listing<'a> {
             grids: BlockGrids::new(rows, columns),
             symbols: SymbolList::default(),
             cdfs: Box::new(frame.cdfs.clone()),
+            all_cdfs: frame.effort.adapts.then(|| frame.cdfs.to_list()),
             levels: Default::default(),
             above: vec![Edge::default(); columns.len().div_ceil(SUPERBLOCK)],
         }
     }
 
-    fn add_row(&mut self, plan: &Plan) {
+    /// Adds a row. A recording is the faster way to find its symbols.
+    fn add_row(&mut self, plan: &Plan, recording: Option<&Recording>) {
         self.grids.add(plan, &self.frame.header.size);
+        if let (Some(recording), Some(cdfs)) = (recording, &mut self.all_cdfs) {
+            self.symbols.add_recording(recording, cdfs);
+            self.finished += 1;
+            return;
+        }
         let row = self.rows.start + self.finished * SUPERBLOCK;
         let mut edges = Edges::default();
         let mut plan = plan.read();

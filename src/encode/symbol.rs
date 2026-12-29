@@ -1,7 +1,9 @@
 //! The arithmetic encoder, which writes everything inside tiles.
 
 use super::palette::Palette;
+use crate::cdf::Cdfs;
 use crate::symbol::adapt;
+use crate::tile::split_probability;
 use std::hint::select_unpredictable;
 
 /// Something that takes the symbols of a tile one after the other.
@@ -22,6 +24,13 @@ pub(super) trait SymbolSink {
     #[inline(always)]
     fn flag(&mut self, value: bool, cdf: &mut [u16; 3]) {
         self.symbol(usize::from(value), cdf);
+    }
+
+    /// Takes whether a square is split at the edge of the frame, where there is no other choice. The
+    /// probability comes from those of all ways to split it, which do not adapt to this.
+    #[inline]
+    fn split_at_edge(&mut self, is_split: bool, cdf: &[u16], has_columns: bool) {
+        self.flag_with(is_split, split_probability(cdf, has_columns));
     }
 
     /// Takes everything about the difference between a vector to another frame and its candidate,
@@ -156,6 +165,58 @@ pub(super) struct SymbolList {
     entries: Vec<u32>,
 }
 
+/// Symbols with the places of their probabilities. When a superblock is decided, the ones that are
+/// really used for it are not known yet, because they adapt to all superblocks before it.
+#[derive(Default)]
+pub(super) struct Recording {
+    /// Where the probabilities start in memory.
+    address: usize,
+    /// The place of the row with 16 bits, the value with 4 bits, how many values follow the first
+    /// one with 4, and how many more the row has room for with 4. There can also be an entry with
+    /// one of the marks below, or a `Gap`.
+    entries: Vec<u32>,
+}
+
+/// Marks what `split_at_edge` takes: the place of the row with 16 bits, its length with 4 bits, and
+/// a bit for each of the others.
+const SPLIT_AT_EDGE: u32 = 1 << 28;
+/// Marks entries for `SymbolList`, which do not depend on probabilities that adapt.
+const FINISHED: u32 = 1 << 29;
+
+impl Recording {
+    /// Goes on with a superblock, whose symbols will come with these probabilities.
+    pub fn start_superblock(&mut self, cdfs: &Cdfs) {
+        self.address = cdfs.address();
+        self.entries.push(Gap::Superblock as u32);
+    }
+}
+
+impl SymbolSink for Recording {
+    /// The probabilities adapt here too, so that the costs of the next superblock fit.
+    #[inline(always)]
+    fn symbol_of(&mut self, count: usize, value: usize, cdf: &mut [u16]) {
+        let (place, unused) = (Cdfs::place(cdf, self.address), cdf.len() - 1 - count);
+        debug_assert!(place < 1 << 16 && value < count && count <= 16 && unused < 16);
+        self.entries.push((place | value << 16 | (count - 1) << 20 | unused << 24) as u32);
+        adapt(cdf, count, value);
+    }
+
+    #[inline]
+    fn flag_with(&mut self, value: bool, part: u32) {
+        self.entries.push(SymbolList::flag_entry(value, part) | FINISHED);
+    }
+
+    fn split_at_edge(&mut self, is_split: bool, cdf: &[u16], has_columns: bool) {
+        let place = Cdfs::place(cdf, self.address) as u32;
+        let flags = u32::from(is_split) | u32::from(has_columns) << 1;
+        self.entries.push(place | (cdf.len() as u32) << 16 | flags << 20 | SPLIT_AT_EDGE);
+    }
+
+    fn directional_filter(&mut self) {
+        self.entries.push(Gap::DirectionalFilter as u32);
+    }
+}
+
 /// Something that is missing in a list of symbols.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Gap {
@@ -170,11 +231,47 @@ impl SymbolList {
         self.entries.push(gap as u32);
     }
 
+    /// Adds everything that was recorded. `cdfs` has all probabilities in the order of
+    /// `Cdfs::to_list`.
+    pub fn add_recording(&mut self, recording: &Recording, cdfs: &mut [u16]) {
+        self.entries.reserve(recording.entries.len());
+        for &entry in &recording.entries {
+            if entry >= FINISHED {
+                self.entries.push(entry & !FINISHED);
+                continue;
+            }
+            let part = |shift: u32, bits: u32| entry as usize >> shift & ((1 << bits) - 1);
+            if entry >= SPLIT_AT_EDGE {
+                let cdf = &cdfs[part(0, 16)..][..part(16, 4)];
+                self.split_at_edge(part(20, 1) == 1, cdf, part(21, 1) == 1);
+                continue;
+            }
+            let (value, count) = (part(16, 4), part(20, 4) + 1);
+            let cdf = &mut cdfs[part(0, 16)..][..count + part(24, 4) + 1];
+            // The compiler makes faster code if it knows the number of values. These are most of
+            // them.
+            match count {
+                2 => self.symbol_of(2, value, cdf),
+                3 => self.symbol_of(3, value, cdf),
+                4 => self.symbol_of(4, value, cdf),
+                _ => self.symbol_of(count, value, cdf),
+            }
+        }
+    }
+
     #[inline(always)]
-    fn add(&mut self, low: u32, high: Option<u32>, rest: usize) {
+    fn entry(low: u32, high: Option<u32>, rest: usize) -> u32 {
         debug_assert!(low < 512 && high.is_none_or(|high| high < 512) && rest < 16);
-        let high = high.map_or(1 << 22, |high| high << 9);
-        self.entries.push(low | high | (rest as u32) << 18);
+        low | high.map_or(1 << 22, |high| high << 9) | (rest as u32) << 18
+    }
+
+    #[inline(always)]
+    fn flag_entry(value: bool, part: u32) -> u32 {
+        if value {
+            Self::entry(0, Some(part >> 6), 0)
+        } else {
+            Self::entry(part >> 6, None, 1)
+        }
     }
 }
 
@@ -183,17 +280,14 @@ impl SymbolSink for SymbolList {
     fn symbol_of(&mut self, count: usize, value: usize, cdf: &mut [u16]) {
         debug_assert!(value < count, "{value} of {count}");
         let part = |value: usize| u32::from(cdf[value]) >> 6;
-        self.add(part(value), value.checked_sub(1).map(part), count - 1 - value);
+        let above = value.checked_sub(1).map(part);
+        self.entries.push(Self::entry(part(value), above, count - 1 - value));
         adapt(cdf, count, value);
     }
 
     #[inline]
     fn flag_with(&mut self, value: bool, part: u32) {
-        if value {
-            self.add(0, Some(part >> 6), 0);
-        } else {
-            self.add(part >> 6, None, 1);
-        }
+        self.entries.push(Self::flag_entry(value, part));
     }
 
     fn directional_filter(&mut self) {
@@ -252,15 +346,19 @@ mod tests {
 
     enum Step {
         Symbol(usize),
+        SplitAtEdge(bool, bool),
         FlagWith(bool, u32),
         Bits(u32, u32),
         Golomb(u32),
     }
 
-    fn write(steps: &[Step], mut row: [u16; 6], symbols: &mut impl SymbolSink) {
+    fn write(steps: &[Step], row: &mut [u16; 6], symbols: &mut impl SymbolSink) {
         for step in steps {
             match *step {
-                Step::Symbol(value) => symbols.symbol(value, &mut row),
+                Step::Symbol(value) => symbols.symbol(value, row),
+                Step::SplitAtEdge(is_split, has_columns) => {
+                    symbols.split_at_edge(is_split, row, has_columns);
+                }
                 Step::FlagWith(value, part) => symbols.flag_with(value, part),
                 Step::Bits(value, count) => symbols.bits(value, count),
                 Step::Golomb(value) => symbols.golomb(value),
@@ -271,23 +369,35 @@ mod tests {
     /// Writes symbols and reads them again.
     fn check(steps: &[Step], cdf: [u16; 6]) -> Vec<u8> {
         let mut encoder = SymbolEncoder::new();
-        write(steps, cdf, &mut encoder);
+        write(steps, &mut cdf.clone(), &mut encoder);
         let bytes = encoder.finish();
 
         let mut list = SymbolList::default();
-        write(steps, cdf, &mut list);
+        write(steps, &mut cdf.clone(), &mut list);
         let mut encoder = SymbolEncoder::new();
         encoder.list(&list, |_, gap| panic!("there is no {gap:?}"));
         assert!(
             encoder.finish() == bytes,
             "it makes no difference if the symbols are listed first"
         );
+        let recorded = record(|cdfs, recording| {
+            cdfs.modes.filter_intra_mode = cdf;
+            recording.start_superblock(cdfs);
+            let start = cdfs.to_list();
+            write(steps, &mut cdfs.modes.filter_intra_mode, recording);
+            start
+        });
+        assert!(recorded.entries[1..] == list.entries, "it can also be recorded before that");
 
         let mut decoder = SymbolDecoder::new(&bytes, true);
         let mut row = cdf;
         for (i, step) in steps.iter().enumerate() {
             match *step {
                 Step::Symbol(value) => assert_eq!(decoder.symbol(&mut row), value, "step {i}"),
+                Step::SplitAtEdge(is_split, has_columns) => {
+                    let part = split_probability(&row, has_columns);
+                    assert_eq!(decoder.flag_with(part), is_split, "step {i}");
+                }
                 Step::FlagWith(value, part) => {
                     assert_eq!(decoder.flag_with(part), value, "step {i}");
                 }
@@ -298,13 +408,48 @@ mod tests {
         bytes
     }
 
+    /// Lists symbols that get recorded first. The closure returns the probabilities before them.
+    fn record(write: impl FnOnce(&mut Cdfs, &mut Recording) -> Vec<u16>) -> SymbolList {
+        let (mut cdfs, mut recording) = (Cdfs::new(0), Recording::default());
+        let mut start = write(&mut cdfs, &mut recording);
+        let mut list = SymbolList::default();
+        list.add_recording(&recording, &mut start);
+        assert!(start == cdfs.to_list(), "the probabilities adapt in the same way");
+        list
+    }
+
+    /// The rows for the colors of a palette have room for eight of them.
+    #[test]
+    fn rows_can_be_used_in_part() {
+        let mut random = Random::new(2);
+        let symbols: Vec<_> = (0..500)
+            .map(|i| 2 + i % 7)
+            .map(|count| (count, random.below(count), random.below(5)))
+            .collect();
+        let write = |cdfs: &mut Cdfs, sink: &mut dyn FnMut(usize, usize, &mut [u16])| {
+            for &(count, value, context) in &symbols {
+                sink(count, value, &mut cdfs.modes.palette_y_color[count - 2][context]);
+            }
+        };
+        let mut list = SymbolList::default();
+        write(&mut Cdfs::new(0), &mut |count, value, row| list.symbol_of(count, value, row));
+        let recorded = record(|cdfs, recording| {
+            recording.start_superblock(cdfs);
+            let start = cdfs.to_list();
+            write(cdfs, &mut |count, value, row| recording.symbol_of(count, value, row));
+            start
+        });
+        assert!(recorded.entries[1..] == list.entries);
+    }
+
     #[test]
     fn everything_can_be_read_again() {
         let mut random = Random::new(1);
         for length in (0..60).chain([1000, 20_000]) {
             let steps: Vec<Step> = (0..length)
-                .map(|_| match random.below(4) {
+                .map(|_| match random.below(5) {
                     0 => Step::Symbol(random.below(5)),
+                    4 => Step::SplitAtEdge(random.below(2) == 1, random.below(2) == 1),
                     1 => Step::FlagWith(random.below(2) == 1, 64 * (1 + random.below(511) as u32)),
                     2 => {
                         let count = 1 + random.below(12) as u32;

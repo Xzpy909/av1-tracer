@@ -10,7 +10,6 @@ use crate::block::TxSize;
 use crate::cdf::{Cdfs, MvCdfs, MvComponentCdfs};
 use crate::header::FrameHeader;
 use crate::simd::Aligned;
-use crate::symbol::adapt;
 use crate::tile::coefficients::Class;
 use std::mem::replace;
 
@@ -115,19 +114,6 @@ impl SymbolSink for BitCounter<'_> {
         }
         true
     }
-}
-
-/// Only lets the probabilities adapt to symbols, as if they were written.
-pub(super) struct Rehearsal;
-
-impl SymbolSink for Rehearsal {
-    #[inline(always)]
-    fn symbol_of(&mut self, count: usize, value: usize, cdf: &mut [u16]) {
-        adapt(cdf, count, value);
-    }
-
-    #[inline(always)]
-    fn flag_with(&mut self, _: bool, _: u32) {}
 }
 
 /// Costs of vectors are in tables if both parts are at most so many samples long.
