@@ -4,7 +4,9 @@
 
 ## Unreleased
 
-- Videos: 7 % less time at the default speed, 1 to 3 % smaller for 1 to 5 % more time from speed 5 on
+- Speed 10: videos take 30 to 40 % less time than with speed 9, and are 9 to 15 % larger
+- The first of two passes for a bitrate takes 10 to 15 % less time
+- Videos: 11 % less time at the default speed, 1 to 4 % smaller at the faster ones
 - Screenshots and comics with much text are 1 to 2 % smaller, and look as good as before
 - Photos that were a JPEG file before are 1 to 2 % smaller, and look as good as before
 - Photos take 6 to 20 % less time, most of all at the fast speeds, and other images 2 to 7 % less

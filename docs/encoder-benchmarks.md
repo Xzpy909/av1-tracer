@@ -12,7 +12,7 @@ other photos, because they can have palettes.
 
 Each row has our speed level that takes about as long as the other encoder, or less, and shows how
 much smaller the files are with the same score. In this table, only SVT-AV1 at preset 8 is faster
-than our fastest level. All of them have one thread.
+than our fastest level, and only for large videos. All of them have one thread.
 
 | Compared with | Our speed | Time | Same SSIMULACRA2 | Same Butteraugli | Same PSNR |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -27,13 +27,13 @@ than our fastest level. All of them have one thread.
 | Screenshots (4:4:4): libaom, speed 6 | 6 | 0.97 times | -26.8 % | -27.2 % | -29.4 % |
 | Screenshots (4:4:4): libaom, speed 5 | 2 | 0.84 times | -24.4 % | -25.2 % | -27.0 % |
 | Screenshots (4:4:4): libaom, speed 3 | 0 | 0.60 times | -18.9 % | -20.0 % | -20.1 % |
-| Small videos: SVT-AV1, preset 8 | 9 | 1.30 times | -23.1 % | -26.4 % | +0.4 % |
+| Small videos: SVT-AV1, preset 8 | 10 | 0.93 times | -11.9 % | -16.6 % | +14.3 % |
 | Small videos: SVT-AV1, preset 6 | 9 | 0.86 times | -17.2 % | -20.9 % | +7.6 % |
 | Small videos: SVT-AV1, preset 4 | 8 | 0.71 times | -15.0 % | -21.1 % | +9.5 % |
 | Small videos: SVT-AV1, preset 2 | 3 | 0.87 times | -15.1 % | -22.4 % | +7.4 % |
 | Small videos: libaom, speed 6 | 2 | 1.04 times | -25.1 % | -30.3 % | +1.0 % |
 | Small videos: libaom, speed 4 | 2 | 0.44 times | -17.6 % | -22.0 % | +9.7 % |
-| Large videos: SVT-AV1, preset 8 | 9 | 1.92 times | -32.8 % | -37.9 % | -14.4 % |
+| Large videos: SVT-AV1, preset 8 | 10 | 1.18 times | -27.3 % | -33.1 % | -7.0 % |
 | Large videos: SVT-AV1, preset 6 | 9 | 1.04 times | -19.1 % | -25.4 % | +0.8 % |
 | Large videos: SVT-AV1, preset 4 | 8 | 0.74 times | -14.6 % | -19.0 % | +5.7 % |
 
@@ -52,8 +52,8 @@ smaller at the same SSIMULACRA2 score, and about the same at the same Butteraugl
 both have their usual settings. Their other settings for quality bring at most 2 % at the same
 SSIMULACRA2 score and 3 % at the same Butteraugli score. Both have faster levels than ours. At speed
 9, libaom takes half as long for photos as our speed 9 and a fifth of the time for screenshots, but
-the files are 26 % larger and 3 times as large. For videos, SVT-AV1 at preset 10 takes about a third
-of the time of our speed 9, and its files are about twice as large.
+the files are 26 % larger and 3 times as large. For videos, SVT-AV1 at preset 10 takes half as long as
+our speed 10, and its files are 1.5 to 2.6 times as large with the first two scores.
 
 SSIMULACRA2 and Butteraugli (3-norm) measure how different pictures look to people, and PSNR measures
 the mean squared error. People see errors in smooth areas better than in texture, so the encoder
@@ -91,6 +91,7 @@ with this size at the same quality:
 | 7 | 0.18 times | +9.5 % | 0.26 times | +6.1 % | 0.28 times | +9.7 % |
 | 8 | 0.13 times | +13.0 % | 0.23 times | +7.4 % | 0.18 times | +14.7 % |
 | 9 | 0.12 times | +14.4 % | 0.21 times | +11.0 % | 0.14 times | +19.1 % |
+| 10 | 0.11 times | +18.5 % | 0.20 times | +15.0 % | 0.10 times | +33.9 % |
 
 The sizes are averages for the three scores from above, with the same images and the small videos.
 
@@ -165,9 +166,8 @@ a minute each and 12 with 10 seconds, at 640x264 or 640x272. The bitrates are 15
 The other two ran through FFmpeg. The parts of the films were also used to develop this, and other
 videos can be further off.
 
-The first pass is the same for all speeds. On 4 threads, for 15 seconds with 1920x818 samples, it makes
-speed 9 take 1.6 times as long as with a single pass, speed 8 1.5 times, and speed 5 1.2 times. With
-speed 2 it is 1.06 times, measured with a small video.
+The first pass is the same for all speeds. On one thread, it makes speed 10 take 1.7 times as long as
+with a single pass, speed 9 1.5 times, speed 8 1.4 times, speed 5 1.2 times, and speed 2 1.07 times.
 
 All scenes get the same quantizer, so the size of a scene follows from what is in it. With 30 clips as
 the scenes of a video, this was compared with larger steps for scenes that need a lot of data, like
