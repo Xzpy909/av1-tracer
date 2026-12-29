@@ -742,13 +742,12 @@ impl Search<'_> {
             surroundings: self.frame.surroundings(&self.tile_rows, &self.columns, &self.blocks),
             room: &mut self.inter.room,
         };
-        predictor.predict_luma(motion, place, size, &mut self.prediction[..]);
+        let predicted = predictor.predict_luma(motion, place, size, &mut self.prediction[..]);
         let mut squares = [0.0; 16];
         let squares = &mut squares[..size.width() * size.height() / 64];
         let bit_depth = self.frame.sequence.info.bit_depth;
         let source = &self.frame.source[0];
         let samples = (source.tail(place.0 * 4, place.1 * 4), source.stride());
-        let predicted = (&self.prediction[..], size.width());
         estimate_squares(samples, predicted, size.width(), bit_depth, squares);
         self.inter.memory.add(number, place, size, squares);
         squares.iter().sum()

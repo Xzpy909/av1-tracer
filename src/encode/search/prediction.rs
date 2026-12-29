@@ -156,24 +156,33 @@ impl Predictor<'_> {
         }
     }
 
-    /// Predicts the luma samples of a block that only moves. The rows of the output follow each
-    /// other.
-    pub fn predict_luma(
-        &mut self,
+    /// Predicts the luma samples of a block that only moves. Returns them, and the distance between
+    /// their rows. They are only written to the output if they are not simply a part of the other
+    /// frame.
+    pub fn predict_luma<'a>(
+        &'a mut self,
         (references, mv, filters): memory::Motion,
         (row, column): (usize, usize),
         size: BlockSize,
-        output: &mut [u16],
-    ) {
+        output: &'a mut [u16],
+    ) -> (&'a [u16], usize) {
         let (width, height) = (size.width(), size.height());
         let area = Area { plane: 0, row: row * 4, column: column * 4, width, height };
         if filters[0] == memory::CAMERA {
-            return self.follow_camera_roughly(references, area, output);
+            self.follow_camera_roughly(references, area, output);
+            return (output, width);
+        }
+        if references[1] == NONE && (mv[0].row | mv[0].col) & 7 == 0 {
+            let row = area.row as isize + isize::from(mv[0].row >> 3);
+            let column = area.column as isize + isize::from(mv[0].col >> 3);
+            let source = source(self.frame, references[0], 0);
+            return source.fetch((row, height), (column, width), output);
         }
         let mode = mode::NEAREST_MV;
         let mut info = BlockInfo { mode, references, mv, ..BlockInfo::default() };
         info.set_filters(filters);
         self.predict_area(&info, None, area, output, width);
+        (output, width)
     }
 
     /// Predicts luma samples with the motion of the camera. This is much faster than the exact
