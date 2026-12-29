@@ -113,6 +113,31 @@ than PNG files, and take about 1.6 times as long as libaom. Lossless WebP is bet
 are 14 % smaller for the photos, and 43 % for the screenshots. Some of these images were used while
 the encoder was developed.
 
+## HDR
+
+PQ and HLG spread the light over the samples in another way than SDR. For the brighter half of its
+light, SDR has 5 times as many values as for 1 to 2 nits. PQ has only twice as many for 500 to 1000
+nits, so errors in bright areas are easier to see there. BT.2020 has room for rare colors, which
+leaves fewer values for the usual ones. That is why the encoder gives bright areas and colors a
+larger part of the data, and dark areas a smaller one. It goes by the transfer function, so the
+colors of a video have to be set. The files are this much smaller than those of a version that treats
+HDR like SDR, with the same score:
+
+| | Same SSIMULACRA2 | Same Butteraugli | Same ColorVideoVDP | Same PSNR |
+| --- | ---: | ---: | ---: | ---: |
+| 18 scenes from films, PQ | -26 % | -19 % | -23 % | +9 % |
+| 12 recordings of games and the desktop, PQ | -6 % | -7 % | -10 % | +9 % |
+| 9 other videos, HLG | -15 % | -8 % | -16 % | +7 % |
+| 16 pictures from films, PQ, 4:4:4 | -18 % | -15 % | -15 % | 0 % |
+| The same pictures, 4:2:0 | -12 % | -11 % | -10 % | +1 % |
+
+ColorVideoVDP was made for HDR. It says how different a whole clip looks on a screen with 1500 nits,
+from three times its height. The first two scores get the light of each pixel. The clips have 33
+frames with 640 pixels per row. They are encoded at speed 5, and the film scenes gain about as much
+at speeds 2 and 9. 4 of the 39 clips need up to 6 % more data than before. 27 of them were also used
+to find the right numbers. The 6 other scenes from films are 29, 25 and 35 % smaller, and the 6 other
+recordings 4, 3 and 6 %. All this comes from scores, and nobody has looked at it on an HDR screen yet.
+
 ## Two passes for a bitrate
 
 How far the video bitrate is from the wanted one, on average and at most, for 4 parts of two films with

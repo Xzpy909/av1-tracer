@@ -66,10 +66,11 @@ options.exif = exif;
 let file = avif::encode(&image, &options)?;
 ```
 
-For other colors and for more than 8 bits, fill in the fields of `Image` yourself. The options also
-have XMP, the size of the color planes, and the number of bits to store. With 10 bits, photos are
-about 5 % smaller at the same quality if this library decodes them, even if the image has only 8.
-Many other programs round such colors down, and lose most of that again.
+For other colors and for more than 8 bits, fill in the fields of `Image` yourself. The encoder uses
+`color` too, because errors are easy to see in other places in HDR images (PQ and HLG). The options
+also have XMP, the size of the color planes, and the number of bits to store. With 10 bits, photos
+are about 5 % smaller at the same quality if this library decodes them, even if the image has only
+8. Many other programs round such colors down, and lose most of that again.
 
 With a quality of 100, decoders get exactly the same pixels, and the same transparency. This was
 checked with libavif, dav1d, libaom, Chrome and Firefox. The file has planes for green, blue and red
@@ -283,9 +284,12 @@ av1enc --primaries bt2020 --transfer pq --matrix bt2020nc --chroma topleft
 ```
 
 Always set the colors, because `.y4m` files do not have them. The names are those of FFmpeg, and the
-numbers of ITU-T H.273 work too. The metadata counts for `--bitrate`, and it stays with its frame if
-there are zones or two passes. `mkvmerge` 79 or later turns the file into a Matroska file that says
-that it has Dolby Vision.
+numbers of ITU-T H.273 work too. The encoder needs them as well: with PQ and HLG, bright areas and
+colors get more data than otherwise, and dark areas less. Without the right colors, files are about
+15 % larger for the same quality.
+
+The metadata counts for `--bitrate`, and it stays with its frame if there are zones or two passes.
+`mkvmerge` 79 or later turns the file into a Matroska file that says that it has Dolby Vision.
 
 This was checked with FFmpeg and dav1d, which find the right metadata at each frame, but not on a TV.
 

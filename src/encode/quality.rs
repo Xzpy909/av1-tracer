@@ -372,9 +372,14 @@ fn color_ratios(sequence: &SequenceHeader) -> [f32; 2] {
 
 /// `ratios` compare the squares of the steps for both color planes with those for luma.
 fn with_color_steps(sequence: &SequenceHeader, base_index: u8, ratios: [f32; 2]) -> Quantization {
+    /// What these ratios are multiplied by for HDR. Usual colors are only a part of what BT.2020
+    /// has, so there are fewer levels for them.
+    const HDR: [f32; 2] = [0.6, 0.45];
     let bit_depth = sequence.info.bit_depth;
-    let [u, v] = ratios.map(|ratio| {
-        let wanted = step_size(base_index, bit_depth) * ratio.sqrt();
+    let has_fewer_levels = sequence.info.color.is_hdr() && !is_rgb(sequence);
+    let factors = if has_fewer_levels { HDR } else { [1.0; 2] };
+    let [u, v] = [0, 1].map(|i| {
+        let wanted = step_size(base_index, bit_depth) * (factors[i] * ratios[i]).sqrt();
         let delta = i16::from(nearest_quantizer(wanted, bit_depth)) - i16::from(base_index);
         delta.clamp(-64, 63) as i8
     });
@@ -561,6 +566,23 @@ mod tests {
         // Color needs the smallest steps in letters. In RGB, green matters by far the most.
         assert!(photo[1] > photo[2] && photo[2] > letters[2] && letters[2] == letters[1]);
         assert!(rgb[1] > rgb[2] && rgb[2] > photo[2]);
+    }
+
+    #[test]
+    fn color_has_finer_steps_in_hdr() {
+        let steps = |color, layout| {
+            let sequence = sequence_header(&FrameSize::new(64, 64), 10, layout, color);
+            let usual = quantization(&sequence, 100);
+            let image = image_quantization(&sequence, 100, Some(0.0));
+            [usual, image].map(|quantization| quantization.ac_delta)
+        };
+        for layout in [ChromaLayout::Yuv420, ChromaLayout::Yuv422, ChromaLayout::Yuv444] {
+            let sdr = steps(ColorInfo::SRGB, layout);
+            let hdr = steps(ColorInfo::HDR, layout);
+            for (sdr, hdr) in sdr.iter().zip(&hdr) {
+                assert!(hdr[0] == sdr[0] && hdr[1] < sdr[1] && hdr[2] < sdr[2], "{layout:?}");
+            }
+        }
     }
 
     #[test]

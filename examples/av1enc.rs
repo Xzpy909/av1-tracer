@@ -83,7 +83,8 @@ Size
                       one has no OUTPUT
   --stats FILE        Where pass 1 stores what pass 2 needs
 
-Color, which y4m files say nothing about. For HDR10:
+Color, which y4m files say nothing about. HDR files also get smaller with it.
+For HDR10:
 --primaries bt2020 --transfer pq --matrix bt2020nc --chroma topleft
   --primaries NAME    For example bt709, bt2020 or smpte432
   --transfer NAME     For example bt709, pq or hlg

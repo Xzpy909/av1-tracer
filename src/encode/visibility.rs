@@ -1,10 +1,11 @@
 //! How well people see errors in the parts of a frame. Texture hides them, and a bright area does a
-//! bit too.
+//! bit too, but not in HDR.
 
 use super::frame::Original;
 use super::logarithm::{exp2, log2};
 use super::quality::WEIGHT_SIZE;
 use crate::grid::Grid;
+use crate::header::{HLG, PQ};
 use crate::simd::{dispatch, Ints, Rows, Shorts, Simd};
 use crate::threads::Threads;
 
@@ -25,6 +26,8 @@ pub(super) struct Masking {
     /// How much less errors count in white than in middle gray, and there than in black, as a power
     /// of 2.
     light: f32,
+    /// Darker areas count as if they were as bright as this. It is a sample with 8 bits.
+    darkest: f32,
 }
 
 pub(super) const VIDEO: Masking = Masking {
@@ -34,6 +37,7 @@ pub(super) const VIDEO: Masking = Masking {
     surroundings: 0.0,
     extremes: 0.0,
     light: 0.3,
+    darkest: 0.0,
 };
 /// For photos and drawings.
 pub(super) const PHOTO: Masking =
@@ -48,11 +52,33 @@ pub(super) const TEXT: Masking = Masking {
     weakest: 30.0,
     quarters: 0.2,
     surroundings: 0.15,
-    extremes: 0.0,
     light: 0.33,
+    ..VIDEO
 };
 
 impl Masking {
+    /// The same for samples with a certain transfer function.
+    ///
+    /// For the brighter half of its light, SDR has 5 times as many levels as from 1 to 2 nits. That
+    /// is about how well people see errors. PQ has only twice as many from 500 to 1000 nits, so
+    /// errors are easier to see in bright areas. The same goes for the bright half of HLG, but the
+    /// dark half is like SDR. In both, texture is a smaller difference between samples than in SDR.
+    fn adapted_to(self, transfer: u8) -> Self {
+        let darkest = match transfer {
+            PQ => 0.0,
+            HLG => 128.0,
+            _ => return self,
+        };
+        Masking {
+            weakest: 0.2 * self.weakest,
+            quarters: (self.quarters + 0.2).min(1.0 - self.surroundings),
+            extremes: self.extremes + 0.02,
+            light: -1.6,
+            darkest,
+            ..self
+        }
+    }
+
     /// The base 2 logarithm of how strong texture is, compared with a usual amount.
     #[inline(always)]
     fn strength(&self, variance: f32) -> f32 {
@@ -83,6 +109,7 @@ const MAX_VARIANCE: f32 = 4000.0;
 /// How much errors matter in each 8x8 luma samples, compared with those in gray blocks with a usual
 /// amount of texture.
 pub(super) fn weights(original: &Original, masking: Masking, threads: &Threads) -> Grid<f32> {
+    let masking = masking.adapted_to(original.picture.color.transfer);
     let size = &original.picture.size;
     let plane = &original.luma.planes[0];
     let (rows, columns) = (size.height.div_ceil(WEIGHT_SIZE), size.width.div_ceil(WEIGHT_SIZE));
@@ -155,7 +182,8 @@ fn weigh_blocks<S: Simd>(
             let share = 1.0 - masking.quarters - masking.surroundings;
             let in_all = share * masking.visibility(variance);
             let extreme = masking.extremes * masking.strength(variance).powi(2);
-            let light = masking.light * (1.0 - sum as f32 / (64.0 * 128.0));
+            let average = (sum as f32 / 64.0).max(masking.darkest);
+            let light = masking.light * (1.0 - average / 128.0);
             let weight = exp2(in_quarters + in_all + extreme + light);
             results[x] = Block { weight, variance };
         }
@@ -283,6 +311,30 @@ mod tests {
             let [black, gray, white] = row(masking);
             assert!(black > gray && gray > white);
             assert!((black / gray - masking.light.exp2()).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn errors_are_easier_to_see_in_bright_parts_of_hdr() {
+        let mut picture = Grid::new(0..64, 0..64, 20);
+        for (part, sample) in [60, 100, 140, 180, 220].into_iter().enumerate() {
+            picture.fill(0..64, 8 + part * 8..64, sample);
+        }
+        let mut original = part(&picture, 0, 0, 64);
+        for transfer in [PQ, HLG] {
+            original.picture.color.transfer = transfer;
+            for masking in [VIDEO, PHOTO, FORMER_JPEG, TEXT] {
+                let weights = weights(&original, masking, &Threads::new(1));
+                let weights = [0, 1, 2, 3, 4, 5].map(|column| weights[(1, column)]);
+                let (dark, bright) = weights.split_at(3);
+                assert!(bright.windows(2).all(|pair| pair[1] > 1.1 * pair[0]), "{weights:?}");
+                // The dark half of HLG has about as many levels as SDR.
+                match transfer {
+                    PQ => assert!(dark.windows(2).all(|pair| pair[1] > 1.1 * pair[0])),
+                    _ => assert!(dark[0] == dark[1] && dark[1] == dark[2]),
+                }
+                assert!(bright[0] > dark[2], "{weights:?}");
+            }
         }
     }
 }

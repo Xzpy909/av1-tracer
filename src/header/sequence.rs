@@ -49,6 +49,10 @@ pub enum ChromaPosition {
     Colocated,
 }
 
+/// The transfer functions of HDR.
+pub(crate) const PQ: u8 = 16;
+pub(crate) const HLG: u8 = 18;
+
 /// How to turn the samples into colors.
 ///
 /// The three numbers have the meaning defined by ITU-T H.273, where 2 means that it is not known.
@@ -56,7 +60,8 @@ pub enum ChromaPosition {
 pub struct ColorInfo {
     /// The color primaries, for example 1 for BT.709 and 9 for BT.2020.
     pub primaries: u8,
-    /// The transfer characteristics, for example 1 for BT.709 and 16 for PQ.
+    /// The transfer characteristics, for example 1 for BT.709, 16 for PQ and 18 for HLG. With the
+    /// last two, the encoder gives bright areas and colors a larger part of the data.
     pub transfer: u8,
     /// The matrix coefficients, for example 1 for BT.709, 9 for BT.2020 and 0 for RGB.
     pub matrix: u8,
@@ -78,6 +83,11 @@ impl ColorInfo {
 
     /// Usual colors for HDR images: BT.2020 with PQ, and the full range of values.
     pub const HDR: ColorInfo = ColorInfo { primaries: 9, transfer: 16, matrix: 9, ..Self::SRGB };
+
+    /// Whether the transfer function is that of HDR: PQ or HLG.
+    pub(crate) fn is_hdr(&self) -> bool {
+        matches!(self.transfer, PQ | HLG)
+    }
 }
 
 impl Default for ColorInfo {

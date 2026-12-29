@@ -16,7 +16,7 @@ pub(crate) use motion::{
     WARP_PRECISION,
 };
 pub(crate) use quant::{BlockDeltas, Feature, Quantization, Segmentation, MAX_SEGMENTS};
-pub(crate) use sequence::{Choice, OperatingPoint, SequenceHeader};
+pub(crate) use sequence::{Choice, OperatingPoint, SequenceHeader, HLG, PQ};
 pub use sequence::{ChromaLayout, ChromaPosition, ColorInfo, StreamInfo};
 pub(crate) use size::{FrameSize, SUPERRES_NUMERATOR};
 pub(crate) use tiles::{TileInfo, TileLimits};

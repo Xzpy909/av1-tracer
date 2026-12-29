@@ -8,6 +8,7 @@
 - Screenshots and comics with much text are 2 % smaller, and look as good as before
 - Photos that were a JPEG file before are 1 to 2 % smaller, and look as good as before
 - Photos take 8 to 22 % less time, most of all at the fast speeds, and other images 5 to 7 % less
+- HDR videos and images are about 15 % smaller at the same quality, if their colors are set (PQ or HLG)
 - Decoding videos takes about 3 % less time on one thread, and should take 10 % less on ARM processors
 
 ## 0.2.0 "Power Creep" (2026-12-28)
