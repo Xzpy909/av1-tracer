@@ -158,7 +158,7 @@ pub(super) struct Effort {
     /// To choose the strengths of the directional filter, one of so many blocks is filtered. This
     /// is 1, 2, 4 or 8.
     pub direction_blocks: usize,
-    /// Whether these strengths can be different for luma and color.
+    /// Whether to find the best strengths for color too. Otherwise they depend on those for luma.
     pub color_strengths: bool,
     /// Whether to use the filters that bring the parts of a frame closer to the source.
     pub restoration: bool,
