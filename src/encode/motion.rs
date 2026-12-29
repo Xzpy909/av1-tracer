@@ -106,13 +106,15 @@ dispatch! {
 
 #[inline(always)]
 fn find_place_with(simd: impl Simd, block: &MovedBlock, starts: &[Offset]) -> FoundPlace {
-    // The first place is where the block itself is. The compiler turns the comparisons into vector
-    // instructions, because they always look at all places.
-    let (mut places, mut count) = ([(0, 0); MOST_STARTS], 1);
-    for &start in starts {
+    // The first place is where the block itself is. No vector is longer than 16 bits, so a place is
+    // a single number. The compiler turns the comparisons into vector instructions, because they
+    // always look at all places.
+    let (mut places, mut count) = ([0; MOST_STARTS], 1);
+    for start in starts {
+        let start = start.0 << 16 | start.1 & 0xffff;
         let mut is_known = count == MOST_STARTS;
-        for place in &places {
-            is_known |= *place == start;
+        for place in places {
+            is_known |= place == start;
         }
         if !is_known {
             places[count] = start;
@@ -121,8 +123,8 @@ fn find_place_with(simd: impl Simd, block: &MovedBlock, starts: &[Offset]) -> Fo
     }
     let mut steps = Steps { simd, block, offset: (0, 0), cost: f32::INFINITY };
     let mut costs = [0.0; MOST_STARTS];
-    for (cost, &place) in costs.iter_mut().zip(&places[..count]) {
-        *cost = steps.attempt(place);
+    for (cost, place) in costs.iter_mut().zip(&places[..count]) {
+        *cost = steps.attempt((place >> 16, i32::from(*place as i16)));
     }
     let mut around = [f32::INFINITY; 4];
     for _ in 0..MAX_STEPS {

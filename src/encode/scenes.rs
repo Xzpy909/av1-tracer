@@ -2,7 +2,7 @@
 
 use super::motion::{Guesses, Offset};
 use super::pyramid::{Pyramid, SmallPlane};
-use crate::simd::{dispatch, Rows, Simd};
+use crate::simd::{dispatch, Ints, Rows, Shorts, Simd};
 
 /// Blocks with so many samples on each side are compared, in copies with half of the size.
 const SIZE: usize = 8;
@@ -30,7 +30,7 @@ dispatch! {
 
 #[inline(always)]
 fn compare_row_with(
-    _: impl Simd,
+    simd: impl Simd,
     [plane, other]: [&SmallPlane; 2],
     row: usize,
     offsets: &[Offset],
@@ -39,25 +39,21 @@ fn compare_row_with(
     for (column, &offset) in offsets.iter().enumerate() {
         let (y, x) = ((row * SIZE) as isize, (column * SIZE) as isize);
         let samples = Rows::new((plane.tail(y, x), plane.stride), SIZE);
+        // Predictions from above, from the left, and with the average of both
         let above = &plane.tail(y - 1, x)[..SIZE];
-        // From above, from the left, and the average of both
-        let mut predictions = [[0; SIZE * SIZE]; 3];
-        let mut sum = 0;
-        for i in 0..SIZE {
-            let left = plane.tail(y + i as isize, x - 1)[0];
-            predictions[0][i * SIZE..][..SIZE].copy_from_slice(above);
-            predictions[1][i * SIZE..][..SIZE].fill(left);
-            sum += u32::from(above[i]) + u32::from(left);
-        }
-        predictions[2].fill(((sum + SIZE as u32) / (2 * SIZE as u32)) as u8);
+        let left: [u8; SIZE] = std::array::from_fn(|i| plane.tail(y + i as isize, x - 1)[0]);
+        let from_left = left.map(|sample| [sample; SIZE]);
+        let sum: u32 = above.iter().chain(&left).map(|&sample| u32::from(sample)).sum();
+        let average = [((sum + SIZE as u32) / (2 * SIZE as u32)) as u8; SIZE];
         let mut best = u32::MAX;
-        for predicted in &predictions {
-            best = best.min(difference(samples, Rows::new((predicted, SIZE), SIZE)));
+        // The rows of some are all the same.
+        for predicted in [(above, 0), (from_left.as_flattened(), SIZE), (&average, 0)] {
+            best = best.min(difference(simd, samples, Rows::new(predicted, SIZE)));
         }
         apart += best;
         for offset in [(0, 0), offset] {
             let place = other.tail(y + (offset.0 / 2) as isize, x + (offset.1 / 2) as isize);
-            best = best.min(difference(samples, Rows::new((place, other.stride), SIZE)));
+            best = best.min(difference(simd, samples, Rows::new((place, other.stride), SIZE)));
         }
         moved += best;
     }
@@ -65,26 +61,25 @@ fn compare_row_with(
 }
 
 /// How much two blocks differ. Another average counts only a bit, because the light can change
-/// within a scene. The compiler turns the loops into vector instructions.
+/// within a scene.
 #[inline(always)]
-fn difference(a: Rows<u8, SIZE>, b: Rows<u8, SIZE>) -> u32 {
-    const COUNT: usize = SIZE * SIZE;
-    let mut differences = [0; COUNT];
-    let mut sum = 0;
-    for y in 0..SIZE {
-        let (a, b) = (a.row(y), b.row(y));
-        for x in 0..SIZE {
-            let difference = i16::from(a[x]) - i16::from(b[x]);
-            differences[y * SIZE + x] = difference;
-            sum += difference;
-        }
+fn difference<S: Simd>(simd: S, a: Rows<u8, SIZE>, b: Rows<u8, SIZE>) -> u32 {
+    let (one, count) = (simd.shorts(1), 2 * S::LANES / SIZE);
+    // Each vector has several rows.
+    let mut differences = [simd.shorts(0); SIZE];
+    let differences = &mut differences[..SIZE / count];
+    let mut sum = simd.shorts(0);
+    for (i, difference) in differences.iter_mut().enumerate() {
+        *difference = simd.load_rows(a, i * count) - simd.load_rows(b, i * count);
+        sum = sum + *difference;
     }
-    let average = sum / COUNT as i16;
-    let mut rest = 0;
+    let average = sum.multiply_pairs(one).sum() / (SIZE * SIZE) as i32;
+    let mut rest = simd.shorts(0);
     for difference in differences {
-        rest += (difference - average).unsigned_abs();
+        rest = rest + (*difference - simd.shorts(average as i16)).abs();
     }
-    u32::from(rest) + (8 * u32::from(average.unsigned_abs())).min(COUNT as u32)
+    let rest = rest.multiply_pairs(one).sum() as u32;
+    rest + (8 * average.unsigned_abs()).min((SIZE * SIZE) as u32)
 }
 
 #[cfg(test)]
