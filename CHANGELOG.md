@@ -7,7 +7,7 @@
 - Videos: 9 % less time at the default speed, 1 to 3 % smaller for 4 % more time from speed 5 on
 - Screenshots and comics with much text are 2 % smaller, and look as good as before
 - Photos that were a JPEG file before are 1 to 2 % smaller, and look as good as before
-- Photos take 7 to 17 % less time, most of all at the fast speeds, and other images 4 to 6 % less
+- Photos take 8 to 22 % less time, most of all at the fast speeds, and other images 5 to 7 % less
 
 ## 0.2.0 "Power Creep" (2026-12-28)
 

@@ -8,10 +8,12 @@ use super::motion::Offset;
 use super::pyramid::{difference, SmallPlane};
 use crate::block::mode;
 use crate::grid::Grid;
+use crate::pool::lock;
 use crate::predict::intra::{IntraMode, IntraPredictor};
 use crate::simd::{dispatch, Shorts, Simd};
 use crate::threads::Threads;
 use std::ops::RangeInclusive;
+use std::sync::Mutex;
 
 /// The size of superblocks in luma samples.
 pub(super) const SUPERBLOCK: usize = 64;
@@ -265,15 +267,20 @@ fn find_similar(
 ) -> Places {
     let size = SIZE * step;
     let (rows, columns) = (plane.height.div_ceil(size), plane.width.div_ceil(size));
+    // The memory of areas is used again, because it takes long to get new one.
+    let used: Mutex<Vec<AreaRoom>> = Mutex::default();
     let found = threads.in_parallel((0..rows).collect(), |row| {
-        let Some(area) = SearchArea::new(plane, range, row * size) else {
+        let room = lock(&used).pop().unwrap_or_default();
+        let Some(area) = SearchArea::new(plane, range, row * size, room) else {
             return vec![None; columns];
         };
         let find = |column: usize| {
             let square = Square::new(plane, row * size, column * size);
             square.look_around(&area, limit((row, column)))
         };
-        (0..columns).map(find).collect()
+        let places = (0..columns).map(find).collect();
+        lock(&used).push(area.room);
+        places
     });
     Grid::from_data(0..rows, 0..columns, found.concat())
 }
@@ -284,10 +291,16 @@ struct SearchArea {
     rows: RangeInclusive<usize>,
     /// How far away the squares can be to each side.
     reach: usize,
+    room: AreaRoom,
+    stride: usize,
+}
+
+/// What an area needs so much memory for.
+#[derive(Default)]
+struct AreaRoom {
     samples: Vec<i16>,
     /// The sums of the samples in each quarter of a square that starts at a place.
     quarters: Vec<i16>,
-    stride: usize,
 }
 
 /// So many places are compared at once.
@@ -297,19 +310,22 @@ const HALF: usize = SIZE / 2;
 
 impl SearchArea {
     /// Everything that is not too far above the squares in a row, if there is anything.
-    fn new(plane: &SmallPlane, (up, reach): Range, row: usize) -> Option<Self> {
+    fn new(plane: &SmallPlane, (up, reach): Range, row: usize, mut room: AreaRoom) -> Option<Self> {
         let last = (row / SUPERBLOCK * SUPERBLOCK).checked_sub(SIZE)?;
         let rows = last.saturating_sub(up)..=last;
         // Places behind the last one are never used, but they are compared too.
         let stride = plane.width + SIZE + PLACES;
-        let mut samples = vec![0; (last + SIZE - rows.start()) * stride];
+        let AreaRoom { samples, quarters } = &mut room;
+        for list in [&mut *samples, quarters] {
+            list.clear();
+            list.resize((last + SIZE - rows.start()) * stride, 0);
+        }
         for (line, row) in samples.chunks_exact_mut(stride).zip(*rows.start()..) {
             let input = &plane.tail(row as isize, 0)[..plane.width];
             line.iter_mut().zip(input).for_each(|(output, &input)| *output = input.into());
         }
-        let mut quarters = vec![0; samples.len()];
-        add_up_quarters(&samples, stride, &mut quarters);
-        Some(SearchArea { rows, reach, samples, quarters, stride })
+        add_up_quarters(samples, stride, quarters);
+        Some(SearchArea { rows, reach, room, stride })
     }
 
     /// The lines of a square, and the sums of its quarters.
@@ -317,8 +333,8 @@ impl SearchArea {
         let first = (row - self.rows.start()) * self.stride + column;
         let quarter = |i: usize| first + i / 2 * HALF * self.stride + i % 2 * HALF;
         (
-            std::array::from_fn(|i| &self.samples[first + i * self.stride..]),
-            std::array::from_fn(|i| &self.quarters[quarter(i)..]),
+            std::array::from_fn(|i| &self.room.samples[first + i * self.stride..]),
+            std::array::from_fn(|i| &self.room.quarters[quarter(i)..]),
         )
     }
 }
@@ -808,7 +824,7 @@ mod tests {
         let original =
             image(100, 128, |row, column| 20 + noise[row * 100 + column] / (1 + column / 20));
         let plane = &original.luma.planes[0];
-        let area = SearchArea::new(plane, RANGE, 120).unwrap();
+        let area = SearchArea::new(plane, RANGE, 120, AreaRoom::default()).unwrap();
         for (row, column) in [(0, 0), (0, 30), (17, 5), (56, 44)] {
             let line = |i: usize| plane.tail((64 + i) as isize, column as isize);
             let square = std::array::from_fn(|i| std::array::from_fn(|x| line(i)[x].into()));

@@ -94,7 +94,7 @@ fn run(screen: &mut Screen) -> Result<(), String> {
         open_jpeg(&file, &mut options, !arguments.has("--no-gain-map"))
             .map_err(|error| format!("{input} cannot be read: {error}"))?
     } else {
-        read_image(&file).ok_or_else(|| wrong_format(input))?
+        read_image(file).ok_or_else(|| wrong_format(input))?
     };
     if !is_quiet {
         let (width, height, bits) = (image.width, image.height, image.bit_depth);
@@ -219,7 +219,7 @@ fn hdr_color(name: Option<&str>) -> Result<ColorInfo, String> {
 
 fn open_image(name: &str) -> Result<Image, String> {
     let data = std::fs::read(name).map_err(|error| file_error("open", name, &error))?;
-    read_image(&data).ok_or_else(|| wrong_format(name))
+    read_image(data).ok_or_else(|| wrong_format(name))
 }
 
 fn wrong_format(name: &str) -> String {
@@ -252,8 +252,8 @@ fn open_jpeg(
     jpeg::decode_with(file, &settings)
 }
 
-fn read_image(file: &[u8]) -> Option<Image> {
-    let mut reader = Reader { rest: file };
+fn read_image(mut file: Vec<u8>) -> Option<Image> {
+    let mut reader = Reader { rest: &file };
     let format = reader.word()?;
     let (mut width, mut height, mut channels, mut max) = (0, 0, 0, 0);
     match format {
@@ -278,7 +278,14 @@ fn read_image(file: &[u8]) -> Option<Image> {
     // For example 8 bits for values up to 255
     let bit_depth = (max + 1).checked_ilog2().filter(|&bits| max + 1 == 1 << bits)?;
     let pixels = if bit_depth <= 8 {
-        Pixels::U8(reader.rest.get(..count)?.to_vec())
+        // The pixels keep their memory, because it takes long to get so much new one.
+        let start = file.len() - reader.rest.len();
+        file.drain(..start);
+        file.truncate(count);
+        if file.len() < count {
+            return None;
+        }
+        Pixels::U8(file)
     } else {
         let samples = reader.rest.get(..2 * count)?.chunks_exact(2);
         Pixels::U16(samples.map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]])).collect())
