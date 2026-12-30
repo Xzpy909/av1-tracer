@@ -1,4 +1,5 @@
-//! Finds out how much noise a video loses, so that decoders can add new noise that looks alike.
+//! Finds out how much noise a video or an image loses, so that decoders can add new noise that looks
+//! alike.
 //!
 //! Noise is hard to tell from fine details, except where there is nothing else to see. So this
 //! looks at the smoothest squares for each brightness.
@@ -9,6 +10,7 @@ use crate::grain::{pattern_deviation, white_grain};
 use crate::grid::Grid;
 use crate::header::{ChromaMix, FilmGrain, ScalingCurve};
 use crate::threads::Threads;
+use std::f32::consts::PI;
 
 /// The width and height of the squares, in samples of each plane.
 const SIZE: usize = 16;
@@ -27,6 +29,10 @@ const MIN_SMOOTH: usize = 6;
 /// How much smaller the average variance of the smoothest squares is than that of all of them, if
 /// they show nothing but noise.
 const SMOOTH_FACTOR: f32 = 0.8;
+
+/// The same for the variance that got lost. It is closer to 1, because in many images, the smoothest
+/// squares are not those that have the least noise by chance.
+const LOST_FACTOR: f32 = 0.9;
 
 /// Squares with more variance than this, compared with their fine details and with the purest noise
 /// in the frame, have something else in them.
@@ -51,8 +57,17 @@ pub(super) struct Noise {
 struct PlaneNoise {
     /// What is known about the ranges of brightness with enough squares.
     levels: Vec<Level>,
-    /// How each sample depends on those before it.
-    coefficients: [f32; COEFFICIENTS],
+    /// How much samples have in common with those around them, on average for squares with a variance
+    /// of 1.
+    products: Products,
+}
+
+/// What is missing in a plane.
+struct LostNoise {
+    /// The brightness of each range, and the variance.
+    levels: Vec<(f32, f32)>,
+    /// The same as for `PlaneNoise`.
+    products: Products,
 }
 
 /// The noise in a range of brightness.
@@ -60,8 +75,17 @@ struct PlaneNoise {
 struct Level {
     brightness: f32,
     variance: f32,
-    /// The places of smooth squares in the first frame, and the sum of their fine details.
-    smooth: Vec<(usize, usize)>,
+    /// The smooth squares in the first frame.
+    smooth: Vec<Smooth>,
+    /// Whether they show nothing but noise.
+    is_pure: bool,
+}
+
+/// What is known about a smooth square.
+#[derive(Clone, Copy, Debug)]
+struct Smooth {
+    place: (usize, usize),
+    variance: f32,
     details: f32,
 }
 
@@ -102,30 +126,31 @@ impl Noise {
         };
         let bit_depth = original.bit_depth;
         for (index, noise) in self.planes.iter().enumerate() {
-            let strength = |level: &Level| {
-                let lost = (1.0 - level.share_in(&planes[index], bit_depth)).max(0.0);
-                (level.brightness, (level.variance * lost).sqrt() * self.amount)
+            let lost = noise.lost_in(&planes[index], bit_depth);
+            let strength = |&(brightness, variance): &(f32, f32)| {
+                (brightness, before_rounding(variance.sqrt() * self.amount, bit_depth))
             };
-            let strengths: Vec<(f32, f32)> = noise.levels.iter().map(strength).collect();
+            let strengths: Vec<(f32, f32)> = lost.levels.iter().map(strength).collect();
             if strengths.iter().all(|&(_, strength)| strength < MIN_DEVIATION) {
                 continue;
             }
-            let coefficients = to_integers(&noise.coefficients, grain.coefficient_shift);
-            match index {
-                0 => grain.luma_coefficients = coefficients,
-                _ => grain.chroma_coefficients[index - 1][..COEFFICIENTS]
-                    .copy_from_slice(&coefficients),
-            }
+            // Where most of the noise is still there, what is missing can be too different from noise
+            // for a filter. And if the noise was measured badly, it can grow without end.
+            let filters = [&lost.products, &noise.products, &Products::default()];
             let shifts = original.shifts(index);
-            let mut deviation = pattern_deviation(&grain, index, shifts, bit_depth);
-            // The filter can make noise grow without end if it was measured badly.
             let white = pattern_deviation(&white_grain(), index, shifts, bit_depth);
-            if !(0.5 * white..3.0 * white).contains(&deviation) {
+            let mut deviation = white;
+            for products in filters {
+                let coefficients = to_integers(&products.coefficients(), grain.coefficient_shift);
                 match index {
-                    0 => grain.luma_coefficients = Default::default(),
-                    _ => grain.chroma_coefficients[index - 1] = Default::default(),
+                    0 => grain.luma_coefficients = coefficients,
+                    _ => grain.chroma_coefficients[index - 1][..COEFFICIENTS]
+                        .copy_from_slice(&coefficients),
                 }
-                deviation = white;
+                deviation = pattern_deviation(&grain, index, shifts, bit_depth);
+                if (0.5 * white..3.0 * white).contains(&deviation) {
+                    break;
+                }
             }
             let unit = f32::from(1u16 << grain.scaling_shift) / deviation;
             let curve = strength_curve(&strengths, unit, grain.limited_range);
@@ -158,6 +183,30 @@ fn strength_curve(strengths: &[(f32, f32)], unit: f32, limited_range: bool) -> S
         }
     }
     ScalingCurve::new(&points)
+}
+
+/// Grain is rounded to whole samples. This makes it a bit stronger, but very weak grain disappears.
+/// Gives the standard deviation that leads to the wanted one, both in samples with 8 bits.
+fn before_rounding(wanted: f32, bit_depth: u8) -> f32 {
+    let wanted = wanted * unit(bit_depth);
+    // The variance of rounded noise with a normal distribution, from the first terms of a series
+    let after = |deviation: f32| {
+        let variance = deviation * deviation;
+        let term = |number: f32| {
+            let factor = 2.0 * (PI * number).powi(2);
+            (4.0 * variance + 2.0 / factor) * (-factor * variance).exp()
+        };
+        variance + 1.0 / 12.0 - term(1.0) + term(2.0) - term(3.0)
+    };
+    let (mut low, mut high) = (0.0, wanted.max(0.5));
+    for _ in 0..12 {
+        let middle = (low + high) / 2.0;
+        match after(middle) < wanted * wanted {
+            true => low = middle,
+            false => high = middle,
+        }
+    }
+    low / unit(bit_depth)
 }
 
 /// Rounds the coefficients of a filter. They have to fit into 8 bits.
@@ -196,27 +245,52 @@ impl PlaneNoise {
         let mut products = Products::default();
         let mut levels = Vec::new();
         for squares in &ranges {
-            if ratio(squares) < MAX_RATIO * lowest {
-                squares.iter().for_each(|(_, square)| products.add(square));
+            let is_pure = ratio(squares) < MAX_RATIO * lowest;
+            if is_pure {
+                squares.iter().for_each(|(_, square)| products.add(&square.rest, square.variance));
             }
-            let variance = average(squares, |square| square.details) * lowest / SMOOTH_FACTOR;
             let in_first = squares.iter().filter(|(frame, _)| *frame == 0);
+            let smooth = in_first.map(|(_, square)| {
+                let &Square { place, variance, details, .. } = square;
+                Smooth { place, variance, details }
+            });
             levels.push(Level {
                 brightness: average(squares, |square| square.brightness),
-                variance,
-                smooth: in_first.clone().map(|(_, square)| square.place).collect(),
-                details: in_first.map(|(_, square)| square.details).sum(),
+                variance: average(squares, |square| square.details) * lowest / SMOOTH_FACTOR,
+                smooth: smooth.collect(),
+                is_pure,
             });
         }
-        PlaneNoise { levels, coefficients: products.coefficients() }
+        PlaneNoise { levels, products }
     }
-}
 
-impl Level {
-    /// How much of the noise is still there after encoding.
-    fn share_in(&self, samples: &Grid<u16>, bit_depth: u8) -> f32 {
-        let details = |&place: &(usize, usize)| fine_details(&rest_of(samples, place, bit_depth).0);
-        self.smooth.iter().map(details).sum::<f32>() / self.details.max(f32::MIN_POSITIVE)
+    /// Compares the first frame with what it is after encoding.
+    fn lost_in(&self, samples: &Grid<u16>, bit_depth: u8) -> LostNoise {
+        let mut kept = Products::default();
+        let level = |level: &Level| {
+            let (mut before, mut details_before) = (0.0, 0.0);
+            let (mut after, mut details_after) = (0.0, 0.0);
+            for square in &level.smooth {
+                let (rest, variance) = rest_of(samples, square.place, bit_depth);
+                before += square.variance;
+                details_before += square.details;
+                after += variance;
+                details_after += fine_details(&rest);
+                if level.is_pure {
+                    kept.add(&rest, square.variance);
+                }
+            }
+            if level.smooth.is_empty() {
+                return (level.brightness, level.variance);
+            }
+            // Coarse noise survives more often than fine noise. And where there is something else than
+            // noise, not everything that gets lost should be replaced by noise.
+            let lost = (before - after) / level.smooth.len() as f32 / LOST_FACTOR;
+            let lost_noise = level.variance * (1.0 - details_after / details_before);
+            (level.brightness, lost.min(lost_noise).max(0.0))
+        };
+        let levels = self.levels.iter().map(level).collect();
+        LostNoise { levels, products: self.products.without(&kept) }
     }
 }
 
@@ -306,32 +380,47 @@ fn neighbors() -> impl Iterator<Item = (usize, isize)> {
 }
 
 /// How much samples have in common with others at each distance: down by up to `LAG` rows, and up to
-/// `2 * LAG` columns to each side.
-#[derive(Default)]
-struct Products([[f32; 4 * LAG + 1]; LAG + 1]);
+/// `2 * LAG` columns to each side. These are sums for some squares.
+#[derive(Clone, Debug, Default)]
+struct Products {
+    sums: [[f32; 4 * LAG + 1]; LAG + 1],
+    count: usize,
+}
 
 impl Products {
-    fn add(&mut self, square: &Square) {
-        for (down, products) in self.0.iter_mut().enumerate() {
+    /// Adds a square without its average and slope, as if the original had a variance of 1.
+    fn add(&mut self, rest: &[f32; AREA], variance: f32) {
+        self.count += 1;
+        for (down, products) in self.sums.iter_mut().enumerate() {
             for (x, product) in products.iter_mut().enumerate() {
                 let right = x as isize - 2 * LAG as isize;
                 let start = right.min(0).unsigned_abs();
                 let length = SIZE - right.unsigned_abs();
                 let mut sum = 0.0;
                 for row in 0..SIZE - down {
-                    let from = &square.rest[row * SIZE + start..][..length];
+                    let from = &rest[row * SIZE + start..][..length];
                     let to = (row + down) * SIZE + start.wrapping_add_signed(right);
-                    let to = &square.rest[to..][..length];
+                    let to = &rest[to..][..length];
                     sum += from.iter().zip(to).map(|(a, b)| a * b).sum::<f32>();
                 }
-                *product += sum / ((SIZE - down) * length) as f32 / square.variance;
+                *product += sum / ((SIZE - down) * length) as f32 / variance;
             }
         }
     }
 
+    /// What is left without the average of others.
+    fn without(&self, others: &Products) -> Products {
+        let mut left = self.clone();
+        let share = self.count as f32 / others.count.max(1) as f32;
+        for (sum, other) in left.sums.iter_mut().flatten().zip(others.sums.iter().flatten()) {
+            *sum -= other * share;
+        }
+        left
+    }
+
     fn at(&self, down: isize, right: isize) -> f32 {
         let (down, right) = if down < 0 { (-down, -right) } else { (down, right) };
-        self.0[down as usize][(right + 2 * LAG as isize) as usize]
+        self.sums[down as usize][(right + 2 * LAG as isize) as usize]
     }
 
     /// Finds the filter that predicts samples best from the ones before them.
@@ -434,6 +523,46 @@ mod tests {
         }
     }
 
+    /// Weak grain of 8-bit frames would be too strong, because it is rounded.
+    #[test]
+    fn rounding_changes_the_strength() {
+        let mut random = Random::new(1);
+        let normal: Vec<f32> = (0..40_000)
+            .map(|_| (0..12).map(|_| random.below(1001)).sum::<usize>() as f32 / 1000.0 - 6.0)
+            .collect();
+        for wanted in [0.2, 0.3, 0.5, 1.0, 3.0] {
+            for bit_depth in [8, 10] {
+                let (deviation, unit) = (before_rounding(wanted, bit_depth), unit(bit_depth));
+                let rounded = normal.iter().map(|value| (value * deviation * unit).round() / unit);
+                let variance = rounded.map(|value| value * value).sum::<f32>();
+                let found = (variance / normal.len() as f32).sqrt();
+                assert!((found / wanted - 1.0).abs() < 0.05, "{found} instead of {wanted}");
+            }
+        }
+        assert!(before_rounding(0.0, 8) < 0.15);
+    }
+
+    /// Encoding often removes only fine noise. The rest must not be added again.
+    #[test]
+    fn coarse_noise_that_is_left_is_not_added() {
+        let mut random = Random::new(1);
+        // Each number is for 4x4 samples, or 1 brightness level with 8 bits.
+        let coarse: Vec<u16> = (0..64 * 128).map(|_| 4 * random.below(6) as u16).collect();
+        let [noisy, left] = [1.0, 0.0].map(|strength| {
+            let frame = noisy_frame([strength; 2]);
+            let mut planes: Vec<Vec<u16>> =
+                frame.planes().map(|plane| plane.rows().flatten().copied().collect()).collect();
+            for (i, sample) in planes[0].iter_mut().enumerate() {
+                *sample += coarse[i / 512 / 4 * 128 + i % 512 / 4];
+            }
+            let planes: Vec<&[u16]> = planes.iter().map(Vec::as_slice).collect();
+            let (layout, color) = (ChromaLayout::Yuv420, ColorInfo::default());
+            Frame::new(512, 256, 10, layout, color, &planes).unwrap()
+        });
+        let found = strength(&missing_noise(&noisy, &left, 100), 0, 110);
+        assert!((found - 1.0).abs() < 0.15, "{found} instead of 1");
+    }
+
     #[test]
     fn nothing_is_added_without_a_loss() {
         let (noisy, smooth) = (noisy_frame([2.0, 1.0]), noisy_frame([0.0; 2]));
@@ -457,8 +586,7 @@ mod tests {
                 }
             }
             let variance = rest.iter().map(|value| value * value).sum::<f32>() / AREA as f32;
-            let (place, brightness, details) = ((0, 0), 100.0, 1.0);
-            products.add(&Square { place, brightness, variance, details, rest });
+            products.add(&rest, variance);
         }
         let coefficients = products.coefficients();
         assert!((coefficients[COEFFICIENTS - 1] - 0.5).abs() < 0.05, "{coefficients:?}");

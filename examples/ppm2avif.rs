@@ -23,12 +23,13 @@ use std::time::Instant;
 const NAME: &str = "ppm2avif";
 
 /// All options, and whether there is a value behind them.
-const OPTIONS: [(&str, bool); 9] = [
+const OPTIONS: [(&str, bool); 10] = [
     ("--quality", true),
     ("--lossless", false),
     ("--speed", true),
     ("--420", false),
     ("--bits", true),
+    ("--grain", true),
     ("--hdr", true),
     ("--hdr-color", true),
     ("--no-gain-map", false),
@@ -47,6 +48,7 @@ Picture
   --420               Smaller files, but colored edges get blurry. JPEG files keep
                       their own layout, which is often this one
   --bits 8|10|12      Bits per sample. Default: as the input
+  --grain 0-100       Percent of the lost noise that viewers add. Default: 0
 
 HDR screens
   The gain map of a JPEG photo (Ultra HDR, iPhone) is kept
@@ -84,6 +86,9 @@ fn run(screen: &mut Screen) -> Result<(), String> {
         options.layout = Some(ChromaLayout::Yuv420);
     }
     options.bit_depth = arguments.bits()?;
+    if let Some(grain) = arguments.number("--grain", 0..=100)? {
+        options.film_grain = grain;
+    }
     let is_quiet = arguments.has("--quiet");
     let [input, output] = arguments.input_and_output(NAME)?;
 
@@ -177,7 +182,12 @@ fn show_facts(
         (false, 100) => "quality 100 (not lossless)".to_string(),
         (false, quality) => format!("quality {quality}"),
     };
-    screen.fact("Settings", &format!("{quality}, speed {}", options.speed));
+    let grain = match options.film_grain {
+        0 => String::new(),
+        _ if format.is_lossless => String::new(),
+        percent => format!(", film grain {percent} %"),
+    };
+    screen.fact("Settings", &format!("{quality}, speed {}{grain}", options.speed));
     let content = match content {
         ImageContent::Photo => "photo",
         ImageContent::FormerJpeg => "photo that was a JPEG before",

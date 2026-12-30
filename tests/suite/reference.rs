@@ -2,7 +2,7 @@
 //! SVT-AV1: `cargo test -- --ignored`.
 
 use crate::encoder::{cut, encode, encode_video, ivf, noise, FORMATS};
-use crate::image_encoder::{picture, text, window};
+use crate::image_encoder::{noisy, picture, text, window};
 use crate::videos::{decode, raw_samples, video};
 use av1_tracer::avif::{self, EncodeOptions, Image};
 use av1_tracer::{ChromaLayout, Decoder, EncoderSettings, Frame, Packet};
@@ -176,7 +176,7 @@ fn encoder_with_tiles() {
 
 /// Encodes an image in all formats. FFmpeg finds it in our files, and gets the same planes as our
 /// own decoder.
-fn compare_image(name: &str, image: &Image) {
+fn compare_image(name: &str, image: &Image, film_grain: u8) {
     use ChromaLayout::*;
     // Without any loss, the planes are green, blue and red.
     let layouts = [
@@ -190,7 +190,7 @@ fn compare_image(name: &str, image: &Image) {
         for (bit_depth, ending) in [(8, ""), (10, "10le"), (12, "12le")] {
             let mut options = EncodeOptions::default();
             (options.layout, options.bit_depth) = (Some(layout), Some(bit_depth));
-            options.lossless = lossless;
+            (options.lossless, options.film_grain) = (lossless, film_grain);
             options.speed = image.width as u8 % (EncoderSettings::MAX_SPEED + 1);
             let file = avif::encode(image, &options).unwrap();
             let name = format!("{name}-{}x{}-{format}{ending}.avif", image.width, image.height);
@@ -212,14 +212,17 @@ fn compare_image(name: &str, image: &Image) {
 #[ignore = "needs ffmpeg"]
 fn encoded_images() {
     for (width, height) in [(1, 1), (33, 50), (120, 81)] {
-        compare_image("picture", &picture(width, height, 3));
+        compare_image("picture", &picture(width, height, 3), 0);
     }
     // The encoder uses palettes and copies for these.
     for (width, height, letters) in [(500, 400, 12), (800, 90, 5), (90, 500, 5), (200, 90, 1000)] {
-        compare_image("text", &text(width, height, letters));
+        compare_image("text", &text(width, height, letters), 0);
     }
     // Without any loss, it leaves the samples of these as they are.
     for (width, height) in [(330, 201), (75, 130), (142, 90)] {
-        compare_image("window", &window(width, height, 3));
+        compare_image("window", &window(width, height, 3), 0);
+    }
+    for (width, height) in [(200, 130), (97, 161)] {
+        compare_image("noisy", &noisy(width, height, 3), 100);
     }
 }

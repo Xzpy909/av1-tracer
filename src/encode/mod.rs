@@ -62,6 +62,7 @@ pub(crate) use effort::DEFAULT_SPEED;
 use effort::{Cleaning, FASTEST};
 pub(crate) use frame::filled_size;
 use frame::{encode_frame, Original, Sources};
+use grain::Noise;
 use group::{Slots, GROUP_SIZE};
 pub use hdr::{ContentLight, DolbyVision, Hdr10Plus, MasteringDisplay};
 use importance::LOOK_AHEAD;
@@ -239,9 +240,7 @@ impl Encoder {
             return Err(EncodeError::Unsupported("encoding without any loss"));
         }
         settings.bit_depth.map_or(Ok(()), check_bit_depth)?;
-        if settings.film_grain > 100 {
-            return Err(EncodeError::Invalid("the film grain must be from 0 to 100 percent"));
-        }
+        check_grain(settings.film_grain)?;
         check_speed(settings.speed)?;
         zones::check(&settings.zones)?;
         let threads = Threads::for_jobs(settings.threads);
@@ -473,22 +472,31 @@ fn order_hint(sequence: &SequenceHeader, number: usize) -> u32 {
     number as u32 & ((1 << sequence.order_hint_bits) - 1)
 }
 
+/// Settings for a single image.
+pub(crate) struct ImageSettings {
+    /// About the usual size of the steps between levels, see `step_size`. Without it, nothing gets
+    /// lost. This is not possible if the color planes are smaller than luma.
+    pub step: Option<f32>,
+    /// The same as for videos.
+    pub speed: u8,
+    /// How much of the lost noise comes back, in percent.
+    pub film_grain: u8,
+}
+
 /// Encodes a single image, like those in AVIF files. The planes have the size that `filled_size`
-/// gives. The steps between levels usually have about the size `step`, see `step_size`. Without it,
-/// nothing gets lost. This is not possible if the color planes are smaller than luma. Gives the facts
-/// about the image that a file has to repeat, and the data.
+/// gives. Gives the facts about the image that a file has to repeat, and the data.
 pub(crate) fn encode_image(
     picture: Picture,
-    step: Option<f32>,
-    speed: u8,
+    &ImageSettings { step, speed, film_grain }: &ImageSettings,
     threads: &Threads,
     progress: &ImageProgress,
 ) -> Result<(StreamInfo, Vec<u8>), EncodeError> {
     let Picture { size, bit_depth, layout, color, .. } = picture;
     check_color(layout, &color)?;
+    let has_grain = film_grain > 0 && step.is_some();
     let sequence = sequence_header(&size, bit_depth, layout, color);
     let sequence = SequenceHeader {
-        info: StreamInfo { still_picture: true, ..sequence.info },
+        info: StreamInfo { still_picture: true, film_grain: has_grain, ..sequence.info },
         reduced_still_picture: true,
         // The short header for images leaves this to the frame.
         screen_content: Choice::PerFrame,
@@ -536,9 +544,11 @@ pub(crate) fn encode_image(
             quantization = image_quantization(&sequence, quality.base, Some(change - 3.0));
         }
     }
+    quality.noise = has_grain.then(|| Noise::find(&[&original], film_grain, threads));
     let mut header = key_frame_header(&sequence, size, quality.base);
     header.segmentation = segmentation(quality.base, quality.base, bit_depth);
     header.quantization = quantization;
+    header.film_grain.seed = 1234;
     // This keeps more detail at the edges between blocks.
     header.loop_filter.sharpness = 7;
     header.intrabc = repeats.is_some();
@@ -660,6 +670,13 @@ pub(crate) fn count_superblocks(width: usize, height: usize) -> usize {
 pub(crate) fn check_speed(speed: u8) -> Result<(), EncodeError> {
     if speed > FASTEST {
         return Err(EncodeError::Invalid("the speed must be from 0 to 10"));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_grain(percent: u8) -> Result<(), EncodeError> {
+    if percent > 100 {
+        return Err(EncodeError::Invalid("the film grain must be from 0 to 100 percent"));
     }
     Ok(())
 }
@@ -1214,8 +1231,11 @@ pub(crate) mod tests {
         let original = Original::new(&frame, threads);
         let [aligned, shifted] = [0, 4].map(|start| {
             let part = part(&original.planes()[0], start, start, 256);
-            let step = Some(step_size(30, 8));
-            encode_image(part.picture, step, 7, threads, &ImageProgress::default()).unwrap().1.len()
+            let settings = ImageSettings { step: Some(step_size(30, 8)), speed: 7, film_grain: 0 };
+            encode_image(part.picture, &settings, threads, &ImageProgress::default())
+                .unwrap()
+                .1
+                .len()
         });
         assert!(aligned * 10 < shifted * 9, "{aligned} of {shifted}");
     }
@@ -1278,6 +1298,50 @@ pub(crate) mod tests {
                 }
                 let size = |packets: &[Packet]| packets.iter().map(|p| p.data.len()).sum::<usize>();
                 assert!(size(&with) < size(&without) + 200);
+            }
+        }
+    }
+
+    /// Images have a short header, and only one frame to measure the noise in.
+    #[test]
+    fn images_get_grain() {
+        let mut random = Random::new(1);
+        let threads = &Threads::new(2);
+        for bit_depth in [8, 10, 12] {
+            for layout in ALL_LAYOUTS {
+                let unit = 1 << (bit_depth - 8);
+                let frame = draw((210, 131), bit_depth, layout, |_, x, y| {
+                    (60 + (x + y) / 4 + random.below(9)) * unit
+                });
+                let encode = |film_grain: u8, step: Option<f32>| {
+                    let picture = Original::new(&frame, threads).picture;
+                    let settings = ImageSettings { step, speed: 7, film_grain };
+                    let progress = &ImageProgress::default();
+                    let (info, data) = encode_image(picture, &settings, threads, progress).unwrap();
+                    let mut decoder = Decoder::new();
+                    let decode = |decoder: &mut Decoder| {
+                        decoder.decode(&data).unwrap().pop().expect("an image has a frame")
+                    };
+                    let with = decode(&mut decoder);
+                    decoder.set_film_grain(false);
+                    (info.film_grain, data.len(), with, decode(&mut decoder))
+                };
+                let step = Some(step_size(150, bit_depth));
+                let (with, without) = (encode(100, step), encode(0, step));
+                assert!(with.0 && !without.0);
+                assert!(with.1 < without.1 + 200, "{} bytes instead of {}", with.1, without.1);
+                // The image below the grain is the same.
+                let same = |a: &Frame, b: &Frame| {
+                    a.planes()
+                        .zip(b.planes())
+                        .map(|(a, b)| a.rows().eq(b.rows()))
+                        .collect::<Vec<_>>()
+                };
+                assert!(same(&with.3, &without.2).iter().all(|&same| same));
+                assert!(same(&with.2, &without.2).iter().all(|&same| !same), "{layout:?}");
+                if layout == ChromaLayout::Yuv444 {
+                    assert!(!encode(100, None).0, "an image without any loss keeps its own noise");
+                }
             }
         }
     }
@@ -1425,13 +1489,11 @@ pub(crate) mod tests {
         });
         assert!(sizes[0] < sizes[1], "{sizes:?} for a video");
         let frame = test_frame(300, 200, 8, ChromaLayout::Yuv444);
-        let (step, threads) = (step_size(100, 8), &Threads::new(2));
+        let threads = &Threads::new(2);
         let sizes = [0, FASTEST].map(|speed| {
             let picture = Original::new(&frame, threads).picture;
-            encode_image(picture, Some(step), speed, threads, &ImageProgress::default())
-                .unwrap()
-                .1
-                .len()
+            let settings = ImageSettings { step: Some(step_size(100, 8)), speed, film_grain: 0 };
+            encode_image(picture, &settings, threads, &ImageProgress::default()).unwrap().1.len()
         });
         assert!(sizes[0] < sizes[1], "{sizes:?} for an image");
     }

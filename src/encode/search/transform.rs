@@ -342,6 +342,7 @@ impl Search<'_> {
     fn try_types(&mut self, task: &Task, number: usize, ranks: Range<usize>, limit: f32) {
         let &Task { plane, place, size, contexts: (zero_context, sign_context), .. } = task;
         let weight = self.transform_weight(plane, place, size);
+        let average_weight = self.quality.average_weights[plane];
         let types = task.has_choice().then_some(task.type_context);
         self.costs.prepare(&mut self.cdfs, size, plane, types);
         let (coder, entry) = (&mut self.coder, self.results.entry(number));
@@ -383,11 +384,14 @@ impl Search<'_> {
                 }
             };
             let class = Class::new(kind);
+            let coefficients = coder.forward.results(result);
+            let more = average_weight - 1.0;
+            let visible = visible + more * share * coefficients[0].powi(2) / SCALE;
             let choice = coder.chooser.choose(
-                coder.forward.results(result),
+                coefficients,
                 (size, class),
                 quantizer,
-                weight * share,
+                [weight * share * average_weight, weight * share],
                 &self.costs.for_transform(size, plane, class),
                 sign_context,
             );

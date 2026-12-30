@@ -186,6 +186,8 @@ pub(super) struct Quality {
     pub segment: u8,
     /// How much a squared error counts in each plane, if the weight is 1.
     pub usual_weights: [f32; 3],
+    /// How much more it counts there if the average of a transform is wrong than if its details are.
+    pub average_weights: [f32; 3],
     /// What counts more or less than the size of the steps says.
     preferences: Preferences,
     /// How much it counts on top of that if parts of luma lose contrast, and if they get more.
@@ -228,6 +230,7 @@ impl Quality {
             limits,
             segment: 0,
             usual_weights: [0, 1, 2].map(|i| usual_weights[i] * if i == 0 { luma } else { color }),
+            average_weights: average_weights(kind),
             preferences,
             contrast_weights: contrast_weights(kind),
             weights: [0.0; 3],
@@ -304,6 +307,15 @@ fn quantizers(sequence: &SequenceHeader, quantization: &Quantization) -> Vec<Qua
 pub(super) fn usual_weights(sequence: &SequenceHeader, header: &FrameHeader) -> [f32; 3] {
     let quantizers = quantizers(sequence, &header.quantization);
     [0, 1, 2].map(|plane| quantizers[plane.min(quantizers.len() - 1)].step().powi(-2))
+}
+
+/// How much more errors count in the averages of the planes than in their details.
+///
+/// People do not see well where exactly a color changes. But they see if a large area is a bit too
+/// green, and measures that compare single samples do not tell the difference.
+fn average_weights(kind: Kind) -> [f32; 3] {
+    let color = if kind.is_image() { 2.8 } else { 1.0 };
+    [1.0, color, color]
 }
 
 /// How much it counts if parts of luma have less contrast than in the source, and if they have more.

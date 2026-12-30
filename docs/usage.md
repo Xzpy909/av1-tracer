@@ -79,6 +79,12 @@ errors are fine.
 If the image has more than 12 bits, or if the options ask for smaller color planes or fewer bits,
 something still gets lost. `options.lossless` gives an error instead.
 
+Noise needs a lot of data, so most of it gets lost with lower qualities. With `options.film_grain`,
+the encoder measures it, and decoders add new noise that looks alike. With 100, it is about as strong
+as in the image, and with 50 half as strong. This keeps skies, walls and skin from looking too
+smooth, for about 150 bytes. Measures like SSIMULACRA2 compare single pixels, so they get worse with
+it. That is why the default is 0.
+
 ### Gain maps for HDR screens
 
 A file can hold a picture for normal screens and one for HDR screens. It stores the first one, and a

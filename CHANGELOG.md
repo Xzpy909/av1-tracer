@@ -7,6 +7,11 @@
 - Anime is about 6 % smaller at the same quality, and up to 28 % in still scenes. Frames that repeat
   another one are only stored once, which also saves about 10 % of the time
 - Videos need about 170 MB more memory in 1080p, because the encoder looks 16 frames further ahead
+- Images can have film grain in place of lost noise too (`--grain`). With 100, it is about as strong
+  as in the original
+- Images keep more of the weak texture in dark parts at the same size, such as leaves in front of a
+  dark wall
+- The colors of larger areas in images are more exact
 - Two passes come closer to the bitrate if a short video starts with black frames
 - Speed 10: videos take 30 to 40 % less time than with speed 9, and are 9 to 15 % larger
 - The first of two passes for a bitrate takes 10 to 15 % less time

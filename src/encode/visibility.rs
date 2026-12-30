@@ -23,11 +23,20 @@ pub(super) struct Masking {
     /// How much more errors count in smooth blocks and in those with strong texture than the power
     /// says. It goes with the square of the logarithm.
     extremes: f32,
+    /// How much more errors count in weak texture, as a power of 2. They are not just added to it
+    /// there: most of it disappears.
+    weak: f32,
+    /// This is added to it in black, and less in brighter areas. Half of it is left in dark gray, and
+    /// nothing in middle gray.
+    weak_in_dark: f32,
     /// How much less errors count in white than in middle gray, and there than in black, as a power
     /// of 2.
     light: f32,
     /// Darker areas count as if they were as bright as this. It is a sample with 8 bits.
     darkest: f32,
+    /// How much more errors count everywhere, as a power of 2. This only makes up for the other
+    /// values, so that a quality means about the same size for all kinds.
+    everywhere: f32,
 }
 
 pub(super) const VIDEO: Masking = Masking {
@@ -36,16 +45,27 @@ pub(super) const VIDEO: Masking = Masking {
     quarters: 0.5,
     surroundings: 0.0,
     extremes: 0.0,
+    weak: 0.0,
+    weak_in_dark: 0.0,
     light: 0.3,
     darkest: 0.0,
+    everywhere: 0.0,
 };
 /// For photos and drawings.
-pub(super) const PHOTO: Masking =
-    Masking { texture: 0.35, surroundings: 0.2, light: 0.265, ..VIDEO };
+pub(super) const PHOTO: Masking = Masking {
+    texture: 0.39,
+    weakest: 8.5,
+    surroundings: 0.2,
+    weak: 0.2,
+    weak_in_dark: 1.0,
+    light: 0.265,
+    everywhere: -0.12,
+    ..VIDEO
+};
 /// For photos that were a JPEG file before. The weak texture that it had is gone, so what is smooth
 /// now has to stay smooth.
 pub(super) const FORMER_JPEG: Masking =
-    Masking { weakest: 6.4, quarters: 0.8, extremes: 0.0225, ..PHOTO };
+    Masking { weakest: 4.5, quarters: 0.8, extremes: 0.0225, ..PHOTO };
 /// For images with letters and symbols.
 pub(super) const TEXT: Masking = Masking {
     texture: 0.35,
@@ -63,6 +83,7 @@ impl Masking {
     /// is about how well people see errors. PQ has only twice as many from 500 to 1000 nits, so
     /// errors are easier to see in bright areas. The same goes for the bright half of HLG, but the
     /// dark half is like SDR. In both, texture is a smaller difference between samples than in SDR.
+    /// What `PHOTO` says about weak texture was only measured for SDR.
     fn adapted_to(self, transfer: u8) -> Self {
         let darkest = match transfer {
             PQ => 0.0,
@@ -70,11 +91,15 @@ impl Masking {
             _ => return self,
         };
         Masking {
-            weakest: 0.2 * self.weakest,
+            texture: self.texture.min(0.35),
+            weakest: 0.2 * self.weakest.max(12.0),
             quarters: (self.quarters + 0.2).min(1.0 - self.surroundings),
             extremes: self.extremes + 0.02,
+            weak: 0.0,
+            weak_in_dark: 0.0,
             light: -1.6,
             darkest,
+            everywhere: 0.0,
             ..self
         }
     }
@@ -89,6 +114,17 @@ impl Masking {
     #[inline(always)]
     fn visibility(&self, variance: f32) -> f32 {
         -self.texture * self.strength(variance)
+    }
+
+    /// How close a variance is to that of weak texture: from 0 for smooth areas and strong texture to
+    /// 1 where the samples are about 3 levels away from their average.
+    #[inline(always)]
+    fn weakness(variance: f32) -> f32 {
+        /// The base 2 logarithm of that variance, and how far away from it half of the effect is
+        /// left.
+        const CENTER: f32 = 3.5;
+        const WIDTH: f32 = 1.5;
+        exp2(-((log2(variance + 1.0) - CENTER) / WIDTH).powi(2))
     }
 }
 
@@ -183,8 +219,11 @@ fn weigh_blocks<S: Simd>(
             let in_all = share * masking.visibility(variance);
             let extreme = masking.extremes * masking.strength(variance).powi(2);
             let average = (sum as f32 / 64.0).max(masking.darkest);
-            let light = masking.light * (1.0 - average / 128.0);
-            let weight = exp2(in_quarters + in_all + extreme + light);
+            let darkness = 1.0 - average / 128.0;
+            let light = masking.light * darkness;
+            let weak = masking.weak + masking.weak_in_dark * darkness.max(0.0);
+            let weak = weak * Masking::weakness(variance);
+            let weight = exp2(in_quarters + in_all + extreme + light + weak + masking.everywhere);
             results[x] = Block { weight, variance };
         }
         blocks.copy_from_slice(&results[..blocks.len()]);
@@ -285,12 +324,15 @@ mod tests {
 
     #[test]
     fn weights_go_with_the_kind_of_image() {
+        let [smooth, weak] = row(VIDEO, 4);
+        let [_, strong] = row(VIDEO, 100);
+        assert!(smooth > 1.05 * weak && weak > 1.0 && strong < 1.0);
+        // In text, weak texture hides nearly nothing. In photos, it should not disappear.
+        let text = row(TEXT, 4);
+        assert!(text[0] < 1.05 * text[1]);
         let [smooth, weak] = row(PHOTO, 4);
         let [_, strong] = row(PHOTO, 100);
-        assert!(smooth > weak && weak > 1.0 && strong < 1.0);
-        // In text, weak texture hides nearly nothing.
-        let text = row(TEXT, 4);
-        assert!(text[0] < 1.05 * text[1] && smooth > 1.1 * weak);
+        assert!(smooth < 1.1 * weak && weak > 1.0 && strong < 1.0);
         // Smooth parts of former JPEG files count more, and edges do not hide much more than
         // texture.
         assert!(row(FORMER_JPEG, 4)[0] > 1.1 * smooth);
@@ -310,8 +352,26 @@ mod tests {
         for masking in [VIDEO, PHOTO, FORMER_JPEG, TEXT] {
             let [black, gray, white] = row(masking);
             assert!(black > gray && gray > white);
-            assert!((black / gray - masking.light.exp2()).abs() < 0.001);
+            let weak = masking.weak_in_dark * Masking::weakness(0.0);
+            assert!((black / gray - (masking.light + weak).exp2()).abs() < 0.001);
         }
+    }
+
+    #[test]
+    fn weak_texture_stays_in_dark_parts() {
+        // How much more errors count in texture than in a smooth area with the same brightness
+        let ratio = |brightness: u16, change: u16| {
+            let mut picture = Grid::new(0..128, 0..128, brightness);
+            for (row, column) in (0..128).flat_map(|row| (64..128).map(move |x| (row, x))) {
+                picture[(row, column)] =
+                    brightness + change * ((row + column) as u16 % 2 * 2) - change;
+            }
+            let weights = weights(&part(&picture, 0, 0, 128), PHOTO, &Threads::new(1));
+            weights[(4, 12)] / weights[(4, 3)]
+        };
+        assert!(ratio(30, 3) > 1.2 && ratio(30, 3) > 1.3 * ratio(140, 3));
+        assert!((0.8..1.0).contains(&ratio(140, 3)));
+        assert!(ratio(30, 25) < 0.6 && ratio(140, 25) < 0.6);
     }
 
     #[test]

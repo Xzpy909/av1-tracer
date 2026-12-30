@@ -5,8 +5,8 @@ use super::write::{write_file, NewItem, NewProperty};
 use super::{GainMap, Image, Pixels};
 use crate::decoder::default_threads;
 use crate::encode::{
-    check_speed, count_superblocks, encode_image, step_size, ImageFormat, ImageProgress,
-    DEFAULT_SPEED,
+    check_grain, check_speed, count_superblocks, encode_image, step_size, ImageFormat,
+    ImageProgress, ImageSettings, DEFAULT_SPEED,
 };
 use crate::error::EncodeError;
 use crate::frame::{all_bits, Picture};
@@ -44,6 +44,12 @@ pub struct EncodeOptions {
     /// How fast to encode, from 0 to 10. With 0, files get as small as possible, and each step needs
     /// less time and a bit more data for the same quality. The default is 2.
     pub speed: u8,
+    /// How much of the noise that gets lost comes back, in percent. The file only describes it, and
+    /// decoders add new noise that looks alike. With 100, it is about as strong as in the image. This
+    /// keeps skies, walls and skin from looking too smooth, for about 150 bytes. The best scores of
+    /// measures that compare pixels need 0, which is the default. Images without any loss keep their
+    /// own noise.
+    pub film_grain: u8,
     /// How to turn the image into another version, usually for HDR screens. Programs that do not know
     /// gain maps show the image itself. Below a quality of 100, the map gets a lower quality than the
     /// image, because its errors are much harder to see.
@@ -68,6 +74,7 @@ impl Default for EncodeOptions {
             layout: None,
             bit_depth: None,
             speed: DEFAULT_SPEED,
+            film_grain: 0,
             gain_map: None,
             exif: None,
             xmp: None,
@@ -124,6 +131,7 @@ fn check(image: &Image, options: &EncodeOptions) -> Result<(), EncodeError> {
         return Err(EncodeError::Invalid("the quality must be from 0 to 100"));
     }
     check_speed(options.speed)?;
+    check_grain(options.film_grain)?;
     if options.bit_depth.is_some_and(|bit_depth| ![8, 10, 12].contains(&bit_depth)) {
         return Err(EncodeError::Invalid("a file must have 8, 10 or 12 bits per sample"));
     }
@@ -194,10 +202,11 @@ fn encode_samples<T: Copy + Default + PartialEq + Into<f32> + Sync>(
         layout => layout,
     };
     let threads = &Threads::new(options.threads);
-    let encode_planes = |planes: Vec<Grid<u16>>, format: &Format, quality: u8| {
+    let encode_planes = |planes: Vec<Grid<u16>>, format: &Format, quality: u8, film_grain: u8| {
         // The quality means the same if there are more bits in the file than in the image.
         let step = (!is_exact).then(|| step(quality, own_depth.min(bit_depth)));
-        encode_planes(image, planes, format, step, options.speed, threads, progress)
+        let settings = ImageSettings { step, speed: options.speed, film_grain };
+        encode_planes(image, planes, format, &settings, threads, progress)
     };
 
     let color = ColorInfo { full_range: true, ..ColorInfo::default() };
@@ -218,14 +227,15 @@ fn encode_samples<T: Copy + Default + PartialEq + Into<f32> + Sync>(
     };
     let format = Format { layout, bit_depth, color };
     let planes = to_planes(samples, image, &format, threads);
-    let (info, data) = encode_planes(planes, &format, options.quality)?;
+    let (info, data) = encode_planes(planes, &format, options.quality, options.film_grain)?;
     let mut properties = image_properties(image, &info);
     properties.extend(icc_profile.map(NewProperty::icc_profile));
     properties.push(NewProperty::color(&format.color));
     let mut items = vec![NewItem::new(b"av01", data, properties)];
 
     if let Some(alpha) = alpha {
-        let (info, data) = encode_planes(vec![alpha], &alpha_format, (options.quality + 100) / 2)?;
+        let quality = (options.quality + 100) / 2;
+        let (info, data) = encode_planes(vec![alpha], &alpha_format, quality, 0)?;
         let mut properties = image_properties(image, &info);
         properties.push(NewProperty::is_alpha());
         if image.premultiplied_alpha {
@@ -295,8 +305,8 @@ fn encode_map<T: Copy + Default + PartialEq + Into<f32> + Sync>(
     // Beyond this, more data for the map brings much less than more data for the image.
     let quality = (u32::from(options.quality) * 3 / 4) as u8;
     let step = (!is_exact).then(|| step(quality, bit_depth));
-    let (info, data) =
-        encode_planes(image, planes, &format, step, options.speed, threads, progress)?;
+    let settings = ImageSettings { step, speed: options.speed, film_grain: 0 };
+    let (info, data) = encode_planes(image, planes, &format, &settings, threads, progress)?;
     let mut properties = image_properties(image, &info);
     properties.push(NewProperty::color(&color));
     Ok(NewItem { is_hidden: true, ..NewItem::new(b"av01", data, properties) })
@@ -306,14 +316,13 @@ fn encode_planes(
     image: &Image,
     planes: Vec<Grid<u16>>,
     &Format { layout, bit_depth, color }: &Format,
-    step: Option<f32>,
-    speed: u8,
+    settings: &ImageSettings,
     threads: &Threads,
     progress: &ImageProgress,
 ) -> Result<(StreamInfo, Vec<u8>), EncodeError> {
     let size = FrameSize::new(image.width as usize, image.height as usize);
     let picture = Picture::from_planes(size, bit_depth, layout, color, planes);
-    encode_image(picture, step, speed, threads, progress)
+    encode_image(picture, settings, threads, progress)
 }
 
 /// The bits per sample of an image, as far as a file can store them.

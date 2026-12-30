@@ -35,6 +35,17 @@ pub fn text(width: u32, height: u32, letters: u32) -> Image {
     Image::srgb(width, height, 3, (0..width * height).flat_map(pixel).collect())
 }
 
+/// The first channels of a picture that gets more yellow to the right and more transparent to the
+/// bottom, with noise like that of old films.
+pub fn noisy(width: u32, height: u32, channels: usize) -> Image {
+    let Pixels::U16(noise) = noise(width, height, 1, 4).pixels else { unreachable!() };
+    let pixel = |(&noise, i): (&u16, u32)| {
+        let (x, y, noise) = ((i % width / 4) as u8, (i / width) as u8, noise as u8);
+        [60 + x + noise, 60 + x + noise, 140 - x + noise, 255 - y].into_iter().take(channels)
+    };
+    Image::srgb(width, height, channels as u32, noise.iter().zip(0..).flat_map(pixel).collect())
+}
+
 fn options(quality: u8) -> EncodeOptions {
     let mut options = EncodeOptions::default();
     options.quality = quality;
@@ -411,6 +422,31 @@ fn more_bits() {
     }
 }
 
+/// Lost noise can come back as grain that is as strong. It is only for colors.
+#[test]
+fn film_grain() {
+    let image = noisy(256, 192, 4);
+    // The differences between neighbors only show the noise.
+    let strength = |image: &Image| {
+        let greens: Vec<f32> = samples(image).chunks_exact(4).map(|p| p[1].into()).collect();
+        let squares =
+            greens.windows(2).map(|pair| (pair[0] - pair[1]).powi(2)).filter(|&s| s < 1e3);
+        (squares.sum::<f32>() / greens.len() as f32 / 2.0).sqrt()
+    };
+    let decoded = [0, 50, 100].map(|film_grain| {
+        let mut options = options(40);
+        options.film_grain = film_grain;
+        avif::decode(&avif::encode(&image, &options).unwrap()).unwrap()
+    });
+    let wanted = strength(&image);
+    let [without, half, full] = decoded.each_ref().map(|image| strength(image) / wanted);
+    assert!(without < 0.3 && (0.4..0.7).contains(&half), "{without}, {half}");
+    assert!((0.85..1.15).contains(&full), "{full}");
+    let alpha =
+        |image: &Image| samples(image).chunks_exact(4).map(|pixel| pixel[3]).collect::<Vec<_>>();
+    assert!(alpha(&decoded[0]) == alpha(&decoded[2]));
+}
+
 #[test]
 fn wrong_input() {
     let good = picture(4, 3, 3);
@@ -440,6 +476,9 @@ fn wrong_input() {
     assert!(is_invalid(&good, &options));
     options = default.clone();
     options.bit_depth = Some(9);
+    assert!(is_invalid(&good, &options));
+    options = default.clone();
+    options.film_grain = 101;
     assert!(is_invalid(&good, &options));
     options = default;
     options.exif = Some(b"something else".to_vec());

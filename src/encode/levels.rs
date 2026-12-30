@@ -158,22 +158,23 @@ impl LevelChooser {
     }
 
     /// Finds levels that make the sum of the squared error and the cost of their bits small.
-    /// `weight` says how much the error counts. Returns nothing if all coefficients are close to
-    /// zero.
+    /// `weights` say how much the error counts, for the first coefficient and for all others. Returns
+    /// nothing if all coefficients are close to zero.
     #[inline(always)]
     pub fn choose(
         &mut self,
         coefficients: &[f32],
         (size, class): (TxSize, Class),
         quantizer: &Quantizer,
-        weight: f32,
+        weights: [f32; 2],
         costs: &TransformCosts,
         sign_context: usize,
     ) -> Option<Choice> {
-        let kinds = quantizer.steps.map(|step| {
-            let step = step as f32;
-            Kind { inverse: 1.0 / step, price: step * step * weight / (SCALE * PART_PRICE) }
-        });
+        let kind = |i: usize| {
+            let step = quantizer.steps[i] as f32;
+            Kind { inverse: 1.0 / step, price: step * step * weights[i] / (SCALE * PART_PRICE) }
+        };
+        let kinds = [kind(0), kind(1)];
         let first_sign = costs.signs[sign_context][usize::from(coefficients[0] < 0.0)] - BIT;
         let places = Places::new(size, class);
         let task = Task { coefficients, size, class, places, costs, first_sign };
