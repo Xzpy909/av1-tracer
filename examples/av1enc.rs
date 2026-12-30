@@ -666,6 +666,11 @@ impl Results {
             );
             screen.line(line.trim_end());
         }
+        let encoded: usize = self.layers.iter().map(|layer| layer.frames).sum();
+        if encoded < self.frames {
+            let count = self.frames - encoded;
+            screen.line(&format!("Repeated    {count:5}  look the same as another frame"));
+        }
     }
 }
 

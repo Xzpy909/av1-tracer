@@ -172,10 +172,10 @@ for packet in encoder.finish()? {
 writer.finish()?;
 ```
 
-`packet.frame` is the frame that a decoder gets from the packet. Most packets come some frames later,
-because the encoder looks at what follows. `encoder.progress()` counts the frames that are ready, and
-`packet.contents` tells how much data each of them needs. There is a key frame at the start of each new scene, and
-at least every `settings.key_distance` frames.
+`packet.frame` is the frame that a decoder gets from the packet. Packets come at least 33 frames
+later, because the encoder looks at what follows. `encoder.progress()` counts the frames that are
+ready, and `packet.contents` tells how much data each of them needs. There is a key frame at the start
+of each new scene, and at least every `settings.key_distance` frames.
 
 Videos have at least 10 bits per sample. This makes them about 5 % smaller at the same quality, even
 if the frames have only 8 bits, because less is lost by rounding. If a player needs 8 bits, set
@@ -185,6 +185,10 @@ Screen recordings use the same tools as screenshots: palettes, and copies of rep
 frames. The encoder checks each frame for text and other sharp shapes, so there is nothing to set.
 This makes them 1 to 21 % smaller at the same quality. If the check is ever wrong, set
 `settings.screen_content`.
+
+Cartoons and anime often show a drawing two or three times. Such frames are only stored once if they
+look the same, and things that stay on the screen for longer get more data when they are new. This
+works for all videos, so there is nothing to set for it.
 
 Noise needs a lot of data, so most of it gets lost. With `settings.film_grain`, the encoder measures
 it, and decoders add new noise that looks alike. This brings back the look of dark scenes and old

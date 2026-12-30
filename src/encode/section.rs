@@ -11,10 +11,11 @@ use super::grain::Noise;
 use super::group::{self, PlannedFrame, References, Slots, Step, BASE_LEVEL, GROUP_SIZE};
 use super::hdr;
 use super::headers;
-use super::importance::{self, Comparison, Importance};
+use super::importance::{self, Comparison, Importance, Later};
 use super::palette::has_sharp_shapes;
 use super::quality::{nearest_quantizer, segmentation, step_size, FrameQuality, WEIGHT_SIZE};
 use super::repeats::Repeats;
+use super::same::{looks_same, similarity};
 use super::visibility;
 use super::zones::count_until_edge;
 use super::{key_frame_header, order_hint, EncodedFrame, EncoderSettings, Packet, Progress};
@@ -24,6 +25,12 @@ use crate::header::{skip_mode_references, FilmGrain, FrameHeader, FrameType, Seq
 use crate::obu::ObuKind;
 use crate::threads::{Job, Threads};
 use std::sync::{Arc, OnceLock};
+
+/// Frames that are further away help to remove noise too. This is the distance between them.
+const FAR_STEP: usize = 5;
+
+/// So many of them help on each side of a frame, unless that is a key frame.
+const MOST_FAR_PAIRS: usize = 3;
 
 /// Some frames of a video that are encoded together, and what is known about them.
 pub(super) struct Section {
@@ -140,8 +147,13 @@ impl Section {
         }
         let section = Arc::new(self);
         let importance = section.start_importance(0, is_started, threads);
+        // Decoders show a key frame only once.
+        let follows_key = slots.find(section.first_number - 1).0.is_key();
+        let steps = group::without_repeats(group::steps(count), |place, other| {
+            !(other == 0 && follows_key) && section.looks_same(place, other)
+        });
         let mut parts = Vec::new();
-        for step in group::steps(count) {
+        for step in steps {
             parts.push(match step {
                 Step::Encode { level, is_reference: false, .. } if section.skips_leaves => {
                     section.progress.add_frame();
@@ -171,6 +183,11 @@ impl Section {
                 }
                 Step::Show { index } => {
                     let (frame, slot) = slots.find(section.first_number + index);
+                    Part::ShownAgain(frame, slot)
+                }
+                Step::Repeat { place } => {
+                    section.progress.add_frame();
+                    let (frame, slot) = slots.find(section.first_number + place - 1);
                     Part::ShownAgain(frame, slot)
                 }
             });
@@ -229,20 +246,67 @@ impl Section {
         let (section, same) = (self.clone(), self.clone());
         let is_ready = move || !is_started || same.comparison.get().is_some();
         threads.start(self.rank(0), is_ready, move |threads| {
-            let goes_on = section.scene_length - first > section.group_length(first);
             let comparison = section.comparison.get_or_init(|| section.compare(first, threads));
-            let is_new = section.importance.set(comparison.importance(goes_on)).is_ok();
+            let later = section.look_further(first, threads);
+            let is_new = section.importance.set(comparison.importance(later.as_ref())).is_ok();
             debug_assert!(is_new);
         })
     }
 
+    /// The frame before the one with this index.
+    fn frame_before(&self, index: usize) -> &Original {
+        let before = if index > 0 { self.frames.get(index - 1) } else { self.earlier.last() };
+        before.expect("a video starts with a key frame")
+    }
+
+    /// Whether a frame can be shown in place of another one. These are places in the group, see
+    /// `Step::Repeat`.
+    fn looks_same(&self, place: usize, other: usize) -> bool {
+        // The differences should not be easier to see than what gets lost anyway. The film grain
+        // would stand still.
+        let limit = (0.3 * self.step).min(3.0);
+        let frames = [place, other].map(|place| self.frame_before(place));
+        self.settings.film_grain == 0
+            && looks_same(frames[0], frames[1], limit)
+            && !self.moves_slowly(place, other)
+    }
+
+    /// Whether two frames that look the same are part of a slow movement or a slow fade. These should
+    /// not stop for some frames and then jump. Something slow goes on for longer, while noise is
+    /// different in other frames.
+    fn moves_slowly(&self, place: usize, other: usize) -> bool {
+        /// Frames up to so many places away show how it goes on.
+        const DISTANCE: usize = 8;
+        let (first, last) = (place.min(other), place.max(other));
+        let (before, end) = (first.saturating_sub(DISTANCE), self.scene_length);
+        let after = (last + DISTANCE).min(end).min(self.frames.len());
+        // The two frames themselves would always seem to be similar.
+        let others = match (before < first, last < after) {
+            (true, true) => [after, before],
+            (true, false) => [first - 1, before],
+            (false, true) => [after, last + 1],
+            (false, false) => return false,
+        };
+        let [change, others] =
+            [[last, first], others].map(|places| places.map(|place| self.frame_before(place)));
+        // In small frames there is less noise that cancels out.
+        let count = change[0].luma.planes[2].width * change[0].luma.planes[2].height;
+        similarity(change, others) > 0.15 + 3.0 / (count as f32).sqrt()
+    }
+
     /// Finds out how the frames of a group depend on each other, and on the one before them.
     fn compare(&self, first: usize, threads: &Threads) -> Comparison {
-        let before = if first > 0 { self.frames.first() } else { self.earlier.last() };
         let group = self.frames.iter().skip(first).take(self.group_length(first));
         let frames: Vec<&Original> =
-            before.into_iter().chain(group).map(|frame| &**frame).collect();
+            std::iter::once(self.frame_before(first)).chain(group.map(|frame| &**frame)).collect();
         Comparison::new(&frames, self.step, threads)
+    }
+
+    /// Finds out how the scene goes on after a group.
+    fn look_further(&self, first: usize, threads: &Threads) -> Option<Later> {
+        let end = first + self.group_length(first);
+        let around = [first, end].map(|index| self.frame_before(index));
+        Later::new(around, &self.frames[end..], self.scene_length - end, self.step, threads)
     }
 
     /// Chooses how well the parts of a frame should look. `position` is that in the group, and the
@@ -271,27 +335,40 @@ impl Section {
         FrameQuality::new(step, weights, bit_depth)
     }
 
-    /// Removes noise from a frame with the help of those around it, if there are some.
-    fn clean(&self, index: usize, quantizer: u8, threads: &Threads) -> Option<Original> {
+    /// Removes noise from a frame with the help of others from the same scene, if there are some.
+    fn clean(&self, index: usize, level: usize, base: u8, threads: &Threads) -> Option<Original> {
         let original = &self.frames[index];
         let Cleaning { reach, rings } = Cleaning::new(self.settings.speed);
-        // Only frames from the same scene show the same.
-        let mut others: Vec<&Original> = Vec::new();
+        let mut before: Vec<&Original> = Vec::new();
         let mut is_first = original.starts_scene;
-        for other in self.earlier.iter().chain(self.frames.iter().take(index)).rev() {
-            if is_first || others.len() == reach {
+        for other in self.earlier.iter().chain(&self.frames[..index]).rev() {
+            if is_first {
                 break;
             }
             is_first = other.starts_scene;
-            others.push(other);
+            before.push(other);
         }
-        let after = self.frames.iter().skip(index + 1).take(reach);
-        others.extend(after.take_while(|other| !other.starts_scene).map(|other| &**other));
-        if others.is_empty() {
+        let after = self.frames[index + 1..].iter().take_while(|other| !other.starts_scene);
+        let after: Vec<&Original> = after.map(|other| &**other).collect();
+        let close: Vec<&Original> = [&before, &after]
+            .into_iter()
+            .flat_map(|frames| frames.iter().take(reach))
+            .copied()
+            .collect();
+        if close.is_empty() {
             return None;
         }
-        let step = step_size(quantizer, original.picture.bit_depth);
-        Some(clean(original, &others, step, rings, threads))
+        let [before, after] = [before, after]
+            .map(|frames| frames.into_iter().skip(reach).skip(FAR_STEP - 1).step_by(FAR_STEP));
+        let far = match level {
+            // Most frames of the scene depend on this one, so it should be their average.
+            0 => (Vec::new(), after.collect()),
+            // Slow changes only cancel each other out if there are as many frames on both sides.
+            _ => before.zip(after).take(MOST_FAR_PAIRS).unzip(),
+        };
+        let far: [Vec<&Original>; 2] = [far.0, far.1];
+        let step = step_size(base, original.picture.bit_depth);
+        Some(clean(original, &close, &far, step, rings, threads))
     }
 
     /// Whether a frame should use the tools for screen recordings. This looks at the frame as it was
@@ -323,7 +400,7 @@ impl Section {
         let sequence = &self.sequence;
         let mut quality = self.choose_quality(0, 0, 0, threads);
         quality.noise = self.find_noise(threads);
-        let cleaned = self.clean(0, quality.base, threads);
+        let cleaned = self.clean(0, 0, quality.base, threads);
         let original = cleaned.as_ref().unwrap_or(&self.frames[0]);
         let is_screen = self.is_screen(0, threads);
         let repeats = if is_screen { Repeats::find(original, threads) } else { None };
@@ -365,7 +442,9 @@ impl Section {
         let sequence = &self.sequence;
         // Not many others depend on frames of higher levels.
         let is_cleaned = frame.level <= BASE_LEVEL;
-        let cleaned = is_cleaned.then(|| self.clean(frame.index, quality.base, threads)).flatten();
+        let cleaned = is_cleaned
+            .then(|| self.clean(frame.index, frame.level, quality.base, threads))
+            .flatten();
         let original = cleaned.as_ref().unwrap_or(&self.frames[frame.index]);
         let order_hint = order_hint(sequence, self.first_number + frame.index);
         let order_hints = references

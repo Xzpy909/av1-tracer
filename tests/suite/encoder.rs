@@ -426,7 +426,9 @@ fn wrong_input() {
 #[test]
 fn packets_tell_what_they_contain() {
     let frames = decode(video("inter.ivf")).unwrap();
-    let frames: Vec<Frame> = (0..20).map(|i| frames[i % frames.len()].clone()).collect();
+    // With all 8 of them, those at the start, in the middle and at the end of the group would be the
+    // same, and only the first one would have data.
+    let frames: Vec<Frame> = (0..20).map(|i| frames[i % 7].clone()).collect();
     let mut encoder = Encoder::new(settings(100)).unwrap();
     let progress = encoder.progress();
     assert!(encoder.info().is_none());

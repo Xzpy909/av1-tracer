@@ -506,19 +506,23 @@ impl Budget {
     fn compare(&self, done: usize) -> (Vec<[f64; 2]>, [f64; 2]) {
         /// So many scenes count for the expected sizes.
         const TRUST: f64 = 2.0;
+        /// Parts that need much less than this share of the average data say nothing about others.
+        const SMALL: f64 = 0.1;
+        let small = SMALL * self.wanted / self.frames as f64;
         // The logarithm of the ratio of each scene, and how much is known about it
         let mut scenes = Vec::new();
         let (mut sums, mut weights) = ([0.0; 2], [TRUST; 2]);
         for scene in self.scenes.windows(2).take_while(|scene| scene[0] < done) {
-            let (mut real, mut expected, mut counts) = ([0.0; 2], [0.0; 2], [0.0; 2]);
+            let (mut real, mut expected, mut counts) = ([1.0; 2], [1.0; 2], [0.0; 2]);
             for i in scene[0]..scene[1].min(done) {
                 let kind = self.done[i].kind();
-                real[kind] += f64::from(self.done[i].size);
-                expected[kind] += self.expected[i];
+                let small = small * self.done[i].count as f64;
+                real[kind] += f64::from(self.done[i].size) + small;
+                expected[kind] += self.expected[i] + small;
                 counts[kind] += 1.0;
             }
             let found = [0, 1].map(|kind| {
-                let ratio = (real[kind] + 1.0) / (expected[kind] + 1.0);
+                let ratio = real[kind] / expected[kind];
                 // The sections of a scene are often wrong in the same way.
                 (ratio.ln(), counts[kind] / (counts[kind] + 1.0))
             });
@@ -685,6 +689,19 @@ mod tests {
         // Errors in both directions make up for each other.
         let (_, size) = play(&settings, &analysis, |i| if i % 2 == 0 { 0.8 } else { 1.2 });
         assert!((size - 1.0).abs() < 0.03, "{size}");
+    }
+
+    /// Black frames have the same size at all qualities. This does not mean that others need less
+    /// data than expected.
+    #[test]
+    fn tiny_parts_do_not_matter() {
+        let mut analysis = analysis(300_000);
+        let tiny = 1..4;
+        analysis.sections[tiny.clone()].iter_mut().for_each(|section| section.size = 100.0);
+        let real = |i| if tiny.contains(&i) { 0.2 } else { 1.0 };
+        let (steps, size) = play(&EncoderSettings::default(), &analysis, real);
+        assert!((size - 1.0).abs() < 0.03, "{size}");
+        assert!(steps.iter().all(|step| (step / steps[0] - 1.0).abs() < 0.08), "{steps:?}");
     }
 
     /// The rest of the video makes up for zones.

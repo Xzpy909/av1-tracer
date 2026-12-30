@@ -33,6 +33,7 @@ mod quantizer;
 mod rate;
 mod repeats;
 mod restoration;
+mod same;
 mod scenes;
 mod search;
 mod section;
@@ -62,6 +63,7 @@ pub(crate) use frame::filled_size;
 use frame::{encode_frame, Original, Sources};
 use group::{Slots, GROUP_SIZE};
 pub use hdr::{ContentLight, DolbyVision, Hdr10Plus, MasteringDisplay};
+use importance::LOOK_AHEAD;
 use incoming::{Copies, NewFrame};
 use motion::guess_motion;
 use palette::few_colors;
@@ -159,7 +161,8 @@ pub struct Packet {
     pub frame: Frame,
     /// The frames whose data is in here. This is not always one: some frames are needed for others
     /// before they are shown. They are in an earlier packet then, and their own has only a few
-    /// bytes.
+    /// bytes. The same goes for frames that look like the one before or after them, because decoders
+    /// just show that one again.
     pub contents: Vec<EncodedFrame>,
 }
 
@@ -337,7 +340,8 @@ impl Encoder {
     fn take_in(&mut self, packets: &mut Vec<Packet>) -> Result<(), EncodeError> {
         let Some(new) = self.incoming.pop_front() else { return Ok(()) };
         self.waiting.push_back(Arc::new(new.finish()));
-        while self.waiting.len() > GROUP_SIZE + Cleaning::new(self.settings.speed).reach {
+        let Cleaning { reach, .. } = Cleaning::new(self.settings.speed);
+        while self.waiting.len() > GROUP_SIZE + LOOK_AHEAD + reach {
             self.start_next()?;
         }
         self.finish_work(self.most_in_work(), packets);
@@ -1376,6 +1380,39 @@ pub(crate) mod tests {
         // The second packet is for the last frame. It can improve what the first one left over.
         assert!(sizes[1] < sizes[0] / 50, "{sizes:?}");
         assert!(sizes[2..].iter().sum::<usize>() < 330, "{sizes:?}");
+    }
+
+    /// Something that moves only with every third frame, like many drawings. The others repeat the
+    /// one before, with a bit of noise.
+    #[test]
+    fn repeated_frames_are_only_shown_again() {
+        let mut random = Random::new(1);
+        for (bit_depth, layout) in [8, 10, 12, 10].into_iter().zip(ALL_LAYOUTS) {
+            let pictures = test_video((130, 70), bit_depth, layout, 12);
+            let noise = 1 << (bit_depth - 8);
+            let mut frame = |i: usize| {
+                let planes = pictures[i / 3].planes().map(|plane| {
+                    let samples = plane.rows().flatten().map(|sample| {
+                        (sample + random.below(noise + 1) as u16).min((1 << bit_depth) - 1)
+                    });
+                    samples.collect::<Vec<u16>>()
+                });
+                let planes: Vec<Vec<u16>> = planes.collect();
+                let planes: Vec<&[u16]> = planes.iter().map(Vec::as_slice).collect();
+                let color = ColorInfo::default();
+                Frame::new(130, 70, bit_depth, layout, color, &planes).unwrap()
+            };
+            let frames: Vec<Frame> = (0..36).map(&mut frame).collect();
+            let count = |film_grain: u8| {
+                let settings = EncoderSettings { speed: 8, film_grain, ..settings(90) };
+                let packets = check(&frames, settings);
+                packets.iter().map(|packet| packet.contents.len()).sum::<usize>()
+            };
+            let count = [0, 50].map(count);
+            assert!((12..20).contains(&count[0]), "{layout:?}: {count:?}");
+            // The grain would stand still.
+            assert_eq!(count[1], frames.len(), "{layout:?}");
+        }
     }
 
     #[test]

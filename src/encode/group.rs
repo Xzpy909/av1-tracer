@@ -32,6 +32,9 @@ pub(super) enum Step {
     Encode { index: usize, level: usize, is_shown: bool, is_reference: bool },
     /// Shows a frame that was encoded before.
     Show { index: usize },
+    /// Shows another frame in place of one that looks the same. Its place in the group is one more
+    /// than the index, and 0 stands for the frame before the group.
+    Repeat { place: usize },
 }
 
 /// The steps for a group of frames, whose indices start at zero.
@@ -49,6 +52,39 @@ pub(super) fn steps(count: usize) -> Vec<Step> {
         steps.push(Step::Show { index });
     }
     steps
+}
+
+/// Leaves out frames that look the same as the closest reference frame before or after them, as long
+/// as that is encoded earlier. Only the last frame of a group always stays. `looks_same` gets the
+/// places of a frame and of the other one, see `Step::Repeat`.
+pub(super) fn without_repeats(
+    steps: Vec<Step>,
+    looks_same: impl Fn(usize, usize) -> bool,
+) -> Vec<Step> {
+    // The places of the reference frames, and those of repeated frames with what they look like.
+    let (mut stored, mut repeats) = (vec![0], Vec::new());
+    let find_step = |step: Step| match step {
+        Step::Encode { index, level, is_shown, is_reference } => {
+            let place = index + 1;
+            let before = stored.iter().copied().filter(|&other| other < place).max();
+            let after = stored.iter().copied().filter(|&other| other > place).min();
+            let mut closest = before.into_iter().chain(after).filter(|_| level > BASE_LEVEL);
+            if let Some(other) = closest.find(|&other| looks_same(place, other)) {
+                repeats.push((place, other));
+                return is_shown.then_some(Step::Repeat { place: other });
+            }
+            if is_reference {
+                stored.push(place);
+            }
+            Some(step)
+        }
+        Step::Show { index } => {
+            let other = repeats.iter().find(|(place, _)| *place == index + 1);
+            Some(other.map_or(step, |&(_, place)| Step::Repeat { place }))
+        }
+        Step::Repeat { .. } => Some(step),
+    };
+    steps.into_iter().filter_map(find_step).collect()
 }
 
 /// Adds the steps for the frames between two others that have been encoded.
@@ -96,6 +132,10 @@ impl PlannedFrame {
         let frame = StoredFrame { reference, number: self.number, level: self.level, luma };
         let is_new = self.stored.set(Arc::new(frame)).is_ok();
         debug_assert!(is_new);
+    }
+
+    pub fn is_key(&self) -> bool {
+        self.level == 0
     }
 
     /// The frame, if it has been encoded already.
@@ -225,6 +265,7 @@ impl Slots {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encode::tests::Random;
 
     /// Every frame is encoded once and shown once in the right order, and frames that are not
     /// shown right away are references.
@@ -246,6 +287,7 @@ mod tests {
                         assert!(encoded.contains(&index));
                         shown.push(index);
                     }
+                    Step::Repeat { .. } => unreachable!("nobody has looked for these"),
                 }
             }
             assert!(shown.into_iter().eq(0..count));
@@ -282,6 +324,50 @@ mod tests {
                 if is_reference {
                     slots.store(&PlannedFrame::new(number, level), 1 << slots.next_slot(number));
                 }
+            }
+        }
+    }
+
+    /// Frames are shown in place of others only as long as they are stored.
+    #[test]
+    fn repeated_frames_are_stored() {
+        let mut random = Random::new(1);
+        for _ in 0..300 {
+            let mut slots = Slots::default();
+            slots.store(&PlannedFrame::new(0, 0), 0xff);
+            let (mut first, share) = (1, random.below(11));
+            for _ in 0..6 {
+                let count = if random.below(3) == 0 { 1 + random.below(16) } else { 16 };
+                let same: Vec<bool> = (0..17 * 17).map(|_| random.below(10) < share).collect();
+                let looks_same = |place: usize, other: usize| same[17 * place + other];
+                let mut shown = 0;
+                for step in without_repeats(steps(count), looks_same) {
+                    let place = match step {
+                        Step::Encode { index, level, is_shown, is_reference } => {
+                            let number = first + index;
+                            if is_reference {
+                                let frame = PlannedFrame::new(number, level);
+                                slots.store(&frame, 1 << slots.next_slot(number));
+                            }
+                            if !is_shown {
+                                continue;
+                            }
+                            index + 1
+                        }
+                        Step::Show { index } => {
+                            slots.find(first + index);
+                            index + 1
+                        }
+                        Step::Repeat { place } => {
+                            slots.find(first + place - 1);
+                            place
+                        }
+                    };
+                    shown += 1;
+                    assert!(place == shown || looks_same(shown, place));
+                }
+                assert_eq!(shown, count);
+                first += count;
             }
         }
     }
