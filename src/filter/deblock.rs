@@ -154,11 +154,11 @@ impl Strengths {
         let reference = block.references[0].max(INTRA_FRAME) as usize;
         let is_global = matches!(block.mode, mode::GLOBAL_MV | mode::GLOBAL_GLOBAL_MV);
         let kind = usize::from(block.mode >= mode::NEAREST_MV && !is_global);
-        let Some(changes) = changes else {
-            return self.table[usize::from(block.segment_id)][reference][kind];
-        };
         let index = if header.deltas.loop_filter_multi { self.index } else { 0 };
-        self.compute(header, block.segment_id, reference, kind, changes[index])
+        match changes.map_or(0, |changes| changes[index]) {
+            0 => self.table[usize::from(block.segment_id)][reference][kind],
+            change => self.compute(header, block.segment_id, reference, kind, change),
+        }
     }
 }
 

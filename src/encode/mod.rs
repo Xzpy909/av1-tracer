@@ -11,6 +11,7 @@ mod differences;
 mod edges;
 mod effort;
 mod estimate;
+mod fades;
 mod filters;
 mod frame;
 mod grain;
@@ -20,6 +21,7 @@ mod headers;
 mod importance;
 mod incoming;
 mod levels;
+mod lines;
 mod logarithm;
 mod matrix;
 mod motion;
@@ -60,6 +62,7 @@ use crate::threads::Threads;
 use bits::write_obu;
 pub(crate) use effort::DEFAULT_SPEED;
 use effort::{Cleaning, FASTEST};
+use fades::{find_turn, Turn};
 pub(crate) use frame::filled_size;
 use frame::{encode_frame, Original, Sources};
 use grain::Noise;
@@ -76,7 +79,7 @@ use quantizer::Quantizer;
 pub use rate::{Analysis, FirstPass};
 use rate::{Measured, Next, Rate};
 use repeats::Repeats;
-use scenes::is_new_scene;
+use scenes::novelty;
 use search::SUPERBLOCK_LOG2;
 use section::{Compared, Section, Work};
 use squares::{fine_texture, jpeg_share};
@@ -389,8 +392,7 @@ impl Encoder {
     /// Starts to encode the next key frame or the next group.
     fn start_next(&mut self) -> Result<(), EncodeError> {
         let sequence = self.sequence.clone().expect("this is known from the first frame on");
-        let edge = zones::count_until_edge(&self.settings.zones, self.next_number);
-        let count = self.count_until_key(0).min(GROUP_SIZE).min(self.waiting.len()).min(edge);
+        let (count, first_visible) = self.next_group(0);
         let next = Next { first: self.next_number, count: count.max(1), is_key: count == 0 };
         let info = sequence.info;
         let step = self.rate.choose_step(
@@ -403,6 +405,9 @@ impl Encoder {
         if count == 0 {
             self.next_key = self.next_number + self.settings.key_distance.max(1);
         }
+        // A key frame knows what follows.
+        let (group_length, first_visible) =
+            if count == 0 { self.next_group(1) } else { (count, first_visible) };
         let mut scene_length = self.count_until_key(1);
         if self.is_complete {
             scene_length = scene_length.min(self.waiting.len());
@@ -414,6 +419,8 @@ impl Encoder {
             earlier: self.earlier.clone(),
             frames: self.waiting.iter().cloned().collect(),
             scene_length,
+            group_length,
+            first_visible,
             comparison: Arc::default(),
             importance: OnceLock::new(),
             index: self.sections,
@@ -427,7 +434,7 @@ impl Encoder {
             self.compared = Some(compared);
             work
         } else {
-            section.start_group(count, compared, &mut self.slots, &self.threads)
+            section.start_group(compared, &mut self.slots, &self.threads)
         };
         self.sections += 1;
         self.next_number += work.count;
@@ -448,6 +455,20 @@ impl Encoder {
         }
     }
 
+    /// The number of frames in the group that starts with the one with this index, and the place of
+    /// the first visible frame of a fade, see `Turn`. If the frame is a key frame, there are none.
+    fn next_group(&self, first: usize) -> (usize, Option<usize>) {
+        let until_key = self.count_until_key(first).min(self.waiting.len()) - first;
+        let edge = zones::count_until_edge(&self.settings.zones, self.next_number + first);
+        let before = first.checked_sub(1).map_or(self.earlier.last(), |i| self.waiting.get(i));
+        let turn = before.map_or_else(Turn::default, |before| {
+            let frames = self.waiting.iter().skip(first).take(until_key);
+            find_turn(&before.luma, frames.map(|frame| &*frame.luma))
+        });
+        let count = until_key.min(GROUP_SIZE).min(edge).min(turn.count.unwrap_or(GROUP_SIZE));
+        (count, turn.first_visible)
+    }
+
     /// The number of frames until the next key frame. `first` is the index of the first one that
     /// can be a key frame.
     fn count_until_key(&self, first: usize) -> usize {
@@ -456,14 +477,14 @@ impl Encoder {
         cut.unwrap_or(usize::MAX).min(self.next_key - self.next_number)
     }
 
-    /// Whether a frame is different from the one before, but the next one is not.
+    /// Whether a frame is different from the one before, but the next one is clearly not.
     fn is_flash(&self, index: usize) -> bool {
         let before = index.checked_sub(1).map_or(self.earlier.last(), |i| self.waiting.get(i));
         let (Some(before), Some(after)) = (before, self.waiting.get(index + 1)) else {
             return false;
         };
         let motion = guess_motion(&after.luma, &before.luma);
-        !is_new_scene(&before.luma, &after.luma, &motion)
+        novelty(&before.luma, &after.luma, &motion) < 0.9
     }
 }
 
@@ -603,7 +624,7 @@ fn lossless_frame(
     progress.set_content(content);
     original.progress = Some(progress.clone());
     let weights = Grid::new(0..rows, 0..columns, 1.0);
-    let quality = FrameQuality { base: 0, weights, noise: None };
+    let quality = FrameQuality { base: 0, weights, noise: None, with_lines: None };
     let sources = repeats.map_or(Sources::Nowhere, Sources::SameFrame);
     Ok(encode_frame(&original, sequence, header, sources, &quality, speed, threads).0)
 }
@@ -1397,6 +1418,30 @@ pub(crate) mod tests {
         }
     }
 
+    /// Encodes a frame without others, and makes sure that the decoder gets the same one. `change` can
+    /// change the header. Returns the final one.
+    fn check_quality(
+        frame: &Frame,
+        quality: &FrameQuality,
+        change: impl FnOnce(&mut FrameHeader),
+        name: &str,
+    ) -> Arc<FrameHeader> {
+        let size = FrameSize::new(frame.width(), frame.height());
+        let sequence = sequence_header(&size, frame.bit_depth(), frame.layout(), frame.color());
+        let mut header = key_frame_header(&sequence, size, quality.base);
+        change(&mut header);
+        let mut data = Vec::new();
+        write_obu(ObuKind::SequenceHeader, &headers::write_sequence(&sequence), &mut data);
+        let (sources, threads) = (Sources::Nowhere, &Threads::new(2));
+        let original = Original::new(frame, threads);
+        let (encoded, expected) =
+            encode_frame(&original, &sequence, header, sources, quality, DEFAULT_SPEED, threads);
+        data.extend(encoded);
+        let decoded = Decoder::new().decode(&data).unwrap();
+        assert_same(&Frame { picture: expected.picture }, &decoded[0], name);
+        expected.header
+    }
+
     /// Blocks can have any segments, and all sizes of transforms have quantizer matrices.
     #[test]
     fn decoder_gets_the_same_quality() {
@@ -1404,28 +1449,40 @@ pub(crate) mod tests {
         for level in 0..=15 {
             let layout = ALL_LAYOUTS[usize::from(level) % 4];
             let frame = test_frame(300, 180, 10, layout);
-            let size = FrameSize::new(frame.width(), frame.height());
-            let sequence = sequence_header(&size, 10, layout, frame.color());
             let mut weights = Grid::new(0..23, 0..38, 0.0);
             for weight in weights.data_mut() {
                 *weight = (random.below(200) as f32 / 20.0 - 5.0).exp();
             }
-            let quality = FrameQuality { base: 101, weights, noise: None };
-            let mut header = key_frame_header(&sequence, size, quality.base);
-            let changes = [-100, -77, -30, -2, 0, 40, 41, 255];
-            header.segmentation = Segmentation::with_quantizers(&changes[usize::from(level) % 3..]);
-            header.quantization.matrix_levels = Some([level, 15 - level, 15 - level]);
-            let mut data = Vec::new();
-            write_obu(ObuKind::SequenceHeader, &headers::write_sequence(&sequence), &mut data);
-            let (sources, threads) = (Sources::Nowhere, &Threads::new(2));
-            let original = Original::new(&frame, threads);
-            let speed = DEFAULT_SPEED;
-            let (encoded, expected) =
-                encode_frame(&original, &sequence, header, sources, &quality, speed, threads);
-            data.extend(encoded);
-            let decoded = Decoder::new().decode(&data).unwrap();
+            let quality = FrameQuality { base: 101, weights, noise: None, with_lines: None };
+            let change = |header: &mut FrameHeader| {
+                let changes = [-100, -77, -30, -2, 0, 40, 41, 255];
+                let changes = &changes[usize::from(level) % 3..];
+                header.segmentation = Segmentation::with_quantizers(changes);
+                header.quantization.matrix_levels = Some([level, 15 - level, 15 - level]);
+            };
             let name = format!("{layout:?} with matrices of level {level}");
-            assert_same(&Frame { picture: expected.picture }, &decoded[0], &name);
+            check_quality(&frame, &quality, change, &name);
+        }
+    }
+
+    /// Filters leave any areas with lines alone. Wide frames have several tiles.
+    #[test]
+    fn decoder_gets_the_same_lines() {
+        let mut random = Random::new(1);
+        for (i, width) in [100, 300, 4200, 4200].into_iter().enumerate() {
+            for base in [40, 120, 255] {
+                let layout = ALL_LAYOUTS[i % 4];
+                let frame = test_frame(width, 150, 8, layout);
+                let weights = Grid::new(0..19, 0..width.div_ceil(8), 1.0);
+                let mut with_lines = Grid::new(0..3, 0..width.div_ceil(64), false);
+                with_lines.data_mut().iter_mut().for_each(|area| *area = random.below(3) == 0);
+                let with_lines = Some(with_lines);
+                let quality = FrameQuality { base, weights, noise: None, with_lines };
+                let name = format!("{layout:?} with {width} columns and quantizer {base}");
+                let header = check_quality(&frame, &quality, |_| {}, &name);
+                let is_filtered = header.loop_filter.levels[..2] != [0; 2];
+                assert_eq!(header.deltas.loop_filter, is_filtered, "{name}");
+            }
         }
     }
 

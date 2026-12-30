@@ -380,8 +380,18 @@ pub(super) fn encode_frame(
     let SearchedFrame { planes, grids, tiles } = search_frame(&context, threads);
     let weights = usual_weights(sequence, &header);
     let needs_samples = !sequence.info.still_picture;
-    let filters =
-        Filters { sequence, source, grids, weights, quality, effort, threads, needs_samples };
+    let level_changes = Grid::default();
+    let mut filters = Filters {
+        sequence,
+        source,
+        grids,
+        weights,
+        quality,
+        effort,
+        threads,
+        needs_samples,
+        level_changes,
+    };
     let mut filtered_header = header.clone();
     let (chosen, planes) = filters.run(&mut filtered_header, context.cdfs, planes);
     let blocks = filters.grids.blocks;

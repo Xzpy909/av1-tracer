@@ -118,7 +118,8 @@ impl Filters<'_> {
                 }
                 if !blocks.is_empty() {
                     areas.push((row, column));
-                    self.measure_area(&frame, planes, &filters, &mut blocks, &mut errors);
+                    let area = (row, column);
+                    self.measure_area(&frame, planes, &filters, area, &mut blocks, &mut errors);
                 }
             }
             (areas, errors)
@@ -144,6 +145,7 @@ impl Filters<'_> {
         frame: &CodedFrame,
         planes: &[Grid<u16>],
         filters: &[PlaneFilters],
+        area: (usize, usize),
         blocks: &mut Vec<Block>,
         errors: &mut Errors,
     ) {
@@ -187,6 +189,9 @@ impl Filters<'_> {
                     *sum += error * weight * self.weights[plane] * share;
                 }
             }
+        }
+        if self.quality.has_lines(area) {
+            sums[0][1..].fill(f32::INFINITY);
         }
         for (errors, sums) in errors.iter_mut().zip(sums) {
             errors.iter_mut().zip(sums).for_each(|(errors, sum)| errors.push(sum));

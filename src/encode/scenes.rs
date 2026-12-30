@@ -4,26 +4,55 @@ use super::motion::{Guesses, Offset};
 use super::pyramid::{Pyramid, SmallPlane};
 use crate::simd::{dispatch, Ints, Rows, Shorts, Simd};
 
-/// Blocks with so many samples on each side are compared, in copies with half of the size.
+/// Blocks with so many samples on each side are compared, in small copies of the frames.
 const SIZE: usize = 8;
 
 /// Whether a frame shows something else than another one, given how things seem to have moved. Then
 /// it is of no use to predict it from there.
 pub(super) fn is_new_scene(before: &Pyramid, frame: &Pyramid, guesses: &Guesses) -> bool {
-    let planes = [&frame.planes[1], &before.planes[1]];
+    novelty(before, frame, guesses) > 1.0
+}
+
+/// How little of a frame can be predicted from another one. More than 1 means that it shows
+/// something else.
+///
+/// In dark or blurred scenes, all differences are small, and could also be noise. But most noise
+/// cancels out in a very small copy, so this looks at one of them too.
+pub(super) fn novelty(before: &Pyramid, frame: &Pyramid, guesses: &Guesses) -> f32 {
+    let [large, small] = [1, 3].map(|level| compare([before, frame], guesses, level));
+    // Even without noise, rounding makes a small difference.
+    if small[0] <= 0.5 * large[0].max(1.2) {
+        return 0.0;
+    }
+    // The error without the other frame is never smaller.
+    (large[0] / (0.855 * large[1])).min(small[0] / (0.86 * small[1]))
+}
+
+/// How much the samples of a copy of a frame differ on average from the best predictions with the
+/// frame before or with the samples around them, and from those with the latter alone.
+fn compare([before, frame]: [&Pyramid; 2], guesses: &Guesses, level: usize) -> [f32; 2] {
+    let planes = [&frame.planes[level], &before.planes[level]];
+    let [rows, columns] = [planes[0].height, planes[0].width].map(|size| size.div_ceil(SIZE));
+    // There is a guess for each block in the copy with half of the size.
+    let step = 1 << (level - 1);
+    let place = |i: usize, end: usize| (i * step + step / 2).min(end - 1);
     let (mut moved, mut apart) = (0, 0);
-    for row in guesses.rows() {
-        let sums = compare_row(planes, row, guesses.row(row, guesses.columns()));
+    let mut offsets = Vec::with_capacity(columns);
+    for row in 0..rows {
+        let known = guesses.row(place(row, guesses.rows().end), guesses.columns());
+        let guess = |column| known[place(column, known.len())];
+        offsets.clear();
+        offsets.extend((0..columns).map(guess).map(|(y, x)| (y / (1 << level), x / (1 << level))));
+        let sums = compare_row(planes, row, &offsets);
         (moved, apart) = (moved + sums.0, apart + sums.1);
     }
-    let count = (guesses.data().len() * SIZE * SIZE) as f32;
-    moved as f32 > 0.855 * apart as f32 && moved as f32 > 1.5 * count
+    [moved, apart].map(|sum| sum as f32 / (rows * columns * SIZE * SIZE) as f32)
 }
 
 dispatch! {
     /// Adds up how much the blocks in a row of the first plane differ from those in the second one,
     /// and from simple predictions with the samples around them. The first sum only has the latter
-    /// where they are better. It is known roughly how far the blocks have moved.
+    /// where they are better. The offsets say roughly how far the blocks have moved.
     fn compare_row(planes: [&SmallPlane; 2], row: usize, offsets: &[Offset]) -> (u32, u32)
         = compare_row_with;
 }
@@ -52,7 +81,7 @@ fn compare_row_with(
         }
         apart += best;
         for offset in [(0, 0), offset] {
-            let place = other.tail(y + (offset.0 / 2) as isize, x + (offset.1 / 2) as isize);
+            let place = other.tail(y + offset.0 as isize, x + offset.1 as isize);
             best = best.min(difference(simd, samples, Rows::new((place, other.stride), SIZE)));
         }
         moved += best;
@@ -88,6 +117,7 @@ mod tests {
     use crate::encode::frame::Original;
     use crate::encode::motion::guess_motion;
     use crate::encode::tests::{part, rectangles, Random};
+    use crate::grid::Grid;
 
     fn is_new(before: &Original, frame: &Original) -> bool {
         is_new_scene(&before.luma, &frame.luma, &guess_motion(&frame.luma, &before.luma))
@@ -106,6 +136,38 @@ mod tests {
             assert!(!is_new(&frame, &part(&first, row, column, 256)));
         }
         assert!(is_new(&frame, &part(&second, 50, 50, 256)));
+    }
+
+    /// Pictures with details whose contrast is so many percent of the usual one.
+    fn faint_pictures<const N: usize>(percent: u16, random: &mut Random) -> [Original; N] {
+        [0; N].map(|_| {
+            let mut picture = rectangles(256, random);
+            picture.data_mut().iter_mut().for_each(|sample| *sample = 20 + *sample * percent / 100);
+            part(&picture, 0, 0, 256)
+        })
+    }
+
+    #[test]
+    fn dark_scenes_are_told_apart() {
+        let mut random = Random::new(3);
+        for percent in [8, 20, 60] {
+            let [first, second] = faint_pictures(percent, &mut random);
+            assert!(is_new(&first, &second) && is_new(&second, &first), "{percent} %");
+            assert!(!is_new(&first, &first));
+        }
+    }
+
+    #[test]
+    fn noise_alone_is_no_new_scene() {
+        let mut random = Random::new(4);
+        for strength in [2, 10, 30, 100] {
+            let [first, second] = [0; 2].map(|_| {
+                let mut noise = Grid::new(0..256, 0..256, 100);
+                noise.data_mut().iter_mut().for_each(|s| *s += random.below(strength) as u16);
+                part(&noise, 0, 0, 256)
+            });
+            assert!(!is_new(&first, &second), "{strength}");
+        }
     }
 
     #[test]

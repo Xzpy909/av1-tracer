@@ -8,16 +8,17 @@ use super::clean::clean;
 use super::effort::Cleaning;
 use super::frame::{encode_frame, Original, Sources};
 use super::grain::Noise;
-use super::group::{self, PlannedFrame, References, Slots, Step, BASE_LEVEL, GROUP_SIZE};
+use super::group::{self, PlannedFrame, References, Slots, Step, BASE_LEVEL};
 use super::hdr;
 use super::headers;
 use super::importance::{self, Comparison, Importance, Later};
+use super::lines::{areas_with_lines, find_lines};
+use super::logarithm::exp2;
 use super::palette::has_sharp_shapes;
 use super::quality::{nearest_quantizer, segmentation, step_size, FrameQuality, WEIGHT_SIZE};
 use super::repeats::Repeats;
 use super::same::{looks_same, similarity};
 use super::visibility;
-use super::zones::count_until_edge;
 use super::{key_frame_header, order_hint, EncodedFrame, EncoderSettings, Packet, Progress};
 use crate::frame::{Frame, Reference};
 use crate::grain::with_grain;
@@ -44,6 +45,10 @@ pub(super) struct Section {
     pub frames: Vec<Arc<Original>>,
     /// The number of frames until the next key frame. There can be more than are known yet.
     pub scene_length: usize,
+    /// The number of frames in the group, or in that after the key frame.
+    pub group_length: usize,
+    /// The place in the group of the first visible frame of a fade. 0 stands for the frame before.
+    pub first_visible: Option<usize>,
     /// How the frames of the group depend on each other, or those of the group after a key frame.
     pub comparison: Arc<OnceLock<Comparison>>,
     /// How much the parts of the frames matter for others.
@@ -111,8 +116,7 @@ pub(super) struct Work {
 impl Section {
     /// Starts to encode the first frame as a key frame. The next section may need the second result.
     pub fn start_key_frame(self, slots: &mut Slots, threads: &Threads) -> (Work, Compared) {
-        let compared =
-            Compared { count: self.group_length(1), comparison: self.comparison.clone() };
+        let compared = Compared { count: self.group_length, comparison: self.comparison.clone() };
         let section = Arc::new(self);
         let importance = section.start_importance(1, false, threads);
         let planned = PlannedFrame::new(section.first_number, 0);
@@ -135,12 +139,12 @@ impl Section {
     /// a key frame.
     pub fn start_group(
         mut self,
-        count: usize,
         known: Option<Compared>,
         slots: &mut Slots,
         threads: &Threads,
     ) -> Work {
-        let known = known.filter(|known| known.count == self.group_length(0));
+        let count = self.group_length;
+        let known = known.filter(|known| known.count == count);
         let is_started = known.is_some();
         if let Some(Compared { comparison, .. }) = known {
             self.comparison = comparison;
@@ -228,12 +232,6 @@ impl Section {
         self.index + level
     }
 
-    /// The number of frames in the group that starts with the one with this index.
-    fn group_length(&self, first: usize) -> usize {
-        let edge = count_until_edge(&self.settings.zones, self.first_number + first);
-        (self.scene_length.min(self.frames.len()) - first).min(GROUP_SIZE).min(edge)
-    }
-
     /// Starts to find out how much the frames of a group matter for others, and also the one before
     /// it. `first` is the index of the first frame of the group. If the section before this one has
     /// already started to compare the frames, this waits for it.
@@ -296,7 +294,7 @@ impl Section {
 
     /// Finds out how the frames of a group depend on each other, and on the one before them.
     fn compare(&self, first: usize, threads: &Threads) -> Comparison {
-        let group = self.frames.iter().skip(first).take(self.group_length(first));
+        let group = self.frames.iter().skip(first).take(self.group_length);
         let frames: Vec<&Original> =
             std::iter::once(self.frame_before(first)).chain(group.map(|frame| &**frame)).collect();
         Comparison::new(&frames, self.step, threads)
@@ -304,7 +302,7 @@ impl Section {
 
     /// Finds out how the scene goes on after a group.
     fn look_further(&self, first: usize, threads: &Threads) -> Option<Later> {
-        let end = first + self.group_length(first);
+        let end = first + self.group_length;
         let around = [first, end].map(|index| self.frame_before(index));
         Later::new(around, &self.frames[end..], self.scene_length - end, self.step, threads)
     }
@@ -321,18 +319,33 @@ impl Section {
         /// The size of the steps for parts that no other frames depend on, compared with those of
         /// the setting.
         const FACTOR: f32 = 1.12;
+        /// How much more errors count in weak lines, as a power of 2.
+        const LINES: f32 = 1.5;
+        /// How much more they count in the first visible frame of a fade. The next ones need its
+        /// detail, but the comparison mostly sees that they are brighter.
+        const FIRST_VISIBLE: f32 = 4.0;
         let importance = self.importance.get().expect("frames wait for this");
         let importance = importance::weights(&importance[position], level);
         let bit_depth = self.sequence.info.bit_depth;
         let step = self.step * FACTOR;
         let mut weights = visibility::weights(&self.frames[index], visibility::VIDEO, threads);
+        let factor = if self.first_visible == Some(position) { FIRST_VISIBLE } else { 1.0 };
         for row in weights.rows() {
             for (column, weight) in weights.row_mut(row, weights.columns()).iter_mut().enumerate() {
                 let (row, column) = (row * WEIGHT_SIZE, column * WEIGHT_SIZE);
-                *weight *= importance[(row / importance::SIZE, column / importance::SIZE)];
+                *weight *= factor * importance[(row / importance::SIZE, column / importance::SIZE)];
             }
         }
-        FrameQuality::new(step, weights, bit_depth)
+        // The other frames mostly show what these have. It would take more data to keep the filters
+        // away from lines there too, without much of a difference.
+        let with_lines = (level <= BASE_LEVEL + 1).then(|| {
+            let lines = find_lines(&self.frames[index].luma.planes[0], threads);
+            for (weight, line) in weights.data_mut().iter_mut().zip(lines.data()) {
+                *weight *= exp2(LINES * line);
+            }
+            areas_with_lines(&lines)
+        });
+        FrameQuality { with_lines, ..FrameQuality::new(step, weights, bit_depth) }
     }
 
     /// Removes noise from a frame with the help of others from the same scene, if there are some.

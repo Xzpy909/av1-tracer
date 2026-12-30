@@ -33,6 +33,9 @@ pub(super) struct FrameQuality {
     pub weights: Grid<f32>,
     /// The noise of a key frame that decoders should add again, as far as it gets lost.
     pub noise: Option<Noise>,
+    /// The areas of 64x64 luma samples that have weak lines, which filters should not touch. For
+    /// images this is not known.
+    pub with_lines: Option<Grid<bool>>,
 }
 
 impl FrameQuality {
@@ -42,7 +45,12 @@ impl FrameQuality {
         let base = nearest_quantizer(step / geometric_average(&weights).sqrt(), bit_depth);
         let factor = (step_size(base, bit_depth) / step).powi(2);
         weights.data_mut().iter_mut().for_each(|weight| *weight *= factor);
-        FrameQuality { base, weights, noise: None }
+        FrameQuality { base, weights, noise: None, with_lines: None }
+    }
+
+    /// Whether filters should leave the lines in an area of 64x64 luma samples alone.
+    pub fn has_lines(&self, area: (usize, usize)) -> bool {
+        self.with_lines.as_ref().is_some_and(|areas| areas[area])
     }
 
     /// Takes other weights, but keeps the quantizer. The average of the weights goes up by a

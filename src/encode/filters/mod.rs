@@ -4,6 +4,7 @@ mod cdef;
 mod deblock;
 mod restoration;
 
+pub(super) use deblock::LEVEL_STEP;
 pub(super) use restoration::UnitFilters;
 
 use super::effort::Effort;
@@ -78,6 +79,9 @@ fn fill_from_parts<'a, T: Copy + Send + Sync + 'a>(
 
 /// The filters of a frame that are written with its blocks.
 pub(super) struct ChosenFilters {
+    /// How the deblocking levels change in each superblock, if the header says that they do: those of
+    /// vertical and of horizontal edges in luma, and those of both color planes.
+    pub level_changes: Grid<[i8; 4]>,
     /// The directional filter for each area of 64x64 samples, or -1 if there is none.
     pub cdef: Grid<i8>,
     /// The restoration filters of each plane.
@@ -88,7 +92,11 @@ impl ChosenFilters {
     /// Leaves all samples as they are.
     fn none(size: &FrameSize) -> Self {
         let (rows, columns) = (size.mi_rows.div_ceil(16), size.mi_cols.div_ceil(16));
-        ChosenFilters { cdef: Grid::new(0..rows, 0..columns, -1), restoration: Vec::new() }
+        ChosenFilters {
+            level_changes: Grid::default(),
+            cdef: Grid::new(0..rows, 0..columns, -1),
+            restoration: Vec::new(),
+        }
     }
 }
 
@@ -106,6 +114,8 @@ pub(super) struct Filters<'a> {
     /// Whether someone needs the filtered samples. Nobody does after an image, because no other
     /// frame is predicted from it.
     pub needs_samples: bool,
+    /// See `ChosenFilters`. This is empty at first.
+    pub level_changes: Grid<[i8; 4]>,
 }
 
 /// The number of rows that a thread filters at once, in units of 4 luma samples.
@@ -116,7 +126,7 @@ impl Filters<'_> {
     /// samples. The planes come from `with_border`. Returns the filters, and the final planes, which
     /// can still have a border.
     pub fn run(
-        &self,
+        &mut self,
         header: &mut FrameHeader,
         cdfs: &Cdfs,
         mut planes: Vec<Grid<u16>>,
@@ -130,12 +140,14 @@ impl Filters<'_> {
         if self.effort.restoration {
             let mut filtered = self.filter_directions(header, &cdef, &planes);
             let restoration = self.restore(header, cdfs, &planes, &mut filtered);
-            return (ChosenFilters { cdef, restoration }, filtered);
+            let level_changes = std::mem::take(&mut self.level_changes);
+            return (ChosenFilters { level_changes, cdef, restoration }, filtered);
         }
         if self.needs_samples {
             self.filter_directions_in_place(header, &cdef, &mut planes);
         }
-        (ChosenFilters { cdef, restoration: Vec::new() }, planes)
+        let level_changes = std::mem::take(&mut self.level_changes);
+        (ChosenFilters { level_changes, cdef, restoration: Vec::new() }, planes)
     }
 
     /// Runs the directional filter. The new planes have no border.
@@ -217,7 +229,8 @@ impl Filters<'_> {
 
     fn frame<'a>(&'a self, header: &'a FrameHeader, cdef: &'a Grid<i8>) -> CodedFrame<'a> {
         let BlockGrids { blocks, tx_sizes } = &self.grids;
-        CodedFrame { sequence: self.sequence, header, blocks, tx_sizes, cdef, delta_lf: None }
+        let delta_lf = header.deltas.loop_filter.then_some(&self.level_changes);
+        CodedFrame { sequence: self.sequence, header, blocks, tx_sizes, cdef, delta_lf }
     }
 
     /// The sum of the squared differences between an area of a plane and the source. Each one counts

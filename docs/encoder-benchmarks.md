@@ -151,6 +151,16 @@ At speed 8, 31 scenes from 7 videos are 6 % smaller with this at the same qualit
 time. The best scene gets 28 % smaller, and 3 of them get 1 to 3 % larger. Those where the camera
 moves gain the least. The size of 16 other videos stays the same on average.
 
+Weak lines, like the folds of a black coat, are hardly stronger than noise, and the filters that
+smooth the edges of blocks take them for such edges. The encoder looks for them, gives them more
+data and keeps these filters away from them. At speed 2, lines in the dark areas of 21 scenes need
+13 % less data for the same contrast with this. SSIMULACRA2 hardly sees it, and Butteraugli wants 1 %
+more data.
+
+The frames of a fade are close to the average of its first and last one, but only if no other frames
+are in the same group. So groups end where a fade starts or ends. In a fade from black, frames need
+about a quarter less data for the same SSIMULACRA2.
+
 ## HDR
 
 PQ and HLG spread the light over the samples in another way than SDR. For the brighter half of its

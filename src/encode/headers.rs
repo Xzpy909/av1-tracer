@@ -2,10 +2,10 @@
 
 use super::bits::BitWriter;
 use crate::header::{
-    skip_mode_references, Cdef, Choice, ChromaLayout, ChromaPosition, Feature, FrameHeader,
-    FrameType, GlobalMotion, LoopFilter, MotionKind, Quantization, Restoration, RestorationKind,
-    ScalingCurve, Segmentation, SequenceHeader, StreamInfo, TileInfo, TileLimits, TxMode,
-    MAX_SEGMENTS, WARP_PRECISION,
+    skip_mode_references, BlockDeltas, Cdef, Choice, ChromaLayout, ChromaPosition, Feature,
+    FrameHeader, FrameType, GlobalMotion, LoopFilter, MotionKind, Quantization, Restoration,
+    RestorationKind, ScalingCurve, Segmentation, SequenceHeader, StreamInfo, TileInfo, TileLimits,
+    TxMode, MAX_SEGMENTS, WARP_PRECISION,
 };
 
 /// Primaries, transfer function and matrix of sRGB without a conversion. With these numbers, the
@@ -181,7 +181,7 @@ pub(super) fn write_frame(
     write_quantization(w, &header.quantization, sequence);
     write_segmentation(w, &header.segmentation, previous.map(|frame| &frame.segmentation));
     if header.quantization.base_index > 0 {
-        w.flag(false); // delta_q_present
+        write_deltas(w, &header.deltas, header.intrabc);
     }
     if !header.coded_lossless && !header.intrabc {
         write_loop_filter(w, &header.loop_filter, sequence.planes());
@@ -435,6 +435,21 @@ fn write_segmentation(
     }
 }
 
+fn write_deltas(w: &mut BitWriter, deltas: &BlockDeltas, intrabc: bool) {
+    w.flag(deltas.quantizer);
+    if !deltas.quantizer {
+        return;
+    }
+    w.bits(u32::from(deltas.quantizer_shift), 2);
+    if !intrabc {
+        w.flag(deltas.loop_filter);
+        if deltas.loop_filter {
+            w.bits(u32::from(deltas.loop_filter_shift), 2);
+            w.flag(deltas.loop_filter_multi);
+        }
+    }
+}
+
 /// The strengths for the reference frames and modes always stay as they are.
 fn write_loop_filter(w: &mut BitWriter, filter: &LoopFilter, planes: usize) {
     let levels = filter.levels.map(u32::from);
@@ -594,6 +609,11 @@ mod tests {
             header.tx_mode = TxMode::Select;
             header.reduced_tx_set = true;
             header.segmentation = Segmentation::with_quantizers(&[-255, -3, 0, 1, 255]);
+            header.deltas = BlockDeltas { quantizer: true, ..BlockDeltas::default() };
+            check(&header, &sequence);
+            header.deltas.loop_filter = true;
+            check(&header, &sequence);
+            (header.deltas.loop_filter_shift, header.deltas.loop_filter_multi) = (3, true);
             check(&header, &sequence);
             use RestorationKind::{SelfGuided, Switchable, Wiener};
             let off = RestorationKind::None;

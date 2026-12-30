@@ -193,8 +193,9 @@ This makes them 1 to 21 % smaller at the same quality. If the check is ever wron
 `settings.screen_content`.
 
 Cartoons and anime often show a drawing two or three times. Such frames are only stored once if they
-look the same, and things that stay on the screen for longer get more data when they are new. This
-works for all videos, so there is nothing to set for it.
+look the same, and things that stay on the screen for longer get more data when they are new. Weak
+lines get more data too, because they are easy to lose in dark areas. This works for all videos, so
+there is nothing to set for it.
 
 Noise needs a lot of data, so most of it gets lost. With `settings.film_grain`, the encoder measures
 it, and decoders add new noise that looks alike. This brings back the look of dark scenes and old

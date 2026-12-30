@@ -7,7 +7,7 @@ use super::coefficients::{CoefficientWriter, LevelRoom, TypeContext};
 use super::edges::Edges;
 use super::frame::FrameContext;
 use super::plan::{parts, PlanReader, PlannedBlock, Square};
-use super::symbol::SymbolSink;
+use super::symbol::{Gap, SymbolSink};
 use crate::block::{mode, BlockSize, TxSize};
 use crate::cdf::Cdfs;
 use crate::header::TxMode;
@@ -30,6 +30,9 @@ pub(super) struct BlockWriter<'a, S> {
     /// Whether the directional filter of the superblock is still missing. It belongs to the first
     /// block with coefficients.
     pub needs_filter: bool,
+    /// Whether the changes of the deblocking levels are still missing. They belong to the first block
+    /// of the superblock, except if that is all of it and has no coefficients.
+    pub needs_level_changes: bool,
 }
 
 impl<S: SymbolSink> BlockWriter<'_, S> {
@@ -73,7 +76,11 @@ impl<S: SymbolSink> BlockWriter<'_, S> {
         self.skip(block);
         self.segment(block);
         if !block.skip && std::mem::take(&mut self.needs_filter) {
-            self.symbols.directional_filter();
+            self.symbols.leave_gap(Gap::DirectionalFilter);
+        }
+        let is_empty = block.skip && block.size == BlockSize::B64x64;
+        if std::mem::take(&mut self.needs_level_changes) && !is_empty {
+            self.symbols.leave_gap(Gap::LevelChanges);
         }
         if !block.skip_mode {
             self.is_inter(block);

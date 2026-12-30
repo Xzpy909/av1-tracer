@@ -1,19 +1,31 @@
 //! Choosing how strongly the edges between blocks are smoothed.
 
 use super::{Filters, BAND};
+use crate::block::{flag, BlockSize};
 use crate::filter::deblock::Deblock;
 use crate::grid::Grid;
-use crate::header::FrameHeader;
+use crate::header::{BlockDeltas, FrameHeader};
 use std::ops::Range;
 
 const MAX_LEVEL: u8 = 63;
+
+/// The levels of superblocks change in steps of this size.
+pub(in crate::encode) const LEVEL_STEP: u8 = 8;
+
+/// With one step more, a change would be too large to go back by the same number of steps.
+const MOST_STEPS: u8 = MAX_LEVEL / LEVEL_STEP;
+
+/// The size of a superblock, in units of 4 luma samples.
+const SUPERBLOCK: usize = 16;
 
 /// So many rows around the ones to smooth have an influence on them, in units of 4 luma samples.
 const REACH: usize = 2;
 
 impl Filters<'_> {
-    /// Finds the levels that bring the frame closest to the source.
-    pub(super) fn choose_levels(&self, header: &mut FrameHeader, planes: &[Grid<u16>]) {
+    /// Finds the levels that bring the frame closest to the source, without those areas where luma
+    /// should stay as it is.
+    pub(super) fn choose_levels(&mut self, header: &mut FrameHeader, planes: &[Grid<u16>]) {
+        self.spare_lines(header);
         // Good levels depend mostly on the quantizer.
         let guess = header.quantization.base_index / 12;
         header.loop_filter.levels = [guess; 4];
@@ -36,6 +48,51 @@ impl Filters<'_> {
         for (plane, levels) in choices.iter().enumerate() {
             let own = if plane > 0 { plane + 1..plane + 2 } else { 0..2 };
             header.loop_filter.levels[own.clone()].copy_from_slice(&levels[own]);
+        }
+        // Small changes need less data.
+        let steps =
+            [0, 1].map(|i| header.loop_filter.levels[i].div_ceil(LEVEL_STEP).min(MOST_STEPS));
+        if steps == [0; 2] {
+            header.deltas = BlockDeltas::default();
+        }
+        let changes = steps.map(|steps| -((steps * LEVEL_STEP) as i8));
+        for spared in self.level_changes.data_mut().iter_mut().filter(|all| **all != [0; 4]) {
+            *spared = [changes[0], changes[1], 0, 0];
+        }
+    }
+
+    /// Switches the filter off for luma where weak lines are. It would take them for the edges of
+    /// blocks.
+    fn spare_lines(&mut self, header: &mut FrameHeader) {
+        let ends = [header.size.mi_rows, header.size.mi_cols].map(|end| end.div_ceil(SUPERBLOCK));
+        let mut changes = Grid::new(0..ends[0], 0..ends[1], [0; 4]);
+        let tiles = [&header.tiles.row_starts, &header.tiles.column_starts];
+        let [rows, columns] = tiles.map(|starts| {
+            starts.windows(2).map(|ends| ends[0] / SUPERBLOCK..ends[1].div_ceil(SUPERBLOCK))
+        });
+        for (rows, columns) in rows.flat_map(|rows| columns.clone().map(move |c| (rows.clone(), c)))
+        {
+            let mut change = [0; 4];
+            for place in rows.flat_map(|row| columns.clone().map(move |column| (row, column))) {
+                let block = &self.grids.blocks[(place.0 * SUPERBLOCK, place.1 * SUPERBLOCK)];
+                // If there is only one block without coefficients, the last change goes on.
+                if !(block.size == BlockSize::B64x64 && block.has(flag::SKIP)) {
+                    let most = -((MOST_STEPS * LEVEL_STEP) as i8);
+                    let has_lines = self.quality.has_lines(place);
+                    change = if has_lines { [most, most, 0, 0] } else { [0; 4] };
+                }
+                changes[place] = change;
+            }
+        }
+        if changes.data().iter().any(|change| *change != [0; 4]) {
+            self.level_changes = changes;
+            header.deltas = BlockDeltas {
+                quantizer: true,
+                loop_filter: true,
+                loop_filter_shift: LEVEL_STEP.ilog2() as u8,
+                loop_filter_multi: true,
+                ..BlockDeltas::default()
+            };
         }
     }
 

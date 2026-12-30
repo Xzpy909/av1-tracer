@@ -2,7 +2,7 @@
 
 use super::coefficients::LevelRoom;
 use super::edges::{Edge, Edges};
-use super::filters::{with_border, BlockGrids, ChosenFilters};
+use super::filters::{with_border, BlockGrids, ChosenFilters, LEVEL_STEP};
 use super::frame::FrameContext;
 use super::plan::{Plan, Square};
 use super::search::{RowEnd, Search, SUPERBLOCK, SUPERBLOCK_LOG2};
@@ -172,6 +172,7 @@ impl<'a> Listing<'a> {
                 surroundings: self.frame.surroundings(self.rows, self.columns, blocks),
                 level_room: &mut self.level_room,
                 needs_filter: true,
+                needs_level_changes: true,
             };
             writer.square(Square { row, column, log2: SUPERBLOCK_LOG2 }, &mut plan);
             *above = edges.above;
@@ -187,13 +188,15 @@ impl ListedTile {
         let rows = self.rows.step_by(SUPERBLOCK);
         let mut places = rows.flat_map(|row| columns.clone().map(move |column| (row, column)));
         let mut place = (0, 0);
-        let cdf = &mut self.cdfs.modes.use_wiener;
+        let modes = &mut self.cdfs.modes;
         let mut previous = [Previous::default(); 3];
+        let mut last_changes = [0; 4];
         let mut symbols = SymbolEncoder::new();
         symbols.list(&self.symbols, |symbols, gap| match gap {
             Gap::Superblock => {
                 place = places.next().expect("each superblock has one of these gaps");
                 let units = &filters.restoration;
+                let cdf = &mut modes.use_wiener;
                 frame.write_restoration_units(place, units, &mut previous, symbols, cdf);
             }
             Gap::DirectionalFilter => {
@@ -203,7 +206,37 @@ impl ListedTile {
                     symbols.bits(index, u32::from(frame.header.cdef.bits));
                 }
             }
+            Gap::LevelChanges => {
+                if !frame.header.deltas.loop_filter {
+                    return;
+                }
+                let changes = filters.level_changes[(place.0 / SUPERBLOCK, place.1 / SUPERBLOCK)];
+                // The quantizer never changes.
+                symbols.symbol(0, &mut modes.delta_q);
+                let count = if frame.sequence.planes() > 1 { 4 } else { 2 };
+                for (i, cdf) in modes.delta_lf_multi.iter_mut().enumerate().take(count) {
+                    let difference = changes[i] - last_changes[i];
+                    write_change(difference / LEVEL_STEP as i8, symbols, cdf);
+                }
+                last_changes = changes;
+            }
         });
         (symbols.finish(), self.cdfs)
+    }
+}
+
+/// Writes the difference between two changes of deblocking levels.
+fn write_change(difference: i8, symbols: &mut SymbolEncoder, cdf: &mut [u16; 5]) {
+    /// Larger numbers have one more part.
+    const LARGE: u32 = 3;
+    let size = u32::from(difference.unsigned_abs());
+    symbols.symbol(size.min(LARGE) as usize, cdf);
+    if size >= LARGE {
+        let count = (size - 1).ilog2();
+        symbols.bits(count - 1, 3);
+        symbols.bits(size - 1 - (1 << count), count);
+    }
+    if size > 0 {
+        symbols.bit(difference < 0);
     }
 }

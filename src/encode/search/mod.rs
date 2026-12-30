@@ -411,6 +411,7 @@ impl<'a> Search<'a> {
             surroundings: self.frame.surroundings(&self.tile_rows, &self.columns, &self.blocks),
             level_room: &mut self.level_room,
             needs_filter: true,
+            needs_level_changes: true,
         };
         writer.square(square, &mut self.plan.read_from(start));
         // Without any loss, `after` knows nothing about the coefficients.
@@ -767,6 +768,7 @@ impl<'a> Search<'a> {
             surroundings: self.frame.surroundings(&self.tile_rows, &self.columns, &self.blocks),
             level_room: &mut self.level_room,
             needs_filter: false,
+            needs_level_changes: false,
         });
         counter.parts()
     }

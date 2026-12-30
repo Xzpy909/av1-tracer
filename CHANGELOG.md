@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- Videos keep weak lines in dark areas, like the folds of a black coat. Anime gains the most
+- Fades from and to black look better at the same size
+- Cuts between dark or blurred scenes are found too, so there are no blocks in the first frames after
+  them
 - Decoding videos is about 1.3 times as fast on four threads, and 1.15 times on one
 
 ## 0.3.0 "Atsuko" (2026-12-30)
