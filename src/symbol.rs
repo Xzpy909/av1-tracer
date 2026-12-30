@@ -1,7 +1,6 @@
 //! The arithmetic decoder, which reads everything inside tiles.
 
-#[cfg(target_arch = "x86_64")]
-use crate::simd::split_four;
+use std::hint::select_unpredictable as select;
 
 /// Reads symbols whose probabilities adapt to the values read so far.
 #[derive(Clone)]
@@ -9,44 +8,36 @@ pub(crate) struct SymbolDecoder<'a> {
     data: &'a [u8],
     position: usize,
     /// The upper 16 bits are the value that is compared with parts of the range. The bits below
-    /// have been read ahead.
+    /// have been read ahead, up to the last bit that is set. That one only marks their end.
     window: u64,
     range: u32,
-    /// How many bits have been read ahead, or a negative number if there are too few.
-    ahead: i32,
-    adapt: bool,
+    /// Each change of a probability keeps only these bits, which are all or none. The changes for
+    /// four values are in one number. Uses are always counted, because their number only matters for
+    /// such changes.
+    kept: u64,
 }
 
-/// Below the 16 bits in use, the window has room for this many bits minus the last byte.
-const REFILL_SHIFT: i32 = 40;
-
 impl<'a> SymbolDecoder<'a> {
+    /// The probabilities only change if `adapt` is set.
     pub fn new(data: &'a [u8], adapt: bool) -> Self {
-        let mut decoder = SymbolDecoder {
-            data,
-            position: 0,
-            window: u64::MAX >> 1,
-            range: 1 << 15,
-            ahead: -15,
-            adapt,
-        };
+        let kept = if adapt { u64::MAX } else { 0 };
+        let mut decoder =
+            SymbolDecoder { data, position: 0, window: 1 << 62, range: 1 << 15, kept };
         decoder.refill();
         decoder
     }
 
-    /// Fills the window. Behind the end of the data, zeros follow.
+    /// Fills the window.
     #[inline(always)]
     fn refill(&mut self) {
-        let mut shift = REFILL_SHIFT - self.ahead;
-        while shift >= 0 {
-            // The window holds the complement of the data, and new bits start out as ones.
-            if let Some(&byte) = self.data.get(self.position) {
-                self.window ^= u64::from(byte) << shift;
-                self.position += 1;
-            }
-            shift -= 8;
-            self.ahead += 8;
-        }
+        // The window holds the complement of the data. The next bit replaces the mark, and as many
+        // bytes follow as there is room for before the new mark.
+        let next = !next_bytes(self.data, self.position);
+        let mark = self.window.trailing_zeros();
+        let end = mark % 8;
+        let bits = (next >> (63 - mark) >> end | 1) << end;
+        self.window = self.window ^ 1 << mark | bits;
+        self.position += mark as usize / 8;
     }
 
     /// Narrows the range to the part from `low` to `high`, and doubles it until it is large again.
@@ -54,26 +45,38 @@ impl<'a> SymbolDecoder<'a> {
     fn narrow(&mut self, low: u32, high: u32) {
         let range = high - low;
         let window = self.window - (u64::from(low) << 48);
-        let shift = range.leading_zeros() - 16;
+        // This needs one instruction less than with all 32 bits.
+        let shift = (range as u16).leading_zeros();
         self.range = range << shift;
-        self.window = window << shift | ((1 << shift) - 1);
-        self.ahead -= shift as i32;
-        if self.ahead < 0 {
+        self.window = window << shift;
+        // Symbols need up to 15 bits.
+        if self.window as u32 == 0 {
             self.refill();
         }
     }
 
-    /// Reads a symbol with `count` possible values. The last number of `cdf` counts its uses.
+    /// The upper 16 bits of the window
+    #[inline(always)]
+    fn value(&self) -> u32 {
+        (self.window >> 48) as u32
+    }
+
+    /// The lower end of the range for a value. `part` is the probability of all values after it,
+    /// and `rest` keeps some of the range for each of them.
+    #[inline(always)]
+    fn low(&self, part: u16, rest: usize) -> u32 {
+        (((self.range >> 8) * u32::from(part >> 6)) >> 1) + rest as u32
+    }
+
+    /// Reads a symbol with `count` possible values.
     #[inline(always)]
     fn read(&mut self, cdf: &mut [u16], count: usize) -> usize {
-        let value = (self.window >> 48) as u32;
-        let scale = self.range >> 8;
+        let value = self.value();
         let mut high = self.range;
         let mut low = high;
         let mut symbol = 0;
         for (i, &part) in cdf[..count].iter().enumerate() {
-            let rest = 4 * (count - 1 - i) as u32;
-            low = ((scale * (u32::from(part) >> 6)) >> 1) + rest;
+            low = self.low(part, 4 * (count - 1 - i));
             if value >= low {
                 symbol = i;
                 break;
@@ -81,43 +84,56 @@ impl<'a> SymbolDecoder<'a> {
             high = low;
         }
         self.narrow(low, high);
-        if self.adapt {
+        if self.kept > 0 {
             adapt(cdf, count, symbol);
         }
         symbol
     }
 
-    /// Does the same as [`read`](Self::read) for four values. If the first one is likely, the
-    /// processor can guess it and go on before the result is known. Otherwise a comparison with all
-    /// of them at once is faster, because wrong guesses take a lot of time.
-    #[cfg(target_arch = "x86_64")]
+    /// Reads a symbol with four possible values. Returns 20 times its value, or nothing if it is 3.
+    ///
+    /// Only for the last value there is an `if`, because the processor can guess it better than the
+    /// others. With `CAN_BE_LIKELY`, this is also so for the first value where it is likely.
     #[inline(always)]
-    fn read_four(&mut self, cdf: &mut [u16; 5]) -> usize {
-        /// Below this, the first value has a probability of more than 63 %.
-        const LIKELY: u16 = 12000;
-        let value = (self.window >> 48) as u16;
-        if cdf[0] < LIKELY {
-            let low = (((self.range >> 8) * (u32::from(cdf[0]) >> 6)) >> 1) + 12;
-            if u32::from(value) >= low {
-                self.narrow(low, self.range);
-                if self.adapt {
-                    adapt(cdf, 4, 0);
-                }
-                return 0;
-            }
+    pub fn of_four<const CAN_BE_LIKELY: bool>(&mut self, row: &mut Four) -> Option<u32> {
+        /// Below this, the first value is likely enough. This is a probability divided by 64.
+        const LIKELY: u16 = 62;
+        // Twice the lower ends of the range for the first three values
+        let parts = row.0 >> 14 & (1023 * EACH);
+        let ends = parts * u64::from(self.range >> 8) + (24 | 16 << 20 | 8 << 40);
+        let end = |i: u32| u32::from((ends >> (20 * i + 1)) as u16);
+        let value = self.value();
+        let first = end(0);
+        if CAN_BE_LIKELY && (parts as u16) < LIKELY && value >= first {
+            self.narrow(first, self.range);
+            row.adapt(0, self.kept);
+            return Some(0);
         }
-        let split = split_four(cdf, self.range, value, self.adapt);
-        self.narrow(split.low, split.high);
-        split.symbol
+        let third = end(2);
+        if value < third {
+            self.narrow(0, third);
+            row.adapt(60, self.kept);
+            return None;
+        }
+        let second = end(1);
+        let (is_first, is_second) = (value >= first, value >= second);
+        let low = select(is_first, first, select(is_second, second, third));
+        let high = select(is_first, self.range, select(is_second, first, second));
+        let symbol = select(is_first, 0, select(is_second, 20, 40));
+        self.narrow(low, high);
+        row.adapt(symbol, self.kept);
+        Some(symbol)
     }
 
     /// Reads a symbol with `N - 1` possible values.
     #[inline(always)]
     pub fn symbol<const N: usize>(&mut self, cdf: &mut [u16; N]) -> usize {
         // Most symbols have four values.
-        #[cfg(target_arch = "x86_64")]
         if let Ok(cdf) = <&mut [u16; 5]>::try_from(&mut cdf[..]) {
-            return self.read_four(cdf);
+            let mut row = Four::new(cdf);
+            let symbol = self.of_four::<true>(&mut row);
+            *cdf = row.row();
+            return symbol.map_or(3, |symbol| symbol as usize >> 4);
         }
         self.read(cdf, N - 1)
     }
@@ -129,7 +145,22 @@ impl<'a> SymbolDecoder<'a> {
 
     #[inline(always)]
     pub fn flag(&mut self, cdf: &mut [u16; 3]) -> bool {
-        self.symbol(cdf) == 1
+        let [part, _, uses] = *cdf;
+        let result = self.flag_from(self.low(part, 4));
+        let rate = 4 + (uses >> 4);
+        let part = i32::from(part);
+        let target = select(result, 1 << 15, (1 << rate) - 1);
+        cdf[0] = (part + ((target - part) >> rate & self.kept as i32)) as u16;
+        cdf[2] = uses + u16::from(uses < 32);
+        result
+    }
+
+    /// Reads a flag that is true below a part of the range.
+    #[inline(always)]
+    fn flag_from(&mut self, low: u32) -> bool {
+        let result = self.value() < low;
+        self.narrow(select(result, 0, low), select(result, low, self.range));
+        result
     }
 
     /// Reads a bit whose two values are equally likely.
@@ -141,15 +172,7 @@ impl<'a> SymbolDecoder<'a> {
     /// Reads a flag that is true with the probability `part` / 32768, without adapting anything.
     #[inline]
     pub fn flag_with(&mut self, part: u32) -> bool {
-        let value = (self.window >> 48) as u32;
-        let middle = (((self.range >> 8) * (part >> 6)) >> 1) + 4;
-        let result = value < middle;
-        if result {
-            self.narrow(0, middle);
-        } else {
-            self.narrow(middle, self.range);
-        }
-        result
+        self.flag_from(self.low(part as u16, 4))
     }
 
     /// Reads a number of `count` bits.
@@ -195,32 +218,189 @@ pub(crate) fn adapt(cdf: &mut [u16], count: usize, symbol: usize) {
     cdf[last] = uses + u16::from(uses < 32);
 }
 
+/// The probabilities of a symbol with four values in a single number, which is faster to work with
+/// than a row. The lower 8 bits count the uses. Three numbers with 16 bits follow, each 20 bits
+/// after the one before, so that calculations with all of them at once have some room.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Four(u64);
+
+/// The same for each of the three numbers, when multiplied with it
+const EACH: u64 = 1 | 1 << 20 | 1 << 40;
+
+impl Four {
+    #[inline(always)]
+    pub fn new(&[a, b, c, _, uses]: &[u16; 5]) -> Self {
+        Four(u64::from(uses) | u64::from(a) << 8 | u64::from(b) << 28 | u64::from(c) << 48)
+    }
+
+    #[inline(always)]
+    pub fn row(self) -> [u16; 5] {
+        let part = |i: u32| (self.0 >> (8 + 20 * i)) as u16;
+        [part(0), part(1), part(2), 0, (self.0 & 255) as u16]
+    }
+
+    /// Does the same as [`adapt`] with the bits of the changes that should be kept. `symbol` is 20
+    /// times the value.
+    #[inline(always)]
+    fn adapt(&mut self, symbol: u32, kept: u64) {
+        // Without the bits that come from the next number, because all are shifted at once
+        let kept = kept & (0x7ff * EACH) << 8;
+        let uses = self.0 as u8;
+        let rate = 5 + (uses >> 4);
+        let smaller = self.0 >> rate & kept;
+        let larger = ((EACH << 23) + 255 - self.0) >> rate & kept;
+        let before = (1 << symbol) - 1;
+        self.0 = self.0 - smaller + ((smaller + larger) & before) + u64::from(uses < 32);
+    }
+}
+
+/// The next eight bytes. Behind the end of the data, zeros follow. This is not needed often, so it
+/// should not take registers from the code that is.
+#[cold]
+#[inline(never)]
+fn next_bytes(data: &[u8], position: usize) -> u64 {
+    let rest = data.get(position..).unwrap_or_default();
+    match rest.first_chunk() {
+        Some(&bytes) => u64::from_be_bytes(bytes),
+        None => {
+            let mut bytes = [0; 8];
+            bytes[..rest.len()].copy_from_slice(rest);
+            u64::from_be_bytes(bytes)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::encode::tests::Random;
 
+    /// Reads bit after bit, as the specification describes it.
+    struct Simple<'a> {
+        data: &'a [u8],
+        position: usize,
+        value: u32,
+        range: u32,
+        adapts: bool,
+    }
+
+    impl<'a> Simple<'a> {
+        fn new(data: &'a [u8], adapts: bool) -> Self {
+            let mut decoder = Simple { data, position: 0, value: 0, range: 1 << 15, adapts };
+            (0..15).for_each(|_| decoder.read_bit());
+            decoder
+        }
+
+        /// Adds the complement of the next bit to the value. Zeros follow behind the end.
+        fn read_bit(&mut self) {
+            let byte = self.data.get(self.position / 8).unwrap_or(&0);
+            let bit = byte >> (7 - self.position % 8) & 1;
+            self.value = self.value << 1 | u32::from(bit ^ 1);
+            self.position += 1;
+        }
+
+        fn symbol(&mut self, cdf: &mut [u16]) -> usize {
+            let count = cdf.len() - 1;
+            let (mut symbol, mut high) = (0, self.range);
+            let low = loop {
+                let part = u32::from(cdf[symbol] >> 6);
+                let low = (((self.range >> 8) * part) >> 1) + 4 * (count - 1 - symbol) as u32;
+                if self.value >= low {
+                    break low;
+                }
+                (symbol, high) = (symbol + 1, low);
+            };
+            (self.range, self.value) = (high - low, self.value - low);
+            while self.range < 1 << 15 {
+                self.range <<= 1;
+                self.read_bit();
+            }
+            if self.adapts {
+                adapt(cdf, count, symbol);
+            }
+            symbol
+        }
+    }
+
     #[test]
-    fn vectors_find_the_same_symbols() {
+    fn symbols_match_simple_way() {
+        /// Reads a symbol with `N - 1` values in both ways.
+        fn check<const N: usize>(
+            (decoder, simple): (&mut SymbolDecoder, &mut Simple),
+            random: &mut Random,
+        ) -> usize {
+            let mut cdf = [0; N].map(|_: u16| random.below(32768) as u16);
+            cdf[..N - 2].sort_by_key(|&part| std::cmp::Reverse(part));
+            (cdf[N - 2], cdf[N - 1]) = (0, random.below(33) as u16);
+            let mut other = cdf;
+            let symbol = match N {
+                3 => usize::from(decoder.flag((&mut cdf[..]).try_into().unwrap())),
+                _ if random.below(2) > 0 => decoder.symbol_of(N - 1, &mut cdf),
+                _ => decoder.symbol(&mut cdf),
+            };
+            assert_eq!(symbol, simple.symbol(&mut other));
+            assert_eq!(cdf[..N - 1], other[..N - 1]);
+            assert!(!simple.adapts || cdf[N - 1] == other[N - 1], "the number of uses");
+            assert_eq!((decoder.value(), decoder.range), (simple.value, simple.range));
+            symbol
+        }
+
         let mut random = Random::new(1);
-        for (adapt, limit) in [(true, 256), (false, 256), (true, 2)] {
-            // With small bytes, the first or the last symbols are much more likely.
+        for (adapts, limit) in [(true, 256), (false, 256), (true, 2)] {
+            // With small bytes, the first or the last values are much more likely.
             let data: Vec<u8> = (0..4000).map(|_| random.below(limit) as u8).collect();
-            let mut decoders = [SymbolDecoder::new(&data, adapt), SymbolDecoder::new(&data, adapt)];
+            let mut decoder = SymbolDecoder::new(&data, adapts);
+            let mut simple = Simple::new(&data, adapts);
             let mut found = [0; 4];
-            for i in 0..12000 {
-                let mut parts = [0; 3].map(|_: u16| random.below(32768) as u16);
-                parts.sort_by_key(|&part| std::cmp::Reverse(part));
-                let mut cdf = [parts[0], parts[1], parts[2], 0, random.below(33) as u16];
-                let mut other = cdf;
-                let symbol = decoders[0].symbol(&mut cdf);
-                assert_eq!(symbol, decoders[1].read(&mut other, 4), "symbol {i}");
-                assert_eq!(cdf, other, "symbol {i}");
-                let [a, b] = [&decoders[0], &decoders[1]].map(|d| (d.window, d.range, d.position));
-                assert_eq!(a, b, "symbol {i}");
-                found[symbol] += 1;
+            // Some symbols are behind the end of the data.
+            while simple.position < 8 * data.len() + 1000 {
+                let both = (&mut decoder, &mut simple);
+                match random.below(10) {
+                    0 => check::<3>(both, &mut random),
+                    1 => check::<4>(both, &mut random),
+                    2 => check::<9>(both, &mut random),
+                    3 => check::<17>(both, &mut random),
+                    _ => {
+                        let symbol = check::<5>(both, &mut random);
+                        found[symbol] += 1;
+                        symbol
+                    }
+                };
             }
             assert!(found.iter().all(|&count| count > 100), "{found:?}");
+        }
+    }
+
+    #[test]
+    fn reads_short_data() {
+        let mut random = Random::new(2);
+        for length in 1..20 {
+            let data: Vec<u8> = (0..length).map(|_| random.below(256) as u8).collect();
+            let (mut decoder, mut simple) =
+                (SymbolDecoder::new(&data, false), Simple::new(&data, false));
+            for i in 0..300 {
+                let bit = simple.symbol(&mut [1 << 14, 0, 0]);
+                assert_eq!(usize::from(decoder.bit()), bit, "{length} bytes, bit {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn packed_rows_adapt_like_others() {
+        let mut random = Random::new(3);
+        for i in 0..2000 {
+            // The largest and the smallest numbers are among them.
+            let limit = [2, 100, 32769][i % 3];
+            let [a, b, c] = [(); 3].map(|_| random.below(limit) as u16);
+            let [a, b, c] = if i % 2 > 0 { [a, b, c].map(|part| 32768 - part) } else { [a, b, c] };
+            let row = [a, b, c, 0, random.below(33) as u16];
+            assert_eq!(Four::new(&row).row(), row);
+            for symbol in 0..4 {
+                let (mut expected, mut packed) = (row, Four::new(&row));
+                adapt(&mut expected, 4, symbol);
+                packed.adapt(20 * symbol as u32, u64::MAX);
+                assert_eq!(packed.row(), expected, "value {symbol} of {row:?}");
+            }
         }
     }
 }

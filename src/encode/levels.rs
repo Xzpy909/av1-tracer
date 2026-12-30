@@ -465,9 +465,9 @@ mod tests {
     use crate::cdf::Cdfs;
     use crate::encode::coefficients::{CoefficientWriter, LevelRoom};
     use crate::encode::costs::{count_kind, size, size_context, BitCounter, LevelCosts};
-    use crate::encode::tests::Random;
+    use crate::encode::tests::{Levels, Random};
     use crate::simd::with_all_vectors;
-    use crate::tile::coefficients::{scan_for, Levels, BORDER};
+    use crate::tile::coefficients::scan;
     use crate::transform::TxType;
 
     const SIZES: [TxSize; 19] = [
@@ -493,10 +493,9 @@ mod tests {
     ];
 
     /// The order of the coefficients of a transform.
-    #[derive(Clone, Copy)]
     struct Order {
         class: Class,
-        scan: &'static [u16],
+        scan: Vec<u16>,
         width_log2: usize,
         height_log2: usize,
     }
@@ -514,12 +513,19 @@ mod tests {
 
     impl Order {
         fn new(size: TxSize, kind: TxType) -> Self {
-            Order {
-                class: Class::new(kind),
-                scan: scan_for(size),
-                width_log2: size.width_log2().min(5),
-                height_log2: size.height_log2().min(5),
-            }
+            let (width_log2, height_log2) = (size.width_log2().min(5), size.height_log2().min(5));
+            let (width, height) = (1 << width_log2, 1 << height_log2);
+            let shape = size.width() as i32 - size.height() as i32;
+            let scan = match width * height {
+                16 => scan::<16>(width, height, shape).to_vec(),
+                32 => scan::<32>(width, height, shape).to_vec(),
+                64 => scan::<64>(width, height, shape).to_vec(),
+                128 => scan::<128>(width, height, shape).to_vec(),
+                256 => scan::<256>(width, height, shape).to_vec(),
+                512 => scan::<512>(width, height, shape).to_vec(),
+                _ => scan::<1024>(width, height, shape).to_vec(),
+            };
+            Order { class: Class::new(kind), scan, width_log2, height_log2 }
         }
 
         /// The number of coefficients that can be written.
@@ -552,19 +558,10 @@ mod tests {
             }
         }
 
-        /// The index of a place in `Levels`.
-        fn level_index(&self, place: Place) -> usize {
-            place.x * self.stride() + place.y
-        }
-
-        fn stride(&self) -> usize {
-            (1 << self.height_log2) + BORDER
-        }
-
         /// Selects probabilities for a level that is not the last one: for the part up to 3, and for
         /// the part above it.
         fn contexts(&self, i: usize, place: Place, levels: &Levels) -> (usize, usize) {
-            let (near, all) = levels.around(self.level_index(place), self.stride(), self.class);
+            let (near, all) = levels.around((place.x, place.y), self.class);
             let base = match self.class {
                 Class::Both if i == 0 => 0,
                 _ => ((all + 1) >> 1).min(4) + place.base,
@@ -663,7 +660,7 @@ mod tests {
                     count = i + 1;
                     around = Levels::default();
                 }
-                around.set(order.level_index(place), levels[i].min(15) as usize);
+                around.set((place.x, place.y), levels[i].min(15) as usize);
                 if is_negative {
                     levels[i] = -levels[i];
                 }

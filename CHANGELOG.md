@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Decoding videos is about 1.3 times as fast on four threads, and 1.15 times on one
+
 ## 0.3.0 "Atsuko" (2026-12-30)
 
 - Anime is about 6 % smaller at the same quality, and up to 28 % in still scenes. Frames that repeat

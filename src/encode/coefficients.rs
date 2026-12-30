@@ -7,7 +7,7 @@ use super::symbol::SymbolSink;
 use crate::block::TxSize;
 use crate::cdf::Cdfs;
 use crate::simd::{dispatch, Shorts, Simd};
-use crate::tile::coefficients::{mode_for_type, type_set, Class, BORDER};
+use crate::tile::coefficients::{edge_value, mode_for_type, type_set, Class};
 use crate::transform::TxType;
 
 /// Room for the levels of a transform, and for what is around each of them.
@@ -24,6 +24,9 @@ pub(super) struct LevelRoom {
 
 /// More than all places need together with those around them. A power of two makes the access faster.
 const ROOM: usize = 2048;
+
+/// Columns are this much further apart than they are high.
+const BORDER: usize = 4;
 
 impl Default for LevelRoom {
     fn default() -> Self {
@@ -295,33 +298,33 @@ pub(super) fn tx_type_cdf(
     })
 }
 
-/// What a transform with some levels leaves behind for the next ones: the sum of the levels in
-/// bits 0 to 5 (at most 63). Bits 6 and 7 are 1 if the first level is negative, and 2 if it is
-/// positive.
+/// What a transform with some levels leaves behind for the next ones, see [`edge_value`].
 pub(super) fn summary(levels: &[i32]) -> u8 {
-    let total = levels.iter().map(|level| level.unsigned_abs().min(63)).sum::<u32>();
-    let sign = match levels.first() {
-        Some(1..) => 2,
-        Some(0) | None => 0,
-        Some(_) => 1,
-    };
-    total.min(63) as u8 | sign << 6
+    let total = levels.iter().map(|level| level.unsigned_abs().min(63)).sum();
+    edge_value(total, levels.first().copied().unwrap_or(0))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::encode::tests::Random;
+    use crate::encode::tests::{Levels, Random};
     use crate::simd::with_all_vectors;
-    use crate::tile::coefficients::Levels;
 
-    /// The sums for all places are the same as those that the decoder finds for one after the other.
+    /// The sums for all places are the same as those for one after the other.
     #[test]
     fn finds_what_is_around_levels() {
-        fn check<S: Simd>(simd: S, levels: &[u16; ROOM], distances: [usize; 5], sums: &[u16]) {
+        /// `sums` are for the places of levels, in their order.
+        fn check<S: Simd>(
+            simd: S,
+            levels: &[u16; ROOM],
+            distances: [usize; 5],
+            sums: &[(usize, u16)],
+        ) {
             let (mut levels, mut around) = (*levels, [0; ROOM]);
-            add_around_with(simd, &mut levels, &mut around, sums.len(), distances);
-            assert!(around[..sums.len()] == *sums, "{distances:?} with {} lanes", S::LANES);
+            let count = sums.last().map_or(0, |&(index, _)| index + 1);
+            add_around_with(simd, &mut levels, &mut around, count, distances);
+            let are_same = sums.iter().all(|&(index, sum)| around[index] == sum);
+            assert!(are_same, "{distances:?} with {} lanes", S::LANES);
             assert!(levels == [0; ROOM], "no levels are left");
         }
 
@@ -331,15 +334,17 @@ mod tests {
             let size = [4, 8, 16, if class == Class::Both { 32 } else { 16 }][i % 4];
             let (stride, share) = (size + BORDER, random.below(16));
             let (mut levels, mut others) = ([0; ROOM], Levels::default());
-            for index in (0..size).flat_map(|x| (0..size).map(move |y| x * stride + y)) {
+            let places = (0..size).flat_map(|x| (0..size).map(move |y| (x, y)));
+            for (x, y) in places.clone() {
                 let level = if random.below(16) < share { random.below(16) } else { 0 };
-                others.set(index, level);
-                levels[index] = others.get(index);
+                others.set((x, y), level);
+                levels[x * stride + y] = (level | level.min(3) << 8) as u16;
             }
-            let sums: Vec<u16> = (0..size * stride)
-                .map(|index| {
-                    let (near, all) = others.around(index, stride, class);
-                    (near.div_ceil(2).min(6) | all.div_ceil(2).min(4) << 8) as u16
+            let sums: Vec<_> = places
+                .map(|(x, y)| {
+                    let (near, all) = others.around((x, y), class);
+                    let sum = near.div_ceil(2).min(6) | all.div_ceil(2).min(4) << 8;
+                    (x * stride + y, sum as u16)
                 })
                 .collect();
             with_all_vectors!(check(&levels, distances(class, stride), &sums));

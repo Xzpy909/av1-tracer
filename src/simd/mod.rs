@@ -11,8 +11,6 @@
 mod portable;
 mod rows;
 #[cfg(target_arch = "x86_64")]
-mod split;
-#[cfg(target_arch = "x86_64")]
 mod twice;
 #[cfg(target_arch = "x86_64")]
 mod x86;
@@ -21,8 +19,6 @@ pub(crate) use portable::Portable;
 pub(crate) use rows::{
     Distances, Lines, LinesAround, LinesMut, Offset, Rows, RowsMut, Strip, StripMut, Surroundings,
 };
-#[cfg(target_arch = "x86_64")]
-pub(crate) use split::split_four;
 use std::ops::{Add, Deref, DerefMut, Mul, Neg, Sub};
 #[cfg(target_arch = "x86_64")]
 pub(crate) use twice::Twice;

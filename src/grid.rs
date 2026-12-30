@@ -159,9 +159,27 @@ impl<T: Copy, D: DerefMut<Target = [T]>> Grid<T, D> {
         self.row_mut(row, columns.clone()).copy_from_slice(other.row(row, columns));
     }
 
+    /// Sets a rectangle to one value.
+    #[inline]
     pub fn fill(&mut self, rows: Range<usize>, columns: Range<usize>, value: T) {
-        for row in rows {
-            self.row_mut(row, columns.clone()).fill(value);
+        // Most rectangles are small. If the number of columns is fixed, each row needs only one or
+        // two instructions.
+        match columns.len() {
+            1 => self.fill_columns::<1>(rows, columns.start, value),
+            2 => self.fill_columns::<2>(rows, columns.start, value),
+            4 => self.fill_columns::<4>(rows, columns.start, value),
+            8 => self.fill_columns::<8>(rows, columns.start, value),
+            16 => self.fill_columns::<16>(rows, columns.start, value),
+            _ => rows.for_each(|row| self.row_mut(row, columns.clone()).fill(value)),
+        }
+    }
+
+    #[inline(always)]
+    fn fill_columns<const N: usize>(&mut self, rows: Range<usize>, column: usize, value: T) {
+        let mut start = self.index(rows.start, column);
+        for _ in rows {
+            self.data[start..start + N].copy_from_slice(&[value; N]);
+            start += self.stride;
         }
     }
 }
@@ -217,6 +235,18 @@ mod tests {
         part.fill(2..3, 3..5, 9);
         assert_eq!(part.row(2, 3..6), [9, 9, 1]);
         assert_eq!(part.tail(3, 4), [1, 7]);
+    }
+
+    #[test]
+    fn fills_rectangles_of_all_widths() {
+        for width in 1..20 {
+            let mut grid = Grid::new(3..9, 5..30, 0);
+            grid.fill(4..7, 8..8 + width, 1);
+            for (row, column) in (3..9).flat_map(|row| (5..30).map(move |column| (row, column))) {
+                let is_inside = (4..7).contains(&row) && (8..8 + width).contains(&column);
+                assert_eq!(grid[(row, column)], u8::from(is_inside), "{width}: {row}, {column}");
+            }
+        }
     }
 
     #[test]

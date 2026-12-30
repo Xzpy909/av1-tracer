@@ -109,7 +109,7 @@ impl<T: Sample> Drawing<T> {
         picture: Arc<Picture>,
         pool: &Pool,
     ) {
-        let Decoded { blocks, tx_sizes, cdef, delta_lf, restoration, plans } = decoded;
+        let Decoded { blocks, tx_sizes, cdef, delta_lf, restoration, plans, .. } = decoded;
         let drawing = Arc::new(Drawing {
             filters: FrameFilters::new(&sequence, &header, &restoration),
             handovers: plans.iter().map(|_| Shared::default()).collect(),

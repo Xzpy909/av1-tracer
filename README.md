@@ -59,7 +59,7 @@ threads, and build settings that make it a bit faster.
 
 ## Speed and size
 
-**Decoder:** dav1d is almost twice as fast on one thread, and 1.6 times as fast on four. On average,
+**Decoder:** dav1d is 1.5 times as fast on one thread, and 1.1 times as fast on four. On average,
 av1-tracer is as fast as libaom and a bit faster than libgav1 on one thread, and faster than both on
 four. All of them give the same samples.
 [All measurements of the decoder](docs/decoder-benchmarks.md)

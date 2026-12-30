@@ -258,8 +258,8 @@ pub(crate) struct Reference {
     pub cdfs: Cdfs,
     /// The segment of each block, if there are segments.
     pub segments: Option<Grid<u8>>,
-    /// The motion of each 8x8 luma samples.
-    pub motion: Grid<SavedMotion>,
+    /// The motion of each 8x8 luma samples. This is empty if all blocks come from this frame.
+    pub motion: Arc<Grid<SavedMotion>>,
 }
 
 /// A frame of a video: one that was decoded, or one to encode.

@@ -23,7 +23,7 @@ use crate::header::{
     FilmGrain, FrameHeader, FrameSize, GlobalMotion, MotionKind, SequenceHeader, StreamInfo,
     BWDREF_FRAME,
 };
-use crate::motion::{project_motion, save_motion, SavedMotion};
+use crate::motion::{save_motion, MotionField};
 use crate::obu::ObuKind;
 use crate::predict::warp::Warp;
 use crate::threads::Threads;
@@ -144,7 +144,7 @@ pub(super) struct InterContext<'a> {
     /// Those that can be combined.
     pub pairs: Vec<[i8; 2]>,
     /// The motion that is expected from earlier frames.
-    motion_field: Option<Grid<SavedMotion>>,
+    motion_field: Option<MotionField>,
     /// The luma samples of the frame to encode.
     pub luma: &'a Pyramid,
     /// How things have moved, for each name.
@@ -231,6 +231,7 @@ impl FrameContext<'_> {
             rows,
             columns,
             blocks,
+            decoded_rows: None,
         }
     }
 }
@@ -298,7 +299,7 @@ impl<'a> InterContext<'a> {
         let motion_field = header.ref_frame_mvs.then(|| {
             let references =
                 references.each_ref().map(|frame| frame.as_ref().map(|frame| &frame.reference));
-            project_motion(sequence, header, &references)
+            MotionField::new(sequence, header, &references)
         });
         InterContext { references, names, pairs, motion_field, luma, guesses, camera, warps }
     }
@@ -403,7 +404,7 @@ pub(super) fn encode_frame(
     let content = join_tiles(sequence, &mut header, previous, &tiles);
     let mut data = Vec::new();
     write_obu(ObuKind::Frame, &content, &mut data);
-    let motion = save_motion(sequence, &header, &blocks);
+    let motion = Arc::new(save_motion(sequence, &header, &blocks));
     let StreamInfo { bit_depth, layout, color, .. } = sequence.info;
     let picture = Arc::new(Picture::from_planes(size, bit_depth, layout, color, planes));
     (data, Reference { header: Arc::new(header), picture, cdfs, segments: None, motion })

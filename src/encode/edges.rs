@@ -3,7 +3,7 @@
 use super::palette::Palette;
 use super::plan::{PlannedBlock, Square};
 use crate::block::{flag, mode, BlockSize, TxSize};
-use crate::tile::coefficients::{sign_context, zero_context};
+use crate::tile::coefficients::contexts;
 use crate::tile::modes::{mode_context, predict_segment, split_context};
 use crate::tile::palette::merge_colors;
 
@@ -186,8 +186,7 @@ impl Edges {
     ) -> (usize, usize) {
         let above = &self.above.coefficients[plane][column % 16..][..size.width4()];
         let left = &self.left.coefficients[plane][row % 16..][..size.height4()];
-        let zero_context = zero_context(block.plane_size(plane), plane, size, above, left);
-        (zero_context, sign_context(above, left))
+        contexts(block.plane_size(plane), plane, size, above, left)
     }
 
     /// Keeps what a transform leaves behind. Its position and the end of the frame are in units of

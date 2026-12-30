@@ -12,7 +12,7 @@ use crate::header::{
     FilmGrain, FrameHeader, FrameType, MotionKind, OperatingPoint, ParsedHeader, References,
     SequenceHeader, StreamInfo,
 };
-use crate::motion::{project_motion, save_motion, SavedMotion};
+use crate::motion::{MotionField, SavingRules};
 use crate::obu::{read_obu, Obu, ObuKind};
 use crate::pool::{Pool, Queue, Shared};
 use crate::predict::inter::Scale;
@@ -112,7 +112,8 @@ struct Setup {
     references: [Option<Arc<Reference>>; 8],
     scales: [Scale; 8],
     global_warps: [Option<Warp>; 8],
-    motion_field: Option<Grid<SavedMotion>>,
+    motion_field: Option<Arc<MotionField>>,
+    saving_rules: SavingRules,
 }
 
 impl Default for Decoder {
@@ -306,6 +307,10 @@ impl Decoder {
             return Err(DecodeError::Unsupported("the frame is larger than allowed"));
         }
         let setup = Setup::new(sequence, header, &self.references)?;
+        if let Some(field) = setup.motion_field.clone().filter(|_| self.pool.queue().threads() > 1)
+        {
+            self.pool.add_urgent(Box::new(move |_| field.complete()));
+        }
         self.current = Some(Current {
             setup: Arc::new(setup),
             spatial_id: obu.spatial_id,
@@ -367,7 +372,7 @@ impl Decoder {
     }
 
     fn finish_frame(&mut self, current: Current) -> Result<()> {
-        let Some(decoded) = current.decoded else { return Ok(()) };
+        let Some(mut decoded) = current.decoded else { return Ok(()) };
         let spatial_id = current.spatial_id;
         let setup = &*current.setup;
         let segments = setup.segments(&decoded.blocks);
@@ -377,7 +382,7 @@ impl Decoder {
             _ => setup.cdfs.clone(),
         };
         cdfs.reset_counters();
-        let motion = save_motion(&sequence, &header, &decoded.blocks);
+        let motion = Arc::new(std::mem::take(&mut decoded.motion));
         let info = &sequence.info;
         let picture = Arc::new(Picture::new(
             header.size,
@@ -446,7 +451,8 @@ impl Setup {
             }
             if header.ref_frame_mvs {
                 let references = references.each_ref().map(|r| r.as_deref());
-                motion_field = Some(project_motion(&sequence, &header, &references));
+                let field = MotionField::new(&sequence, &header, &references);
+                motion_field = Some(Arc::new(field));
             }
         }
         let cdfs = match header.primary_ref {
@@ -456,8 +462,16 @@ impl Setup {
                 reference.ok_or(DecodeError::MissingReference)?.cdfs.clone()
             }
         };
-        let header = Arc::new(header);
-        Ok(Setup { sequence, header, cdfs, references, scales, global_warps, motion_field })
+        Ok(Setup {
+            saving_rules: SavingRules::new(&sequence, &header),
+            sequence,
+            header: Arc::new(header),
+            cdfs,
+            references,
+            scales,
+            global_warps,
+            motion_field,
+        })
     }
 
     /// What the tiles need.
@@ -468,7 +482,8 @@ impl Setup {
             cdfs: &self.cdfs,
             previous_segments: self.previous_segments(),
             scales: self.scales,
-            motion_field: self.motion_field.as_ref(),
+            motion_field: self.motion_field.as_deref(),
+            saving_rules: &self.saving_rules,
         }
     }
 
@@ -637,7 +652,7 @@ impl Reading {
                 let (rows, columns) = (place.rows.clone(), place.columns.clone());
                 let data = &self.data[place.bytes.clone()];
                 let mut output =
-                    Decoded::for_tile(sequence, rows.clone(), columns.clone(), &self.queue);
+                    Decoded::for_tile(sequence, header, rows.clone(), columns.clone(), &self.queue);
                 let tile = Tile::new(&context, rows, columns, data, &mut output, &self.queue);
                 tile.decode().map(|cdfs| (output, cdfs))
             });

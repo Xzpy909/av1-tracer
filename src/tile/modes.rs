@@ -1,6 +1,6 @@
 //! Reading how each block is predicted.
 
-use super::{Block, Tile};
+use super::{set_few, Block, Tile};
 use crate::block::{flag, mode, BlockInfo, BlockSize, TxSize};
 use crate::error::{DecodeError, Result};
 use crate::header::{Feature, TxMode};
@@ -329,8 +329,8 @@ impl Tile<'_> {
         };
         self.set_tx_size(row, column, (width, height), block.tx_size);
         if block.info.has(flag::SKIP) && block.info.has(flag::INTER) {
-            self.above.tx_sizes[above..][..width].fill(size.width() as u8);
-            self.left.tx_sizes[left..][..height].fill(size.height() as u8);
+            set_few(&mut self.above.tx_sizes, above, width, size.width() as u8);
+            set_few(&mut self.left.tx_sizes, left, height, size.height() as u8);
         }
     }
 
@@ -347,9 +347,9 @@ impl Tile<'_> {
         let columns = column..(column + width).min(frame_size.mi_cols);
         self.output.tx_sizes.fill(rows, columns, size);
         let above = self.above.index(0, column);
-        self.above.tx_sizes[above..][..width].fill(size.width() as u8);
+        set_few(&mut self.above.tx_sizes, above, width, size.width() as u8);
         let left = self.left.index(0, row);
-        self.left.tx_sizes[left..][..height].fill(size.height() as u8);
+        set_few(&mut self.left.tx_sizes, left, height, size.height() as u8);
     }
 
     /// Reads whether to split a transform, up to twice.

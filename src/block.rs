@@ -55,14 +55,22 @@ impl BlockSize {
         1 << self.height_log2()
     }
 
+    /// The width of each size in units of 4 samples.
+    pub const WIDTHS4: [u8; 22] =
+        [1, 1, 2, 2, 2, 4, 4, 4, 8, 8, 8, 16, 16, 16, 32, 32, 1, 4, 2, 8, 4, 16];
+
+    /// The height of each size in units of 4 samples.
+    pub const HEIGHTS4: [u8; 22] =
+        [1, 2, 1, 2, 4, 2, 4, 8, 4, 8, 16, 8, 16, 32, 16, 32, 4, 1, 8, 2, 16, 4];
+
     /// The width in units of 4 samples.
     pub const fn width4(self) -> usize {
-        1 << (self.width_log2() - 2)
+        Self::WIDTHS4[self as usize] as usize
     }
 
     /// The height in units of 4 samples.
     pub const fn height4(self) -> usize {
-        1 << (self.height_log2() - 2)
+        Self::HEIGHTS4[self as usize] as usize
     }
 
     /// There is no block with one side more than four times the other.
@@ -348,7 +356,7 @@ pub(crate) mod flag {
     pub const MASKED: u8 = 8;
     /// Two predictions have the same weight, no matter how far away their frames are.
     pub const SAME_WEIGHT: u8 = 16;
-    /// This place has been decoded at all.
+    /// This place has been coded at all. The decoder has another way to know this.
     pub const DECODED: u8 = 32;
 }
 

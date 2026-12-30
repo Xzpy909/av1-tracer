@@ -814,6 +814,7 @@ fn key_frame_header(sequence: &SequenceHeader, size: FrameSize, quantizer: u8) -
 pub(crate) mod tests {
     use super::*;
     use crate::grid::Grid;
+    use crate::tile::coefficients::Class;
     use crate::Decoder;
 
     /// Numbers that look random, but are the same each time.
@@ -829,6 +830,34 @@ pub(crate) mod tests {
             self.0 ^= self.0 >> 7;
             self.0 ^= self.0 << 17;
             (self.0 >> 20) as usize % limit
+        }
+    }
+
+    /// The levels of a transform, up to 15, by column and row. This has some room behind them.
+    pub(super) struct Levels([[u8; 40]; 40]);
+
+    impl Default for Levels {
+        fn default() -> Self {
+            Levels([[0; 40]; 40])
+        }
+    }
+
+    impl Levels {
+        pub fn set(&mut self, (x, y): (usize, usize), level: usize) {
+            self.0[x][y] = level as u8;
+        }
+
+        /// Adds up the levels around a place that select probabilities: for the part of a level
+        /// above 3, and for the part up to 3.
+        pub fn around(&self, (x, y): (usize, usize), class: Class) -> (usize, usize) {
+            let (near, far) = match class {
+                Class::Both => ([(0, 1), (1, 0), (1, 1)], [(0, 2), (2, 0)]),
+                Class::Rows => ([(0, 1), (1, 0), (2, 0)], [(3, 0), (4, 0)]),
+                Class::Columns => ([(0, 1), (1, 0), (0, 2)], [(0, 3), (0, 4)]),
+            };
+            let get = |(right, down): (usize, usize)| usize::from(self.0[x + right][y + down]);
+            let all = near.iter().chain(&far).map(|&place| get(place).min(3)).sum();
+            (near.map(get).iter().sum(), all)
         }
     }
 

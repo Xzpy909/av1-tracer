@@ -144,7 +144,7 @@ impl Tile<'_> {
         let segmentation = &header.segmentation;
         let segment = block.info.segment_id;
         self.read_references(block);
-        let candidates = self.surroundings().find_candidates(block.located());
+        let mut candidates = self.surroundings().find_nearest(block.located());
         let is_compound = block.info.is_compound();
 
         block.info.mode = if block.info.has(flag::SKIP_MODE) {
@@ -156,6 +156,9 @@ impl Tile<'_> {
         } else {
             self.read_inter_mode(&candidates, is_compound)
         };
+        if !candidates.are_enough_for(block.info.mode) {
+            self.surroundings().find_others(block.located(), &mut candidates);
+        }
         let index = self.read_candidate_index(block.info.mode, &candidates);
         for list in 0..1 + usize::from(is_compound) {
             let single_mode = mode::single(block.info.mode, list);
@@ -380,11 +383,10 @@ impl Tile<'_> {
         {
             return;
         }
-        block.warp_samples = self.surroundings().find_warp_samples(block.located());
         let may_warp = !header.integer_mv
-            && !block.warp_samples.as_slice().is_empty()
             && header.warped_motion
-            && !self.frame.scales[reference as usize].is_scaled();
+            && !self.frame.scales[reference as usize].is_scaled()
+            && self.surroundings().has_warp_samples(block.located());
         let modes = &mut self.cdfs.modes;
         let mode = if may_warp {
             self.symbols.symbol(&mut modes.motion_mode[size as usize])
@@ -392,6 +394,9 @@ impl Tile<'_> {
             self.symbols.symbol(&mut modes.use_obmc[size as usize])
         };
         block.motion_mode = [MotionMode::Simple, MotionMode::Overlapped, MotionMode::Warped][mode];
+        if block.motion_mode == MotionMode::Warped {
+            block.warp_samples = self.surroundings().find_warp_samples(block.located());
+        }
     }
 
     /// Reads how two predictions are combined.

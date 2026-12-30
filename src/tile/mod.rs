@@ -20,14 +20,14 @@ use crate::cdf::Cdfs;
 use crate::error::{DecodeError, Result};
 use crate::grid::Grid;
 use crate::header::{FrameHeader, SequenceHeader};
-use crate::motion::SavedMotion;
+use crate::motion::{MotionField, SavedMotion, SavingRules};
 use crate::pool::{BlockGrids, Queue};
 use crate::predict::inter::Scale;
 use crate::symbol::SymbolDecoder;
 use crate::transform::TxType;
 pub(crate) use candidates::WarpSamples;
 use candidates::{Located, Surroundings};
-use coefficients::{Found, Levels};
+use coefficients::{AllLevelRows, Levels};
 pub(crate) use inter_modes::{Compound, InterIntra, MotionMode};
 use neighbors::Neighbors;
 use palette::Palettes;
@@ -45,8 +45,10 @@ pub(crate) struct FrameContext<'a> {
     pub previous_segments: Option<&'a Grid<u8>>,
     /// How much larger the reference frames are, by their numbers. The first is not used.
     pub scales: [Scale; 8],
-    /// Motion that is expected from earlier frames, for each 8x8 luma samples.
-    pub motion_field: Option<&'a Grid<SavedMotion>>,
+    /// Motion that is expected from earlier frames.
+    pub motion_field: Option<&'a MotionField>,
+    /// Which motion later frames can use.
+    pub saving_rules: &'a SavingRules,
 }
 
 /// What the tiles of a frame say about its blocks. This can also be for only one of the tiles.
@@ -55,6 +57,8 @@ pub(crate) struct Decoded {
     pub blocks: Grid<BlockInfo>,
     /// The luma transform at each place.
     pub tx_sizes: Grid<TxSize>,
+    /// The motion for later frames, for each 8x8 luma samples. This is empty if there is none.
+    pub motion: Grid<SavedMotion>,
     /// The filter chosen for each 64x64 samples, or -1 if all blocks there are skipped.
     pub cdef: Grid<i8>,
     /// Changes of the loop filter strengths for each 64x64 samples.
@@ -69,25 +73,39 @@ impl Decoded {
     /// Makes room for a frame.
     pub fn new(sequence: &SequenceHeader, header: &FrameHeader, queue: &Queue) -> Self {
         let (rows, columns) = (header.size.mi_rows, header.size.mi_cols);
-        Self::with_grids(sequence, queue.block_grids(rows, columns))
+        Self::with_grids(sequence, header, queue.block_grids(rows, columns))
     }
 
     /// Makes room for a single tile.
     pub fn for_tile(
         sequence: &SequenceHeader,
+        header: &FrameHeader,
         rows: Range<usize>,
         columns: Range<usize>,
         queue: &Queue,
     ) -> Self {
-        Self::with_grids(sequence, queue.tile_grids(rows, columns))
+        Self::with_grids(sequence, header, queue.tile_grids(rows, columns))
     }
 
-    fn with_grids(sequence: &SequenceHeader, (blocks, tx_sizes): BlockGrids) -> Self {
+    fn with_grids(
+        sequence: &SequenceHeader,
+        header: &FrameHeader,
+        (blocks, tx_sizes): BlockGrids,
+    ) -> Self {
         // Blocks may reach behind the edge of the frame.
         let large = |r: Range<usize>| r.start / 16..r.end.next_multiple_of(32) / 16;
         let (large_rows, large_columns) = (large(blocks.rows()), large(blocks.columns()));
         let superblock_rows = blocks.rows().len().div_ceil(sequence.superblock_size() / 4);
+        let halves = |r: Range<usize>| r.start / 2..r.end / 2;
+        let motion = match header.frame_type.is_intra() {
+            true => Grid::default(),
+            false => {
+                let (rows, columns) = (halves(blocks.rows()), halves(blocks.columns()));
+                Grid::new(rows, columns, SavedMotion::default())
+            }
+        };
         Decoded {
+            motion,
             cdef: Grid::new(large_rows.clone(), large_columns.clone(), -1),
             delta_lf: Grid::new(large_rows, large_columns, [0; 4]),
             blocks,
@@ -103,6 +121,9 @@ impl Decoded {
         for row in rows.clone() {
             self.blocks.copy_row(&tile.blocks, row, columns.clone());
             self.tx_sizes.copy_row(&tile.tx_sizes, row, columns.clone());
+        }
+        for row in tile.motion.rows() {
+            self.motion.copy_row(&tile.motion, row, tile.motion.columns());
         }
         // What lies behind the edges of the tile is not part of it.
         for row in rows.start / 16..rows.end.div_ceil(16) {
@@ -123,8 +144,7 @@ impl Decoded {
 /// What the blocks along an edge leave behind for the next ones. There is one entry for every 4
 /// samples of a plane.
 struct Edge {
-    /// For each plane, the sum of the coefficients in bits 0 to 5 (at most 63). Bits 6 and 7 are
-    /// 1 if the first coefficient is negative, and 2 if it is positive.
+    /// For each plane, what the transforms leave behind, see `coefficients::edge_value`.
     coefficients: [Vec<u8>; 3],
     /// The width of the transforms above, or the height of those to the left. For skipped inter
     /// blocks it is the size of the block.
@@ -162,6 +182,24 @@ impl Edge {
     }
 }
 
+/// Sets some values in a row. Their number is a power of two, and the first one lies at a multiple
+/// of it. The same is true for the end of `values`, for 8 at a time.
+///
+/// Most often there are only a few, but how many is hard to predict. So up to 8 are changed without
+/// any decision.
+#[inline(always)]
+fn set_few(values: &mut [u8], start: usize, count: usize, value: u8) {
+    if count > 8 {
+        values[start..start + count].as_chunks_mut().0.fill([value; 8]);
+        return;
+    }
+    let first = start & !7;
+    let all: &mut [u8; 8] = (&mut values[first..first + 8]).try_into().expect("there are 8");
+    let changed = (u64::MAX >> (64 - 8 * count)) << (8 * (start - first));
+    let new = u64::from_le_bytes([value; 8]);
+    *all = (u64::from_le_bytes(*all) & !changed | new & changed).to_le_bytes();
+}
+
 /// The state while reading a tile.
 pub(crate) struct Tile<'a> {
     frame: &'a FrameContext<'a>,
@@ -175,6 +213,8 @@ pub(crate) struct Tile<'a> {
 
     symbols: SymbolDecoder<'a>,
     cdfs: Box<Cdfs>,
+    /// The probabilities of levels, which are not up to date in `cdfs`.
+    level_rows: Box<AllLevelRows>,
     output: &'a mut Decoded,
     /// Where to get memory.
     queue: &'a Queue,
@@ -182,6 +222,8 @@ pub(crate) struct Tile<'a> {
     plan: Plan,
     above: Edge,
     left: Edge,
+    /// How many rows of the current superblocks have been decoded, for each column.
+    decoded_rows: Vec<u8>,
 
     /// Whether the next block may change the quantizer and the loop filter.
     read_deltas: bool,
@@ -190,11 +232,10 @@ pub(crate) struct Tile<'a> {
     /// The filters of the last restoration units in each plane.
     restoration: [restoration::Previous; 3],
     /// The transform types in the current superblock.
-    tx_types: [[TxType; 32]; 32],
+    tx_types: Grid<TxType>,
 
     palettes: Box<Palettes>,
     levels: Box<Levels>,
-    found: Box<Found>,
 }
 
 /// The block that is being read.
@@ -248,26 +289,28 @@ impl<'a> Tile<'a> {
         queue: &'a Queue,
     ) -> Self {
         let (shift_x, shift_y) = frame.sequence.info.layout.shifts();
+        let cdfs = Box::new(frame.cdfs.clone());
         Tile {
             frame,
             shift_x,
             shift_y,
             planes: frame.sequence.planes(),
             symbols: SymbolDecoder::new(data, !frame.header.disable_cdf_update),
-            cdfs: Box::new(frame.cdfs.clone()),
+            level_rows: Box::new(AllLevelRows::new(&cdfs.coeffs)),
+            cdfs,
             output,
             queue,
             plan: queue.plan(),
             above: Edge::new(columns.len().next_multiple_of(32), columns.start, shift_x),
             left: Edge::new(32, rows.start, shift_y),
+            decoded_rows: vec![0; columns.len().next_multiple_of(32)],
             read_deltas: false,
             quantizer_index: frame.header.quantization.base_index,
             delta_lf: [0; 4],
             restoration: Default::default(),
-            tx_types: [[TxType::DctDct; 32]; 32],
+            tx_types: Grid::new(0..32, 0..32, TxType::DctDct),
             palettes: Default::default(),
             levels: Default::default(),
-            found: Default::default(),
             rows,
             columns,
         }
@@ -281,9 +324,7 @@ impl<'a> Tile<'a> {
             self.left.restart(row, self.shift_y);
             self.plan.rows = self.rows.clone();
             self.plan.columns = self.columns.clone();
-            // The memory can have blocks of an earlier frame.
-            let rows = row..(row + size).min(self.rows.end);
-            self.output.blocks.fill(rows, self.columns.clone(), BlockInfo::default());
+            self.decoded_rows.fill(0);
             for column in self.columns.clone().step_by(size) {
                 self.read_deltas = self.frame.header.deltas.quantizer;
                 self.read_restoration_units(row, column, size);
@@ -296,6 +337,7 @@ impl<'a> Tile<'a> {
             let first_row = self.output.blocks.rows().start;
             self.output.plans[(row - first_row) / size].push(plan);
         }
+        self.level_rows.store(&mut self.cdfs.coeffs);
         Ok(self.cdfs)
     }
 
@@ -317,6 +359,7 @@ impl<'a> Tile<'a> {
             rows: &self.rows,
             columns: &self.columns,
             blocks: &self.output.blocks,
+            decoded_rows: Some(&self.decoded_rows),
         }
     }
 
@@ -420,7 +463,7 @@ impl<'a> Tile<'a> {
         let mut block = Block {
             row,
             column,
-            info: BlockInfo { size, flags: flag::DECODED, ..BlockInfo::default() },
+            info: BlockInfo { size, ..BlockInfo::default() },
             neighbors: self.surroundings().neighbors(row, column),
             has_chroma,
             uv_size,
@@ -447,7 +490,16 @@ impl<'a> Tile<'a> {
         let frame_size = &self.frame.header.size;
         let rows = row..(row + height).min(frame_size.mi_rows);
         let columns = column..(column + width).min(frame_size.mi_cols);
-        self.output.blocks.fill(rows, columns, block.info);
+        self.output.blocks.fill(rows.clone(), columns.clone(), block.info);
+        if !self.frame.header.frame_type.is_intra() {
+            // Of very small blocks, only the last one of four counts.
+            let rows = rows.start / 2..rows.end / 2;
+            let columns = columns.start / 2..columns.end / 2;
+            let motion = self.frame.saving_rules.motion(&block.info);
+            self.output.motion.fill(rows, columns, motion);
+        }
+        let end = row % (self.frame.sequence.superblock_size() / 4) + height;
+        set_few(&mut self.decoded_rows, column - self.columns.start, width, end as u8);
         self.plan.add_block(&block);
         self.plan.add_palettes(&block, &self.palettes);
         if !block.info.has(flag::SKIP) {
@@ -466,9 +518,9 @@ impl<'a> Tile<'a> {
             let (shift_x, shift_y) = self.shifts(plane);
             let size = if plane > 0 { block.uv_size } else { size };
             let start = self.above.index(plane, block.column >> shift_x);
-            self.above.coefficients[plane][start..][..size.width4()].fill(0);
+            set_few(&mut self.above.coefficients[plane], start, size.width4(), 0);
             let start = self.left.index(plane, block.row >> shift_y);
-            self.left.coefficients[plane][start..][..size.height4()].fill(0);
+            set_few(&mut self.left.coefficients[plane], start, size.height4(), 0);
         }
     }
 
@@ -657,5 +709,24 @@ impl Partition {
             &[part(0, 0, 2, 0), part(0, 1, 2, 0), part(0, 2, 2, 0), part(0, 3, 2, 0)],
         ];
         PARTS[self as usize]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sets_a_few_values() {
+        for count in [1, 2, 4, 8, 16, 32] {
+            for start in (0..32).step_by(count) {
+                let mut values: [u8; 32] = std::array::from_fn(|i| i as u8);
+                set_few(&mut values, start, count, 77);
+                for (i, &value) in values.iter().enumerate() {
+                    let is_inside = (start..start + count).contains(&i);
+                    assert_eq!(value, if is_inside { 77 } else { i as u8 }, "{count} at {start}");
+                }
+            }
+        }
     }
 }
