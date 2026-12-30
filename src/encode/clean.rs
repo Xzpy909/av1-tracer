@@ -5,11 +5,13 @@
 //! frames, after following the motion, has much less of it.
 //!
 //! Videos that have been encoded before often repeat their noise for some frames, and then have
-//! other noise for the next ones. So frames that are further away help too, where nothing moves.
+//! other noise for the next ones. So frames that are further away help too, where nothing moves, not
+//! even by a fraction of a sample.
 
 use super::frame::Original;
 use super::motion::{find_place, guess_motion, refine, Guesses, MovedBlock};
 use super::quality::squared_error;
+use super::shifts::find_still_blocks;
 use crate::block::Mv;
 use crate::grid::{split_into_bands, Grid, GridMut};
 use crate::predict::inter::{predict, Buffers, Motion, Scale, Source, ToSamples, SHARP};
@@ -31,11 +33,6 @@ const CELL: usize = 4;
 /// The number of cells in each row and column of a block.
 const CELLS: usize = SIZE / CELL;
 
-/// How much it counts if a cell has become brighter or darker in a frame that is far away. Over a
-/// longer time, this is seldom noise. It is for squared differences between samples with 8 bits,
-/// and 1 stands for the tolerance.
-const CHANGE_FACTOR: f32 = 4.0;
-
 /// If the squared differences in a block are more than this many times as large as the tolerance,
 /// the other frame shows something else there.
 const LIMIT: f32 = 4.0;
@@ -45,8 +42,9 @@ struct Cleaner<'a> {
     original: &'a Original,
     /// Other frames, and roughly where the parts of the frame are in them.
     others: Vec<(&'a Original, Guesses)>,
-    /// Frames that are further away, before and after this one. They only help where nothing moves.
-    far: &'a [Vec<&'a Original>; 2],
+    /// Frames that are further away, before and after this one, and how much their blocks count. Those
+    /// that move do not help.
+    far: [Vec<(&'a Original, Grid<f32>)>; 2],
     /// Another frame counts much less if the squared differences between the samples are larger.
     tolerance: f32,
     /// See `Cleaning`.
@@ -73,9 +71,14 @@ pub(super) fn clean(
 ) -> Original {
     let others = threads
         .in_parallel(close.to_vec(), |other| (other, guess_motion(&original.luma, &other.luma)));
+    let tolerance = step.powi(2).min(MAX_TOLERANCE);
+    let far = far.each_ref().map(|frames| {
+        threads.in_parallel(frames.clone(), |other| {
+            (other, find_still_blocks(original, other, LIMIT * tolerance))
+        })
+    });
     let unit = (1u32 << (2 * (original.picture.bit_depth - 8))) as f32;
-    let tolerance = step.powi(2).min(MAX_TOLERANCE) * unit;
-    let cleaner = Cleaner { original, others, far, tolerance, rings };
+    let cleaner = Cleaner { original, others, far, tolerance: tolerance * unit, rings };
     let grid = |plane: &Grid<u16>| Grid::new(plane.rows(), plane.columns(), 0);
     let mut planes: Vec<Grid<u16>> = original.planes().iter().map(grid).collect();
     let rows = planes[0].rows();
@@ -99,9 +102,14 @@ impl Cleaner<'_> {
                 let mv = self.find_motion((row, column), other, guesses, &mut buffers);
                 self.add((row, column), other, mv, &mut buffers, &mut sums);
             }
-            for frames in self.far {
-                for other in frames {
-                    if !self.add_far((row, column), other, &mut sums) {
+            for frames in &self.far {
+                for (other, factors) in frames {
+                    let factor = factors[(row, column)];
+                    if factor == 0.0 {
+                        // Later it can be back in its place.
+                        continue;
+                    }
+                    if !self.add_far((row, column), other, factor, &mut sums) {
                         // Those that are even further away do not help either.
                         break;
                     }
@@ -196,12 +204,17 @@ impl Cleaner<'_> {
         }
     }
 
-    /// Adds the samples at the same place in a frame that is far away. If something moves there,
-    /// nothing is added, and the result is `false`.
-    fn add_far(&self, place: (usize, usize), other: &Original, sums: &mut [Sums; 3]) -> bool {
-        let unit = (1u32 << (2 * (other.picture.bit_depth - 8))) as f32;
-        let scales = [1.0 / self.tolerance, CHANGE_FACTOR / unit];
-        let mut luma = CellErrors { cells: [[0.0; CELLS]; CELLS], average: 0.0, scales };
+    /// Adds the samples at the same place in a frame that is far away. They count by a factor. If
+    /// something moves there, nothing is added, and the result is `false`.
+    fn add_far(
+        &self,
+        place: (usize, usize),
+        other: &Original,
+        factor: f32,
+        sums: &mut [Sums; 3],
+    ) -> bool {
+        let (cells, scale) = ([[0.0; CELLS]; CELLS], 1.0 / self.tolerance);
+        let mut luma = CellErrors { cells, average: 0.0, scale, factor };
         sums.iter_mut().enumerate().take(other.planes().len()).all(|(i, sums)| {
             let Part { samples, shifts, .. } = Part::new(self.original, i, place);
             let found = Part::new(other, i, place).samples;
@@ -243,9 +256,10 @@ struct Errors {
 struct CellErrors {
     cells: [[f32; CELLS]; CELLS],
     average: f32,
-    /// These make them from the average of the squared differences in a cell, and from the square of
-    /// the average difference.
-    scales: [f32; 2],
+    /// This makes them from the average of the squared differences in a cell.
+    scale: f32,
+    /// How much the frame counts here if there are no errors.
+    factor: f32,
 }
 
 dispatch! {
@@ -446,25 +460,21 @@ fn add_cells<const W: usize>(
     let mut errors = [[0.0; CELLS]; CELLS];
     let mut total = 0.0;
     for (i, errors) in errors.iter_mut().enumerate().take(height / CELL) {
-        let (mut squares, mut changes) = ([0; W], [0; W]);
+        let mut squares = [0; W];
         for y in CELL * i..CELL * (i + 1) {
             let (a, b) = (samples.row(y), found.row(y));
             for x in 0..W {
                 let difference = i32::from(a[x]) - i32::from(b[x]);
                 squares[x] += difference * difference;
-                changes[x] += difference;
             }
         }
         for j in 0..W / CELL {
-            let (mut square, mut change) = (0, 0);
+            let mut square = 0;
             for x in CELL * j..CELL * (j + 1) {
                 square += squares[x];
-                change += changes[x];
             }
-            let square = luma.scales[0] / (CELL * CELL) as f32 * square as f32;
-            let change = change as f32 / (CELL * CELL) as f32;
-            total += square;
-            errors[j] = square + luma.scales[1] * change * change;
+            errors[j] = luma.scale / (CELL * CELL) as f32 * square as f32;
+            total += errors[j];
         }
     }
     if shifts.is_none() {
@@ -488,7 +498,8 @@ fn add_cells<const W: usize>(
                 let luma = luma.cells[(i << shift_y) % CELLS][(j << shift_x) % CELLS];
                 error = 25.0 / 29.0 * error + 4.0 / 29.0 * luma;
             }
-            factors[CELL * j..CELL * (j + 1)].fill(weight(error, luma.average));
+            let weight = luma.factor * weight(error, luma.average);
+            factors[CELL * j..CELL * (j + 1)].fill(weight);
         }
         for y in CELL * i..CELL * (i + 1) {
             let (found, totals, weights) = (found.row(y), totals.row(y), weights.row(y));

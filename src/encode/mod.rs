@@ -37,6 +37,7 @@ mod same;
 mod scenes;
 mod search;
 mod section;
+mod shifts;
 mod squares;
 mod symbol;
 mod tile;

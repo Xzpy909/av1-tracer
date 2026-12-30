@@ -4,7 +4,7 @@
 
 ## Unreleased
 
-- Anime is about 5 % smaller at the same quality, and up to 25 % in still scenes. Frames that repeat
+- Anime is about 6 % smaller at the same quality, and up to 28 % in still scenes. Frames that repeat
   another one are only stored once, which also saves about 10 % of the time
 - Videos need about 170 MB more memory in 1080p, because the encoder looks 16 frames further ahead
 - Two passes come closer to the bitrate if a short video starts with black frames
