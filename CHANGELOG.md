@@ -10,7 +10,7 @@
 - Images can have film grain in place of lost noise too (`--grain`). With 100, it is about as strong
   as in the original
 - Images keep more of the weak texture in dark parts at the same size, such as leaves in front of a
-  dark wall
+  dark wall. Videos do too, but gain less
 - The colors of larger areas in images are more exact
 - Two passes come closer to the bitrate if a short video starts with black frames
 - Speed 10: videos take 30 to 40 % less time than with speed 9, and are 9 to 15 % larger

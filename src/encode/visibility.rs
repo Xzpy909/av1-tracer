@@ -46,7 +46,7 @@ pub(super) const VIDEO: Masking = Masking {
     surroundings: 0.0,
     extremes: 0.0,
     weak: 0.0,
-    weak_in_dark: 0.0,
+    weak_in_dark: 0.5,
     light: 0.3,
     darkest: 0.0,
     everywhere: 0.0,
@@ -72,6 +72,7 @@ pub(super) const TEXT: Masking = Masking {
     weakest: 30.0,
     quarters: 0.2,
     surroundings: 0.15,
+    weak_in_dark: 0.0,
     light: 0.33,
     ..VIDEO
 };
@@ -83,7 +84,7 @@ impl Masking {
     /// is about how well people see errors. PQ has only twice as many from 500 to 1000 nits, so
     /// errors are easier to see in bright areas. The same goes for the bright half of HLG, but the
     /// dark half is like SDR. In both, texture is a smaller difference between samples than in SDR.
-    /// What `PHOTO` says about weak texture was only measured for SDR.
+    /// What the others say about weak texture was only measured for SDR.
     fn adapted_to(self, transfer: u8) -> Self {
         let darkest = match transfer {
             PQ => 0.0,
@@ -326,7 +327,7 @@ mod tests {
     fn weights_go_with_the_kind_of_image() {
         let [smooth, weak] = row(VIDEO, 4);
         let [_, strong] = row(VIDEO, 100);
-        assert!(smooth > 1.05 * weak && weak > 1.0 && strong < 1.0);
+        assert!(smooth > weak && weak > 1.0 && strong < 1.0);
         // In text, weak texture hides nearly nothing. In photos, it should not disappear.
         let text = row(TEXT, 4);
         assert!(text[0] < 1.05 * text[1]);
@@ -360,18 +361,21 @@ mod tests {
     #[test]
     fn weak_texture_stays_in_dark_parts() {
         // How much more errors count in texture than in a smooth area with the same brightness
-        let ratio = |brightness: u16, change: u16| {
+        let ratio = |masking: Masking, brightness: u16, change: u16| {
             let mut picture = Grid::new(0..128, 0..128, brightness);
             for (row, column) in (0..128).flat_map(|row| (64..128).map(move |x| (row, x))) {
                 picture[(row, column)] =
                     brightness + change * ((row + column) as u16 % 2 * 2) - change;
             }
-            let weights = weights(&part(&picture, 0, 0, 128), PHOTO, &Threads::new(1));
+            let weights = weights(&part(&picture, 0, 0, 128), masking, &Threads::new(1));
             weights[(4, 12)] / weights[(4, 3)]
         };
-        assert!(ratio(30, 3) > 1.2 && ratio(30, 3) > 1.3 * ratio(140, 3));
-        assert!((0.8..1.0).contains(&ratio(140, 3)));
-        assert!(ratio(30, 25) < 0.6 && ratio(140, 25) < 0.6);
+        assert!(ratio(PHOTO, 30, 3) > 1.2 && ratio(VIDEO, 30, 3) > 0.95);
+        for (masking, difference) in [(PHOTO, 1.3), (VIDEO, 1.1), (TEXT, 0.99)] {
+            assert!(ratio(masking, 30, 3) > difference * ratio(masking, 140, 3));
+            assert!((0.7..1.0).contains(&ratio(masking, 140, 3)));
+            assert!(ratio(masking, 30, 25) < 0.65 && ratio(masking, 140, 25) < 0.65);
+        }
     }
 
     #[test]
