@@ -205,8 +205,8 @@ Videos are 1.12 times as fast as before if a processor from Intel uses this way 
 
 ### Reading the data
 
-On four threads, a video without tiles takes about as long as one thread needs to read its data. That
-part became 1.49 times as fast at the end of December 2026, with four changes:
+On four threads, most videos without tiles took about as long as one thread needs to read their data.
+That part became 1.49 times as fast at the end of December 2026, with four changes:
 
 - The probabilities of a symbol with four values are packed into one number, so that they change
   together with a few instructions.
@@ -235,6 +235,9 @@ are the median of 3 runs on one thread, and of 5 runs on four:
 On average, videos are 1.16 times as fast as before on one thread, and 1.34 times on four. dav1d 1.6.0
 is still 1.51 times as fast on one thread, where it was 1.75 times before these changes. On four
 threads it is 1.13 times as fast, instead of 1.50 times.
+
+Reading is still the slowest part on four threads for the videos with 8 bits and no tiles, and for the
+one with a lot of detail. The others with 10 bits now wait for the threads that work on the samples.
 
 ## Older numbers from a desktop computer
 
