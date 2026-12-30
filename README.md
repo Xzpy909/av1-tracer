@@ -64,9 +64,9 @@ av1-tracer is as fast as libaom and a bit faster than libgav1 on one thread, and
 four. All of them give the same samples.
 [All measurements of the decoder](docs/decoder-benchmarks.md)
 
-**Encoder:** If all encoders get about the same time, videos with the same SSIMULACRA2 score are 15
-to 25 % smaller than those from SVT-AV1 and libaom, photos are 5 to 11 % smaller than those from
-libaom with `tune=iq`, and screenshots 19 to 27 %. Videos with the same PSNR are often larger, and
+**Encoder:** If all encoders get about the same time, videos with the same SSIMULACRA2 score are 9
+to 27 % smaller than those from SVT-AV1 and libaom, photos are 5 to 11 % smaller than those from
+libaom with `tune=iq`, and screenshots 18 to 26 %. Videos with the same PSNR are often larger, and
 SVT-AV1 has presets that need less time than our fastest speed.
 [All measurements of the encoder](docs/encoder-benchmarks.md)
 

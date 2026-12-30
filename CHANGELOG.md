@@ -14,12 +14,14 @@
 - Images keep more of the weak texture in dark parts at the same size, such as leaves in front of a
   dark wall. Videos do too, but gain less
 - The colors of larger areas in images are more exact
-- Speed 10: videos take 30 to 40 % less time than with speed 9, and are 9 to 15 % larger
-- Videos take about 10 % less time at the default speed, and are 2 to 7 % smaller at speed 9
+- Speed 10, mostly for videos: at the same quality, they take about 30 % less time than with speed 9,
+  and are 8 to 18 % larger
+- Videos take 11 % less time at the default speed, and are about 1 % larger at the same quality. At
+  speed 9, they are 3 to 6 % smaller
 - Videos need about 170 MB more memory in 1080p, because the encoder looks 16 frames further ahead
 - The first of two passes for a bitrate takes 10 to 15 % less time, and both come closer to the
   bitrate if a short video starts with black frames
-- Photos take 6 to 20 % less time, most of all at the fast speeds, and other images 2 to 7 % less
+- Photos take 4 to 17 % less time, most of all at the fast speeds, and screenshots 3 to 6 % less
 - Screenshots and comics with much text are about 2 % smaller at the same quality, and photos that
   were a JPEG file before up to 1 %
 - Decoding videos takes about 3 % less time on one thread, and should take 10 % less on ARM processors
