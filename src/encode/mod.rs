@@ -70,7 +70,7 @@ use group::{Slots, GROUP_SIZE};
 pub use hdr::{ContentLight, DolbyVision, Hdr10Plus, MasteringDisplay};
 use importance::LOOK_AHEAD;
 use incoming::{Copies, NewFrame};
-use motion::guess_motion;
+use motion::guess_near_motion;
 use palette::few_colors;
 pub use progress::{ImageContent, ImageFormat, ImageProgress, Progress};
 pub(crate) use quality::step_size;
@@ -483,7 +483,7 @@ impl Encoder {
         let (Some(before), Some(after)) = (before, self.waiting.get(index + 1)) else {
             return false;
         };
-        let motion = guess_motion(&after.luma, &before.luma);
+        let (motion, _) = guess_near_motion(&after.luma, &before.luma);
         novelty(&before.luma, &after.luma, &motion) < 0.9
     }
 }

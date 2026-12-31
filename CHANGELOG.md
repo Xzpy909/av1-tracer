@@ -8,6 +8,8 @@
 - Fades from and to black look better at the same size
 - Cuts between dark or blurred scenes are found too, so there are no blocks in the first frames after
   them
+- Videos in which the camera moves fast are smaller at the same quality: some anime scenes by 5 %, a
+  game that scrolls by 29 %. Encoding videos also takes 3 to 5 % less time
 - Decoding videos is about 1.3 times as fast on four threads, and 1.15 times on one
 
 ## 0.3.0 "Atsuko" (2026-12-30)

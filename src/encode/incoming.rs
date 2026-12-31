@@ -1,7 +1,7 @@
 //! New frames. Threads prepare them while others encode the frames before.
 
 use super::frame::Original;
-use super::motion::{guess_motion, Guesses};
+use super::motion::{guess_near_motion, Guesses};
 use super::pyramid::Pyramid;
 use super::scenes::is_new_scene;
 use crate::frame::{Conversion, Frame};
@@ -19,8 +19,9 @@ pub(super) struct NewFrame {
     change: Option<Job<Change>>,
 }
 
-/// How things seem to have moved, and whether the frame shows something else.
-type Change = (Guesses, bool);
+/// How things seem to have moved, if all of them are nearby, and whether the frame shows something
+/// else.
+type Change = (Option<Guesses>, bool);
 
 /// Many frames wait for these, so nothing else is more urgent.
 const RANK: usize = 0;
@@ -47,9 +48,9 @@ impl NewFrame {
             let is_ready = move || needed.iter().all(|copies| copies.get().is_some());
             threads.start(RANK, is_ready, move |_| {
                 let [before, new] = both.each_ref().map(|copies| copies.get().expect("this waits"));
-                let motion = guess_motion(new, before);
+                let (motion, is_complete) = guess_near_motion(new, before);
                 let is_new = is_new_scene(before, new, &motion);
-                (motion, is_new)
+                (is_complete.then_some(motion), is_new)
             })
         });
         NewFrame { copies, original, change }
@@ -59,7 +60,7 @@ impl NewFrame {
     pub fn finish(self) -> Original {
         let mut original = self.original.finish();
         if let Some((motion, starts_scene)) = self.change.map(Job::finish) {
-            original.motion = Some(motion);
+            original.motion = motion;
             original.starts_scene = starts_scene;
         }
         original

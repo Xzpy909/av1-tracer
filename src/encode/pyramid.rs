@@ -19,9 +19,9 @@ pub(super) struct SmallPlane {
     pub height: usize,
 }
 
-/// The luma plane of a frame, and copies that are 2, 4 and 8 times smaller.
+/// The luma plane of a frame, and copies that are 2, 4, 8 and 16 times smaller.
 pub(super) struct Pyramid {
-    pub planes: [SmallPlane; 4],
+    pub planes: [SmallPlane; 5],
 }
 
 impl SmallPlane {
@@ -90,7 +90,8 @@ impl Pyramid {
         let half = full.half(threads);
         let quarter = half.half(threads);
         let eighth = quarter.half(threads);
-        Pyramid { planes: [full, half, quarter, eighth] }
+        let sixteenth = eighth.half(threads);
+        Pyramid { planes: [full, half, quarter, eighth, sixteenth] }
     }
 }
 

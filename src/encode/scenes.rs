@@ -115,12 +115,12 @@ fn difference<S: Simd>(simd: S, a: Rows<u8, SIZE>, b: Rows<u8, SIZE>) -> u32 {
 mod tests {
     use super::*;
     use crate::encode::frame::Original;
-    use crate::encode::motion::guess_motion;
+    use crate::encode::motion::guess_near_motion;
     use crate::encode::tests::{part, rectangles, Random};
     use crate::grid::Grid;
 
     fn is_new(before: &Original, frame: &Original) -> bool {
-        is_new_scene(&before.luma, &frame.luma, &guess_motion(&frame.luma, &before.luma))
+        is_new_scene(&before.luma, &frame.luma, &guess_near_motion(&frame.luma, &before.luma).0)
     }
 
     #[test]
