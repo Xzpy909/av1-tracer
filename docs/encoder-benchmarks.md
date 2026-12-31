@@ -162,6 +162,19 @@ The frames of a fade are close to the average of its first and last one, but onl
 are in the same group. So groups end where a fade starts or ends. In a fade from black, frames need
 about a quarter less data for the same SSIMULACRA2.
 
+## Noise
+
+Noise in a frame costs data, and then again in all frames that are predicted from it, where it is
+wrong. So the first frame of a scene and the last one of each group are mixed with others that show
+the same. At speed 2, 51 anime scenes would be 11 % larger at the same quality without this.
+
+These frames are shown too, so nothing but noise may get lost. The encoder measures how much noise
+there is in each plane, and only mixes what does not differ much more. Then it looks at the averages
+of areas with 4x4 to 32x32 samples. There is almost no noise in these, so if they have changed by more
+than what gets lost anyway, it was a color, a line or something that has moved, and it comes back. In
+a dark film scene with grain, the weakest frame has a SSIMULACRA2 of 87 instead of 84 since then, and
+the file is 14 % smaller.
+
 ## HDR
 
 PQ and HLG spread the light over the samples in another way than SDR. For the brighter half of its

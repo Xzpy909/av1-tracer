@@ -7,9 +7,14 @@
 //! Videos that have been encoded before often repeat their noise for some frames, and then have
 //! other noise for the next ones. So frames that are further away help too, where nothing moves, not
 //! even by a fraction of a sample.
+//!
+//! The frame is also shown, so nothing else may get lost. In dark scenes, thin lines and the colors
+//! of faces can be as weak as strong noise. So this first measures how much noise there is, and only
+//! mixes what does not differ much more. Then [`keep_differences`] brings back what would be visible.
 
+use super::follow::{follow, noise_left, SIZE};
 use super::frame::Original;
-use super::motion::{find_place, guess_motion, refine, Guesses, MovedBlock};
+use super::keep::{keep_differences, PRECISION};
 use super::quality::squared_error;
 use super::shifts::find_still_blocks;
 use crate::block::Mv;
@@ -18,14 +23,22 @@ use crate::predict::inter::{predict, Buffers, Motion, Scale, Source, ToSamples, 
 use crate::simd::{dispatch, Rows, RowsMut, Simd};
 use crate::threads::Threads;
 
-/// Blocks with so many luma samples on each side move as a whole.
-const SIZE: usize = 16;
-
 /// The number of luma samples in a block.
 const AREA: usize = SIZE * SIZE;
 
-/// The largest tolerance for squared differences between samples with 8 bits.
-const MAX_TOLERANCE: f32 = 10.0;
+/// The largest tolerance for squared differences between samples with 8 bits. The second one is for
+/// frames that are far away. They only help where nothing moves, so it is safe to have more of it.
+const MAX_TOLERANCES: [f32; 2] = [5.0, 10.0];
+
+/// The tolerances are at most so many times as large as the squared differences from noise.
+const ABOVE_NOISE: [f32; 2] = [8.0, 16.0];
+
+/// Blocks with a smaller mean squared difference between samples with 8 bits are the same in both
+/// frames, so they tell nothing about the noise.
+const SAME: f32 = 0.004;
+
+/// So many of the blocks that are not the same have nothing but noise.
+const NOISY_PART: f32 = 0.25;
 
 /// Frames that are far away are compared in cells with so many samples on each side.
 const CELL: usize = 4;
@@ -40,15 +53,14 @@ const LIMIT: f32 = 4.0;
 /// A frame to clean.
 struct Cleaner<'a> {
     original: &'a Original,
-    /// Other frames, and roughly where the parts of the frame are in them.
-    others: Vec<(&'a Original, Guesses)>,
+    /// Other frames, and where the blocks of the frame are in them.
+    others: Vec<(&'a Original, Grid<Mv>)>,
     /// Frames that are further away, before and after this one, and how much their blocks count. Those
     /// that move do not help.
     far: [Vec<(&'a Original, Grid<f32>)>; 2],
-    /// Another frame counts much less if the squared differences between the samples are larger.
-    tolerance: f32,
-    /// See `Cleaning`.
-    rings: &'static [i16],
+    /// Another frame counts much less if the squared differences between the samples in a plane are
+    /// larger. The second ones are for frames that are far away.
+    tolerances: [[f32; 3]; 2],
 }
 
 /// Sums of the samples at each place of a block over several frames, and how much they count. The
@@ -69,26 +81,97 @@ pub(super) fn clean(
     rings: &'static [i16],
     threads: &Threads,
 ) -> Original {
-    let others = threads
-        .in_parallel(close.to_vec(), |other| (other, guess_motion(&original.luma, &other.luma)));
-    let tolerance = step.powi(2).min(MAX_TOLERANCE);
+    let others =
+        threads.in_parallel(close.to_vec(), |other| (other, follow(original, other, rings)));
+    let largest = MAX_TOLERANCES.map(|largest| step.powi(2).min(largest));
     let far = far.each_ref().map(|frames| {
         threads.in_parallel(frames.clone(), |other| {
-            (other, find_still_blocks(original, other, LIMIT * tolerance))
+            (other, find_still_blocks(original, other, LIMIT * largest[1]))
         })
     });
-    let unit = (1u32 << (2 * (original.picture.bit_depth - 8))) as f32;
-    let cleaner = Cleaner { original, others, far, tolerance: tolerance * unit, rings };
+    let bit_depth = original.picture.bit_depth;
+    // How much larger samples and their squares are than with 8 bits
+    let unit = f32::from(1u16 << (bit_depth - 8));
+    let mut cleaner = Cleaner { original, others, far, tolerances: [[0.0; 3]; 2] };
+    let same = SAME * unit.powi(2);
+    let noise = cleaner.measure_noise(same, threads);
+    cleaner.tolerances = [0, 1].map(|i| {
+        noise.map(|noise| (ABOVE_NOISE[i] * noise).clamp(same, largest[i] * unit.powi(2)))
+    });
     let grid = |plane: &Grid<u16>| Grid::new(plane.rows(), plane.columns(), 0);
     let mut planes: Vec<Grid<u16>> = original.planes().iter().map(grid).collect();
     let rows = planes[0].rows();
     let bands = split_into_bands(&mut planes, rows, SIZE, |plane| original.picture.shifts(plane).1);
     let bands = bands.into_iter().enumerate().collect();
     threads.in_parallel(bands, |(row, mut outputs)| cleaner.clean_row(row, &mut outputs));
+    for (original, cleaned) in original.planes().iter().zip(&mut planes) {
+        keep_differences(original, cleaned, step * unit, (1 << bit_depth) - 1, threads);
+    }
     original.with_planes(planes, threads)
 }
 
 impl Cleaner<'_> {
+    /// Finds out how large the mean squared differences between frames are in each plane where only
+    /// the noise is different. Those up to `same` do not count.
+    fn measure_noise(&self, same: f32, threads: &Threads) -> [f32; 3] {
+        let samples = &self.original.planes()[0];
+        let [rows, columns] = [samples.rows(), samples.columns()].map(|range| range.end / SIZE);
+        // One fourth of the blocks is enough.
+        let rows = (0..rows).step_by(2).collect();
+        let found = threads.in_parallel(rows, |row| {
+            let mut buffers = Buffers::for_size(SIZE);
+            let mut found = [const { Vec::new() }; 3];
+            for column in (row / 2 % 2..columns).step_by(2) {
+                for (i, found) in found.iter_mut().enumerate().take(self.original.planes().len()) {
+                    let error = self.least_error(i, (row, column), same, &mut buffers);
+                    found.extend(error);
+                }
+            }
+            found
+        });
+        [0, 1, 2].map(|i| {
+            let mut errors: Vec<f32> = found.iter().flat_map(|found| &found[i]).copied().collect();
+            errors.sort_by(f32::total_cmp);
+            errors.get((NOISY_PART * errors.len() as f32) as usize).copied().unwrap_or_default()
+        })
+    }
+
+    /// The mean squared difference between a block in one of the planes and that in the most similar
+    /// frame, if it is above `same`. Those that are far away only count if there is no other one.
+    fn least_error(
+        &self,
+        plane: usize,
+        place: (usize, usize),
+        same: f32,
+        buffers: &mut Buffers<u16>,
+    ) -> Option<f32> {
+        let Part { samples: (samples, stride), shifts, .. } =
+            Part::new(self.original, plane, place);
+        let (width, height) = (SIZE >> shifts.0, SIZE >> shifts.1);
+        let error = |others: &[u16], other_stride: usize| {
+            let rows = samples.chunks(stride).zip(others.chunks(other_stride)).take(height);
+            let sum: u32 = rows.map(|(a, b)| squared_error(&a[..width], &b[..width])).sum();
+            sum as f32 / (width * height) as f32
+        };
+        let close = self.others.iter().map(|(other, motion)| {
+            let mv = motion[place];
+            let mut predicted = [0; AREA];
+            self.predict(plane, place, other, mv, buffers, &mut predicted);
+            // The filters between samples also remove some noise.
+            error(&predicted, width) * 2.0 / (1.0 + noise_left(mv))
+        });
+        let least = |errors: &mut dyn Iterator<Item = f32>| {
+            errors.filter(|&error| error > same).min_by(f32::total_cmp)
+        };
+        least(&mut { close }).or_else(|| {
+            let far = self.far.iter().flatten().filter(|(_, factors)| factors[place] > 0.0);
+            least(&mut far.map(|(other, _)| {
+                let (samples, stride) = Part::new(other, plane, place).samples;
+                error(samples, stride)
+            }))
+        })
+    }
+
     /// Cleans a row of blocks. `outputs` are its samples in each plane.
     fn clean_row(&self, row: usize, outputs: &mut [GridMut<u16>]) {
         let mut buffers = Buffers::for_size(SIZE);
@@ -98,8 +181,8 @@ impl Cleaner<'_> {
                 let Part { samples, shifts, .. } = Part::new(self.original, i, (row, column));
                 start_sums(samples, shifts, &mut sums.totals);
             }
-            for (other, guesses) in &self.others {
-                let mv = self.find_motion((row, column), other, guesses, &mut buffers);
+            for (other, motion) in &self.others {
+                let mv = motion[(row, column)];
                 self.add((row, column), other, mv, &mut buffers, &mut sums);
             }
             for frames in &self.far {
@@ -121,39 +204,6 @@ impl Cleaner<'_> {
                 store_averages(sums, shifts, output.tail_mut(start.0, start.1), stride);
             }
         }
-    }
-
-    /// Finds out where a block is in another frame.
-    fn find_motion(
-        &self,
-        (row, column): (usize, usize),
-        other: &Original,
-        guesses: &Guesses,
-        buffers: &mut Buffers<u16>,
-    ) -> Mv {
-        let block = MovedBlock {
-            place: ((row * SIZE) as isize, (column * SIZE) as isize),
-            size: (SIZE, SIZE),
-            current: &self.original.luma.planes[0],
-            reference: &other.luma.planes[0],
-            predicted: Mv::ZERO,
-            prices: (1.0, 8.0),
-        };
-        let (last_row, last_column) = (guesses.rows().end - 1, guesses.columns().end - 1);
-        let around = [row.saturating_sub(1), row, row + 1].map(|row| {
-            [column.saturating_sub(1), column, column + 1]
-                .map(|column| guesses[(row.min(last_row), column.min(last_column))])
-        });
-        let offset = find_place(&block, around.as_flattened()).offset;
-        let start = Mv::new(offset.0 * 8, offset.1 * 8);
-        let source = &self.original.planes()[0];
-        let samples = source.tail(row * SIZE, column * SIZE);
-        let mut predicted = [0; AREA];
-        refine([start; 2], self.rings, 1, |mv| {
-            self.predict(0, (row, column), other, mv, buffers, &mut predicted);
-            let rows = samples.chunks(source.stride()).zip(predicted.chunks_exact(SIZE));
-            rows.map(|(a, b)| squared_error(&a[..SIZE], b)).sum::<u32>() as f32
-        })
     }
 
     /// Predicts a plane of a block from another frame.
@@ -193,8 +243,9 @@ impl Cleaner<'_> {
         buffers: &mut Buffers<u16>,
         sums: &mut [Sums; 3],
     ) {
-        let mut luma = Errors { values: [0.0; AREA], average: 0.0, scale: 1.0 / self.tolerance };
+        let mut luma = Errors { values: [0.0; AREA], average: 0.0, scale: 0.0 };
         for (i, sums) in sums.iter_mut().enumerate().take(other.planes().len()) {
+            luma.scale = 1.0 / self.tolerances[0][i];
             let mut predicted = [0; AREA];
             self.predict(i, place, other, mv, buffers, &mut predicted);
             let Part { samples, shifts, .. } = Part::new(self.original, i, place);
@@ -213,9 +264,10 @@ impl Cleaner<'_> {
         factor: f32,
         sums: &mut [Sums; 3],
     ) -> bool {
-        let (cells, scale) = ([[0.0; CELLS]; CELLS], 1.0 / self.tolerance);
-        let mut luma = CellErrors { cells, average: 0.0, scale, factor };
+        let mut luma =
+            CellErrors { cells: [[0.0; CELLS]; CELLS], average: 0.0, scale: 0.0, factor };
         sums.iter_mut().enumerate().take(other.planes().len()).all(|(i, sums)| {
+            luma.scale = 1.0 / self.tolerances[1][i];
             let Part { samples, shifts, .. } = Part::new(self.original, i, place);
             let found = Part::new(other, i, place).samples;
             add_far_plane(samples, found, (i > 0).then_some(shifts), &mut luma, sums)
@@ -247,7 +299,7 @@ impl<'a> Part<'a> {
 struct Errors {
     values: [f32; AREA],
     average: f32,
-    /// This makes them from squared differences.
+    /// This makes them from squared differences in the plane that is added.
     scale: f32,
 }
 
@@ -256,7 +308,8 @@ struct Errors {
 struct CellErrors {
     cells: [[f32; CELLS]; CELLS],
     average: f32,
-    /// This makes them from the average of the squared differences in a cell.
+    /// This makes them from the average of the squared differences in a cell of the plane that is
+    /// added.
     scale: f32,
     /// How much the frame counts here if there are no errors.
     factor: f32,
@@ -291,7 +344,7 @@ dispatch! {
         sums: &mut Sums,
     ) -> bool = add_far_plane_with;
 
-    /// Stores the averages of all frames.
+    /// Stores the averages of all frames, `PRECISION` times as large.
     fn store_averages(
         sums: &Sums,
         shifts: (usize, usize),
@@ -340,7 +393,7 @@ fn store_with(
         for y in 0..height {
             let (totals, weights, output) = (totals.row(y), weights.row(y), output.row(y));
             for x in 0..W {
-                output[x] = (totals[x] / weights[x] + 0.5) as u16;
+                output[x] = (f32::from(PRECISION) * totals[x] / weights[x] + 0.5) as u16;
             }
         }
     }
@@ -589,7 +642,7 @@ mod tests {
             .map(|i| {
                 let mut planes = part(&picture, 44 + 3 * i, 54 - 2 * i, SIDE).planes().to_vec();
                 for sample in planes[0].data_mut() {
-                    *sample = *sample + random.below(9) as u16 - 4;
+                    *sample = *sample + random.below(5) as u16 - 2;
                 }
                 clear.with_planes(planes, &Threads::new(1))
             })
@@ -627,6 +680,42 @@ mod tests {
         // If everything has become a bit brighter, this is no noise.
         let brighter = [noisy(3)];
         assert!(clean(&[], &brighter).planes()[0].data() == frame.planes()[0].data());
+    }
+
+    /// There is not much noise, but a part of the picture gets brighter, and a weak line moves. The
+    /// first frame should stay like it is in both places.
+    #[test]
+    fn weak_changes_are_not_noise() {
+        let mut random = Random::new(1);
+        let picture = rectangles(SIDE, &mut random);
+        let (area, line) = (64..112, 40);
+        let frames: Vec<Original> = (0..4)
+            .map(|i| {
+                let mut frame = picture.clone();
+                frame.fill(0..56, 0..SIDE, 60);
+                for sample in frame.data_mut() {
+                    *sample = 20 + *sample / 2 + u16::from(random.below(8) == 0);
+                }
+                for row in area.clone() {
+                    let samples = frame.row_mut(row, area.clone());
+                    samples.iter_mut().for_each(|sample| *sample += 2 * i);
+                }
+                let samples = frame.row_mut(line - 7 * usize::from(i), 0..SIDE);
+                samples.iter_mut().for_each(|sample| *sample -= 4);
+                part(&frame, 0, 0, SIDE)
+            })
+            .collect();
+        let others: Vec<&Original> = frames[1..].iter().collect();
+        let far = [vec![], vec![]];
+        let result = clean(&frames[0], &others, &far, 8.0, &[4, 1], &Threads::new(2));
+        for (rows, columns, limit) in [(area.clone(), area, 0.2), (line..line + 1, 8..120, 1.2)] {
+            let [before, after] = [&frames[0], &result].map(|frame| {
+                let samples = rows.clone().map(|row| frame.planes()[0].row(row, columns.clone()));
+                let sum: u32 = samples.flatten().map(|&sample| u32::from(sample)).sum();
+                sum as f32 / (rows.len() * columns.len()) as f32
+            });
+            assert!((after - before).abs() < limit, "{after} instead of {before} in rows {rows:?}");
+        }
     }
 
     #[test]

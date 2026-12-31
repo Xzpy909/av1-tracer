@@ -36,9 +36,8 @@ pub(super) fn find_turn<'a>(
     // the same way as the change before
     let mut changes = vec![(0.0, false)];
     for place in 1..planes.len() {
-        let [square, product] = compare([place, place - 1, place.max(2) - 2].map(|i| planes[i]));
-        let (size, last) = (square.sqrt(), changes[place - 1].0);
-        changes.push((size, product > 0.6 * size * last));
+        let near = [place, place - 1, place.max(2) - 2].map(|i| planes[i]);
+        changes.push(change(near, changes[place - 1].0));
     }
     let mut next = 1;
     while next < planes.len().min(GROUP_SIZE + 1) {
@@ -53,14 +52,11 @@ pub(super) fn find_turn<'a>(
         let start = if is_part(first, first + 1) { first - 1 } else { first };
         let end = if is_part(last, last - 1) { last } else { last - 1 };
         let gets_brighter = brightness(planes[last]) > brightness(planes[start]);
+        // Long ones start with full groups. Right after black, a short group would look worse than
+        // the frames around it, because it ends with a dark frame that no others need.
         let count = match end - start {
             _ if start > 0 => Some(start),
-            length @ ..=GROUP_SIZE => Some(length),
-            // The brightest frames need the most data, so there should be few groups at that end.
-            length if last < REACH && gets_brighter => {
-                Some(length % GROUP_SIZE).filter(|&count| count > 0)
-            }
-            _ => None,
+            length => Some(length).filter(|&length| length <= GROUP_SIZE),
         };
         // The frame before a fade often shows something else, or nothing at all.
         let is_visible = start == first || start == 0;
@@ -68,6 +64,23 @@ pub(super) fn find_turn<'a>(
         return Turn { count, first_visible };
     }
     Turn::default()
+}
+
+/// Whether a frame goes on with the change that happened between the two before it. Then it is part of
+/// a fade, and not the start of a new scene. The last frame comes first.
+pub(super) fn goes_on(frames: [&Pyramid; 3]) -> bool {
+    let [new, middle, old] = frames.map(|frame| &frame.planes[3]);
+    let (last, _) = change([middle, old, old], 0.0);
+    let (size, is_similar) = change([new, middle, old], last);
+    is_similar && size <= 2.0 * last
+}
+
+/// How much a picture changes from the second plane to the first one, and whether that is similar to
+/// the change from the third one to the second one, given how large that is.
+fn change(planes: [&SmallPlane; 3], last: f32) -> (f32, bool) {
+    let [square, product] = compare(planes);
+    let size = square.sqrt();
+    (size, product > 0.6 * size * last)
 }
 
 /// Whether changes that are similar to each other turn a picture into another one, without going back
@@ -163,11 +176,12 @@ mod tests {
                 assert_eq!(turn(&mix(pictures, fade(17, length, 20))), None);
             }
         }
-        // A long one gets a short group at the dark end.
-        assert_eq!(turn(&mix([&black, &first], fade(1, 25, 20))), Some(9));
-        assert_eq!(turn(&mix([&black, &first], fade(1, 25, 20).skip(9))), Some(16));
-        assert_eq!(turn(&mix([&first, &black], fade(1, 25, 20))), None);
-        assert_eq!(turn(&mix([&black, &first], fade(1, 60, 0))), None);
+        // Long ones start with a full group.
+        for pictures in [[&black, &first], [&first, &black]] {
+            assert_eq!(turn(&mix(pictures, fade(1, 25, 20))), None);
+            assert_eq!(turn(&mix(pictures, fade(1, 25, 20).skip(16))), Some(9));
+            assert_eq!(turn(&mix(pictures, fade(1, 60, 0))), None);
+        }
     }
 
     /// The first visible frame can already be brighter than one step of the fade.
@@ -191,6 +205,25 @@ mod tests {
         // Everything was visible before.
         assert_eq!(first_visible([&picture, &black], 0), (Some(6), None));
         assert_eq!(find(&mix(pictures, fade(6, 10, 20))).first_visible, None);
+    }
+
+    /// In the dark, each frame of a fade can look like the start of another scene.
+    #[test]
+    fn fades_are_no_new_scenes() {
+        let mut random = Random::new(4);
+        let black = Grid::new(0..128, 0..128, 16);
+        let [first, second] = [0; 2].map(|_| rectangles(128, &mut random));
+        let check = |frames: &[Original]| goes_on([2, 1, 0].map(|i| &*frames[i].luma));
+        for pictures in [[&black, &first], [&first, &black], [&first, &second]] {
+            assert!(check(&mix(pictures, [0.0, 0.05, 0.1])));
+            assert!(check(&mix(pictures, [0.5, 0.55, 0.6])));
+            // The start of a fade, and cuts
+            assert!(!check(&mix(pictures, [0.0, 0.0, 0.05])));
+            assert!(!check(&mix(pictures, [0.0, 0.0, 1.0])));
+            assert!(!check(&mix(pictures, [0.0, 0.05, 1.0])));
+        }
+        let cuts = [&first, &second, &first].map(|picture| part(picture, 0, 0, 128));
+        assert!(!check(&cuts));
     }
 
     #[test]

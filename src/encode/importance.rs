@@ -37,6 +37,8 @@ struct Dependence {
     offsets: [Offset; 2],
     /// Which part of the lost detail of each frame is also missing in the block.
     shares: [f32; 2],
+    /// How much the block differs from each of them, see `relative_error`.
+    errors: [f32; 2],
 }
 
 /// How a block differs from a frame that can be many frames before.
@@ -111,9 +113,57 @@ impl Comparison {
                     }
                 }
             }
+            if i > 0 {
+                self.ignore_noise(position, blocks, &mut own);
+            }
             importance[position.index] = own;
         }
         importance
+    }
+
+    /// Lowers the importance of a frame where most of what is new in it is noise. Frames that depend
+    /// on it have other noise, so they get nothing from that. And everything else is already in the
+    /// frames that this one is predicted from.
+    fn ignore_noise(&self, position: &Position, blocks: &Grid<Dependence>, own: &mut Importance) {
+        /// With this share of noise, nothing of the importance is left. If there is nothing but noise,
+        /// the share is about the same.
+        const LIMIT: f32 = 0.5;
+        let Some(noise) = self.noise(position.index) else { return };
+        for (i, own) in own.data_mut().iter_mut().enumerate() {
+            let (errors, noise) = (blocks.data()[i].errors, noise.data()[i]);
+            if noise.is_finite() {
+                let share = noise / (errors[0].min(errors[1]).powi(2) + 1e-4);
+                *own = 1.0 + (*own - 1.0) * (1.0 - (share / LIMIT).powi(2)).max(0.0);
+            }
+        }
+    }
+
+    /// Estimates how much noise is in the blocks of a frame, as the square of an error like those in
+    /// `Dependence`. The frames right before and after it have about as much noise, but not the
+    /// same, so it causes one half of the squared differences. If something moves or changes on one
+    /// side, only the other side counts.
+    fn noise(&self, index: usize) -> Option<Grid<f32>> {
+        let (rows, columns) = self.size;
+        let sides = self.frames.iter().filter_map(|(position, blocks)| {
+            let is_next = position.index.abs_diff(index) == 1;
+            let list = position.others.iter().position(|&other| is_next && other == Some(index))?;
+            let [mut sums, mut counts] = [(); 2].map(|_| Grid::new(0..rows, 0..columns, 0.0));
+            for place in (0..rows).flat_map(|row| (0..columns).map(move |column| (row, column))) {
+                let Dependence { offsets, errors, .. } = blocks[place];
+                spread(&mut sums, place, offsets[list], errors[list].powi(2));
+                spread(&mut counts, place, offsets[list], 1.0);
+            }
+            for (sum, &count) in sums.data_mut().iter_mut().zip(counts.data()) {
+                *sum = if count > 0.1 { 0.5 * *sum / count } else { f32::INFINITY };
+            }
+            Some(sums)
+        });
+        sides.reduce(|mut least, side| {
+            for (least, &side) in least.data_mut().iter_mut().zip(side.data()) {
+                *least = least.min(side);
+            }
+            least
+        })
     }
 
     /// How things move from other frames to the one with this index. Each of them comes with its
@@ -203,7 +253,7 @@ impl Later {
             let [next, across] = [&self.next, &self.across].map(|changes| changes.data()[i].error);
             let new = 1.0 - ((next + 0.02) / (across + 0.02)).powi(4);
             *own += new.max(0.0) * (all - *own);
-            let Dependence { offsets, shares } = blocks.data()[i];
+            let Dependence { offsets, shares, .. } = blocks.data()[i];
             if offsets[0] == (0, 0) {
                 let changed = 1.0 - shares[0];
                 *own = 1.0 + (*own - 1.0) * changed / (changed + 0.1 * shares[0]);
@@ -256,7 +306,9 @@ fn compare(
             }
         }
         let share = share(relative_error(best, step));
-        output[(row, column)] = Dependence { offsets, shares: parts.map(|part| part * share) };
+        let shares = parts.map(|part| part * share);
+        let errors = costs.map(|cost| relative_error(cost, step));
+        output[(row, column)] = Dependence { offsets, shares, errors };
     }
     output
 }
@@ -412,6 +464,32 @@ mod tests {
         assert!(longer > 1.2 * same && longest > 1.2 * new, "{longer} and {longest}");
         let [[shorter, ..], [_, shortest, _]] = look(5);
         assert!(shorter < 0.8 * same && shortest < 0.7 * new, "{shorter} and {shortest}");
+    }
+
+    /// Each frame has its own noise on the left side. On the right side, most frames of the group show
+    /// something else than those around it.
+    #[test]
+    fn noise_does_not_matter() {
+        let mut random = Random::new(1);
+        let pictures = [0; 2].map(|_| rectangles(192, &mut random));
+        let mut frame = |i: usize| {
+            let mut picture = pictures[usize::from((2..15).contains(&i))].clone();
+            for row in 0..192 {
+                let (noisy, clear) = (picture.row_mut(row, 0..96), pictures[0].row(row, 0..96));
+                for (sample, &clear) in noisy.iter_mut().zip(clear) {
+                    *sample = 10 + clear / 2 + random.below(9) as u16;
+                }
+            }
+            part(&picture, 0, 0, 192)
+        };
+        let frames: Vec<Original> = (0..=GROUP_SIZE).map(&mut frame).collect();
+        let frames: Vec<&Original> = frames.iter().collect();
+        let importance = Comparison::new(&frames, 10.0, &Threads::new(2)).importance(None);
+        // Many others depend on the frame in the middle, and some on those in the middle of a half.
+        for (index, least) in [(8, 5.0), (4, 1.5), (12, 1.5)] {
+            let [noisy, new] = [2, 9].map(|column| importance[index][(5, column)]);
+            assert!(new > least && noisy < 1.5 && noisy < 0.7 * new, "{index}: {noisy} and {new}");
+        }
     }
 
     #[test]

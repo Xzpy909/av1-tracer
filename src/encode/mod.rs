@@ -13,6 +13,7 @@ mod effort;
 mod estimate;
 mod fades;
 mod filters;
+mod follow;
 mod frame;
 mod grain;
 mod group;
@@ -20,6 +21,7 @@ mod hdr;
 mod headers;
 mod importance;
 mod incoming;
+mod keep;
 mod levels;
 mod lines;
 mod logarithm;
@@ -210,8 +212,8 @@ pub struct Encoder {
     sequence: Option<SequenceHeader>,
     /// The last frames, which threads prepare.
     incoming: VecDeque<NewFrame>,
-    /// Copies of the very last one, for the next frame.
-    last_copies: Option<Copies>,
+    /// Copies of the last two, for the next frame. The very last one comes first.
+    last_copies: [Option<Copies>; 2],
     /// Frames that wait until enough of those after them are known.
     waiting: VecDeque<Arc<Original>>,
     /// The last frames before those that wait.
@@ -251,7 +253,7 @@ impl Encoder {
             settings,
             sequence: None,
             incoming: VecDeque::new(),
-            last_copies: None,
+            last_copies: [None, None],
             waiting: VecDeque::new(),
             earlier: Vec::new(),
             next_number: 0,
@@ -312,8 +314,8 @@ impl Encoder {
             return Err(EncodeError::Invalid("a frame has another size or format than the first"));
         }
         self.sequence = Some(sequence);
-        let new = NewFrame::start(frame, conversion, self.last_copies.take(), &self.threads);
-        self.last_copies = Some(new.copies.clone());
+        let new = NewFrame::start(frame, conversion, self.last_copies.clone(), &self.threads);
+        self.last_copies = [Some(new.copies.clone()), self.last_copies[0].take()];
         self.incoming.push_back(new);
         let mut packets = Vec::new();
         while self.incoming.len() > self.most_incoming() {
