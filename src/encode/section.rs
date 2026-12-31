@@ -320,7 +320,7 @@ impl Section {
         /// the setting.
         const FACTOR: f32 = 1.12;
         /// How much more errors count in weak lines, as a power of 2.
-        const LINES: f32 = 1.5;
+        const LINES: f32 = 0.75;
         /// How much more they count in the first visible frame of a fade. The next ones need its
         /// detail, but the comparison mostly sees that they are brighter.
         const FIRST_VISIBLE: f32 = 4.0;
@@ -336,8 +336,8 @@ impl Section {
                 *weight *= factor * importance[(row / importance::SIZE, column / importance::SIZE)];
             }
         }
-        // The other frames mostly show what these have. It would take more data to keep the filters
-        // away from lines there too, without much of a difference.
+        // The other frames mostly show what these have. It would take more data to do the same there,
+        // without much of a difference.
         let with_lines = (level <= BASE_LEVEL + 1).then(|| {
             let lines = find_lines(&self.frames[index].luma.planes[0], threads);
             for (weight, line) in weights.data_mut().iter_mut().zip(lines.data()) {

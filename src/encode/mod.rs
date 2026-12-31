@@ -1465,25 +1465,35 @@ pub(crate) mod tests {
         }
     }
 
-    /// Filters leave any areas with lines alone. Wide frames have several tiles.
+    /// Some superblocks have slow waves, where blocks have to be smoothed, and others have fine lines.
+    /// The levels are different there. Wide frames have several tiles.
     #[test]
-    fn decoder_gets_the_same_lines() {
+    fn decoder_gets_the_same_filters() {
         let mut random = Random::new(1);
-        for (i, width) in [100, 300, 4200, 4200].into_iter().enumerate() {
-            for base in [40, 120, 255] {
+        let mut changed = 0;
+        for (i, width) in [100usize, 300, 4200, 4200].into_iter().enumerate() {
+            for base in [80, 140, 255] {
                 let layout = ALL_LAYOUTS[i % 4];
-                let frame = test_frame(width, 150, 8, layout);
-                let weights = Grid::new(0..19, 0..width.div_ceil(8), 1.0);
-                let mut with_lines = Grid::new(0..3, 0..width.div_ceil(64), false);
-                with_lines.data_mut().iter_mut().for_each(|area| *area = random.below(3) == 0);
+                let columns = width.div_ceil(64);
+                let mut with_lines = Grid::new(0..3, 0..columns, false);
+                with_lines.data_mut().iter_mut().for_each(|area| *area = random.below(2) == 0);
+                let contrast = usize::from(base) * 3 / 20;
+                let frame = draw((width, 150), 8, layout, |_, x, y| {
+                    if with_lines[(y / 64, x / 64)] {
+                        return 90 + contrast * usize::from((3 * x + y) / 4 % 8 == 0);
+                    }
+                    let (x, y) = (x as f64 / 30.0, y as f64 / 30.0);
+                    (100.0 + 60.0 * x.sin() * y.cos()) as usize
+                });
+                let weights = Grid::new(0..19, 0..width.div_ceil(8), 3.0);
                 let with_lines = Some(with_lines);
                 let quality = FrameQuality { base, weights, noise: None, with_lines };
                 let name = format!("{layout:?} with {width} columns and quantizer {base}");
                 let header = check_quality(&frame, &quality, |_| {}, &name);
-                let is_filtered = header.loop_filter.levels[..2] != [0; 2];
-                assert_eq!(header.deltas.loop_filter, is_filtered, "{name}");
+                changed += usize::from(header.deltas.loop_filter);
             }
         }
+        assert!(changed > 5, "only {changed} of 12 frames have changes");
     }
 
     /// A picture that moves by some samples in each frame, with something else in front of it.

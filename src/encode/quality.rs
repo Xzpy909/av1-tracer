@@ -33,8 +33,8 @@ pub(super) struct FrameQuality {
     pub weights: Grid<f32>,
     /// The noise of a key frame that decoders should add again, as far as it gets lost.
     pub noise: Option<Noise>,
-    /// The areas of 64x64 luma samples that have weak lines, which filters should not touch. For
-    /// images this is not known.
+    /// The areas of 64x64 luma samples that have weak lines. This is only known for the frames of
+    /// videos that many others depend on.
     pub with_lines: Option<Grid<bool>>,
 }
 
@@ -48,7 +48,7 @@ impl FrameQuality {
         FrameQuality { base, weights, noise: None, with_lines: None }
     }
 
-    /// Whether filters should leave the lines in an area of 64x64 luma samples alone.
+    /// Whether there are weak lines in an area of 64x64 luma samples that filters should not remove.
     pub fn has_lines(&self, area: (usize, usize)) -> bool {
         self.with_lines.as_ref().is_some_and(|areas| areas[area])
     }

@@ -60,8 +60,8 @@ pub(super) fn find_lines(plane: &SmallPlane, threads: &Threads) -> Grid<f32> {
     output
 }
 
-/// Whether there are enough lines in each area of 64x64 luma samples that filters would do more harm
-/// than good.
+/// Whether there are enough lines in each area of 64x64 luma samples that smoothing across them would
+/// do more harm than good.
 pub(super) fn areas_with_lines(lines: &Grid<f32>) -> Grid<bool> {
     const SIZE: usize = 64 / WEIGHT_SIZE;
     let (rows, columns) = (lines.rows().end, lines.columns().end);

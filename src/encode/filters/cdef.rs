@@ -191,7 +191,10 @@ impl Filters<'_> {
             }
         }
         if self.quality.has_lines(area) {
-            sums[0][1..].fill(f32::INFINITY);
+            // Smoothing across weak lines would remove a bit more of them with each frame.
+            for (sum, (_, across)) in sums[0].iter_mut().zip(LUMA) {
+                *sum = if across > 0 { f32::INFINITY } else { *sum };
+            }
         }
         for (errors, sums) in errors.iter_mut().zip(sums) {
             errors.iter_mut().zip(sums).for_each(|(errors, sum)| errors.push(sum));

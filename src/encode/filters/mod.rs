@@ -4,7 +4,6 @@ mod cdef;
 mod deblock;
 mod restoration;
 
-pub(super) use deblock::LEVEL_STEP;
 pub(super) use restoration::UnitFilters;
 
 use super::effort::Effort;

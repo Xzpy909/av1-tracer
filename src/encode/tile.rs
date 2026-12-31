@@ -2,7 +2,7 @@
 
 use super::coefficients::LevelRoom;
 use super::edges::{Edge, Edges};
-use super::filters::{with_border, BlockGrids, ChosenFilters, LEVEL_STEP};
+use super::filters::{with_border, BlockGrids, ChosenFilters};
 use super::frame::FrameContext;
 use super::plan::{Plan, Square};
 use super::search::{RowEnd, Search, SUPERBLOCK, SUPERBLOCK_LOG2};
@@ -214,9 +214,10 @@ impl ListedTile {
                 // The quantizer never changes.
                 symbols.symbol(0, &mut modes.delta_q);
                 let count = if frame.sequence.planes() > 1 { 4 } else { 2 };
+                let shift = frame.header.deltas.loop_filter_shift;
                 for (i, cdf) in modes.delta_lf_multi.iter_mut().enumerate().take(count) {
                     let difference = changes[i] - last_changes[i];
-                    write_change(difference / LEVEL_STEP as i8, symbols, cdf);
+                    write_change(difference >> shift, symbols, cdf);
                 }
                 last_changes = changes;
             }

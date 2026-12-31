@@ -2,18 +2,14 @@
 
 use super::{Filters, BAND};
 use crate::block::{flag, BlockSize};
+use crate::encode::quality::BIT_PRICE;
 use crate::filter::deblock::Deblock;
 use crate::grid::Grid;
 use crate::header::{BlockDeltas, FrameHeader};
+use std::array;
 use std::ops::Range;
 
 const MAX_LEVEL: u8 = 63;
-
-/// The levels of superblocks change in steps of this size.
-pub(in crate::encode) const LEVEL_STEP: u8 = 8;
-
-/// With one step more, a change would be too large to go back by the same number of steps.
-const MOST_STEPS: u8 = MAX_LEVEL / LEVEL_STEP;
 
 /// The size of a superblock, in units of 4 luma samples.
 const SUPERBLOCK: usize = 16;
@@ -22,13 +18,12 @@ const SUPERBLOCK: usize = 16;
 const REACH: usize = 2;
 
 impl Filters<'_> {
-    /// Finds the levels that bring the frame closest to the source, without those areas where luma
-    /// should stay as it is.
+    /// Finds the levels that bring the frame closest to the source.
     pub(super) fn choose_levels(&mut self, header: &mut FrameHeader, planes: &[Grid<u16>]) {
-        self.spare_lines(header);
         // Good levels depend mostly on the quantizer.
         let guess = header.quantization.base_index / 12;
         header.loop_filter.levels = [guess; 4];
+        let luma = &planes[0];
         let planes = planes.iter().enumerate().collect();
         let choices = self.threads.in_parallel(planes, |(plane, samples)| {
             let mut header = header.clone();
@@ -49,51 +44,85 @@ impl Filters<'_> {
             let own = if plane > 0 { plane + 1..plane + 2 } else { 0..2 };
             header.loop_filter.levels[own.clone()].copy_from_slice(&levels[own]);
         }
-        // Small changes need less data.
-        let steps =
-            [0, 1].map(|i| header.loop_filter.levels[i].div_ceil(LEVEL_STEP).min(MOST_STEPS));
-        if steps == [0; 2] {
-            header.deltas = BlockDeltas::default();
-        }
-        let changes = steps.map(|steps| -((steps * LEVEL_STEP) as i8));
-        for spared in self.level_changes.data_mut().iter_mut().filter(|all| **all != [0; 4]) {
-            *spared = [changes[0], changes[1], 0, 0];
+        if self.effort.level_changes {
+            self.change_levels(header, luma);
         }
     }
 
-    /// Switches the filter off for luma where weak lines are. It would take them for the edges of
-    /// blocks.
-    fn spare_lines(&mut self, header: &mut FrameHeader) {
-        let ends = [header.size.mi_rows, header.size.mi_cols].map(|end| end.div_ceil(SUPERBLOCK));
-        let mut changes = Grid::new(0..ends[0], 0..ends[1], [0; 4]);
+    /// Finds out where luma comes closer to the source with other levels than those of the frame.
+    /// Weak lines look like the edges of blocks to the filter, so it can do more harm than good in
+    /// one place, and still be needed in others.
+    fn change_levels(&mut self, header: &mut FrameHeader, luma: &Grid<u16>) {
+        /// What it takes to say that there are changes, in bits.
+        const HEADER_BITS: f32 = 6.0;
+        let highest = header.loop_filter.levels[0].max(header.loop_filter.levels[1]);
+        if highest == 0 {
+            return;
+        }
+        let shift = (highest / 2).max(1).ilog2().min(3) as u8;
+        // The filter can be off, or as strong as elsewhere, or stronger. More steps do not help.
+        let off = -(highest.div_ceil(1 << shift) as i8);
+        let steps = [off, 0, 1];
+        const USUAL: usize = 1;
+
+        let errors = steps.map(|step| self.area_errors(header, luma, step << shift));
+        let prices = steps.map(|a| steps.map(|b| change_price(a - b)));
+        let mut changes = Grid::new(errors[0].rows(), errors[0].columns(), [0; 4]);
+        let mut gain = -HEADER_BITS * BIT_PRICE;
         let tiles = [&header.tiles.row_starts, &header.tiles.column_starts];
         let [rows, columns] = tiles.map(|starts| {
             starts.windows(2).map(|ends| ends[0] / SUPERBLOCK..ends[1].div_ceil(SUPERBLOCK))
         });
         for (rows, columns) in rows.flat_map(|rows| columns.clone().map(move |c| (rows.clone(), c)))
         {
-            let mut change = [0; 4];
-            for place in rows.flat_map(|row| columns.clone().map(move |column| (row, column))) {
+            let places = rows.flat_map(|row| columns.clone().map(move |column| (row, column)));
+            let places: Vec<(usize, usize)> = places.collect();
+            let costs = places.iter().map(|&place| {
                 let block = &self.grids.blocks[(place.0 * SUPERBLOCK, place.1 * SUPERBLOCK)];
-                // If there is only one block without coefficients, the last change goes on.
-                if !(block.size == BlockSize::B64x64 && block.has(flag::SKIP)) {
-                    let most = -((MOST_STEPS * LEVEL_STEP) as i8);
-                    let has_lines = self.quality.has_lines(place);
-                    change = if has_lines { [most, most, 0, 0] } else { [0; 4] };
-                }
-                changes[place] = change;
+                // A block without coefficients that fills the superblock has no place for a change.
+                let is_fixed = block.size == BlockSize::B64x64 && block.has(flag::SKIP);
+                (errors.each_ref().map(|errors| errors[place]), is_fixed)
+            });
+            let (cost, choices) = cheapest_way(costs, USUAL, &prices);
+            gain += places.iter().map(|&place| errors[USUAL][place]).sum::<f32>() - cost;
+            for (place, choice) in places.into_iter().zip(choices) {
+                let change = steps[choice] << shift;
+                changes[place] = [change, change, 0, 0];
             }
         }
-        if changes.data().iter().any(|change| *change != [0; 4]) {
+        if gain > 0.0 {
             self.level_changes = changes;
             header.deltas = BlockDeltas {
                 quantizer: true,
                 loop_filter: true,
-                loop_filter_shift: LEVEL_STEP.ilog2() as u8,
+                loop_filter_shift: shift,
                 loop_filter_multi: true,
                 ..BlockDeltas::default()
             };
         }
+    }
+
+    /// The errors of luma in each superblock if both levels of the frame change by a number.
+    fn area_errors(&self, header: &FrameHeader, luma: &Grid<u16>, change: i8) -> Grid<f32> {
+        let mut header = header.clone();
+        for level in &mut header.loop_filter.levels[..2] {
+            *level = level.saturating_add_signed(change).min(MAX_LEVEL);
+        }
+        let is_off = header.loop_filter.levels[..2] == [0; 2];
+        let (width, height) = header.size.plane_size(0, 0);
+        let (rows, columns) = (height.div_ceil(BAND * 4), width.div_ceil(SUPERBLOCK * 4));
+        let errors = self.threads.in_parallel((0..rows).collect(), |row| {
+            let smoothed =
+                (!is_off).then(|| self.smooth_rows(&header, 0, luma, row * BAND..(row + 1) * BAND));
+            let samples = smoothed.as_ref().unwrap_or(luma);
+            let error = |column: usize| {
+                let [rows, columns] = [(row, BAND, height), (column, SUPERBLOCK, width)]
+                    .map(|(i, size, end)| i * size * 4..((i + 1) * size * 4).min(end));
+                self.area_error(0, rows, columns, samples) * self.weights[0]
+            };
+            (0..columns).map(error).collect::<Vec<f32>>()
+        });
+        Grid::from_data(0..rows, 0..columns, errors.concat())
     }
 
     /// Looks for a better value for some of the levels, which all have the same one. The steps
@@ -199,5 +228,91 @@ impl Filters<'_> {
         // The edges below the last row change samples above them too.
         deblock.smooth_plane(&frame, plane, &mut samples, [around, rows.start..rows.end + 1]);
         samples
+    }
+}
+
+/// The price of levels that are by so many steps higher or lower than those of the superblock before.
+/// It takes about twice as many bits, but other frames show the result again.
+fn change_price(steps: i8) -> f32 {
+    let bits = match steps.unsigned_abs() {
+        0 => 0.3,
+        1 => 2.5,
+        2 => 3.5,
+        _ => 6.0,
+    };
+    bits * BIT_PRICE
+}
+
+/// Makes a choice for each of several places, so that the sum of what they cost is as low as possible.
+/// `places` says for each place what the choices cost, and whether the last choice has to go on there.
+/// `prices` are for going from one choice to another. Returns the costs and the choices. `start` is
+/// what the first place would go on with.
+fn cheapest_way<const N: usize>(
+    places: impl Iterator<Item = ([f32; N], bool)>,
+    start: usize,
+    prices: &[[f32; N]; N],
+) -> (f32, Vec<usize>) {
+    let mut costs = [f32::INFINITY; N];
+    costs[start] = 0.0;
+    // For each place, the best choice before each of its choices
+    let mut before = Vec::new();
+    for (own, is_fixed) in places {
+        let best: [(f32, usize); N] = array::from_fn(|choice| {
+            if is_fixed {
+                return (costs[choice], choice);
+            }
+            let others = (0..N).map(|other| (costs[other] + prices[other][choice], other));
+            others.min_by(|a, b| a.0.total_cmp(&b.0)).expect("there are some choices")
+        });
+        costs = array::from_fn(|choice| best[choice].0 + own[choice]);
+        before.push(best.map(|(_, other)| other));
+    }
+    let ends = costs.iter().copied().enumerate().min_by(|a, b| a.1.total_cmp(&b.1));
+    let (mut choice, cost) = ends.expect("there are some choices");
+    let mut choices = vec![0; before.len()];
+    for (output, before) in choices.iter_mut().zip(&before).rev() {
+        *output = choice;
+        choice = before[choice];
+    }
+    (cost, choices)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encode::tests::Random;
+
+    #[test]
+    fn finds_the_cheapest_way() {
+        const CHOICES: usize = 3;
+        const PLACES: u32 = 6;
+        let mut random = Random::new(1);
+        for _ in 0..50 {
+            let mut number = |limit: usize| random.below(limit) as f32;
+            let prices = [[(); CHOICES]; CHOICES].map(|row| row.map(|_| number(30)));
+            let places: Vec<([f32; CHOICES], bool)> = (0..PLACES)
+                .map(|_| ([(); CHOICES].map(|_| number(50)), number(4) == 0.0))
+                .collect();
+            let (cost, choices) = cheapest_way(places.iter().cloned(), 1, &prices);
+            let add_up = |choices: &[usize]| {
+                let mut last = 1;
+                let costs = choices.iter().zip(&places).map(|(&choice, (own, is_fixed))| {
+                    let price = match is_fixed {
+                        true if choice != last => f32::INFINITY,
+                        true => 0.0,
+                        false => prices[last][choice],
+                    };
+                    last = choice;
+                    price + own[choice]
+                });
+                costs.sum::<f32>()
+            };
+            assert_eq!(cost, add_up(&choices));
+            for all in 0..CHOICES.pow(PLACES) {
+                let choice = |i: u32| all / CHOICES.pow(i) % CHOICES;
+                let choices: Vec<usize> = (0..PLACES).map(choice).collect();
+                assert!(cost <= add_up(&choices), "{choices:?} costs less than {cost}");
+            }
+        }
     }
 }

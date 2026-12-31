@@ -4,7 +4,7 @@
 
 ## Unreleased
 
-- Videos keep weak lines in dark areas, like the folds of a black coat. Anime gains the most
+- Videos keep more weak lines in dark areas, like the folds of a black coat. Anime gains the most
 - Fades from and to black look better at the same size
 - Cuts between dark or blurred scenes are found too, so there are no blocks in the first frames after
   them

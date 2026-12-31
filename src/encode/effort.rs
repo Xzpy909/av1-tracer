@@ -176,6 +176,9 @@ pub(super) struct Effort {
     pub level_rows: usize,
     /// How close the levels are at the end.
     pub level_step: usize,
+    /// Whether to look for better levels for each superblock then. This only pays off where other
+    /// frames show the same again.
+    pub level_changes: bool,
     /// To choose the strengths of the directional filter, one of so many blocks is filtered. This
     /// is 1, 2, 4 or 8.
     pub direction_blocks: usize,
@@ -526,6 +529,7 @@ impl Effort {
             adapts: !is_fast,
             level_rows: [1, 1, 4, 4, 4, 4, 4, 4, 8, 8, 8][speed],
             level_step: [1, 1, 2, 2, 2, 4, 4, 4, 8, 8, 8][speed],
+            level_changes: matches!(kind, Kind::KeyFrame | Kind::InterFrame) && speed < 10,
             direction_blocks: match kind {
                 Kind::Image | Kind::Drawing | Kind::Screenshot => {
                     [1, 1, 2, 2, 2, 4, 4, 4, 8, 8, 8][speed]
