@@ -7,7 +7,8 @@ use crate::header::INTRA_FRAME;
 use crate::predict::blend::{self, Mask};
 use crate::predict::copy::CopySource;
 use crate::predict::inter::{
-    predict, Buffers, Limit, Motion, Rounding, Source, ToAverage, ToPrediction, ToSamples, MAX_SIZE,
+    predict, Area, Buffers, Limit, Motion, Rounding, Source, ToAverage, ToPrediction, ToSamples,
+    MAX_SIZE,
 };
 use crate::predict::intra::IntraMode;
 use crate::predict::warp::Warp;
@@ -39,19 +40,9 @@ impl<T: Sample> Default for Predictions<T> {
 /// The planes of the reference frames, by the number of the frame.
 pub(super) type Sources<'a, T> = [Option<[Source<'a, T>; 3]>; 8];
 
-/// A rectangle of samples in one plane.
-#[derive(Clone, Copy)]
-struct Area {
-    plane: usize,
-    row: usize,
-    column: usize,
-    width: usize,
-    height: usize,
-}
-
 impl<T: Sample> Drawing<T> {
     /// How many rows of an area lie inside of the frame.
-    fn visible_rows(&self, area: Area) -> usize {
+    fn visible_rows(&self, area: &Area) -> usize {
         let end = (self.header.size.mi_rows * 4) >> self.shifts(area.plane).1;
         area.height.min(end - area.row)
     }
@@ -75,19 +66,10 @@ impl<T: Sample> Painter<'_, T> {
                     column: (place.1 >> shift_x) * 4,
                     width: size.width(),
                     height: size.height(),
-                };
-                source.load_early(&Motion {
-                    row: area.row,
-                    column: area.column,
-                    width: area.width,
-                    height: area.height,
-                    rows: self.drawing.visible_rows(area),
-                    mv,
                     shift_x,
                     shift_y,
-                    scale: self.drawing.scales[reference],
-                    filters: info.filters(),
-                });
+                };
+                source.load_early(&area, self.drawing.visible_rows(&area), mv);
             }
         }
     }
@@ -119,9 +101,11 @@ impl<T: Sample> Painter<'_, T> {
                 column: (column >> shift_x) * 4,
                 width: plane_size.width(),
                 height: plane_size.height(),
+                shift_x,
+                shift_y,
             };
             if block.use_intrabc {
-                self.copy_block(block, area);
+                self.copy_block(block, &area);
                 continue;
             }
             if let Some(inter_intra) = block.inter_intra {
@@ -141,15 +125,15 @@ impl<T: Sample> Painter<'_, T> {
                 for (i, source) in others.iter().chain([block]).enumerate() {
                     let (row, column) = (i / columns * height, i % columns * width);
                     let (row, column) = (area.row + row, area.column + column);
-                    let part = Area { row, column, width, height, plane };
-                    self.predict_area(block, &source.info, part, None);
+                    let part = Area { row, column, width, height, ..area };
+                    self.predict_area(block, &source.info, &part, None);
                 }
             } else {
-                self.predict_area(block, &block.info, area, warp.as_ref());
+                self.predict_area(block, &block.info, &area, warp.as_ref());
             }
             for overlap in overlaps {
                 if !overlap.is_above || plane_size >= BlockSize::B8x8 {
-                    self.mix_with_neighbor(block, overlap, area);
+                    self.mix_with_neighbor(block, overlap, &area);
                 }
             }
         }
@@ -161,12 +145,11 @@ impl<T: Sample> Painter<'_, T> {
         &mut self,
         block: &PlannedBlock,
         source: &BlockInfo,
-        area: Area,
+        area: &Area,
         warp: Option<&Warp>,
     ) {
         let bit_depth = self.drawing.sequence.info.bit_depth;
-        let shifts = self.drawing.shifts(area.plane);
-        let size = (area.width, area.height);
+        let (shifts, size) = ((area.shift_x, area.shift_y), (area.width, area.height));
         let predictions = &mut self.predictions;
         let grid = &mut self.planes[area.plane];
         let stride = grid.stride();
@@ -178,7 +161,6 @@ impl<T: Sample> Painter<'_, T> {
             block,
             source,
             area,
-            shifts,
             warp,
         };
 
@@ -240,22 +222,22 @@ impl<T: Sample> Painter<'_, T> {
     }
 
     /// Mixes an edge of a block with a prediction that uses the vector of one of its neighbors.
-    fn mix_with_neighbor(&mut self, block: &PlannedBlock, overlap: &Overlap, whole: Area) {
-        let (shift_x, shift_y) = self.drawing.shifts(whole.plane);
+    fn mix_with_neighbor(&mut self, block: &PlannedBlock, overlap: &Overlap, whole: &Area) {
+        let (shift_x, shift_y) = (whole.shift_x, whole.shift_y);
         let [start, length] = [overlap.start, overlap.length].map(|count| 4 * usize::from(count));
         let area = if overlap.is_above {
             Area {
                 column: whole.column + (start >> shift_x),
                 width: whole.width.min(length >> shift_x),
                 height: (whole.height / 2).min(32 >> shift_y),
-                ..whole
+                ..*whole
             }
         } else {
             Area {
                 row: whole.row + (start >> shift_y),
                 width: (whole.width / 2).min(32 >> shift_x),
                 height: whole.height.min(length >> shift_y),
-                ..whole
+                ..*whole
             }
         };
         let predictions = &mut self.predictions;
@@ -265,8 +247,7 @@ impl<T: Sample> Painter<'_, T> {
             buffers: &mut predictions.buffers,
             block,
             source: &overlap.info,
-            area,
-            shifts: (shift_x, shift_y),
+            area: &area,
             warp: None,
         };
         let rounding = ToSamples::new(self.drawing.sequence.info.bit_depth);
@@ -285,8 +266,8 @@ impl<T: Sample> Painter<'_, T> {
     }
 
     /// Copies a block from an earlier part of the frame.
-    fn copy_block(&mut self, block: &PlannedBlock, area: Area) {
-        let shifts = self.drawing.shifts(area.plane);
+    fn copy_block(&mut self, block: &PlannedBlock, area: &Area) {
+        let shifts = (area.shift_x, area.shift_y);
         let (place, size) = ((area.row, area.column), (area.width, area.height));
         let source = CopySource::new(place, size, block.info.mv[0], shifts);
         let first_line = self.drawing.first_line(self.index, shifts.1);
@@ -315,8 +296,7 @@ struct Predictor<'a, 'b, T> {
     block: &'b PlannedBlock,
     /// The block whose vectors are used.
     source: &'b BlockInfo,
-    area: Area,
-    shifts: (usize, usize),
+    area: &'b Area,
     warp: Option<&'b Warp>,
 }
 
@@ -354,16 +334,9 @@ impl<'a: 'b, 'b, T: Sample> Predictor<'a, 'b, T> {
         };
         let (reference, area) = (self.reference(list), self.area);
         let Some(sources) = &mut self.sources[reference] else { return };
-        warp.predict::<T, R>(
-            &mut sources[area.plane],
-            (area.row, area.column),
-            (area.width, area.height),
-            self.shifts,
-            self.drawing.sequence.info.bit_depth,
-            rounding,
-            output,
-            stride,
-        );
+        let (source, buffers) = (&mut sources[area.plane], &mut *self.buffers);
+        let bit_depth = self.drawing.sequence.info.bit_depth;
+        warp.predict(source, area, bit_depth, buffers, rounding, output, stride);
     }
 
     /// Predicts the area with a motion vector.
@@ -377,14 +350,9 @@ impl<'a: 'b, 'b, T: Sample> Predictor<'a, 'b, T> {
         let (reference, area) = (self.reference(list), self.area);
         let Some(sources) = &mut self.sources[reference] else { return };
         let motion = Motion {
-            row: area.row,
-            column: area.column,
-            width: area.width,
-            height: area.height,
+            area,
             rows: self.drawing.visible_rows(area),
             mv: self.source.mv[list],
-            shift_x: self.shifts.0,
-            shift_y: self.shifts.1,
             scale: self.drawing.scales[reference],
             filters: self.source.filters(),
         };

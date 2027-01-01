@@ -191,7 +191,7 @@ impl Deblock {
 
     /// What the rows below need to know about the blocks at the end of these.
     pub fn end(&self, edges: &Edges) -> Vec<u8> {
-        edges.layouts.iter().flat_map(Layout::last_row).copied().collect()
+        edges.layouts.iter().map(Layout::last_row).collect::<Vec<_>>().concat()
     }
 
     /// Adds the end of the rows above.

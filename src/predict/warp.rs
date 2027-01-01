@@ -1,6 +1,6 @@
 //! Prediction of blocks that are rotated, scaled or sheared.
 
-use super::inter::{first_shift, Limit, Source};
+use super::inter::{first_shift, Area, Buffers, Limit, Source};
 use crate::block::Mv;
 use crate::header::WARP_PRECISION;
 use crate::sample::Sample;
@@ -144,39 +144,35 @@ impl Warp {
         Mv { row, col }
     }
 
-    /// Predicts a block, whose position and size are given in samples of the plane.
-    #[allow(clippy::too_many_arguments)]
+    /// Predicts an area.
     pub fn predict<T: Sample, R: Limit>(
         &self,
         source: &mut Source<T>,
-        (row, column): (usize, usize),
-        (width, height): (usize, usize),
-        (shift_x, shift_y): (usize, usize),
+        area: &Area,
         bit_depth: u8,
+        buffers: &mut Buffers<T>,
         rounding: R,
         output: &mut [R::Sample],
         stride: usize,
     ) {
-        for y in (0..height).step_by(8) {
-            for x in (0..width).step_by(8) {
+        for y in (0..area.height).step_by(8) {
+            for x in (0..area.width).step_by(8) {
                 let output = &mut output[y * stride + x..];
-                let place = (row + y, column + x);
-                let shifts = (shift_x, shift_y);
+                let part = Area { row: area.row + y, column: area.column + x, ..*area };
                 self.predict_part::<T, R>(
-                    source, place, shifts, bit_depth, rounding, output, stride,
+                    source, &part, bit_depth, buffers, rounding, output, stride,
                 );
             }
         }
     }
 
-    /// Predicts 8x8 samples.
-    #[allow(clippy::too_many_arguments)]
+    /// Predicts the first 8x8 samples of an area.
     fn predict_part<T: Sample, R: Limit>(
         &self,
         source: &mut Source<T>,
-        (row, column): (usize, usize),
-        (shift_x, shift_y): (usize, usize),
+        &Area { row, column, shift_x, shift_y, .. }: &Area,
         bit_depth: u8,
+        buffers: &mut Buffers<T>,
         rounding: R,
         output: &mut [R::Sample],
         stride: usize,
@@ -189,9 +185,8 @@ impl Warp {
         let from_y = (params[4] * x + params[5] * y + params[1]) >> shift_y;
         let whole = |position: i64| (position >> WARP_PRECISION) as isize;
         let part = |position: i64| (position & i64::from(ONE - 1)) as i32;
-        let mut buffer = [T::default(); 15 * 15];
         let (rows, columns) = ((whole(from_y) - 7, 15), (whole(from_x) - 7, 15));
-        let input = source.fetch(rows, columns, &mut buffer);
+        let input = source.fetch(rows, columns, buffers);
         let (part_x, part_y) = (part(from_x), part(from_y));
         let starts = (
             [part_x - 7 * self.beta - 4 * self.alpha, self.beta, self.alpha],
@@ -335,18 +330,12 @@ mod tests {
         }
         let warp = Warp::new([0, 0, ONE, 0, 0, ONE]).unwrap();
         let picture = picture::<u16>(samples.clone(), 32, 32, 10);
-        let mut source = Source::new(&picture, 0);
+        let mut source = Source::<u16>::new(&picture, 0);
+        let area =
+            Area { plane: 0, row: 8, column: 8, width: 16, height: 8, shift_x: 0, shift_y: 0 };
+        let (mut buffers, rounding) = (Buffers::default(), ToSamples::new(10));
         let mut output = [0; 16 * 8];
-        warp.predict::<u16, _>(
-            &mut source,
-            (8, 8),
-            (16, 8),
-            (0, 0),
-            10,
-            ToSamples::new(10),
-            &mut output,
-            16,
-        );
+        warp.predict(&mut source, &area, 10, &mut buffers, rounding, &mut output, 16);
         for (i, output) in output.chunks(16).enumerate() {
             assert_eq!(output, samples.row(8 + i, 8..24));
         }

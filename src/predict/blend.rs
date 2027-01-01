@@ -9,12 +9,23 @@ use crate::simd::{dispatch, Ints, Rows, RowsMut, Shorts, Simd};
 pub(crate) type Mask = [u8; MAX_SIZE * MAX_SIZE];
 
 /// How strongly the prediction with the vector of a neighbor fades out from the edge. The weights
-/// of the own prediction for `n` samples start at index `n`.
-const OVERLAP_WEIGHTS: [u8; 64] = [
+/// of the own prediction for `n` samples start at index `n`, and go up to 64.
+const OVERLAP_WEIGHTS: [i16; 64] = [
     0, 0, 45, 64, 39, 50, 59, 64, 36, 42, 48, 53, 57, 61, 64, 64, 34, 37, 40, 43, 46, 49, 52, 54,
     56, 58, 60, 61, 64, 64, 64, 64, 33, 35, 36, 38, 40, 41, 43, 44, 45, 47, 48, 50, 51, 52, 53, 55,
     56, 57, 58, 59, 60, 60, 61, 62, 64, 64, 64, 64, 64, 64, 64, 64,
 ];
+
+/// The weights of the neighbor's prediction, as parts of 32768.
+const OVERLAP_FACTORS: [i16; 64] = {
+    let mut factors = [0; 64];
+    let mut i = 2;
+    while i < 64 {
+        factors[i] = (64 - OVERLAP_WEIGHTS[i]) << 9;
+        i += 1;
+    }
+    factors
+};
 
 /// How strongly an intra prediction fades out from the edge, for 128 samples.
 const INTRA_WEIGHTS: [u8; 128] = [
@@ -335,33 +346,81 @@ pub(crate) fn mix_intra<T: Sample>(
     }
 }
 
-/// Mixes the prediction with the vector of the block above into the upper part of a block.
-pub(crate) fn mix_from_above<T: Sample>(
+dispatch! {
+    /// Mixes the prediction with the vector of the block above into the upper part of a block.
+    pub(crate) fn mix_from_above[T: Sample](
+        other: &[T],
+        output: &mut [T],
+        stride: usize,
+        size: (usize, usize),
+    ) = mix_upper_part;
+
+    /// Mixes the prediction with the vector of the block to the left into the left part of a
+    /// block.
+    pub(crate) fn mix_from_left[T: Sample](
+        other: &[T],
+        output: &mut [T],
+        stride: usize,
+        size: (usize, usize),
+    ) = mix_left_part;
+}
+
+#[inline(always)]
+fn mix_upper_part<S: Simd, T: Sample>(
+    simd: S,
     other: &[T],
     output: &mut [T],
     stride: usize,
-    (width, height): (usize, usize),
+    size: (usize, usize),
 ) {
-    let weights = &OVERLAP_WEIGHTS[height..2 * height];
-    let rows = output.chunks_mut(stride).zip(other.chunks_exact(width));
-    for ((output, other), &weight) in rows.zip(weights) {
-        for (output, &other) in output.iter_mut().zip(other) {
-            *output = mix_samples(*output, other, weight);
-        }
+    let (four, eight) = (simd.four(), simd.eight());
+    match size.0 {
+        4 => mix_edge::<_, T, 4, true>(four, other, output, stride, size),
+        8 => mix_edge::<_, T, 8, true>(four, other, output, stride, size),
+        _ => mix_edge::<_, T, 16, true>(eight, other, output, stride, size),
     }
 }
 
-/// Mixes the prediction with the vector of the block to the left into the left part of a block.
-pub(crate) fn mix_from_left<T: Sample>(
+#[inline(always)]
+fn mix_left_part<S: Simd, T: Sample>(
+    simd: S,
+    other: &[T],
+    output: &mut [T],
+    stride: usize,
+    size: (usize, usize),
+) {
+    let (four, eight) = (simd.four(), simd.eight());
+    match size.0 {
+        2 => mix_edge::<_, T, 2, false>(four, other, output, stride, size),
+        4 => mix_edge::<_, T, 4, false>(four, other, output, stride, size),
+        8 => mix_edge::<_, T, 8, false>(four, other, output, stride, size),
+        _ => mix_edge::<_, T, 16, false>(eight, other, output, stride, size),
+    }
+}
+
+/// Mixes `W` samples at a time. The weights belong to the rows if `IS_ABOVE`, or to the columns.
+#[inline(always)]
+fn mix_edge<S: Simd, T: Sample, const W: usize, const IS_ABOVE: bool>(
+    simd: S,
     other: &[T],
     output: &mut [T],
     stride: usize,
     (width, height): (usize, usize),
 ) {
-    let weights = &OVERLAP_WEIGHTS[width..2 * width];
-    for (output, other) in output.chunks_mut(stride).zip(other.chunks_exact(width)).take(height) {
-        for (output, (&other, &weight)) in output.iter_mut().zip(other.iter().zip(weights)) {
-            *output = mix_samples(*output, other, weight);
+    for x in (0..width).step_by(W) {
+        let other = Rows::<_, W>::new((&other[x..], width), height);
+        let mut output = RowsMut::<_, W>::new((&mut output[x..], stride), height);
+        let mut factors = simd.shorts(0);
+        if !IS_ABOVE {
+            factors = simd.load_shorts::<_, W>(&OVERLAP_FACTORS[width + x..]);
+        }
+        for y in 0..height {
+            if IS_ABOVE {
+                factors = simd.shorts(OVERLAP_FACTORS[height + y]);
+            }
+            let samples = simd.load_shorts::<_, W>(output.row(y));
+            let difference = simd.load_shorts::<_, W>(other.row(y)) - samples;
+            (samples + difference.multiply_high(factors)).store::<_, W>(output.row(y));
         }
     }
 }
