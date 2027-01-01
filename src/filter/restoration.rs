@@ -6,7 +6,7 @@ use crate::header::{FrameHeader, SequenceHeader};
 use crate::sample::Sample;
 use crate::simd::{dispatch, Ints, Short, Shorts, Simd};
 use crate::tile::RestorationFilter;
-use std::ops::Range;
+use std::ops::{Deref, Range};
 
 /// The filters use samples up to this far away.
 pub(crate) const REACH: usize = 3;
@@ -77,22 +77,25 @@ impl Units {
     pub fn restore<T: Sample>(
         &self,
         deblocked: &Grid<T>,
-        input: &Grid<T>,
-        output: &mut GridMut<T>,
+        band: &mut GridMut<T>,
         buffers: &mut Buffers,
     ) {
-        for part in self.parts(output.rows()) {
-            let Some(filter) = self.filters[part.unit] else {
-                for row in part.rows {
-                    let input = input.row(row, part.columns.clone());
-                    output.row_mut(row, part.columns.clone()).copy_from_slice(input);
-                }
-                continue;
-            };
-            self.load(&part, deblocked, input, buffers);
-            let stride = output.stride();
-            let samples = output.tail_mut(part.rows.start, part.columns.start);
+        let mut last = None;
+        for part in self.parts(band.rows()) {
+            let Some(filter) = self.filters[part.unit] else { continue };
+            // The part to the left has changed if it was filtered, but the buffer still has its
+            // samples.
+            let is_left =
+                |last: &Part| last.rows == part.rows && last.columns.end == part.columns.start;
+            let edge = last.filter(is_left).map(|last| buffers.last_columns(&last));
+            self.load(&part, deblocked, band, buffers);
+            for (line, edge) in buffers.input.chunks_exact_mut(STRIDE).zip(edge.iter().flatten()) {
+                line[..REACH].copy_from_slice(edge);
+            }
+            let stride = band.stride();
+            let samples = band.tail_mut(part.rows.start, part.columns.start);
             buffers.filter(self.area(&part), filter, samples, stride);
+            last = Some(part);
         }
     }
 
@@ -127,11 +130,11 @@ impl Units {
     }
 
     /// Copies the samples of a part and those around it.
-    pub fn load<T: Sample>(
+    pub fn load<T: Sample, D: Deref<Target = [T]>>(
         &self,
         part: &Part,
         deblocked: &Grid<T>,
-        input: &Grid<T>,
+        input: &Grid<T, D>,
         buffers: &mut Buffers,
     ) {
         let Part { rows, columns, stripe, .. } = part;
@@ -140,8 +143,11 @@ impl Units {
             // The rows are those of the stripe, two on each side, and copies of the outer ones.
             let row = (rows.start + i).max(stripe.start + 1).min(stripe.end + 1 + REACH);
             let row = (row.max(REACH) - REACH).min(self.height - 1);
-            let source = if stripe.contains(&row) { input } else { deblocked };
-            copy_row(source, row, columns.clone(), self.width, line);
+            let source = match stripe.contains(&row) {
+                true => input.row(row, 0..self.width),
+                false => deblocked.row(row, 0..self.width),
+            };
+            copy_row(source, columns.clone(), line);
         }
     }
 
@@ -152,23 +158,16 @@ impl Units {
 
 /// Copies part of a row with `REACH` samples more on each side. The outermost samples of the
 /// plane are repeated.
-fn copy_row<T: Sample>(
-    source: &Grid<T>,
-    row: usize,
-    columns: Range<usize>,
-    width: usize,
-    output: &mut [u16],
-) {
-    let row = source.row(row, 0..width);
+fn copy_row<T: Sample>(row: &[T], columns: Range<usize>, output: &mut [u16]) {
     let start = columns.start.saturating_sub(REACH);
-    let end = (columns.end + REACH).min(width);
+    let end = (columns.end + REACH).min(row.len());
     let before = REACH - (columns.start - start);
     let output = &mut output[..columns.len() + 2 * REACH];
     output[..before].fill(row[0].to_u16());
     for (output, sample) in output[before..].iter_mut().zip(&row[start..end]) {
         *output = sample.to_u16();
     }
-    output[before + end - start..].fill(row[width - 1].to_u16());
+    output[before + end - start..].fill(row[row.len() - 1].to_u16());
 }
 
 pub(crate) struct Buffers {
@@ -191,6 +190,12 @@ impl Buffers {
     /// more of them on each side.
     pub fn input(&self) -> &[u16] {
         &self.input
+    }
+
+    /// The last `REACH` samples of each line of the part that was loaded.
+    fn last_columns(&self, part: &Part) -> Vec<[u16; REACH]> {
+        let lines = self.input.chunks_exact(STRIDE);
+        lines.map(|line| std::array::from_fn(|i| line[part.columns.len() + i])).collect()
     }
 
     /// Runs a filter for the samples that have been loaded.
@@ -266,11 +271,21 @@ fn wiener_steps<S: Simd, T: Sample, const N: usize>(
     stride: usize,
 ) {
     let first_shift = if bit_depth == 12 { 5 } else { 3 };
+    // The results of the first filter go from `-offset` to `3 * offset - 1`. With the same distance
+    // to zero on both sides, there is room for the sum of two of them in 16 bits.
     let offset = 1 << (bit_depth + 7 - first_shift - 1);
-    let limit = ((1 << (bit_depth + 8 - first_shift)) - 1 - i32::from(offset)) as i16;
-    let first = Steps { factors: horizontal, shift: first_shift.into(), limits: (-offset, limit) };
-    let max = ((1 << bit_depth) - 1) as i16;
-    let last = Steps { factors: vertical, shift: (14 - first_shift).into(), limits: (0, max) };
+    let first = Steps {
+        factors: horizontal,
+        offset: -(offset << first_shift),
+        shift: first_shift.into(),
+        limits: ((-2 * offset) as i16, (2 * offset - 1) as i16),
+    };
+    let last = Steps {
+        factors: vertical,
+        offset: offset * 128,
+        shift: (14 - first_shift).into(),
+        limits: (0, ((1 << bit_depth) - 1) as i16),
+    };
 
     let width = columns.next_multiple_of(N);
     let lines = buffers.input.chunks_exact(STRIDE).zip(buffers.filtered.chunks_exact_mut(STRIDE));
@@ -279,19 +294,14 @@ fn wiener_steps<S: Simd, T: Sample, const N: usize>(
         for i in 0..7 {
             parts[i] = &input[i..i + width];
         }
-        filter_line::<S, _, _, N, true>(simd, parts, first, &mut filtered[..columns]);
+        filter_line::<S, _, _, N>(simd, parts, first, &mut filtered[..columns]);
     }
     for (y, output) in output.chunks_mut(stride).take(rows).enumerate() {
         let mut parts = [&buffers.filtered[..]; 7];
         for i in 0..7 {
             parts[i] = &buffers.filtered[(y + i) * STRIDE..][..width];
         }
-        let output = &mut output[..columns];
-        if bit_depth == 8 {
-            filter_line::<S, _, _, N, true>(simd, parts, last, output);
-        } else {
-            filter_line::<S, _, _, N, false>(simd, parts, last, output);
-        }
+        filter_line::<S, _, _, N>(simd, parts, last, &mut output[..columns]);
     }
 }
 
@@ -300,49 +310,37 @@ fn wiener_steps<S: Simd, T: Sample, const N: usize>(
 struct Steps {
     /// The factors for the outer samples on both sides. The one in the middle makes the sum 128.
     factors: [i8; 3],
+    /// What is added before the result is divided.
+    offset: i32,
     shift: u32,
     limits: (i16, i16),
 }
 
 /// Filters a line. The parts are those that belong to each factor, and their lengths are multiples
-/// of `N`. `SMALL` means that the sum of two numbers fits into 16 bits.
+/// of `N`. The sum of two numbers has to fit into 16 bits.
 #[inline(always)]
-fn filter_line<S: Simd, T: Short, O: Short, const N: usize, const SMALL: bool>(
+fn filter_line<S: Simd, T: Short, O: Short, const N: usize>(
     simd: S,
     parts: [&[T]; 7],
-    Steps { factors, shift, limits }: Steps,
+    Steps { factors, offset, shift, limits }: Steps,
     output: &mut [O],
 ) {
     let [a, b, c] = factors.map(i16::from);
     let middle = 128 - 2 * (a + b + c);
     let (outer, inner) = (simd.short_pairs(a, b), simd.short_pairs(c, middle));
-    let (inner_back, outer_back) = (simd.short_pairs(c, b), simd.short_pairs(a, 0));
     let mut start = 0;
     while start < output.len() {
-        let mut samples = [simd.shorts(0); 8];
+        let mut samples = [simd.shorts(0); 7];
         for i in 0..7 {
             samples[i] = simd.load_shorts::<_, N>(&parts[i][start..start + N]);
         }
-        let [s0, s1, s2, s3, s4, s5, s6, zero] = samples;
+        let [s0, s1, s2, s3, s4, s5, s6] = samples;
+        let first = (s0 + s6).interleave(s1 + s5);
+        let last = (s2 + s4).interleave(s3);
         let mut halves = [simd.ints(0); 2];
-        if SMALL {
-            let first = (s0 + s6).interleave(s1 + s5);
-            let last = (s2 + s4).interleave(s3);
-            for i in 0..2 {
-                halves[i] = first[i].multiply_pairs(outer) + last[i].multiply_pairs(inner);
-            }
-        } else {
-            let (first, second) = (s0.interleave(s1), s2.interleave(s3));
-            let (third, last) = (s4.interleave(s5), s6.interleave(zero));
-            for i in 0..2 {
-                halves[i] = first[i].multiply_pairs(outer)
-                    + second[i].multiply_pairs(inner)
-                    + third[i].multiply_pairs(inner_back)
-                    + last[i].multiply_pairs(outer_back);
-            }
-        }
-        for half in &mut halves {
-            *half = half.offset(1 << shift >> 1).shift_right(shift);
+        for i in 0..2 {
+            let sum = first[i].multiply_pairs(outer) + last[i].multiply_pairs(inner);
+            halves[i] = sum.offset(offset + (1 << shift >> 1)).shift_right(shift);
         }
         let results = halves[0].pack(halves[1]).clamp(limits.0, limits.1);
         let output = &mut output[start..];

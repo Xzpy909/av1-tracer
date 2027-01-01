@@ -93,19 +93,18 @@ pub(crate) fn finish_band<T: Sample>(
     let size = &drawing.header.size;
     let all_units = drawing.filters.units_in(outputs);
     let has_superres = size.uses_superres();
-    // Planes with other filters behind the directional one need memory for the step between them.
-    let mut steps = Vec::with_capacity(outputs.len());
-    for (plane, output) in outputs.iter().enumerate() {
-        let columns = 0..(size.mi_cols * 4) >> drawing.shifts(plane).0;
-        let is_final = !has_superres && all_units[plane].is_none();
-        steps.push((!is_final).then(|| buffers.grid(output.rows(), columns)));
+    // If the rows become longer after the directional filter, it needs other memory for its results.
+    let mut narrow = Vec::with_capacity(outputs.len());
+    if has_superres {
+        for (plane, output) in outputs.iter().enumerate() {
+            let columns = 0..(size.mi_cols * 4) >> drawing.shifts(plane).0;
+            narrow.push(buffers.grid(output.rows(), columns));
+        }
     }
-    let results = steps.iter_mut().zip(outputs.iter_mut());
-    let results = results.map(|(step, output)| match step {
-        Some(step) => step.view_mut(),
-        None => output.view_mut(),
-    });
-    let mut results: Vec<_> = results.collect();
+    let mut results: Vec<_> = match has_superres {
+        true => narrow.iter_mut().map(Grid::view_mut).collect(),
+        false => outputs.iter_mut().map(Grid::view_mut).collect(),
+    };
     if drawing.filters.has_cdef {
         let cdef::Region { blocks, choices } = region;
         let (sequence, header) = (&drawing.sequence, &drawing.header);
@@ -121,35 +120,26 @@ pub(crate) fn finish_band<T: Sample>(
         }
     }
 
-    let planes = steps.into_iter().zip(deblocked).zip(outputs).enumerate();
-    for (plane, ((step, deblocked), output)) in planes {
-        let Some(mut filtered) = step else { continue };
-        let (rows, columns) = (output.rows(), output.columns());
-        let units = &all_units[plane];
+    let mut narrow = narrow.into_iter();
+    for (plane, (deblocked, output)) in deblocked.iter().zip(outputs).enumerate() {
+        let (rows, units) = (output.rows(), &all_units[plane]);
         let mut wide_deblocked = None;
-        if has_superres {
-            if units.is_none() {
-                superres::upscale(drawing, plane, &filtered, output, rows);
-                buffers.keep(filtered);
-                continue;
-            }
-            let mut widen = |input: &Grid<T>, rows: Range<usize>| {
-                let mut wide = buffers.grid(rows.clone(), columns.clone());
-                superres::upscale(drawing, plane, input, &mut wide.view_mut(), rows);
-                wide
-            };
+        if let Some(narrow) = narrow.next() {
+            superres::upscale(drawing, plane, &narrow, output, rows.clone());
+            buffers.keep(narrow);
             // The restoration filter also looks at two rows on each side.
             let height = (size.mi_rows * 4) >> drawing.shifts(plane).1;
             let more_rows = rows.start.saturating_sub(2)..(rows.end + 2).min(height);
-            wide_deblocked = Some(widen(deblocked, more_rows));
-            let wide = widen(&filtered, rows);
-            buffers.keep(std::mem::replace(&mut filtered, wide));
+            if units.is_some() {
+                let mut wide = buffers.grid(more_rows.clone(), output.columns());
+                superres::upscale(drawing, plane, deblocked, &mut wide.view_mut(), more_rows);
+                wide_deblocked = Some(wide);
+            }
         }
         if let Some(units) = units {
-            let around = wide_deblocked.as_ref().unwrap_or(deblocked);
-            units.restore(around, &filtered, output, &mut buffers.restoration);
+            let deblocked = wide_deblocked.as_ref().unwrap_or(deblocked);
+            units.restore(deblocked, output, &mut buffers.restoration);
         }
-        buffers.keep(filtered);
         wide_deblocked.into_iter().for_each(|grid| buffers.keep(grid));
     }
 }

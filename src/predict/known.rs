@@ -41,8 +41,9 @@ impl KnownParts {
             let width = (tile_end.1 - superblock.1) >> shift_x;
             let (left, others) = self.counts[plane].split_at_mut(FIRST);
             left[FIRST - 1] = 1 + height.min(size >> shift_y) as u8;
-            let width = width.min(others.len()) as u8;
-            (0..).zip(others).for_each(|(x, count)| *count = u8::from(x < width));
+            let (inside, outside) = others.split_at_mut(width.min(others.len()));
+            inside.fill(1);
+            outside.fill(0);
         }
     }
 
