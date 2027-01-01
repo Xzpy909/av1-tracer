@@ -177,8 +177,8 @@ impl Tile<'_> {
 
     pub(super) fn read_skip(&mut self, block: &mut Block) {
         let segmentation = &self.frame.header.segmentation;
-        let is_skipped = segmentation.has(block.info.segment_id, Feature::Skip);
-        let skip = segmentation.before_skip && is_skipped || {
+        let is_skipped = || segmentation.has(block.info.segment_id, Feature::Skip);
+        let skip = segmentation.before_skip && is_skipped() || {
             let context = block.neighbors.skip_context();
             self.symbols.flag(&mut self.cdfs.modes.skip[context])
         };
@@ -213,11 +213,7 @@ impl Tile<'_> {
     /// Reads which filter to use for the 64x64 samples around a block, once for each of them.
     pub(super) fn read_cdef(&mut self, block: &Block) {
         let header = self.frame.header;
-        if block.info.has(flag::SKIP)
-            || header.coded_lossless
-            || !self.frame.sequence.cdef
-            || header.intrabc
-        {
+        if block.info.has(flag::SKIP) || !self.has_cdef {
             return;
         }
         let (row, column) = (block.row / 16, block.column / 16);
@@ -331,25 +327,20 @@ impl Tile<'_> {
         } else {
             max
         };
-        self.set_tx_size(row, column, (width, height), block.tx_size);
-        if block.info.has(flag::SKIP) && block.info.has(flag::INTER) {
-            set_few(&mut self.above.tx_sizes, above, width, size.width() as u8);
-            set_few(&mut self.left.tx_sizes, left, height, size.height() as u8);
-        }
+        // Blocks without transforms leave their own size.
+        let has_none = block.info.has(flag::SKIP) && block.info.has(flag::INTER);
+        let tx_size = [block.tx_size.width(), block.tx_size.height()];
+        let size = if has_none { [size.width(), size.height()] } else { tx_size };
+        set_few(&mut self.above.tx_sizes, above, width, size[0] as u8);
+        set_few(&mut self.left.tx_sizes, left, height, size[1] as u8);
     }
 
-    /// Keeps the transform size along the edges of an area, given in units of 4 samples.
-    fn set_tx_size(
-        &mut self,
-        row: usize,
-        column: usize,
-        (width, height): (usize, usize),
-        size: TxSize,
-    ) {
+    /// Keeps the size of a transform along its edges.
+    fn set_tx_size(&mut self, row: usize, column: usize, size: TxSize) {
         let above = self.above.index(0, column);
-        set_few(&mut self.above.tx_sizes, above, width, size.width() as u8);
+        set_few(&mut self.above.tx_sizes, above, size.width4(), size.width() as u8);
         let left = self.left.index(0, row);
-        set_few(&mut self.left.tx_sizes, left, height, size.height() as u8);
+        set_few(&mut self.left.tx_sizes, left, size.height4(), size.height() as u8);
     }
 
     /// Reads whether to split a transform, up to twice.
@@ -372,7 +363,7 @@ impl Tile<'_> {
             self.symbols.flag(&mut self.cdfs.modes.txfm_split[context])
         };
         if !split {
-            self.set_tx_size(row, column, (size.width4(), size.height4()), size);
+            self.set_tx_size(row, column, size);
             block.tx_size = size;
             let [row, column] = [row - block.row, column - block.column].map(|place| place as u8);
             self.plan.parts.push(TransformPart { row, column, size });

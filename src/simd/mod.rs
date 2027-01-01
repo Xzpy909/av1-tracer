@@ -8,6 +8,7 @@
 //! All unsafe code for this is in here. It is right because there are no values of the types for
 //! instructions that the processor does not have.
 
+mod parts;
 mod portable;
 mod rows;
 #[cfg(target_arch = "x86_64")]
@@ -15,6 +16,7 @@ mod twice;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 
+pub(crate) use parts::Parts;
 pub(crate) use portable::Portable;
 pub(crate) use rows::{
     Distances, Lines, LinesAround, LinesMut, Offset, Rows, RowsMut, Strip, StripMut, Surroundings,

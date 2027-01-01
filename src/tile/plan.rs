@@ -195,9 +195,6 @@ impl Plan {
 
     /// Adds a block, whose luma transforms are known. Everything else about it follows.
     pub(super) fn add_block(&mut self, block: &Block) {
-        if block.motion_mode == MotionMode::Warped {
-            self.warp_samples.push(block.warp_samples);
-        }
         self.blocks.push(PlannedBlock {
             row: block.row as u16,
             column: block.column as u16,

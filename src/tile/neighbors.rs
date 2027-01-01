@@ -3,10 +3,10 @@
 
 use crate::block::{flag, BlockInfo};
 use crate::header::{
-    ALTREF2_FRAME, ALTREF_FRAME, BWDREF_FRAME, GOLDEN_FRAME, INTRA_FRAME, LAST2_FRAME, LAST3_FRAME,
-    LAST_FRAME,
+    ALTREF2_FRAME, ALTREF_FRAME, BWDREF_FRAME, GOLDEN_FRAME, LAST2_FRAME, LAST3_FRAME, LAST_FRAME,
+    NONE,
 };
-use std::cmp::Ordering;
+use std::hint::select_unpredictable as select;
 
 /// The blocks next to the upper left corner of another one, if they are in the same tile.
 #[derive(Clone, Copy, Default)]
@@ -40,37 +40,38 @@ impl Neighbors {
         }
     }
 
-    pub fn reference_counts(&self) -> ReferenceCounts {
-        let mut counts = [0; 8];
-        for reference in self.iter().flat_map(|b| b.references) {
-            if reference > INTRA_FRAME {
-                counts[reference as usize] += 1;
-            }
-        }
-        ReferenceCounts(counts)
+    pub fn reference_contexts(&self) -> ReferenceContexts {
+        let weights = |other: &Option<BlockInfo>| {
+            let [first, second] = other.as_ref().map_or([NONE; 2], |b| b.references);
+            WEIGHTS[(first + 1) as usize % 16] + WEIGHTS[(second + 1) as usize % 16]
+        };
+        let sums = weights(&self.above) + weights(&self.left);
+        // The upper bits tell whether a sum is at least 4, and whether it is larger.
+        let bits = |offset: u64| (sums + offset * EACH) >> 7 & EACH;
+        ReferenceContexts(bits(128 - 4) + bits(128 - 5))
     }
 
     /// For whether the block has two reference frames.
     pub fn compound_context(&self) -> usize {
-        let single = |b: &BlockInfo| usize::from(is_future(b.references[0]));
-        match (&self.above, &self.left) {
-            (None, None) => 1,
-            (Some(one), None) | (None, Some(one)) => {
-                if one.is_compound() {
-                    3
-                } else {
-                    single(one)
-                }
-            }
-            (Some(above), Some(left)) => match (above.is_compound(), left.is_compound()) {
-                (false, false) => single(above) ^ single(left),
-                (true, true) => 4,
-                (false, true) => {
-                    2 + usize::from(is_future(above.references[0]) || above.is_intra())
-                }
-                (true, false) => 2 + usize::from(is_future(left.references[0]) || left.is_intra()),
-            },
-        }
+        // There is a row for each kind of block above: none, one frame in the past, one in the
+        // future, intra, and compound. The columns are for those to the left.
+        const CONTEXTS: [[u8; 8]; 8] = [
+            [1, 0, 1, 0, 3, 0, 0, 0],
+            [0, 0, 1, 0, 2, 0, 0, 0],
+            [1, 1, 0, 1, 3, 0, 0, 0],
+            [0, 0, 1, 0, 3, 0, 0, 0],
+            [3, 2, 3, 3, 4, 0, 0, 0],
+            [0; 8],
+            [0; 8],
+            [0; 8],
+        ];
+        let kind = |other: &Option<BlockInfo>| {
+            other.as_ref().map_or(0, |b| {
+                let single = select(is_future(b.references[0]), 2, 1);
+                select(b.is_compound(), 4, select(b.is_intra(), 3, single))
+            })
+        };
+        usize::from(CONTEXTS[kind(&self.above) % 8][kind(&self.left) % 8])
     }
 
     /// For whether both reference frames lie in the same direction.
@@ -135,66 +136,102 @@ impl Neighbors {
     /// For the interpolation filter in a direction, by those of the blocks with the same
     /// reference frame.
     pub fn filter_context(&self, references: [i8; 2], direction: usize) -> usize {
-        let filter = |other: Option<BlockInfo>| {
-            other
-                .filter(|b| b.references.contains(&references[0]))
-                .map_or(3, |b| usize::from(b.filters()[direction]))
+        // The filter that both have, or the one that is known, by those to the left and above
+        const CONTEXTS: [[u8; 4]; 4] = [[0, 3, 3, 0], [3, 1, 3, 1], [3, 3, 2, 2], [0, 1, 2, 3]];
+        let filter = |other: &Option<BlockInfo>| {
+            other.as_ref().map_or(3, |b| {
+                let [first, second] = b.references.map(|other| other == references[0]);
+                select(first | second, usize::from(b.filters()[direction]), 3)
+            })
         };
-        let context = match (filter(self.left), filter(self.above)) {
-            (left, above) if left == above => left,
-            (3, above) => above,
-            (left, 3) => left,
-            _ => 3,
-        };
-        context + 8 * direction + 4 * usize::from(references[1] >= LAST_FRAME)
+        let context = CONTEXTS[filter(&self.left) % 4][filter(&self.above) % 4];
+        usize::from(context) + 8 * direction + 4 * usize::from(references[1] >= LAST_FRAME)
     }
 }
 
-/// How often the blocks above and to the left use each reference frame. This gives a context for
-/// each step on the way to the reference frame of a block.
-pub(crate) struct ReferenceCounts([u8; 8]);
+/// Two groups of reference frames for each step on the way to those of a block.
+const GROUPS: [(&[i8], &[i8]); 7] = [
+    (
+        &[LAST_FRAME, LAST2_FRAME, LAST3_FRAME, GOLDEN_FRAME],
+        &[BWDREF_FRAME, ALTREF2_FRAME, ALTREF_FRAME],
+    ),
+    (&[LAST_FRAME, LAST2_FRAME], &[LAST3_FRAME, GOLDEN_FRAME]),
+    (&[LAST_FRAME], &[LAST2_FRAME]),
+    (&[LAST3_FRAME], &[GOLDEN_FRAME]),
+    (&[BWDREF_FRAME, ALTREF2_FRAME], &[ALTREF_FRAME]),
+    (&[BWDREF_FRAME], &[ALTREF2_FRAME]),
+    (&[LAST2_FRAME], &[LAST3_FRAME, GOLDEN_FRAME]),
+];
 
-impl ReferenceCounts {
-    /// A context that says which of two groups of reference frames is more common.
-    fn compare(&self, first: &[i8], second: &[i8]) -> usize {
-        let sum = |group: &[i8]| group.iter().map(|&frame| self.0[frame as usize]).sum::<u8>();
-        match sum(first).cmp(&sum(second)) {
-            Ordering::Less => 0,
-            Ordering::Equal => 1,
-            Ordering::Greater => 2,
+/// A one in each byte
+const EACH: u64 = u64::from_ne_bytes([1; 8]);
+
+/// For each reference frame from `NONE` on a number with a byte for each of the groups: 2 if the frame
+/// is in the first group, 0 if it is in the second, and otherwise 1.
+const WEIGHTS: [u64; 16] = {
+    const fn has(group: &[i8], frame: i8) -> bool {
+        let mut i = 0;
+        while i < group.len() {
+            if group[i] == frame {
+                return true;
+            }
+            i += 1;
         }
+        false
+    }
+    let mut weights = [EACH; 16];
+    let mut step = 0;
+    while step < GROUPS.len() {
+        let mut frame = LAST_FRAME;
+        while frame <= ALTREF_FRAME {
+            let weight = &mut weights[(frame + 1) as usize];
+            *weight += (has(GROUPS[step].0, frame) as u64) << (8 * step);
+            *weight -= (has(GROUPS[step].1, frame) as u64) << (8 * step);
+            frame += 1;
+        }
+        step += 1;
+    }
+    weights
+};
+
+/// A context for each step on the way to the reference frames of a block. It says which of two groups
+/// of frames the blocks above and to the left use more often: 2 if it is the first, 0 if it is the
+/// second, and 1 if both are equally common.
+#[derive(Clone, Copy)]
+pub(crate) struct ReferenceContexts(u64);
+
+impl ReferenceContexts {
+    fn context(self, step: usize) -> usize {
+        usize::from((self.0 >> (8 * step)) as u8)
     }
 
-    pub fn future(&self) -> usize {
-        self.compare(
-            &[LAST_FRAME, LAST2_FRAME, LAST3_FRAME, GOLDEN_FRAME],
-            &[BWDREF_FRAME, ALTREF2_FRAME, ALTREF_FRAME],
-        )
+    pub fn future(self) -> usize {
+        self.context(0)
     }
 
-    pub fn last3_or_golden(&self) -> usize {
-        self.compare(&[LAST_FRAME, LAST2_FRAME], &[LAST3_FRAME, GOLDEN_FRAME])
+    pub fn last3_or_golden(self) -> usize {
+        self.context(1)
     }
 
-    pub fn last2(&self) -> usize {
-        self.compare(&[LAST_FRAME], &[LAST2_FRAME])
+    pub fn last2(self) -> usize {
+        self.context(2)
     }
 
-    pub fn golden(&self) -> usize {
-        self.compare(&[LAST3_FRAME], &[GOLDEN_FRAME])
+    pub fn golden(self) -> usize {
+        self.context(3)
     }
 
-    pub fn altref(&self) -> usize {
-        self.compare(&[BWDREF_FRAME, ALTREF2_FRAME], &[ALTREF_FRAME])
+    pub fn altref(self) -> usize {
+        self.context(4)
     }
 
-    pub fn altref2(&self) -> usize {
-        self.compare(&[BWDREF_FRAME], &[ALTREF2_FRAME])
+    pub fn altref2(self) -> usize {
+        self.context(5)
     }
 
     /// For the second of two frames in the past, if the first is the last one.
-    pub fn not_last2(&self) -> usize {
-        self.compare(&[LAST2_FRAME], &[LAST3_FRAME, GOLDEN_FRAME])
+    pub fn not_last2(self) -> usize {
+        self.context(6)
     }
 }
 

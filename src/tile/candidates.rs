@@ -89,7 +89,8 @@ impl Candidates {
         }
     }
 
-    /// Adds a candidate, or only its weight if it is known.
+    /// Adds a candidate, or only its weight if it is known. Doing this without branches is not
+    /// faster.
     #[inline(always)]
     fn add(&mut self, vectors: u64, weight: u32) {
         for i in 0..self.count.min(MAX_CANDIDATES) {
@@ -184,20 +185,19 @@ impl<'a> Surroundings<'a> {
 
     /// Collects candidates for a block whose reference frames are known.
     pub fn find_candidates(&self, block: Located) -> Candidates {
-        let mut found = self.find_nearest(block);
+        let mut found = Candidates::default();
+        self.find_nearest(block, &mut found);
         self.find_others(block, &mut found);
         found
     }
 
     /// Looks only at the blocks that touch a block. This gives the contexts, but `find_others` has
     /// to follow for most modes: `are_enough_for` tells for which ones.
-    pub fn find_nearest(&self, block: Located) -> Candidates {
-        let mut found = Candidates::default();
+    pub fn find_nearest(&self, block: Located, found: &mut Candidates) {
         match block.info.is_compound() {
-            true => self.search::<true>(block, &mut found).find_nearest(block),
-            false => self.search::<false>(block, &mut found).find_nearest(block),
+            true => self.search::<true>(block, found).find_nearest(block),
+            false => self.search::<false>(block, found).find_nearest(block),
         }
-        found
     }
 
     /// Completes the candidates with those from places further away and from earlier frames.
@@ -508,7 +508,7 @@ impl<const TWO: bool> Search<'_, TWO> {
     fn earlier_motion(&mut self, row: usize, column: usize) -> Option<u64> {
         let around = self.around;
         let motion = around.motion_field?[(row / 2, column / 2)];
-        if motion.distance == 0 {
+        if motion.is_none() {
             return None;
         }
         if motion != self.found.earlier.0 {

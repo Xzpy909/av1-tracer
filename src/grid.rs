@@ -184,7 +184,13 @@ impl<T: Copy, D: DerefMut<Target = [T]>> Grid<T, D> {
     fn fill_columns<const N: usize>(&mut self, rows: Range<usize>, column: usize, value: T) {
         let mut start = self.index(rows.start, column);
         for _ in rows {
-            self.data[start..start + N].copy_from_slice(&[value; N]);
+            let row = &mut self.data[start..start + N];
+            if N >= 4 {
+                // This way the compiler does not call a function to copy a row.
+                row.as_chunks_mut().0.iter_mut().for_each(|part| *part = [value; 4]);
+            } else {
+                row.copy_from_slice(&[value; N]);
+            }
             start += self.stride;
         }
     }
