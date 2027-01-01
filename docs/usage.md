@@ -334,7 +334,7 @@ for frames in decoder.finish() {
 The frames stay the same, but they come later, and so do errors. This also needs up to twice as much
 memory, so it is off by default. About as many packets as there are threads are enough.
 [On four threads](decoder-benchmarks.md#several-frames-at-once), most videos are decoded 1.1 to 1.4
-times as fast, and up to 2.2 times at a high bitrate. Videos with tiles gain nothing. For `av1dec`, the
+times as fast, and up to 2.3 times at a high bitrate. Videos with tiles gain nothing. For `av1dec`, the
 option is `--delay 4`.
 
 The encoder works on several frames of a video at the same time, and on several rows of blocks in

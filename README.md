@@ -59,8 +59,9 @@ threads, and build settings that make it a bit faster.
 
 ## Speed and size
 
-**Decoder:** dav1d is 1.2 times as fast on one thread, and 1.1 times as fast on four. av1-tracer is
-faster than libaom and libgav1. All of them give the same samples.
+**Decoder:** On four threads, av1-tracer is slightly faster than dav1d with its default settings. On
+one thread, dav1d is 1.1 times as fast. libaom and libgav1 are slower than both. All of them give the
+same samples.
 [All measurements of the decoder](docs/decoder-benchmarks.md)
 
 **Encoder:** If all encoders get about the same time, videos with the same SSIMULACRA2 score are 9

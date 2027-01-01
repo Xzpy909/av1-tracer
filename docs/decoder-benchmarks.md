@@ -1,17 +1,17 @@
 # Speed of the decoder
 
-dav1d is the fastest here, and av1-tracer does not reach it: dav1d is 1.95 times as fast on one
-thread, and 1.64 times on four. rav1d, which is dav1d translated to Rust with the same assembly, is
-close behind it. On one thread, av1-tracer is on average about as fast as libaom, and a bit faster
-than libgav1. On four threads, it is faster than both, except for videos with tiles.
+On one thread, dav1d is 1.09 times as fast as av1-tracer. On four threads, av1-tracer is 1.05 to 1.1
+times as fast as dav1d with its default settings. These are the
+[latest numbers](#making-the-samples), from January 2027.
+
+The comparison of five decoders below is older than most changes to av1-tracer. In December 2026,
+dav1d was 1.95 times as fast on one thread, and 1.64 times on four. rav1d, which is dav1d translated
+to Rust with the same assembly, was close behind it. On one thread, av1-tracer was on average about as
+fast as libaom, and a bit faster than libgav1. On four threads, it was faster than both, except for
+videos with tiles. What has changed since then follows after it: for
+[several threads](#several-threads-since-then), and for [every thread](#every-thread-since-then).
 
 All five decoders give exactly the same samples for all of these videos.
-
-The comparison is older than some changes to av1-tracer, which are described below: those for
-[several threads](#several-threads-since-then), and those for
-[every thread](#every-thread-since-then). With them, it is faster than these tables say, most of all
-on four threads. In the [latest measurement](#making-the-samples), dav1d is 1.24 times as fast on one
-thread, and 1.07 times on four.
 
 ## Comparison with other decoders
 
@@ -242,14 +242,23 @@ one with a lot of detail. The others with 10 bits now wait for the threads that 
 ### Making the samples
 
 On one thread, most of the time still went into the samples. In January 2027, these steps became
-faster:
+faster, and reading once more:
 
+- **Small blocks:** Their modes and motion vectors are read with small tables and vectors instead of
+  decisions, because the processor often guessed those wrong. Reading alone is 1.13 times as fast, and
+  takes about as long as in dav1d now.
 - **Prediction from other frames:** The filters work on several rows at once, the second prediction of
   an average is mixed right away, and the samples for the next block are loaded early.
 - **Transforms:** They use 16-bit numbers where these are enough, skip the steps for coefficients that
   are not there, and add their results right to the samples.
 - **Edges of blocks:** The search for them works on whole rows of blocks at once, and the filter on 16
   lines. Each of these has its own strength.
+- **Overlapping blocks:** Vectors mix the edges of a block with the predictions of its neighbors.
+- **Directional filter and restoration:** They work right in the picture, without memory of their own.
+  The Wiener filter needs half of the multiplications with 10 bits, and the directions are found with
+  a few instructions of AVX-512.
+- **Rows of blocks:** Each one is drawn as soon as it is read, if there is more than one thread or
+  only one picture. So nothing has to be kept for the whole frame.
 - **Film grain:** All of it uses vectors now. This step is faster than in dav1d.
 
 These are the times of the same videos on another server with an Intel Xeon and AVX-512, again as the
@@ -258,19 +267,27 @@ those to reading:
 
 | Video | 1 thread, 0.3.0 | Now | dav1d | 4 threads, 0.3.0 | Now | dav1d |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Sports, SVT-AV1, 8 bits | 883 ms | 614 ms | 456 ms | 419 ms | 259 ms | 237 ms |
-| Baseball, SVT-AV1, 8 bits | 1910 ms | 1344 ms | 1047 ms | 814 ms | 520 ms | 518 ms |
-| Animated graphics, libaom, 8 bits | 2414 ms | 1677 ms | 1339 ms | 1213 ms | 822 ms | 670 ms |
-| Game, libaom, 8 bits | 1465 ms | 1017 ms | 852 ms | 965 ms | 632 ms | 506 ms |
-| The same with 4 tiles | 1463 ms | 1040 ms | 848 ms | 441 ms | 315 ms | 255 ms |
-| HDR, SVT-AV1, 10 bits | 898 ms | 677 ms | 490 ms | 299 ms | 223 ms | 243 ms |
-| Vlog, film grain, SVT-AV1, 10 bits | 2033 ms | 1257 ms | 1059 ms | 640 ms | 423 ms | 482 ms |
-| A lot of detail, SVT-AV1, 10 bits | 6492 ms | 4389 ms | 3843 ms | 4305 ms | 2778 ms | 2232 ms |
-| Sports, 3840x2160, SVT-AV1, 10 bits | 4223 ms | 2929 ms | 2479 ms | 1250 ms | 876 ms | 1099 ms |
-| The same with 4 tiles | 4170 ms | 2895 ms | 2441 ms | 1112 ms | 802 ms | 703 ms |
+| Sports, SVT-AV1, 8 bits | 905 ms | 529 ms | 468 ms | 431 ms | 229 ms | 253 ms |
+| Baseball, SVT-AV1, 8 bits | 1984 ms | 1240 ms | 1071 ms | 833 ms | 488 ms | 556 ms |
+| Animated graphics, libaom, 8 bits | 2427 ms | 1481 ms | 1371 ms | 1244 ms | 752 ms | 685 ms |
+| Game, libaom, 8 bits | 1470 ms | 917 ms | 863 ms | 1001 ms | 602 ms | 537 ms |
+| The same with 4 tiles | 1484 ms | 930 ms | 864 ms | 455 ms | 276 ms | 265 ms |
+| HDR, SVT-AV1, 10 bits | 943 ms | 607 ms | 503 ms | 313 ms | 203 ms | 285 ms |
+| Vlog, film grain, SVT-AV1, 10 bits | 2090 ms | 1209 ms | 1197 ms | 675 ms | 400 ms | 560 ms |
+| A lot of detail, SVT-AV1, 10 bits | 6618 ms | 4113 ms | 3873 ms | 4359 ms | 2658 ms | 2257 ms |
+| Sports, 3840x2160, SVT-AV1, 10 bits | 4292 ms | 2682 ms | 2535 ms | 1286 ms | 780 ms | 1164 ms |
+| The same with 4 tiles | 4334 ms | 2639 ms | 2532 ms | 1168 ms | 724 ms | 769 ms |
 
-On average, videos are 1.44 times as fast as with version 0.3.0 on one thread, and 1.48 times on four.
-dav1d 1.6.0 is 1.24 times as fast on one thread, and 1.07 times on four.
+On average, videos are 1.63 times as fast as with version 0.3.0 on one thread, and 1.67 times on four.
+dav1d 1.6.0 is 1.09 times as fast on one thread, and av1-tracer is 1.10 times as fast as dav1d on four.
+In other runs on the same server, that was 1.05 times.
+
+If both decoders use only AVX2, as on most desktop computers, dav1d is 1.12 times as fast on one
+thread. This is the average of six of these videos.
+
+Photos with 2 to 8 megapixels, without tiles, are 1.5 times as fast as with version 0.3.0 on one
+thread, and 1.75 times on four. dav1d is 1.15 times as fast on one thread. On two or more threads,
+av1-tracer is 1.07 times as fast as dav1d.
 
 ### Several frames at once
 
@@ -285,20 +302,20 @@ frames (`--framedelay 4`):
 
 | Video | Usual | Delay of 4 | dav1d | dav1d, 4 frames |
 | --- | ---: | ---: | ---: | ---: |
-| Sports, SVT-AV1, 8 bits | 259 ms | 214 ms | 238 ms | 185 ms |
-| Baseball, SVT-AV1, 8 bits | 521 ms | 380 ms | 519 ms | 369 ms |
-| Animated graphics, libaom, 8 bits | 821 ms | 591 ms | 668 ms | 545 ms |
-| Game, libaom, 8 bits | 631 ms | 460 ms | 502 ms | 424 ms |
-| The same with 4 tiles | 311 ms | 321 ms | 256 ms | 236 ms |
-| HDR, SVT-AV1, 10 bits | 221 ms | 219 ms | 246 ms | 178 ms |
-| Vlog, film grain, SVT-AV1, 10 bits | 419 ms | 367 ms | 459 ms | 325 ms |
-| A lot of detail, SVT-AV1, 10 bits | 2768 ms | 1232 ms | 2235 ms | 1472 ms |
-| Sports, 3840x2160, SVT-AV1, 10 bits | 871 ms | 811 ms | 1068 ms | 755 ms |
-| The same with 4 tiles | 800 ms | 821 ms | 695 ms | 708 ms |
+| Sports, SVT-AV1, 8 bits | 227 ms | 178 ms | 237 ms | 187 ms |
+| Baseball, SVT-AV1, 8 bits | 486 ms | 339 ms | 522 ms | 374 ms |
+| Animated graphics, libaom, 8 bits | 749 ms | 531 ms | 674 ms | 549 ms |
+| Game, libaom, 8 bits | 582 ms | 413 ms | 509 ms | 426 ms |
+| The same with 4 tiles | 268 ms | 267 ms | 255 ms | 238 ms |
+| HDR, SVT-AV1, 10 bits | 196 ms | 192 ms | 248 ms | 178 ms |
+| Vlog, film grain, SVT-AV1, 10 bits | 391 ms | 343 ms | 466 ms | 324 ms |
+| A lot of detail, SVT-AV1, 10 bits | 2650 ms | 1137 ms | 2234 ms | 1465 ms |
+| Sports, 3840x2160, SVT-AV1, 10 bits | 770 ms | 723 ms | 1108 ms | 770 ms |
+| The same with 4 tiles | 712 ms | 722 ms | 717 ms | 722 ms |
 
-With the delay, videos are 1.24 times as fast on average. That is 1.16 times as fast as dav1d with its
-default settings, but dav1d with 4 frames is still 1.11 times as fast. The delay needs 1.4 to 1.8 times
-as much memory.
+With the delay, videos are 1.26 times as fast on average. That is 1.32 times as fast as dav1d with its
+default settings, and 1.03 times as fast as dav1d with 4 frames. Videos with tiles gain nothing,
+because several threads read each frame anyway. The delay needs 1.3 to 1.7 times as much memory.
 
 ## Older numbers from a desktop computer
 
