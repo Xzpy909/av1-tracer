@@ -41,7 +41,7 @@ impl<S: SymbolSink> BlockWriter<'_, S> {
 
     /// Writes one or two reference frames.
     pub fn references(&mut self, size: BlockSize, references: [i8; 2], neighbors: &Neighbors) {
-        let counts = neighbors.reference_counts();
+        let contexts = neighbors.reference_contexts();
         let modes = &mut self.cdfs.modes;
         let [first, second] = references;
         let is_compound = second >= LAST_FRAME;
@@ -53,18 +53,18 @@ impl<S: SymbolSink> BlockWriter<'_, S> {
             let mut flag = |value: bool, context: usize, index: usize| {
                 self.symbols.flag(value, &mut cdfs[context][index]);
             };
-            flag(first >= BWDREF_FRAME, counts.future(), 0);
+            flag(first >= BWDREF_FRAME, contexts.future(), 0);
             if first >= BWDREF_FRAME {
-                flag(first == ALTREF_FRAME, counts.altref(), 1);
+                flag(first == ALTREF_FRAME, contexts.altref(), 1);
                 if first != ALTREF_FRAME {
-                    flag(first == ALTREF2_FRAME, counts.altref2(), 5);
+                    flag(first == ALTREF2_FRAME, contexts.altref2(), 5);
                 }
             } else {
-                flag(first >= LAST3_FRAME, counts.last3_or_golden(), 2);
+                flag(first >= LAST3_FRAME, contexts.last3_or_golden(), 2);
                 if first >= LAST3_FRAME {
-                    flag(first == GOLDEN_FRAME, counts.golden(), 4);
+                    flag(first == GOLDEN_FRAME, contexts.golden(), 4);
                 } else {
-                    flag(first == LAST2_FRAME, counts.last2(), 3);
+                    flag(first == LAST2_FRAME, contexts.last2(), 3);
                 }
             }
             return;
@@ -75,24 +75,24 @@ impl<S: SymbolSink> BlockWriter<'_, S> {
         if is_two_directions {
             let cdfs = &mut modes.comp_ref;
             let is_far = first >= LAST3_FRAME;
-            self.symbols.flag(is_far, &mut cdfs[counts.last3_or_golden()][0]);
+            self.symbols.flag(is_far, &mut cdfs[contexts.last3_or_golden()][0]);
             if is_far {
-                self.symbols.flag(first == GOLDEN_FRAME, &mut cdfs[counts.golden()][2]);
+                self.symbols.flag(first == GOLDEN_FRAME, &mut cdfs[contexts.golden()][2]);
             } else {
-                self.symbols.flag(first == LAST2_FRAME, &mut cdfs[counts.last2()][1]);
+                self.symbols.flag(first == LAST2_FRAME, &mut cdfs[contexts.last2()][1]);
             }
             let cdfs = &mut modes.comp_bwd_ref;
-            self.symbols.flag(second == ALTREF_FRAME, &mut cdfs[counts.altref()][0]);
+            self.symbols.flag(second == ALTREF_FRAME, &mut cdfs[contexts.altref()][0]);
             if second != ALTREF_FRAME {
-                self.symbols.flag(second == ALTREF2_FRAME, &mut cdfs[counts.altref2()][1]);
+                self.symbols.flag(second == ALTREF2_FRAME, &mut cdfs[contexts.altref2()][1]);
             }
         } else {
             let cdfs = &mut modes.uni_comp_ref;
-            self.symbols.flag(first == BWDREF_FRAME, &mut cdfs[counts.future()][0]);
+            self.symbols.flag(first == BWDREF_FRAME, &mut cdfs[contexts.future()][0]);
             if first != BWDREF_FRAME {
-                self.symbols.flag(second != LAST2_FRAME, &mut cdfs[counts.not_last2()][1]);
+                self.symbols.flag(second != LAST2_FRAME, &mut cdfs[contexts.not_last2()][1]);
                 if second != LAST2_FRAME {
-                    self.symbols.flag(second == GOLDEN_FRAME, &mut cdfs[counts.golden()][2]);
+                    self.symbols.flag(second == GOLDEN_FRAME, &mut cdfs[contexts.golden()][2]);
                 }
             }
         }

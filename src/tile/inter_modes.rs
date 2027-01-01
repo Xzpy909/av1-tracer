@@ -46,14 +46,17 @@ pub(crate) struct InterIntra {
 impl Tile<'_> {
     pub(super) fn read_inter_frame_mode_info(&mut self, block: &mut Block) -> Result<()> {
         let header = self.frame.header;
-        self.read_inter_segment(block, true)?;
+        let segmentation = &header.segmentation;
+        if segmentation.enabled {
+            self.read_inter_segment(block, true)?;
+        }
         self.read_skip_mode(block);
         if block.info.has(flag::SKIP_MODE) {
             block.info.set(flag::SKIP, true);
         } else {
             self.read_skip(block);
         }
-        if !header.segmentation.before_skip {
+        if segmentation.enabled && !segmentation.before_skip {
             self.read_inter_segment(block, false)?;
         }
         block.lossless = header.lossless[usize::from(block.info.segment_id)];
@@ -73,9 +76,6 @@ impl Tile<'_> {
     /// Reads the segment, either before or after it is known whether the block is skipped.
     fn read_inter_segment(&mut self, block: &mut Block, before_skip: bool) -> Result<()> {
         let segmentation = &self.frame.header.segmentation;
-        if !segmentation.enabled {
-            return Ok(());
-        }
         if !segmentation.update_map {
             block.info.segment_id = self.previous_segment(block);
             return Ok(());
@@ -112,25 +112,28 @@ impl Tile<'_> {
     fn read_skip_mode(&mut self, block: &mut Block) {
         let header = self.frame.header;
         let size = block.info.size;
-        let segment = block.info.segment_id;
-        let is_special = [Feature::Skip, Feature::Reference, Feature::GlobalMotion]
-            .into_iter()
-            .any(|feature| header.segmentation.has(segment, feature));
-        if header.skip_mode.is_none() || is_special || size.width() < 8 || size.height() < 8 {
+        if header.skip_mode.is_none() || size.width() < 8 || size.height() < 8 {
             return;
+        }
+        if header.segmentation.before_skip {
+            let has = |feature| header.segmentation.has(block.info.segment_id, feature);
+            if has(Feature::Skip) || has(Feature::Reference) || has(Feature::GlobalMotion) {
+                return;
+            }
         }
         let context = block.neighbors.skip_mode_context();
         block.info.set(flag::SKIP_MODE, self.symbols.flag(&mut self.cdfs.modes.skip_mode[context]));
     }
 
     fn read_is_inter(&mut self, block: &mut Block) {
-        let segmentation = &self.frame.header.segmentation;
         let segment = block.info.segment_id;
+        let segmentation = self.frame.header.segmentation.if_special();
+        let reference = segmentation.and_then(|s| s.feature(segment, Feature::Reference));
         let is_inter = if block.info.has(flag::SKIP_MODE) {
             true
-        } else if let Some(reference) = segmentation.feature(segment, Feature::Reference) {
+        } else if let Some(reference) = reference {
             reference != i32::from(INTRA_FRAME)
-        } else if segmentation.has(segment, Feature::GlobalMotion) {
+        } else if segmentation.is_some_and(|s| s.has(segment, Feature::GlobalMotion)) {
             true
         } else {
             let context = block.neighbors.is_inter_context();
@@ -140,18 +143,18 @@ impl Tile<'_> {
     }
 
     fn read_inter_block(&mut self, block: &mut Block) -> Result<()> {
-        let header = self.frame.header;
-        let segmentation = &header.segmentation;
         let segment = block.info.segment_id;
-        self.read_references(block);
-        let mut candidates = self.surroundings().find_nearest(block.located());
+        let is_global = self.frame.header.segmentation.if_special().is_some_and(|s| {
+            s.has(segment, Feature::Skip) || s.has(segment, Feature::GlobalMotion)
+        });
+        self.read_references(block, is_global);
+        let mut candidates = Candidates::default();
+        self.surroundings().find_nearest(block.located(), &mut candidates);
         let is_compound = block.info.is_compound();
 
         block.info.mode = if block.info.has(flag::SKIP_MODE) {
             mode::NEAREST_NEAREST_MV
-        } else if segmentation.has(segment, Feature::Skip)
-            || segmentation.has(segment, Feature::GlobalMotion)
-        {
+        } else if is_global {
             mode::GLOBAL_MV
         } else {
             self.read_inter_mode(&candidates, is_compound)
@@ -184,7 +187,9 @@ impl Tile<'_> {
         Ok(())
     }
 
-    fn read_references(&mut self, block: &mut Block) {
+    /// Reads the reference frames. Without any of them, `is_global` tells that the segment follows the
+    /// motion of the whole frame.
+    fn read_references(&mut self, block: &mut Block, is_global: bool) {
         let header = self.frame.header;
         let segment = block.info.segment_id;
         let size = block.info.size;
@@ -192,18 +197,15 @@ impl Tile<'_> {
             block.info.references = references;
             return;
         }
-        if let Some(reference) = header.segmentation.feature(segment, Feature::Reference) {
-            block.info.references = [reference as i8, NONE];
-            return;
-        }
-        if header.segmentation.has(segment, Feature::Skip)
-            || header.segmentation.has(segment, Feature::GlobalMotion)
-        {
-            block.info.references = [LAST_FRAME, NONE];
-            return;
+        if let Some(segmentation) = header.segmentation.if_special() {
+            let reference = segmentation.feature(segment, Feature::Reference);
+            if let Some(reference) = reference.or(is_global.then_some(LAST_FRAME.into())) {
+                block.info.references = [reference as i8, NONE];
+                return;
+            }
         }
         let neighbors = &block.neighbors;
-        let counts = neighbors.reference_counts();
+        let contexts = neighbors.reference_contexts();
         let may_be_compound = header.reference_select && size.width4().min(size.height4()) >= 2;
         let modes = &mut self.cdfs.modes;
         let symbols = &mut self.symbols;
@@ -212,21 +214,21 @@ impl Tile<'_> {
                 symbols.flag(&mut modes.comp_ref_type[neighbors.direction_context()]);
             block.info.references = if is_two_directions {
                 let cdfs = &mut modes.comp_ref;
-                let first = if symbols.flag(&mut cdfs[counts.last3_or_golden()][0]) {
-                    if symbols.flag(&mut cdfs[counts.golden()][2]) {
+                let first = if symbols.flag(&mut cdfs[contexts.last3_or_golden()][0]) {
+                    if symbols.flag(&mut cdfs[contexts.golden()][2]) {
                         GOLDEN_FRAME
                     } else {
                         LAST3_FRAME
                     }
-                } else if symbols.flag(&mut cdfs[counts.last2()][1]) {
+                } else if symbols.flag(&mut cdfs[contexts.last2()][1]) {
                     LAST2_FRAME
                 } else {
                     LAST_FRAME
                 };
                 let cdfs = &mut modes.comp_bwd_ref;
-                let second = if symbols.flag(&mut cdfs[counts.altref()][0]) {
+                let second = if symbols.flag(&mut cdfs[contexts.altref()][0]) {
                     ALTREF_FRAME
-                } else if symbols.flag(&mut cdfs[counts.altref2()][1]) {
+                } else if symbols.flag(&mut cdfs[contexts.altref2()][1]) {
                     ALTREF2_FRAME
                 } else {
                     BWDREF_FRAME
@@ -234,11 +236,11 @@ impl Tile<'_> {
                 [first, second]
             } else {
                 let cdfs = &mut modes.uni_comp_ref;
-                if symbols.flag(&mut cdfs[counts.future()][0]) {
+                if symbols.flag(&mut cdfs[contexts.future()][0]) {
                     [BWDREF_FRAME, ALTREF_FRAME]
-                } else if !symbols.flag(&mut cdfs[counts.not_last2()][1]) {
+                } else if !symbols.flag(&mut cdfs[contexts.not_last2()][1]) {
                     [LAST_FRAME, LAST2_FRAME]
-                } else if symbols.flag(&mut cdfs[counts.golden()][2]) {
+                } else if symbols.flag(&mut cdfs[contexts.golden()][2]) {
                     [LAST_FRAME, GOLDEN_FRAME]
                 } else {
                     [LAST_FRAME, LAST3_FRAME]
@@ -247,21 +249,21 @@ impl Tile<'_> {
             return;
         }
         let cdfs = &mut modes.single_ref;
-        let reference = if symbols.flag(&mut cdfs[counts.future()][0]) {
-            if symbols.flag(&mut cdfs[counts.altref()][1]) {
+        let reference = if symbols.flag(&mut cdfs[contexts.future()][0]) {
+            if symbols.flag(&mut cdfs[contexts.altref()][1]) {
                 ALTREF_FRAME
-            } else if symbols.flag(&mut cdfs[counts.altref2()][5]) {
+            } else if symbols.flag(&mut cdfs[contexts.altref2()][5]) {
                 ALTREF2_FRAME
             } else {
                 BWDREF_FRAME
             }
-        } else if symbols.flag(&mut cdfs[counts.last3_or_golden()][2]) {
-            if symbols.flag(&mut cdfs[counts.golden()][4]) {
+        } else if symbols.flag(&mut cdfs[contexts.last3_or_golden()][2]) {
+            if symbols.flag(&mut cdfs[contexts.golden()][4]) {
                 GOLDEN_FRAME
             } else {
                 LAST3_FRAME
             }
-        } else if symbols.flag(&mut cdfs[counts.last2()][3]) {
+        } else if symbols.flag(&mut cdfs[contexts.last2()][3]) {
             LAST2_FRAME
         } else {
             LAST_FRAME
@@ -396,7 +398,8 @@ impl Tile<'_> {
         };
         block.motion_mode = [MotionMode::Simple, MotionMode::Overlapped, MotionMode::Warped][mode];
         if block.motion_mode == MotionMode::Warped {
-            block.warp_samples = self.surroundings().find_warp_samples(block.located());
+            let samples = self.surroundings().find_warp_samples(block.located());
+            self.plan.warp_samples.push(samples);
         }
     }
 

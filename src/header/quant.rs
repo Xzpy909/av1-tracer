@@ -134,6 +134,12 @@ impl Segmentation {
         self.features[usize::from(segment)][feature as usize].map(i32::from)
     }
 
+    /// These segments if any of them can do without reading something about its blocks. Then it has a
+    /// fixed reference frame, for example.
+    pub fn if_special(&self) -> Option<&Self> {
+        Some(self).filter(|s| s.before_skip)
+    }
+
     pub fn has(&self, segment: u8, feature: Feature) -> bool {
         self.feature(segment, feature).is_some()
     }

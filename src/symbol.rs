@@ -1,5 +1,6 @@
 //! The arithmetic decoder, which reads everything inside tiles.
 
+use crate::simd::Parts;
 use std::hint::select_unpredictable as select;
 
 /// Reads symbols whose probabilities adapt to the values read so far.
@@ -135,7 +136,93 @@ impl<'a> SymbolDecoder<'a> {
             *cdf = row.row();
             return symbol.map_or(3, |symbol| symbol as usize >> 4);
         }
-        self.read(cdf, N - 1)
+        if let Ok(cdf) = <&mut [u16; 3]>::try_from(&mut cdf[..]) {
+            return usize::from(self.flag(cdf));
+        }
+        if let Ok(cdf) = <&mut [u16; 4]>::try_from(&mut cdf[..]) {
+            return self.of_three(cdf);
+        }
+        if N < 8 {
+            return self.read(cdf, N - 1);
+        }
+        self.of_many(cdf)
+    }
+
+    /// Reads a symbol with three possible values.
+    #[inline(always)]
+    fn of_three(&mut self, cdf: &mut [u16; 4]) -> usize {
+        let [first, second, _, uses] = *cdf;
+        let ends = [self.low(first, 8), self.low(second, 4)];
+        let is_below = ends.map(|end| self.value() < end);
+        let low = select(is_below[0], select(is_below[1], 0, ends[1]), ends[0]);
+        let high = select(is_below[0], select(is_below[1], ends[1], ends[0]), self.range);
+        self.narrow(low, high);
+        for (part, is_below) in cdf.iter_mut().zip(is_below) {
+            *part = self.adapt_part(*part, is_below, 4 + (uses >> 4));
+        }
+        cdf[3] = uses + u16::from(uses < 32);
+        usize::from(is_below[0]) + usize::from(is_below[1])
+    }
+
+    /// Reads a symbol with 7 to 16 possible values. This is done without any decision, because they
+    /// would be hard to predict.
+    #[inline(never)]
+    fn of_many<const N: usize>(&mut self, cdf: &mut [u16; N]) -> usize {
+        /// What is kept of the range for all values after each one
+        const fn rests(count: usize, start: usize) -> [u16; 8] {
+            let mut rests = [0; 8];
+            let mut i = 0;
+            while i < 8 && start + i < count {
+                rests[i] = 4 * (count - 1 - start - i) as u16;
+                i += 1;
+            }
+            rests
+        }
+        // Two vectors have room for all parts. They overlap if there are less than 16. If there are
+        // only 7, the vector has the number of uses too, which is so small that it does not matter.
+        let count = N - 1;
+        let start = count.saturating_sub(8);
+        let uses = cdf[count];
+        let value = self.value();
+        let first = Parts::load(cdf[..8].try_into().expect("there are 8"));
+        let second = Parts::load(cdf[start..start + 8].try_into().expect("there are 8"));
+        let mut ends = [0; 32];
+        ends[0] = self.range as u16;
+        let first_ends = first.ends(self.range, const { &rests(N - 1, 0) });
+        first_ends.store((&mut ends[1..9]).try_into().expect("there are 8"));
+        let first_mask = first_ends.not_above(value);
+        let rate = 5 + (uses >> 4);
+        let symbol;
+        if start > 0 {
+            let rests = const { &rests(N - 1, (N - 1).saturating_sub(8)) };
+            let second_ends = second.ends(self.range, rests);
+            second_ends.store((&mut ends[1 + start..9 + start]).try_into().expect("there are 8"));
+            let second_mask = second_ends.not_above(value);
+            let bits = first_mask.bits(second_mask);
+            symbol = (bits & 255 | bits >> 8 << start).trailing_zeros() as usize;
+            if self.kept > 0 {
+                let second = second.adapt(second_mask, rate);
+                second.store((&mut cdf[start..start + 8]).try_into().expect("there are 8"));
+            }
+        } else {
+            symbol = first_mask.bits(first_mask).trailing_zeros() as usize;
+        }
+        if self.kept > 0 {
+            let first = first.adapt(first_mask, rate);
+            first.store((&mut cdf[..8]).try_into().expect("there are 8"));
+            cdf[count] = uses + u16::from(uses < 32);
+        }
+        let (high, low) = (ends[symbol % 32], ends[(symbol + 1) % 32]);
+        self.narrow(low.into(), high.into());
+        symbol
+    }
+
+    /// Makes a part of a row larger or smaller.
+    #[inline(always)]
+    fn adapt_part(&self, part: u16, is_larger: bool, rate: u16) -> u16 {
+        let part = i32::from(part);
+        let target = select(is_larger, 1 << 15, (1 << rate) - 1);
+        (part + ((target - part) >> rate & self.kept as i32)) as u16
     }
 
     /// Reads a symbol with fewer possible values than the row has room for.
@@ -147,10 +234,7 @@ impl<'a> SymbolDecoder<'a> {
     pub fn flag(&mut self, cdf: &mut [u16; 3]) -> bool {
         let [part, _, uses] = *cdf;
         let result = self.flag_from(self.low(part, 4));
-        let rate = 4 + (uses >> 4);
-        let part = i32::from(part);
-        let target = select(result, 1 << 15, (1 << rate) - 1);
-        cdf[0] = (part + ((target - part) >> rate & self.kept as i32)) as u16;
+        cdf[0] = self.adapt_part(part, result, 4 + (uses >> 4));
         cdf[2] = uses + u16::from(uses < 32);
         result
     }
@@ -355,11 +439,16 @@ mod tests {
             // Some symbols are behind the end of the data.
             while simple.position < 8 * data.len() + 1000 {
                 let both = (&mut decoder, &mut simple);
-                match random.below(10) {
+                match random.below(20) {
                     0 => check::<3>(both, &mut random),
                     1 => check::<4>(both, &mut random),
-                    2 => check::<9>(both, &mut random),
-                    3 => check::<17>(both, &mut random),
+                    2 => check::<6>(both, &mut random),
+                    3 => check::<7>(both, &mut random),
+                    4 => check::<8>(both, &mut random),
+                    5 => check::<9>(both, &mut random),
+                    6 => check::<10>(both, &mut random),
+                    7 => check::<14>(both, &mut random),
+                    8 => check::<17>(both, &mut random),
                     _ => {
                         let symbol = check::<5>(both, &mut random);
                         found[symbol] += 1;

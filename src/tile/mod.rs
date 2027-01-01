@@ -53,8 +53,9 @@ pub(crate) struct FrameContext<'a> {
     pub saving_rules: &'a SavingRules,
 }
 
-/// How many rows above the current superblocks are kept. Blocks look for motion up to 5 rows away.
-const ROWS_ABOVE: usize = 5;
+/// How many rows and columns away from a block its neighbors can lie that are looked at. This is for
+/// finding motion vectors.
+const BLOCKS_AWAY: usize = 5;
 
 /// What the blocks along an edge leave behind for the next ones. There is one entry for every 4
 /// samples of a plane.
@@ -125,6 +126,8 @@ pub(crate) struct Tile<'a> {
     shift_y: usize,
     /// The number of planes.
     planes: usize,
+    /// Whether blocks tell which directional filter they need.
+    has_cdef: bool,
 
     symbols: SymbolDecoder<'a>,
     cdfs: Box<Cdfs>,
@@ -184,7 +187,6 @@ struct Block {
     use_intrabc: bool,
     inter_intra: Option<InterIntra>,
     motion_mode: MotionMode,
-    warp_samples: WarpSamples,
     compound: Compound,
     /// Step sizes for each plane: for the first coefficient, and for all others.
     steps: [[u32; 2]; 3],
@@ -214,6 +216,7 @@ impl<'a> Tile<'a> {
             shift_x,
             shift_y,
             planes: frame.sequence.planes(),
+            has_cdef: frame.sequence.cdef && !frame.header.coded_lossless && !frame.header.intrabc,
             symbols: SymbolDecoder::new(data, !frame.header.disable_cdf_update),
             level_rows: Box::new(AllLevelRows::new(&cdfs.coeffs)),
             cdfs,
@@ -221,7 +224,7 @@ impl<'a> Tile<'a> {
             plan: Plan::default(),
             // Blocks may reach behind the edge of the frame.
             blocks: Grid::new(
-                0..ROWS_ABOVE + frame.sequence.superblock_size() / 4,
+                0..BLOCKS_AWAY + frame.sequence.superblock_size() / 4,
                 columns.clone(),
                 BlockInfo::default(),
             ),
@@ -268,10 +271,10 @@ impl<'a> Tile<'a> {
 
     /// Uses the array of blocks for the superblocks that start at a row. Keeps some rows above.
     fn move_blocks(&mut self, row: usize) {
-        let count = ROWS_ABOVE * self.blocks.stride();
+        let count = BLOCKS_AWAY * self.blocks.stride();
         let blocks = self.blocks.data_mut();
         blocks.copy_within(blocks.len() - count.., 0);
-        self.blocks.move_to(row, ROWS_ABOVE);
+        self.blocks.move_to(row, BLOCKS_AWAY);
     }
 
     /// How much smaller a plane is than luma, as powers of two.
@@ -345,8 +348,10 @@ impl<'a> Tile<'a> {
         if !has_rows && !has_columns {
             return Split;
         }
-        let Neighbors { above, left } = self.surroundings().neighbors(row, column);
+        let around = self.surroundings();
+        let above = around.block_at(row.checked_sub(1), Some(column));
         let above = above.is_some_and(|b| b.size.width_log2() < log2);
+        let left = around.block_at(Some(row), column.checked_sub(1));
         let left = left.is_some_and(|b| b.size.height_log2() < log2);
         let context = usize::from(left) * 2 + usize::from(above);
         let modes = &mut self.cdfs.modes;
@@ -411,13 +416,14 @@ impl<'a> Tile<'a> {
             use_intrabc: false,
             inter_intra: None,
             motion_mode: MotionMode::default(),
-            warp_samples: WarpSamples::default(),
             compound: Compound::default(),
             steps: [[0; 2]; 3],
             matrix_levels: [15; 3],
         };
         self.read_mode_info(&mut block)?;
-        self.read_palette_colors(&block);
+        if block.info.palette_sizes() != [0; 2] {
+            self.read_palette_colors(&block);
+        }
         self.read_tx_sizes(&mut block);
         block.has_smooth_neighbors = self.has_smooth_neighbors(&block);
         if block.info.has(flag::SKIP) {
@@ -426,7 +432,7 @@ impl<'a> Tile<'a> {
         let frame_size = &self.frame.header.size;
         let rows = row..(row + height).min(frame_size.mi_rows);
         let columns = column..(column + width).min(frame_size.mi_cols);
-        self.blocks.fill(rows.clone(), columns.clone(), block.info);
+        self.keep_block(rows.clone(), columns.clone(), block.info);
         if !self.frame.header.frame_type.is_intra() {
             // Of very small blocks, only the last one of four counts.
             let rows = rows.start / 2..rows.end / 2;
@@ -448,6 +454,18 @@ impl<'a> Tile<'a> {
             self.read_transforms(&block);
         }
         Ok(())
+    }
+
+    /// Keeps a block for the next ones. They only look at its last rows and columns, so the middle of
+    /// large blocks is left out.
+    fn keep_block(&mut self, rows: Range<usize>, columns: Range<usize>, info: BlockInfo) {
+        let middle = rows.end.saturating_sub(BLOCKS_AWAY).max(rows.start);
+        if columns.len() <= 8 || middle == rows.start {
+            self.blocks.fill(rows, columns, info);
+            return;
+        }
+        self.blocks.fill(rows.start..middle, columns.end - 8..columns.end, info);
+        self.blocks.fill(middle..rows.end, columns, info);
     }
 
     /// Whether a block next to this one uses a smooth mode, for luma and for color. Most modes do not

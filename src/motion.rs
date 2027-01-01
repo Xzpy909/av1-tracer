@@ -12,6 +12,8 @@ use crate::header::{
     INTRA_FRAME, LAST2_FRAME, LAST_FRAME,
 };
 use crate::pool::Queue;
+use crate::simd::{dispatch, Simd};
+use std::hint::select_unpredictable as select;
 use std::ops::{Index, Range};
 use std::sync::{Arc, OnceLock};
 
@@ -22,83 +24,88 @@ const MAX_FRAME_DISTANCE: i32 = 31;
 const BAND: usize = 8;
 
 /// A motion vector, and how many frames it spans. Zero stands for no vector.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct SavedMotion {
-    pub mv: Mv,
-    pub distance: u32,
-}
-
-impl PartialEq for SavedMotion {
-    /// Compares everything in one go, because this happens very often.
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        let number = |motion: &Self| {
-            let (row, col) = (motion.mv.row as u16, motion.mv.col as u16);
-            u64::from(row) | u64::from(col) << 16 | u64::from(motion.distance) << 32
-        };
-        number(self) == number(other)
-    }
-}
-
-/// 16384 divided by each distance.
-const FACTORS: [i32; MAX_FRAME_DISTANCE as usize + 1] = {
-    let mut factors = [16384; MAX_FRAME_DISTANCE as usize + 1];
-    let mut distance = 1;
-    while distance < factors.len() {
-        factors[distance] /= distance as i32;
-        distance += 1;
-    }
-    factors
-};
+///
+/// Everything is in one number, because it is copied and compared very often. From the lowest 16 bits
+/// on, it has both parts of the vector, the number of frames, and 16384 divided by this number.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SavedMotion(u64);
 
 impl SavedMotion {
+    /// A span is what `span` gives.
+    #[inline(always)]
+    fn new(mv: Mv, span: u32) -> Self {
+        let [row, col] = [mv.row, mv.col].map(|value| u64::from(value as u16));
+        SavedMotion(row | col << 16 | u64::from(span) << 32)
+    }
+
+    /// The upper half of the number, which is the same for all vectors to a reference frame.
+    fn span(distance: u32) -> u32 {
+        distance | 16384u32.checked_div(distance).unwrap_or(0) << 16
+    }
+
+    #[inline(always)]
+    pub fn mv(self) -> Mv {
+        Mv { row: self.0 as i16, col: (self.0 >> 16) as i16 }
+    }
+
+    /// Whether there is no vector.
+    #[inline(always)]
+    pub fn is_none(self) -> bool {
+        self.0 >> 32 == 0
+    }
+
+    #[inline(always)]
+    fn factor(self) -> i32 {
+        (self.0 >> 48) as i32
+    }
+
     /// The motion over another number of frames, which is negative for the other direction.
     #[inline]
     pub fn over(self, distance: i32) -> Mv {
         let distance = distance.clamp(-MAX_FRAME_DISTANCE, MAX_FRAME_DISTANCE);
-        let factor = distance * FACTORS[self.distance as usize % FACTORS.len()];
+        let factor = distance * self.factor();
         let scale = |value: i16| {
             let product = i32::from(value) * factor;
             // Rounded to the nearest number, and away from zero in the middle
             let rounded = (product + (1 << 13) + (product >> 31)) >> 14;
             rounded.clamp(-(1 << 14) + 1, (1 << 14) - 1)
         };
-        Mv::new(scale(self.mv.row), scale(self.mv.col))
+        let Mv { row, col } = self.mv();
+        Mv::new(scale(row), scale(col))
     }
 }
 
 /// Tells which vectors of a frame later frames can use.
 pub(crate) struct SavingRules {
-    /// How far each reference frame lies in the past, or nothing for those in the future. At
-    /// exactly half of the range of the order hints, a frame is in the past but has no distance.
-    distances: [Option<u32>; 8],
+    /// For each reference frame in the past, how far it lies there, as `SavedMotion::span` gives it. At
+    /// exactly half of the range of the order hints, a frame is in the past but has no distance. There
+    /// is nothing for the other frames.
+    spans: [Option<u32>; 8],
 }
 
 impl SavingRules {
     pub fn new(sequence: &SequenceHeader, header: &FrameHeader) -> Self {
         let current = header.order_hint;
-        let distances = header.order_hints.map(|hint| {
+        let mut spans = header.order_hints.map(|hint| {
             let distance = sequence.relative_distance(current, hint);
             let is_past = sequence.relative_distance(hint, current) < 0;
             let is_usable = (1..=MAX_FRAME_DISTANCE).contains(&distance);
-            is_past.then_some(if is_usable { distance as u32 } else { 0 })
+            is_past.then_some(if is_usable { SavedMotion::span(distance as u32) } else { 0 })
         });
-        SavingRules { distances }
+        spans[INTRA_FRAME as usize] = None;
+        SavingRules { spans }
     }
 
-    /// The motion of a block.
+    /// The motion of a block. Its reference frames are hard to predict, so there is no `if`.
     #[inline]
     pub fn motion(&self, block: &BlockInfo) -> SavedMotion {
         const LIMIT: u16 = (1 << 12) - 1;
         let mut motion = SavedMotion::default();
         for (mv, reference) in block.mv.into_iter().zip(block.references) {
-            if reference <= INTRA_FRAME {
-                continue;
-            }
-            let is_small = mv.row.unsigned_abs() <= LIMIT && mv.col.unsigned_abs() <= LIMIT;
-            if let (Some(distance), true) = (self.distances[reference as usize], is_small) {
-                motion = SavedMotion { mv, distance };
-            }
+            let is_small = mv.row.unsigned_abs().max(mv.col.unsigned_abs()) <= LIMIT;
+            let span = self.spans[reference.max(INTRA_FRAME) as usize % 8];
+            let other = SavedMotion::new(mv, span.unwrap_or(0));
+            motion.0 = select(is_small & span.is_some(), other.0, motion.0);
         }
         motion
     }
@@ -205,7 +212,7 @@ struct Source {
     /// How far the new frame is away from it, in the direction of the vectors.
     distance: i32,
     /// 1 if the new frame comes first, and otherwise -1.
-    direction: isize,
+    direction: i32,
 }
 
 impl MotionField {
@@ -221,7 +228,7 @@ impl MotionField {
         };
         let mut sources = Vec::new();
         // Returns false if the frame has no suitable vectors.
-        let mut add = |frame: i8, direction: isize| {
+        let mut add = |frame: i8, direction: i32| {
             let Some(reference) = references[frame as usize] else { return false };
             let motion = &reference.motion;
             let has_same_size = (motion.rows, motion.columns) == (rows, columns);
@@ -230,7 +237,7 @@ impl MotionField {
             }
             let distance = distance(frame);
             if distance.abs() <= MAX_FRAME_DISTANCE {
-                let distance = distance * direction as i32;
+                let distance = distance * direction;
                 sources.push(Source { motion: motion.clone(), distance, direction });
             }
             true
@@ -272,6 +279,8 @@ impl MotionField {
     fn band(&self, band: usize) -> &Grid<SavedMotion> {
         self.bands[band].get_or_init(|| {
             let rows = band * BAND..((band + 1) * BAND).min(self.rows);
+            // One more row is for vectors that lead to another place.
+            let rows = rows.start..rows.end + 1;
             let mut motion = Grid::new(rows, 0..self.columns, SavedMotion::default());
             self.sources.iter().for_each(|source| source.follow(&mut motion));
             motion
@@ -289,52 +298,69 @@ impl Index<(usize, usize)> for MotionField {
 }
 
 impl Source {
-    /// Follows the vectors in some rows to where they meet the new frame.
+    /// Follows the vectors in some rows to where they meet the new frame. `target` has one more row for
+    /// all that do not stay there.
     fn follow(&self, target: &mut Grid<SavedMotion>) {
-        /// Vectors end at most so many columns outside of their 64x64 samples.
-        const MARGIN: usize = 8;
-        let (rows, columns) = (target.rows(), target.columns().end);
+        let (rows, columns) = (target.rows(), target.columns());
+        let rows = rows.start..rows.end - 1;
         let source = self.motion.band(rows.start / BAND);
-        // The last motion, and how many rows and columns it goes on until the new frame. Most
-        // often, the next one is the same.
-        let mut last = (SavedMotion::default(), [0; 2]);
-        for row in rows.clone() {
-            let motion = source.row(row, 0..columns);
-            let mut column = 0;
-            while column < columns {
-                let (start, saved) = (column, motion[column]);
-                if saved != last.0 {
-                    let mv = saved.over(self.distance);
-                    let steps = [mv.row, mv.col].map(|mv| self.direction * isize::from(mv / 64));
-                    last = (saved, steps);
-                }
-                let [down, right] = last.1;
-                // All places with the same motion are done together.
-                let group = start - start % BAND..start - start % BAND + BAND;
-                let is_near = right.unsigned_abs() <= MARGIN;
-                let end = if is_near { columns } else { group.end.min(columns) };
-                column += 1;
-                while column < end && motion[column] == saved {
-                    column += 1;
-                }
-                if saved.distance == 0 {
-                    continue;
-                }
-                let row = row.wrapping_add_signed(down);
-                if !rows.contains(&row) {
-                    continue;
-                }
-                let allowed = match is_near {
-                    true => 0..columns,
-                    false => group.start.saturating_sub(MARGIN)..(group.end + MARGIN).min(columns),
-                };
-                let shift = |column: usize| {
-                    column.saturating_add_signed(right).clamp(allowed.start, allowed.end)
-                };
-                target.row_mut(row, shift(start)..shift(column)).fill(saved);
+        let size = [rows.len(), columns.len()].map(|length| length as i32);
+        let distance = self.distance * self.direction;
+        let mut places = vec![0; columns.len()];
+        for (y, row) in rows.enumerate() {
+            let motion = source.row(row, columns.clone());
+            find_places(motion, y as i32, size, distance, &mut places);
+            let target = target.data_mut();
+            for (&place, &motion) in places.iter().zip(motion) {
+                target[place as usize] = motion;
             }
         }
     }
+}
+
+dispatch! {
+    /// Finds where the vectors of row `y` lead, in an array with the given number of rows and columns.
+    /// Places outside of it become the one behind its end.
+    fn find_places(
+        motion: &[SavedMotion],
+        y: i32,
+        size: [i32; 2],
+        distance: i32,
+        places: &mut [u32],
+    ) = find_places_with;
+}
+
+#[inline(always)]
+fn find_places_with<S: Simd>(
+    _: S,
+    motion: &[SavedMotion],
+    y: i32,
+    [rows, columns]: [i32; 2],
+    distance: i32,
+    places: &mut [u32],
+) {
+    /// Vectors end at most so many columns outside of their 64x64 samples.
+    const MARGIN: i32 = 8;
+    for (x, (place, &motion)) in (0..).zip(places.iter_mut().zip(motion)) {
+        let mv = motion.mv();
+        let factor = motion.factor() * distance;
+        let (down, right) = (count_blocks(mv.row, factor), count_blocks(mv.col, factor));
+        let (new_y, new_x) = (y + down, x + right);
+        let is_near = ((x % BAND as i32 + right + MARGIN) as u32) < BAND as u32 + 2 * MARGIN as u32;
+        let is_inside = ((new_y as u32) < rows as u32) & ((new_x as u32) < columns as u32);
+        let is_used = is_near & is_inside & !motion.is_none();
+        *place = if is_used { new_y * columns + new_x } else { rows * columns } as u32;
+    }
+}
+
+/// How many blocks of 8x8 samples a vector crosses. This is the result of [`SavedMotion::over`] divided
+/// by 64, without the rest.
+#[inline(always)]
+fn count_blocks(value: i16, factor: i32) -> i32 {
+    let product = i32::from(value) * factor;
+    // Negative numbers are rounded as if they were positive.
+    let change = product >> 31 & ((1 << 20) - 1 - (1 << 14));
+    (product + (1 << 13) + change) >> 20
 }
 
 #[cfg(test)]
@@ -360,7 +386,8 @@ mod tests {
                     let end = columns.min(column + 1 + random.below(20));
                     let height = 1 + random.below(3);
                     let area = row..rows.min(row + height);
-                    motion.fill(area, column..end, SavedMotion { mv, distance });
+                    let saved = SavedMotion::new(mv, SavedMotion::span(distance));
+                    motion.fill(area, column..end, saved);
                 }
                 let direction = [1, -1][random.below(2)];
                 let distance = random.below(2 * MAX_FRAME_DISTANCE as usize + 1) as i32;
@@ -375,7 +402,7 @@ mod tests {
                     let saved = motion[(row, column)];
                     let mv = saved.over(distance);
                     let target = |place: usize, mv: i16| {
-                        usize::try_from(place as isize + direction * isize::from(mv / 64))
+                        usize::try_from(place as i32 + direction * i32::from(mv / 64))
                     };
                     let (Ok(y), Ok(x)) = (target(row, mv.row), target(column, mv.col)) else {
                         continue;
@@ -383,7 +410,7 @@ mod tests {
                     let is_allowed = y / BAND == row / BAND
                         && x + BAND >= column / BAND * BAND
                         && x < (column / BAND + 2) * BAND;
-                    if saved.distance > 0 && y < rows && x < columns && is_allowed {
+                    if !saved.is_none() && y < rows && x < columns && is_allowed {
                         expected[(y, x)] = saved;
                     }
                 }
