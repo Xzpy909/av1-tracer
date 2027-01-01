@@ -8,7 +8,9 @@ use crate::encode::plan::PlannedBlock;
 use crate::header::{INTRA_FRAME, NONE};
 use crate::predict::blend;
 use crate::predict::copy::CopySource;
-use crate::predict::inter::{predict, Buffers, Motion, Scale, Source, ToPrediction, ToSamples};
+use crate::predict::inter::{
+    predict, Area, Buffers, Motion, Scale, Source, ToPrediction, ToSamples,
+};
 use crate::predict::warp::Warp;
 use crate::tile::candidates::Surroundings;
 use crate::tile::MotionMode;
@@ -102,16 +104,6 @@ pub(super) struct Predictor<'a> {
     pub room: &'a mut Room,
 }
 
-/// A rectangle of samples in one plane.
-#[derive(Clone, Copy)]
-struct Area {
-    plane: usize,
-    row: usize,
-    column: usize,
-    width: usize,
-    height: usize,
-}
-
 impl Predictor<'_> {
     /// Predicts a plane of an inter block.
     pub fn predict_plane(
@@ -129,6 +121,8 @@ impl Predictor<'_> {
             column: (block.column >> shift_x) * 4,
             width: size.width(),
             height: size.height(),
+            shift_x,
+            shift_y,
         };
         let Some(inter) = &block.inter else { return };
         if inter.references[0] == INTRA_FRAME {
@@ -157,7 +151,7 @@ impl Predictor<'_> {
     }
 
     /// Predicts the luma samples of a block that only moves. Returns them, and the distance between
-    /// their rows. They are only written to the output if they are not simply a part of the other
+    /// their rows. They are only written to the output if they are not simply samples of the other
     /// frame.
     pub fn predict_luma<'a>(
         &'a mut self,
@@ -167,7 +161,8 @@ impl Predictor<'_> {
         output: &'a mut [u16],
     ) -> (&'a [u16], usize) {
         let (width, height) = (size.width(), size.height());
-        let area = Area { plane: 0, row: row * 4, column: column * 4, width, height };
+        let (row, column) = (row * 4, column * 4);
+        let area = Area { plane: 0, row, column, width, height, shift_x: 0, shift_y: 0 };
         if filters[0] == memory::CAMERA {
             self.follow_camera_roughly(references, area, output);
             return (output, width);
@@ -176,7 +171,7 @@ impl Predictor<'_> {
             let row = area.row as isize + isize::from(mv[0].row >> 3);
             let column = area.column as isize + isize::from(mv[0].col >> 3);
             let mut source = source(self.frame, references[0], 0);
-            return source.fetch((row, height), (column, width), output);
+            return source.fetch((row, height), (column, width), &mut self.room.buffers);
         }
         let mode = mode::NEAREST_MV;
         let mut info = BlockInfo { mode, references, mv, ..BlockInfo::default() };
@@ -216,11 +211,11 @@ impl Predictor<'_> {
         for y in (0..area.height).step_by(8) {
             for x in (0..area.width).step_by(8) {
                 let (row, column) = (area.row + y, area.column + x);
-                let part = Area { row, column, width: 8, height: 8, ..area };
-                let mv = warp.map_or(Mv::ZERO, |warp| warp.motion_at((row + 4, column + 4)));
                 // Vectors for smaller planes have the precision that is needed here.
-                let motion =
-                    Motion { shift_x: 1, shift_y: 1, ..motion(self.frame, part, mv, [0; 2]) };
+                let (shift_x, shift_y) = (1, 1);
+                let part = Area { row, column, width: 8, height: 8, shift_x, shift_y, ..area };
+                let mv = warp.map_or(Mv::ZERO, |warp| warp.motion_at((row + 4, column + 4)));
+                let motion = motion(&part, mv, [0; 2]);
                 let output = &mut samples[y * area.width + x..];
                 predict(&mut source, &motion, bit_depth, buffers, ToPrediction, output, area.width);
             }
@@ -231,7 +226,7 @@ impl Predictor<'_> {
     /// Copies an area from another place in the same frame.
     fn copy_area(&mut self, mv: Mv, area: Area, output: &mut [u16], stride: usize) {
         let (place, size) = ((area.row, area.column), (area.width, area.height));
-        let source = CopySource::new(place, size, mv, self.frame.shifts(area.plane));
+        let source = CopySource::new(place, size, mv, (area.shift_x, area.shift_y));
         let finished = &self.frame.copies.expect("blocks can be copied").finished;
         let samples = &mut self.room.other;
         for (row, line) in source.rows().zip(samples.chunks_exact_mut(source.columns().len())) {
@@ -247,8 +242,8 @@ impl Predictor<'_> {
         block: &PlannedBlock,
         area: Area,
     ) -> Option<Vec<(BlockInfo, usize, usize)>> {
-        let (shift_x, shift_y) = self.frame.shifts(area.plane);
-        let (width, height) = (block.size.width() >> shift_x, block.size.height() >> shift_y);
+        let (width, height) =
+            (block.size.width() >> area.shift_x, block.size.height() >> area.shift_y);
         let (rows, columns) = (area.height / height, area.width / width);
         // The block itself is the last one.
         let (first_row, first_column) = (block.row + 1 - rows, block.column + 1 - columns);
@@ -282,29 +277,18 @@ impl Predictor<'_> {
         stride: usize,
     ) {
         let bit_depth = self.frame.sequence.info.bit_depth;
-        let size = (area.width, area.height);
         let buffers = &mut self.room.buffers;
         if info.references[1] == NONE {
             let mut source = source(self.frame, info.references[0], area.plane);
             let rounding = ToSamples::new(bit_depth);
             let warp = warp.or_else(|| self.frame.camera_warp(info.mode, info.references[0]));
             match warp {
-                Some(warp) if size.0 >= 8 && size.1 >= 8 => {
-                    let place = (area.row, area.column);
-                    let shifts = self.frame.shifts(area.plane);
-                    warp.predict::<u16, _>(
-                        &mut source,
-                        place,
-                        size,
-                        shifts,
-                        bit_depth,
-                        rounding,
-                        output,
-                        stride,
-                    );
+                Some(warp) if area.width >= 8 && area.height >= 8 => {
+                    let source = &mut source;
+                    warp.predict(source, &area, bit_depth, buffers, rounding, output, stride);
                 }
                 _ => {
-                    let motion = motion(self.frame, area, info.mv[0], info.filters());
+                    let motion = motion(&area, info.mv[0], info.filters());
                     predict(&mut source, &motion, bit_depth, buffers, rounding, output, stride);
                 }
             }
@@ -334,22 +318,12 @@ impl Predictor<'_> {
         let length = area.width * area.height;
         let start = parts.add(key, length);
         let mut source = source(self.frame, name, area.plane);
-        let motion = motion(self.frame, area, mv, info.filters());
+        let motion = motion(&area, mv, info.filters());
         let bit_depth = self.frame.sequence.info.bit_depth;
         let samples = &mut parts.samples[start..][..length];
         if let Some(warp) = warp {
-            let (place, size) = ((area.row, area.column), (area.width, area.height));
-            let shifts = self.frame.shifts(area.plane);
-            warp.predict::<u16, _>(
-                &mut source,
-                place,
-                size,
-                shifts,
-                bit_depth,
-                ToPrediction,
-                samples,
-                area.width,
-            );
+            let (source, stride) = (&mut source, area.width);
+            warp.predict(source, &area, bit_depth, buffers, ToPrediction, samples, stride);
             return start;
         }
         predict(&mut source, &motion, bit_depth, buffers, ToPrediction, samples, area.width);
@@ -366,7 +340,7 @@ impl Predictor<'_> {
         output: &mut [u16],
         stride: usize,
     ) {
-        let (shift_x, shift_y) = self.frame.shifts(area.plane);
+        let (shift_x, shift_y) = (area.shift_x, area.shift_y);
         let frame_size = &self.frame.header.size;
         let (start, end, log2) = if is_above {
             let end = block.column + block.size.width4();
@@ -407,7 +381,7 @@ impl Predictor<'_> {
             };
             let bit_depth = self.frame.sequence.info.bit_depth;
             let mut source = source(self.frame, other.references[0], area.plane);
-            let motion = motion(self.frame, part, other.mv[0], other.filters());
+            let motion = motion(&part, other.mv[0], other.filters());
             let Room { buffers, other: samples, .. } = &mut *self.room;
             let rounding = ToSamples::new(bit_depth);
             predict(&mut source, &motion, bit_depth, buffers, rounding, samples, part.width);
@@ -425,7 +399,7 @@ impl Predictor<'_> {
 
 /// A number that stands for a prediction from another frame.
 fn key(name: i8, mv: Mv, filters: [u8; 2], area: Area) -> u128 {
-    let Area { plane, row, column, width, height } = area;
+    let Area { plane, row, column, width, height, .. } = area;
     let numbers = [mv.row as u16, mv.col as u16, row as u16, column as u16];
     let bytes = [name as u8, filters[0], filters[1], plane as u8, width as u8, height as u8];
     let key = bytes.into_iter().fold(0, |key, byte| key << 8 | u128::from(byte));
@@ -440,11 +414,8 @@ fn source<'a>(frame: &FrameContext<'a>, name: i8, plane: usize) -> Source<'a, u1
     Source::new(&reference.reference.picture, plane)
 }
 
-fn motion(frame: &FrameContext, area: Area, mv: Mv, filters: [u8; 2]) -> Motion {
-    let (shift_x, shift_y) = frame.shifts(area.plane);
-    let Area { row, column, width, height, .. } = area;
-    let (rows, scale) = (height, Scale::NONE);
-    Motion { row, column, width, height, rows, mv, shift_x, shift_y, scale, filters }
+fn motion(area: &Area, mv: Mv, filters: [u8; 2]) -> Motion<'_> {
+    Motion { area, rows: area.height, mv, scale: Scale::NONE, filters }
 }
 
 #[cfg(test)]
@@ -472,7 +443,8 @@ mod tests {
 
     #[test]
     fn keys_differ() {
-        let area = Area { plane: 1, row: 1000, column: 2000, width: 64, height: 32 };
+        let (row, column, width, height) = (1000, 2000, 64, 32);
+        let area = Area { plane: 1, row, column, width, height, shift_x: 1, shift_y: 1 };
         let mv = Mv { row: -3, col: 5 };
         let keys = [
             key(1, mv, [0, 1], area),

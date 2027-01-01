@@ -9,7 +9,7 @@ use super::motion::{find_place, guess_motion, refine, Guesses, MovedBlock, Offse
 use super::quality::squared_error;
 use crate::block::Mv;
 use crate::grid::Grid;
-use crate::predict::inter::{predict, Buffers, Motion, Scale, Source, ToSamples, SHARP};
+use crate::predict::inter::{predict, Area, Buffers, Motion, Scale, Source, ToSamples, SHARP};
 use crate::tables::interpolation::SUBPEL_FILTERS;
 
 /// The smallest blocks have so many luma samples on each side.
@@ -114,18 +114,10 @@ impl Search<'_> {
     /// The squared error of a block that moves like this.
     fn error(&mut self, (row, column): (usize, usize), count: usize, mv: Mv) -> f32 {
         let size = count * SIZE;
-        let motion = Motion {
-            row: row * SIZE,
-            column: column * SIZE,
-            width: size,
-            height: size,
-            rows: size,
-            mv,
-            shift_x: 0,
-            shift_y: 0,
-            scale: Scale::NONE,
-            filters: [SHARP; 2],
-        };
+        let (row, column, width, height) = (row * SIZE, column * SIZE, size, size);
+        let area = Area { plane: 0, row, column, width, height, shift_x: 0, shift_y: 0 };
+        let (area, rows) = (&area, height);
+        let motion = Motion { area, rows, mv, scale: Scale::NONE, filters: [SHARP; 2] };
         let picture = &self.other.picture;
         let (mut source, rounding) = (Source::new(picture, 0), ToSamples::new(picture.bit_depth));
         let predicted = &mut self.predicted[..size * size];
@@ -139,7 +131,7 @@ impl Search<'_> {
             size,
         );
         let samples = &self.original.planes()[0];
-        let rows = samples.tail(row * SIZE, column * SIZE).chunks(samples.stride());
+        let rows = samples.tail(area.row, area.column).chunks(samples.stride());
         let rows = rows.zip(predicted.chunks_exact(size));
         let error: f32 = rows.map(|(a, b)| squared_error(&a[..size], b) as f32).sum();
         // The filters between samples also remove some noise, so the error is smaller there even if

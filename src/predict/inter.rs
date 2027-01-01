@@ -325,7 +325,7 @@ impl<'a, T: Sample> Source<'a, T> {
         &mut self,
         (row, rows): (isize, usize),
         (column, columns): (isize, usize),
-        buffer: &'b mut [T],
+        buffers: &'b mut Buffers<T>,
     ) -> (&'b [T], usize)
     where
         'a: 'b,
@@ -335,13 +335,14 @@ impl<'a, T: Sample> Source<'a, T> {
         if is_inside && y + rows <= self.finished {
             return (&self.samples[y * self.stride + x..], self.stride);
         }
-        self.fetch_slowly((row, rows), (column, columns), buffer)
+        self.fetch_slowly((row, rows), (column, columns), buffers)
     }
 
-    /// Asks the processor to load the samples for a block that is predicted soon, so that there is less
-    /// to wait for then. This leaves out what is not finished.
+    /// Asks the processor to load the samples for an area that is predicted soon, so that there is less
+    /// to wait for then. `rows` is how many of its rows are needed. This leaves out what is not
+    /// finished.
     #[inline]
-    pub fn load_early(&self, motion: &Motion) {
+    pub fn load_early(&self, area: &Area, rows: usize, mv: Mv) {
         // The usual filters need 2 samples before the block. Finding out if there is a filter at all
         // takes longer than loading a bit more.
         let range = |position: usize, mv: i16, shift: usize, count: usize, end: usize| {
@@ -349,9 +350,8 @@ impl<'a, T: Sample> Source<'a, T> {
             let end = (start + count as isize).clamp(0, end as isize);
             start.max(0) as usize..end as usize
         };
-        let Motion { row, column, mv, shift_x, shift_y, .. } = *motion;
-        let rows = range(row, mv.row, shift_y, motion.rows + 5, self.height);
-        let columns = range(column, mv.col, shift_x, motion.width + 8, self.width);
+        let rows = range(area.row, mv.row, area.shift_y, rows + 5, self.height);
+        let columns = range(area.column, mv.col, area.shift_x, area.width + 8, self.width);
         if !rows.is_empty() && !columns.is_empty() && rows.end <= self.finished {
             let samples = &self.samples[rows.start * self.stride + columns.start..];
             load_early(samples, self.stride, rows.len(), columns.len());
@@ -363,7 +363,7 @@ impl<'a, T: Sample> Source<'a, T> {
         &mut self,
         (row, rows): (isize, usize),
         (column, columns): (isize, usize),
-        buffer: &'b mut [T],
+        buffers: &'b mut Buffers<T>,
     ) -> (&'b [T], usize)
     where
         'a: 'b,
@@ -384,25 +384,47 @@ impl<'a, T: Sample> Source<'a, T> {
             return (&samples[row as usize * stride + column as usize..], stride);
         }
         let last = self.width as isize - 1;
-        // How many samples lie before, in and behind the plane
+        // How many samples lie before and behind the plane, and how many in it
         let before = (-column).clamp(0, columns as isize) as usize;
         let behind = (column + columns as isize - 1 - last).clamp(0, columns as isize) as usize;
-        for (i, output) in buffer.chunks_exact_mut(columns).take(rows).enumerate() {
-            let row = &samples[clamp(row + i as isize) * stride..][..self.width];
-            output[..before].fill(row[0]);
-            if before + behind < columns {
-                let start = (column + before as isize) as usize;
-                let count = columns - before - behind;
-                output[before..before + count].copy_from_slice(&row[start..start + count]);
+        let inside = columns.saturating_sub(before + behind);
+
+        // Chunks of a fixed size are faster to write than the exact number of samples. They go over
+        // the end of each part, where the next one is written later.
+        let room = columns + CHUNK;
+        let output = &mut buffers.fetched[..rows * room];
+        let start = |i: usize| clamp(row + i as isize) * stride;
+        for x in (0..before).step_by(CHUNK) {
+            for (i, output) in output.chunks_exact_mut(room).enumerate() {
+                output[x..][..CHUNK].fill(samples[start(i)]);
             }
-            output[columns - behind..].fill(row[last as usize]);
         }
-        (buffer, columns)
+        for x in (0..inside).step_by(CHUNK) {
+            let first = (column + before as isize) as usize + x;
+            for (i, output) in output.chunks_exact_mut(room).enumerate() {
+                let (samples, output) = (&samples[start(i) + first..], &mut output[before + x..]);
+                if samples.len() >= CHUNK {
+                    output[..CHUNK].copy_from_slice(&samples[..CHUNK]);
+                } else {
+                    output[..samples.len()].copy_from_slice(samples);
+                }
+            }
+        }
+        for x in (columns - behind..columns).step_by(CHUNK) {
+            for (i, output) in output.chunks_exact_mut(room).enumerate() {
+                output[x..][..CHUNK].fill(samples[start(i) + self.width - 1]);
+            }
+        }
+        (output, room)
     }
 }
 
+/// How many samples are copied at once.
+const CHUNK: usize = 32;
+
 /// Space for intermediate results.
 pub(crate) struct Buffers<T> {
+    /// Copied samples. There is room for a chunk behind each row.
     fetched: Vec<T>,
     /// For frames with another size.
     filtered: Vec<i16>,
@@ -424,25 +446,33 @@ impl<T: Sample> Buffers<T> {
 
     /// `needed` is the largest number of samples that are needed in each direction.
     fn with_room(needed: usize) -> Self {
-        Buffers { fetched: vec![T::default(); needed * needed], filtered: Vec::new() }
+        Buffers { fetched: vec![T::default(); needed * (needed + CHUNK)], filtered: Vec::new() }
     }
 }
 
-/// Which block to predict, and from where.
+/// A rectangle of samples in one plane. Functions take a reference to it, because a copy can be slow
+/// right after it was made: the processor loads two numbers at once then, and has to wait until both
+/// have arrived in memory.
 #[derive(Clone, Copy)]
-pub(crate) struct Motion {
-    /// The position in the plane, in samples.
+pub(crate) struct Area {
+    pub plane: usize,
     pub row: usize,
     pub column: usize,
     pub width: usize,
     pub height: usize,
+    /// How much smaller the plane is than luma, as powers of two.
+    pub shift_x: usize,
+    pub shift_y: usize,
+}
+
+/// Which block to predict, and from where.
+#[derive(Clone, Copy)]
+pub(crate) struct Motion<'a> {
+    pub area: &'a Area,
     /// How many of the rows are needed: all, or a multiple of 4 if the others lie behind the end of
     /// the frame. What these will have does not matter.
     pub rows: usize,
     pub mv: Mv,
-    /// How much smaller the plane is than luma, as powers of two.
-    pub shift_x: usize,
-    pub shift_y: usize,
     pub scale: Scale,
     /// Filters in the vertical and horizontal direction.
     pub filters: [u8; 2],
@@ -489,12 +519,14 @@ pub(crate) fn predict<T: Sample, R: Rounding>(
         predict_scaled(source, motion, bit_depth, buffers, rounding, output, stride);
         return;
     }
-    let (width, height) = (motion.width, motion.height);
+    let area = motion.area;
+    let (width, height) = (area.width, area.height);
     if width < 4 || height < 4 {
         // Such blocks are parts of larger ones, which are just as fast.
         let mut larger = [R::Sample::default(); 16 * 4];
         let (larger_width, rows) = (width.max(4), height.max(4));
-        let motion = Motion { width: larger_width, height: rows, rows, ..*motion };
+        let area = &Area { width: larger_width, height: rows, ..*area };
+        let motion = Motion { area, rows, ..*motion };
         predict(source, &motion, bit_depth, buffers, rounding, &mut larger, larger_width);
         let rows = larger.chunks_exact(larger_width).take(height);
         for (output, samples) in output.chunks_mut(stride).zip(rows) {
@@ -507,8 +539,8 @@ pub(crate) fn predict<T: Sample, R: Rounding>(
     let place = |position: usize, mv: i16, shift: usize| {
         (position as i32) * 16 + ((2 * i32::from(mv)) >> shift)
     };
-    let x = place(motion.column, motion.mv.col, motion.shift_x);
-    let y = place(motion.row, motion.mv.row, motion.shift_y);
+    let x = place(area.column, motion.mv.col, area.shift_x);
+    let y = place(area.row, motion.mv.row, area.shift_y);
     let kinds = [filter_kind(motion.filters[1], width), filter_kind(motion.filters[0], height)];
     let phases = [x & 15, y & 15].map(|phase| phase as usize);
     let (has_rows, has_columns) = (phases[0] > 0, phases[1] > 0);
@@ -547,7 +579,7 @@ pub(crate) fn predict<T: Sample, R: Rounding>(
         };
         rows = (rows.0 - before, count + 2 * before as usize + 1);
     }
-    let input = source.fetch(rows, columns, &mut buffers.fetched);
+    let input = source.fetch(rows, columns, buffers);
     let taps = [&SUBPEL_FILTERS[kinds[0]][phases[0]], &SUBPEL_FILTERS[kinds[1]][phases[1]]];
     let shift = first_shift(bit_depth);
     filter(input, taps, work, shift, rounding, (output, stride), (width, count));
@@ -563,18 +595,20 @@ fn predict_scaled<T: Sample, R: Rounding>(
     output: &mut [R::Sample],
     stride: usize,
 ) {
-    let (width, height) = (motion.width, motion.height);
-    let x = Position::new(motion.column, motion.mv.col, motion.shift_x, motion.scale.x);
-    let y = Position::new(motion.row, motion.mv.row, motion.shift_y, motion.scale.y);
+    let area = motion.area;
+    let (width, height) = (area.width, area.height);
+    let x = Position::new(area.column, motion.mv.col, area.shift_x, motion.scale.x);
+    let y = Position::new(area.row, motion.mv.row, area.shift_y, motion.scale.y);
     let filters = [(motion.filters[1], width), (motion.filters[0], height)]
         .map(|(filter, length)| &SUBPEL_FILTERS[filter_kind(filter, length)]);
     let (columns, rows) = (x.range(width), y.range(height));
-    let (input, input_stride) = source.fetch(rows, columns, &mut buffers.fetched);
+    let mut filtered = std::mem::take(&mut buffers.filtered);
+    let (input, input_stride) = source.fetch(rows, columns, buffers);
     let shift = first_shift(bit_depth);
     // The vertical filter uses vectors with 16 numbers.
     let room = width.next_multiple_of(16);
-    let filtered = &mut buffers.filtered[..rows.1 * room];
-    for (input, output) in input.chunks(input_stride).zip(filtered.chunks_exact_mut(room)) {
+    let used = &mut filtered[..rows.1 * room];
+    for (input, output) in input.chunks(input_stride).zip(used.chunks_exact_mut(room)) {
         for (i, value) in output[..width].iter_mut().enumerate() {
             let (first, taps) = x.at(i, filters[0]);
             let samples = &input[first..][..8];
@@ -583,7 +617,8 @@ fn predict_scaled<T: Sample, R: Rounding>(
             *value = ((sum + (1 << shift >> 1)) >> shift) as i16;
         }
     }
-    filter_scaled(filtered, (y, filters[1]), rounding, (output, stride), (width, height));
+    filter_scaled(used, (y, filters[1]), rounding, (output, stride), (width, height));
+    buffers.filtered = filtered;
 }
 
 dispatch! {
@@ -1001,14 +1036,15 @@ mod tests {
         bit_depth: u8,
         last_shift: u32,
     ) -> Vec<i32> {
-        let x = Position::new(motion.column, motion.mv.col, motion.shift_x, motion.scale.x);
-        let y = Position::new(motion.row, motion.mv.row, motion.shift_y, motion.scale.y);
-        let filters_x = &SUBPEL_FILTERS[filter_kind(motion.filters[1], motion.width)];
-        let filters_y = &SUBPEL_FILTERS[filter_kind(motion.filters[0], motion.height)];
+        let area = motion.area;
+        let x = Position::new(area.column, motion.mv.col, area.shift_x, motion.scale.x);
+        let y = Position::new(area.row, motion.mv.row, area.shift_y, motion.scale.y);
+        let filters_x = &SUBPEL_FILTERS[filter_kind(motion.filters[1], area.width)];
+        let filters_y = &SUBPEL_FILTERS[filter_kind(motion.filters[0], area.height)];
         let round = |value: i32, shift: u32| (value + (1 << shift >> 1)) >> shift;
         let mut result = Vec::new();
-        for r in 0..motion.height as i32 {
-            for c in 0..motion.width as i32 {
+        for r in 0..area.height as i32 {
+            for c in 0..area.width as i32 {
                 let row = (y.start & 1023) + r * y.step;
                 let column = x.start + c * x.step;
                 let sum = (0..8)
@@ -1073,18 +1109,16 @@ mod tests {
                 for (j, (row, col)) in (i..).zip(places) {
                     for filters in [[0, 0], [1, 2], [2, 1], [3, 3]] {
                         let scale = [Scale::NONE, Scale::NONE, half, larger][(i + j) % 4];
-                        let motion = Motion {
+                        let area = &Area {
+                            plane: 1,
                             row: 8,
                             column: 16,
                             width: w,
                             height: h,
-                            rows: h,
-                            mv: Mv { row, col },
                             shift_x: 1,
                             shift_y: 0,
-                            scale,
-                            filters,
                         };
+                        let motion = Motion { area, rows: h, mv: Mv { row, col }, scale, filters };
                         let expected = |last_shift| {
                             slow_prediction(
                                 &samples,
@@ -1115,7 +1149,7 @@ mod tests {
         first: &[i16],
         [samples, prediction]: [&[i32]; 2],
     ) {
-        let (width, height) = (motion.width, motion.height);
+        let (width, height) = (motion.area.width, motion.area.height);
         let mut source = Source::<T>::new(picture, 0);
         let mut buffers = Buffers::default();
         with_each_level(|| {

@@ -19,7 +19,7 @@ use super::quality::squared_error;
 use super::shifts::find_still_blocks;
 use crate::block::Mv;
 use crate::grid::{split_into_bands, Grid, GridMut};
-use crate::predict::inter::{predict, Buffers, Motion, Scale, Source, ToSamples, SHARP};
+use crate::predict::inter::{predict, Area, Buffers, Motion, Scale, Source, ToSamples, SHARP};
 use crate::simd::{dispatch, Rows, RowsMut, Simd};
 use crate::threads::Threads;
 
@@ -218,18 +218,10 @@ impl Cleaner<'_> {
     ) {
         let (shift_x, shift_y) = other.picture.shifts(plane);
         let (width, height) = (SIZE >> shift_x, SIZE >> shift_y);
-        let motion = Motion {
-            row: row * height,
-            column: column * width,
-            width,
-            height,
-            rows: height,
-            mv,
-            shift_x,
-            shift_y,
-            scale: Scale::NONE,
-            filters: [SHARP; 2],
-        };
+        let (row, column) = (row * height, column * width);
+        let area = Area { plane, row, column, width, height, shift_x, shift_y };
+        let (area, rows) = (&area, height);
+        let motion = Motion { area, rows, mv, scale: Scale::NONE, filters: [SHARP; 2] };
         let bit_depth = other.picture.bit_depth;
         let mut source = Source::new(&other.picture, plane);
         predict(&mut source, &motion, bit_depth, buffers, ToSamples::new(bit_depth), output, width);
