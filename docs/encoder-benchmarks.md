@@ -159,8 +159,10 @@ across. At speed 2, lines in the dark areas of 22 scenes need 7 % less data for 
 this. SSIMULACRA2 and Butteraugli stay the same, and so does how visible the edges of blocks are.
 
 The frames of a fade are close to the average of its first and last one, but only if no other frames
-are in the same group. So groups end where a fade starts or ends. In a fade from black, frames need
-about a quarter less data for the same SSIMULACRA2.
+are in the same group. So groups end where a fade starts or ends. If nothing moves in it, a fade is
+one group of up to 32 frames instead of 16. At speed 5, 20 scenes with fades are 10 % smaller than
+with 0.3.0 at the same SSIMULACRA2. Those where nothing moves save 12 to 44 %, and the others about
+2 %.
 
 ## Noise
 

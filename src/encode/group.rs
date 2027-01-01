@@ -15,7 +15,7 @@ use crate::threads::Threads;
 use std::cmp::Reverse;
 use std::sync::{Arc, OnceLock};
 
-/// The largest number of frames in a group.
+/// The usual number of frames in a group. Only a few have more, see `fades`.
 pub(super) const GROUP_SIZE: usize = 16;
 
 /// The level of the last frame of a group. Key frames have the level 0.
@@ -302,8 +302,7 @@ mod tests {
     fn frames_of_a_level_do_not_need_each_other() {
         let mut slots = Slots::default();
         slots.store(&PlannedFrame::new(0, 0), 0xff);
-        for first in [1, 17, 33, 40] {
-            let count = if first == 33 { 7 } else { 16 };
+        for (first, count) in [(1, 16), (17, 16), (33, 7), (40, 16), (56, 32), (88, 16)] {
             for step in steps(count) {
                 let Step::Encode { index, level, is_reference, .. } = step else { continue };
                 let number = first + index;
@@ -337,9 +336,9 @@ mod tests {
             slots.store(&PlannedFrame::new(0, 0), 0xff);
             let (mut first, share) = (1, random.below(11));
             for _ in 0..6 {
-                let count = if random.below(3) == 0 { 1 + random.below(16) } else { 16 };
-                let same: Vec<bool> = (0..17 * 17).map(|_| random.below(10) < share).collect();
-                let looks_same = |place: usize, other: usize| same[17 * place + other];
+                let count = if random.below(3) == 0 { 1 + random.below(32) } else { 16 };
+                let same: Vec<bool> = (0..33 * 33).map(|_| random.below(10) < share).collect();
+                let looks_same = |place: usize, other: usize| same[33 * place + other];
                 let mut shown = 0;
                 for step in without_repeats(steps(count), looks_same) {
                     let place = match step {

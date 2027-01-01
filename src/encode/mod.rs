@@ -222,6 +222,8 @@ pub struct Encoder {
     next_number: usize,
     /// The number of the next key frame.
     next_key: usize,
+    /// The number of the first frame after the last fade that was found.
+    fade_end: usize,
     /// The frames that others can refer to.
     slots: Slots,
     /// Whether all frames are there.
@@ -258,6 +260,7 @@ impl Encoder {
             earlier: Vec::new(),
             next_number: 0,
             next_key: 0,
+            fade_end: 0,
             slots: Slots::default(),
             is_complete: false,
             threads,
@@ -345,12 +348,24 @@ impl Encoder {
     fn take_in(&mut self, packets: &mut Vec<Packet>) -> Result<(), EncodeError> {
         let Some(new) = self.incoming.pop_front() else { return Ok(()) };
         self.waiting.push_back(Arc::new(new.finish()));
-        let Cleaning { reach, .. } = Cleaning::new(self.settings.speed);
-        while self.waiting.len() > GROUP_SIZE + LOOK_AHEAD + reach {
+        while self.waiting.len() > self.most_waiting() {
             self.start_next()?;
         }
         self.finish_work(self.most_in_work(), packets);
         Ok(())
+    }
+
+    /// So many frames wait before the next one is encoded.
+    fn most_waiting(&self) -> usize {
+        let usual = GROUP_SIZE + LOOK_AHEAD + Cleaning::new(self.settings.speed).reach;
+        if self.waiting.len() <= usual {
+            return usual;
+        }
+        let (mut count, _) = self.next_group(0);
+        if count == 0 {
+            (count, _) = self.next_group(1);
+        }
+        usual + count.saturating_sub(GROUP_SIZE)
     }
 
     /// So many new frames can be prepared at the same time while others are encoded.
@@ -394,7 +409,7 @@ impl Encoder {
     /// Starts to encode the next key frame or the next group.
     fn start_next(&mut self) -> Result<(), EncodeError> {
         let sequence = self.sequence.clone().expect("this is known from the first frame on");
-        let (count, first_visible) = self.next_group(0);
+        let (count, turn) = self.next_group(0);
         let next = Next { first: self.next_number, count: count.max(1), is_key: count == 0 };
         let info = sequence.info;
         let step = self.rate.choose_step(
@@ -407,9 +422,11 @@ impl Encoder {
         if count == 0 {
             self.next_key = self.next_number + self.settings.key_distance.max(1);
         }
+        if turn.rest > 0 {
+            self.fade_end = self.next_number + turn.rest;
+        }
         // A key frame knows what follows.
-        let (group_length, first_visible) =
-            if count == 0 { self.next_group(1) } else { (count, first_visible) };
+        let (group_length, turn) = if count == 0 { self.next_group(1) } else { (count, turn) };
         let mut scene_length = self.count_until_key(1);
         if self.is_complete {
             scene_length = scene_length.min(self.waiting.len());
@@ -422,7 +439,7 @@ impl Encoder {
             frames: self.waiting.iter().cloned().collect(),
             scene_length,
             group_length,
-            first_visible,
+            first_visible: turn.first_visible,
             comparison: Arc::default(),
             importance: OnceLock::new(),
             index: self.sections,
@@ -457,18 +474,24 @@ impl Encoder {
         }
     }
 
-    /// The number of frames in the group that starts with the one with this index, and the place of
-    /// the first visible frame of a fade, see `Turn`. If the frame is a key frame, there are none.
-    fn next_group(&self, first: usize) -> (usize, Option<usize>) {
+    /// The number of frames in the group that starts with the one with this index, and what it has to
+    /// do with a fade. If the frame is a key frame, there are none.
+    fn next_group(&self, first: usize) -> (usize, Turn) {
         let until_key = self.count_until_key(first).min(self.waiting.len()) - first;
         let edge = zones::count_until_edge(&self.settings.zones, self.next_number + first);
         let before = first.checked_sub(1).map_or(self.earlier.last(), |i| self.waiting.get(i));
-        let turn = before.map_or_else(Turn::default, |before| {
-            let frames = self.waiting.iter().skip(first).take(until_key);
-            find_turn(&before.luma, frames.map(|frame| &*frame.luma))
-        });
-        let count = until_key.min(GROUP_SIZE).min(edge).min(turn.count.unwrap_or(GROUP_SIZE));
-        (count, turn.first_visible)
+        let rest = self.fade_end.saturating_sub(self.next_number + first);
+        let turn = match before {
+            // This fade has started before the group.
+            _ if rest > 0 => Turn { count: Some(rest.min(GROUP_SIZE)), ..Turn::default() },
+            Some(before) => {
+                let frames = self.waiting.iter().skip(first).take(until_key);
+                find_turn(&before.luma, frames.map(|frame| &*frame.luma))
+            }
+            None => Turn::default(),
+        };
+        let count = until_key.min(edge).min(turn.count.unwrap_or(GROUP_SIZE));
+        (count, turn)
     }
 
     /// The number of frames until the next key frame. `first` is the index of the first one that
@@ -476,7 +499,12 @@ impl Encoder {
     fn count_until_key(&self, first: usize) -> usize {
         let is_cut = |&i: &usize| self.waiting[i].starts_scene && !self.is_flash(i);
         let cut = (first..self.waiting.len()).find(is_cut);
-        cut.unwrap_or(usize::MAX).min(self.next_key - self.next_number)
+        let latest = match self.next_key - self.next_number {
+            // The very next frame is a key frame, and this looks for the one after that.
+            0 if first > 0 => self.settings.key_distance.max(1),
+            count => count,
+        };
+        cut.unwrap_or(usize::MAX).min(latest)
     }
 
     /// Whether a frame is different from the one before, but the next one is clearly not.
@@ -1575,6 +1603,33 @@ pub(crate) mod tests {
             assert!((12..20).contains(&count[0]), "{layout:?}: {count:?}");
             // The grain would stand still.
             assert_eq!(count[1], frames.len(), "{layout:?}");
+        }
+    }
+
+    /// A long fade between two pictures that stay as they are
+    #[test]
+    fn long_fades_are_one_group() {
+        let mut random = Random::new(1);
+        let pictures = [0; 2].map(|_| rectangles(128, &mut random));
+        let frame = |i: usize| {
+            let share = (i.saturating_sub(3) as f32 / 30.0).min(1.0);
+            let samples = pictures[0].data().iter().zip(pictures[1].data());
+            let mixed = samples
+                .map(|(&a, &b)| (f32::from(a) * (1.0 - share) + f32::from(b) * share + 0.5) as u16);
+            let (luma, color) = (mixed.collect::<Vec<u16>>(), [128; 64 * 64]);
+            let (layout, colors) = (ChromaLayout::Yuv420, ColorInfo::default());
+            Frame::new(128, 128, 8, layout, colors, &[&luma, &color, &color]).unwrap()
+        };
+        let frames: Vec<Frame> = (0..60).map(frame).collect();
+        for threads in [1, 3] {
+            let packets = check(&frames, EncoderSettings { speed: 8, threads, ..settings(100) });
+            // The last frame of a group is in the packet of the first one.
+            let has_last = |packet: &Packet| {
+                packet.contents.iter().any(|frame| frame.layer == group::BASE_LEVEL)
+            };
+            let starts: Vec<usize> =
+                (0..packets.len()).filter(|&i| has_last(&packets[i])).collect();
+            assert_eq!(starts, [1, 4, 34, 50]);
         }
     }
 
