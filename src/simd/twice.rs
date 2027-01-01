@@ -519,13 +519,18 @@ impl<T: Shorts> Shorts for Twice<T> {
     }
 
     #[inline(always)]
-    fn join_halves(self, other: Self) -> [Self; 2] {
-        [Twice(self.0, other.0), Twice(self.1, other.1)]
+    fn swap_neighbors(self) -> Self {
+        Twice(self.0.swap_neighbors(), self.1.swap_neighbors())
     }
 
     #[inline(always)]
-    fn arrange(self, places: &[u8; 16]) -> Self {
-        Twice(self.0.arrange(places), self.1.arrange(places))
+    fn reverse_bytes(self) -> Self {
+        Twice(self.0.reverse_bytes(), self.1.reverse_bytes())
+    }
+
+    #[inline(always)]
+    fn join_halves(self, other: Self) -> [Self; 2] {
+        [Twice(self.0, other.0), Twice(self.1, other.1)]
     }
 
     #[inline(always)]
@@ -562,6 +567,11 @@ impl<T: Bytes> Bytes for Twice<T> {
     #[inline(always)]
     fn pack([first, second]: [Self::Shorts; 2]) -> Self {
         Twice(T::pack([first.0, second.0]), T::pack([first.1, second.1]))
+    }
+
+    #[inline(always)]
+    fn to_shorts(self) -> Self::Shorts {
+        Twice(self.0.to_shorts(), self.1.to_shorts())
     }
 
     #[inline(always)]

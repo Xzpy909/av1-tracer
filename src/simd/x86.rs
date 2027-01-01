@@ -2,8 +2,7 @@
 #![allow(unsafe_code)]
 
 use super::{
-    first, first_mut, Aligned, BlockLines, Floats, Ints, Mask, Rows, RowsMut, Short, Shorts, Simd,
-    Twice,
+    first, first_mut, Aligned, Floats, Ints, Mask, Rows, RowsMut, Short, Shorts, Simd, Twice,
 };
 use std::arch::x86_64::*;
 use std::ops::{Add, Mul, Neg, Sub};
@@ -423,9 +422,17 @@ macro_rules! shorts {
         others: $shift:ident, $shift_unsigned:ident, $abs:ident, $negate_with:ident,
         masks: $above:ident, $and:ident, $replace:ident, $is_zero:ident,
         order: $slide:ident, $low:ident, $high:ident, $shuffle_ints:ident, $join_halves:ident,
-        arrange: $shuffle:ident, $repeat:ident,
+        bytes: $shuffle:ident, $repeat:ident,
         multiply: $multiply:ident, $multiply_high:ident, $multiply_low:ident,
     })*) => {$(
+        impl $shorts {
+            /// Takes the bytes at these places, in each part with 128 bits.
+            #[inline(always)]
+            fn move_bytes(self, places: &[u8; 16]) -> Self {
+                run!($shorts($shuffle(self.0, $repeat(_mm_loadu_si128(places.as_ptr().cast())))))
+            }
+        }
+
         impl Shorts for $shorts {
             type Ints = $ints;
 
@@ -552,13 +559,18 @@ macro_rules! shorts {
             }
 
             #[inline(always)]
-            fn join_halves(self, other: Self) -> [Self; 2] {
-                $join_halves(self, other)
+            fn swap_neighbors(self) -> Self {
+                self.move_bytes(&[2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13])
             }
 
             #[inline(always)]
-            fn arrange(self, places: &[u8; 16]) -> Self {
-                run!($shorts($shuffle(self.0, $repeat(_mm_loadu_si128(places.as_ptr().cast())))))
+            fn reverse_bytes(self) -> Self {
+                self.move_bytes(&[7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8])
+            }
+
+            #[inline(always)]
+            fn join_halves(self, other: Self) -> [Self; 2] {
+                $join_halves(self, other)
             }
 
             #[inline(always)]
@@ -581,7 +593,7 @@ shorts! {
         others: _mm_sra_epi16, _mm_srl_epi16, _mm_abs_epi16, negate_with8,
         masks: is_short_above8, _mm_and_si128, replace_shorts8, is_zero8,
         order: slide8, _mm_unpacklo_epi16, _mm_unpackhi_epi16, _mm_shuffle_epi32, join_halves8,
-        arrange: _mm_shuffle_epi8, same8,
+        bytes: _mm_shuffle_epi8, same8,
         multiply: _mm_madd_epi16, _mm_mulhrs_epi16, _mm_mullo_epi16,
     }
     Shorts16, Ints8 {
@@ -591,7 +603,7 @@ shorts! {
         others: _mm256_sra_epi16, _mm256_srl_epi16, _mm256_abs_epi16, negate_with16,
         masks: is_short_above16, _mm256_and_si256, replace_shorts16, is_zero16,
         order: slide16, _mm256_unpacklo_epi16, _mm256_unpackhi_epi16, _mm256_shuffle_epi32, join_halves16,
-        arrange: _mm256_shuffle_epi8, _mm256_broadcastsi128_si256,
+        bytes: _mm256_shuffle_epi8, _mm256_broadcastsi128_si256,
         multiply: _mm256_madd_epi16, _mm256_mulhrs_epi16, _mm256_mullo_epi16,
     }
     Shorts32, Ints16 {
@@ -601,7 +613,7 @@ shorts! {
         others: _mm512_sra_epi16, _mm512_srl_epi16, _mm512_abs_epi16, negate_with32,
         masks: is_short_above32, _mm512_and_si512, replace_shorts32, is_zero32,
         order: slide32, _mm512_unpacklo_epi16, _mm512_unpackhi_epi16, _mm512_shuffle_epi32, join_halves32,
-        arrange: _mm512_shuffle_epi8, _mm512_broadcast_i32x4,
+        bytes: _mm512_shuffle_epi8, _mm512_broadcast_i32x4,
         multiply: _mm512_madd_epi16, _mm512_mulhrs_epi16, _mm512_mullo_epi16,
     }
 }
@@ -616,7 +628,7 @@ macro_rules! instructions {
         half: $load_half:ident, $from_signed:ident, $from_unsigned:ident, $to_floats:ident,
         shorts: $load_shorts:ident, $load_rows:ident, $load_parts:ident, $sum_bytes:ident,
         narrow: $shorts_from_ints:ident, $spread:ident, $gather:ident,
-        $(special: $look_up:ident, $add_up_lines:ident,)?
+        $(special: $look_up:ident,)?
         repeat_bytes: $repeat_bytes:ident,
         rows: $bytes:ident, $repeat_byte:ident, $load_bytes:ident,
         bytes: $block:ty, $load_block:ident, $find_closest:ident,
@@ -632,18 +644,6 @@ macro_rules! instructions {
                 #[inline(always)]
                 fn look_up(self, table: &[u8; 257], places: $shorts) -> $shorts {
                     $look_up(table, places)
-                }
-
-                const ADDS_UP_LINES: bool = true;
-
-                #[inline(always)]
-                fn add_up_lines<T: Short, const N: usize>(
-                    self,
-                    block: Rows<T, 8>,
-                    shift: u32,
-                    lines: &[BlockLines; N],
-                ) -> [$ints; N] {
-                    $add_up_lines(block, shift, lines)
                 }
             )?
             type Floats = $floats;
@@ -871,7 +871,7 @@ instructions! {
         half: _mm256_loadu_si256, _mm512_cvtepi16_epi32, _mm512_cvtepu16_epi32, _mm512_cvtepi32_ps,
         shorts: load_shorts32, load_rows32, load_parts32, sum_bytes32,
         narrow: shorts32_from_ints, spread32, gather32,
-        special: look_up32, add_up_lines32,
+        special: look_up32,
         repeat_bytes: repeat_bytes32,
         rows: Bytes64, repeat64, load64,
         bytes: [__m256i; 4], load_block32, find_closest32,
@@ -1228,49 +1228,6 @@ fn look_up32(table: &[u8; 257], places: Shorts32) -> Shorts32 {
         let high = _mm512_permutex2var_epi8(load(&parts[2]), places, load(&parts[3]));
         Shorts32(_mm512_mask_blend_epi8(_mm512_movepi8_mask(places), low, high))
     })
-}
-
-/// See [`Simd::add_up_lines`]. An instruction moves any bytes, and another one adds up 4 products.
-#[inline(always)]
-fn add_up_lines32<T: Short, const N: usize>(
-    block: Rows<T, 8>,
-    shift: u32,
-    lines: &[BlockLines; N],
-) -> [Ints16; N] {
-    let samples = if T::IS_BYTE {
-        let mut pairs = [run!(_mm_setzero_si128()); 4];
-        for (i, pair) in pairs.iter_mut().enumerate() {
-            let (above, below) = (block.row(2 * i).as_ptr(), block.row(2 * i + 1).as_ptr());
-            *pair = run! {
-                let (above, below) =
-                    (_mm_loadl_epi64(above.cast()), _mm_loadl_epi64(below.cast()));
-                _mm_unpacklo_epi64(above, below)
-            };
-        }
-        let [a, b, c, d] = pairs;
-        join16(join8(Shorts8(a), Shorts8(b)), join8(Shorts8(c), Shorts8(d))).0
-    } else {
-        let above = load_parts32(&[block.row(0), block.row(1), block.row(2), block.row(3)]);
-        let below = load_parts32(&[block.row(4), block.row(5), block.row(6), block.row(7)]);
-        let (above, below) = (above.shift_right_unsigned(shift), below.shift_right_unsigned(shift));
-        // The result has rows from both halves in turns.
-        run! {
-            let rows = _mm512_packus_epi16(above.0, below.0);
-            _mm512_permutexvar_epi64(_mm512_set_epi64(7, 5, 3, 1, 6, 4, 2, 0), rows)
-        }
-    };
-    let mut sums = [Ints16(samples); N];
-    for (sums, lines) in sums.iter_mut().zip(lines) {
-        sums.0 = run!(_mm512_loadu_si512(lines.start.as_ptr().cast()));
-        for i in 0..2 {
-            sums.0 = run! {
-                let places = _mm512_loadu_si512(lines.places[i].as_ptr().cast());
-                let exists = _mm512_loadu_si512(lines.exists[i].as_ptr().cast());
-                _mm512_dpbusd_epi32(sums.0, _mm512_permutexvar_epi8(places, samples), exists)
-            };
-        }
-    }
-    sums
 }
 
 /// See [`Shorts::join_halves`].

@@ -4,8 +4,8 @@ use super::Filters;
 use crate::block::flag;
 use crate::encode::quality::{BIT_PRICE, WEIGHT_SIZE};
 use crate::filter::cdef::{
-    add_blocks, add_primary, add_secondary, change, find_directions, mark_outside, neighbors,
-    Block, CodedFrame, Constraint, Filter, Kernel, CLARITIES,
+    add_blocks, add_primary, add_secondary, change, find_directions, neighbors, Block, CodedFrame,
+    Constraint, Filter, Kernel, CLARITIES, REACH,
 };
 use crate::grid::Grid;
 use crate::header::{Cdef, CdefStrength, FrameHeader};
@@ -23,6 +23,10 @@ const COLOR: [(u8, u8); 6] = [(0, 0), (0, 4), (3, 0), (3, 4), (14, 0), (15, 2)];
 /// out.
 const USUAL_COLOR: [(u8, u8); LUMA.len()] =
     [(0, 0), (0, 1), (0, 1), (0, 1), (1, 0), (0, 1), (1, 0), (1, 1), (3, 1)];
+
+/// Stands for samples outside of the frame. It is so different from all others that it has no
+/// influence on them. With a sign it is below all of them, and without one it is above.
+const OUTSIDE: u16 = 0x8000;
 
 /// The errors of 64x64 areas after filtering them with each strength, for luma and color. Each entry
 /// has the errors of all areas.
@@ -80,7 +84,8 @@ struct PlaneFilters {
 
 impl PlaneFilters {
     fn new(frame: &CodedFrame, plane: usize) -> Self {
-        let filter = |strength| Filter::new(frame, plane, to_header(strength));
+        let filter =
+            |strength| Filter::new(frame.sequence, frame.header, plane, to_header(strength));
         PlaneFilters {
             along: filter((1, 0)),
             kernels: std::array::from_fn(|clarity| {
@@ -103,7 +108,7 @@ impl Filters<'_> {
         let (rows, columns) = (size.mi_rows.div_ceil(16), size.mi_cols.div_ceil(16));
         let mut choices = Grid::new(0..rows, 0..columns, -1);
         let frame = self.frame(header, &choices);
-        mark_outside(&frame, 0..size.mi_rows * 4, planes);
+        mark_outside(&frame, planes);
         let planes = &*planes;
         let filters = (0..planes.len()).map(|plane| PlaneFilters::new(&frame, plane));
         let filters: Vec<PlaneFilters> = filters.collect();
@@ -114,7 +119,7 @@ impl Filters<'_> {
             for column in 0..columns {
                 blocks.clear();
                 for row in (row * 16..size.mi_rows.min(row * 16 + 16)).step_by(2) {
-                    add_blocks(&frame, row, column * 16, &mut blocks);
+                    add_blocks(&frame, row, column * 16, 0, &mut blocks);
                 }
                 if !blocks.is_empty() {
                     areas.push((row, column));
@@ -225,6 +230,25 @@ impl Filters<'_> {
         }
         for (errors, sums) in errors.iter_mut().zip(sums) {
             errors.iter_mut().zip(sums).for_each(|(errors, sum)| errors.push(sum));
+        }
+    }
+}
+
+/// Marks the samples around a frame, as far as the filter looks.
+fn mark_outside(frame: &CodedFrame, planes: &mut [Grid<u16>]) {
+    let size = &frame.header.size;
+    for (plane, samples) in planes.iter_mut().enumerate() {
+        let (shift_x, shift_y) = frame.shifts(plane);
+        let (width, height) = ((size.mi_cols * 4) >> shift_x, (size.mi_rows * 4) >> shift_y);
+        for i in 0..height + 2 * REACH {
+            let start = samples.index(i.wrapping_sub(REACH), 0) - REACH;
+            let row = &mut samples.data_mut()[start..][..width + 2 * REACH];
+            if (REACH..REACH + height).contains(&i) {
+                row[..REACH].fill(OUTSIDE);
+                row[REACH + width..].fill(OUTSIDE);
+            } else {
+                row.fill(OUTSIDE);
+            }
         }
     }
 }
@@ -498,8 +522,31 @@ fn choose_strengths(errors: &Errors, knows_color: bool) -> (Cdef, Vec<usize>) {
 mod tests {
     use super::*;
     use crate::encode::tests::Random;
-    use crate::filter::cdef::tests::{slow_filter, surroundings, PLACE, STRIDE};
+    use crate::filter::cdef::tests::slow_filter;
     use crate::simd::with_all_vectors;
+
+    /// The distance between rows of the samples for a test.
+    const STRIDE: usize = 20;
+    /// Where the block starts in them.
+    const PLACE: usize = 3 * STRIDE + 3;
+
+    /// Samples in and around a block, some of them outside of the frame.
+    fn surroundings(bit_depth: u8, random: &mut Random) -> Vec<u16> {
+        let max = (1 << bit_depth) - 1;
+        // Differences of all sizes are likely.
+        let (start, range) = (random.below(max), [4, 40, max][random.below(3)]);
+        let mut sample = || (start + random.below(range + 1)).min(max) as u16;
+        let mut samples: Vec<u16> = (0..14 * STRIDE).map(|_| sample()).collect();
+        for (row, samples) in samples.chunks_mut(STRIDE).enumerate() {
+            if start % 3 == 0 && row < 3 {
+                samples.fill(OUTSIDE);
+            }
+            if start % 5 == 0 {
+                samples[..3].fill(OUTSIDE);
+            }
+        }
+        samples
+    }
 
     /// The results are the same as with one strength after the other.
     #[test]
@@ -522,7 +569,10 @@ mod tests {
                 let (mut samples, mut squares, mut error) = (0, 0, 0);
                 for (y, x) in (0..height).flat_map(|y| (0..W).map(move |x| (y, x))) {
                     let place = PLACE + y * STRIDE + x;
-                    let sample = slow_filter(&kernel(strength), direction, input.0, place);
+                    let sample = slow_filter(&kernel(strength), direction, |y, x| {
+                        let place = place.wrapping_add_signed(y * STRIDE as isize + x);
+                        Some(input.0[place]).filter(|&sample| sample != OUTSIDE)
+                    });
                     let sample = i32::from(sample);
                     samples += sample;
                     squares += sample * sample;

@@ -60,12 +60,11 @@ pub(crate) trait Simd: Copy {
     const LANES: usize;
     /// Whether numbers that do not fit into a byte become 0 or 255 if they are stored as bytes.
     const LIMITS_BYTES: bool;
-    /// Whether the compiler has to find the instructions. [`Shorts::arrange`] is slow then.
+    /// Whether the compiler has to find the instructions. Moving numbers inside of vectors is slow
+    /// then.
     const IS_PORTABLE: bool;
     /// Whether there is [`look_up`](Self::look_up).
     const CAN_LOOK_UP: bool = false;
-    /// Whether there are instructions for [`add_up_lines`](Self::add_up_lines).
-    const ADDS_UP_LINES: bool = false;
     type Floats: Floats<Ints = Self::Ints>;
     type Ints: Ints<Shorts = Self::Shorts, Mask = Self::Mask>;
     type Shorts: Shorts<Ints = Self::Ints>;
@@ -155,17 +154,6 @@ pub(crate) trait Simd: Copy {
         panic!("there is no instruction for this");
     }
 
-    /// Adds up samples of a block along lines. They are divided by a power of two before, so that a
-    /// byte has room for them, and 128 is taken away from each.
-    fn add_up_lines<T: Short, const N: usize>(
-        self,
-        _block: Rows<T, 8>,
-        _shift: u32,
-        _lines: &[BlockLines; N],
-    ) -> [Self::Ints; N] {
-        panic!("there is no instruction for this");
-    }
-
     fn load_block(self, rows: Rows<u8, 8>) -> Self::Block;
     /// Compares a block with 8 others, which start next to each other. Returns the lowest sum of a
     /// price and the absolute differences, and the first place that has it. Sums do not get larger
@@ -193,32 +181,6 @@ pub(crate) trait Simd: Copy {
         others: [Rows<u8, W>; 4],
         height: usize,
     ) -> [u32; 4];
-}
-
-/// Up to 16 lines through a block of 8x8 samples, for [`Simd::add_up_lines`].
-pub(crate) struct BlockLines {
-    /// Where the first 4 samples of each line are in the block, and the other ones. The last array
-    /// has 1 for those that exist, and 0 for the others.
-    places: [[u8; 64]; 2],
-    exists: [[i8; 64]; 2],
-    /// -128 for each sample
-    start: [i32; 16],
-}
-
-impl BlockLines {
-    /// Makes lines that have no samples yet.
-    pub const EMPTY: Self =
-        BlockLines { places: [[0; 64]; 2], exists: [[0; 64]; 2], start: [0; 16] };
-
-    /// Adds a sample to a line. Returns how many it has then.
-    pub const fn add(&mut self, line: usize, (row, column): (usize, usize)) -> i32 {
-        let count = (-self.start[line] / 128) as usize;
-        let i = 4 * line + count % 4;
-        self.places[count / 4][i] = (8 * row + column) as u8;
-        self.exists[count / 4][i] = 1;
-        self.start[line] -= 128;
-        count as i32 + 1
-    }
 }
 
 /// `Simd::LANES` floating point numbers.
@@ -353,11 +315,12 @@ pub(crate) trait Shorts: Copy + Add<Output = Self> + Sub<Output = Self> {
     fn interleave(self, other: Self) -> [Self; 2];
     /// Exchanges the first 4 numbers of each part with 128 bits and the last 4.
     fn swap_halves(self) -> Self;
+    /// Exchanges the two numbers of each pair.
+    fn swap_neighbors(self) -> Self;
+    /// Reverses the order of the 8 bytes in each group of 4 numbers.
+    fn reverse_bytes(self) -> Self;
     /// Makes a vector of the first halves of both, and one of the second halves. They have 256 bits.
     fn join_halves(self, other: Self) -> [Self; 2];
-    /// Takes the bytes at these places, in each part with 128 bits. Those with the upper bit set give
-    /// zeros. [`arrange`] helps to make the places.
-    fn arrange(self, places: &[u8; 16]) -> Self;
     /// Multiplies the numbers of both vectors, and adds the products of neighbors.
     fn multiply_pairs(self, other: Self) -> Self::Ints;
     /// Multiplies the numbers of both vectors, divides by 2^15, and rounds.
@@ -372,6 +335,8 @@ pub(crate) trait Bytes: Copy + Add<Output = Self> + Sub<Output = Self> {
     /// Turns two vectors into one, for those that [`mix`](Self::mix) gives. Numbers that need more
     /// than 8 bits become the closest one that does not.
     fn pack(values: [Self::Shorts; 2]) -> Self;
+    /// Each pair of bytes as one number, whose lower bits are the first byte.
+    fn to_shorts(self) -> Self::Shorts;
     /// Stores as many of the first bytes as there is room for. This is a multiple of 4.
     fn store_start<T: Short>(self, output: &mut [T]);
     /// Stores several rows, see [`Simd::load_rows_of_bytes`].
@@ -405,22 +370,6 @@ pub(crate) trait Bytes: Copy + Add<Output = Self> + Sub<Output = Self> {
     /// Multiplies the numbers of both vectors with a factor each, and adds the products. The results
     /// are in an order that only [`pack`](Self::pack) knows.
     fn mix(self, other: Self, factors: [u8; 2]) -> [Self::Shorts; 2];
-}
-
-/// The places of bytes for [`Shorts::arrange`]: result `i` is the number at `start + step * i`, or
-/// zero if there is none.
-pub(crate) const fn arrange(start: isize, step: isize) -> [u8; 16] {
-    let mut places = [0x80; 16];
-    let mut i = 0;
-    while i < 8 {
-        let place = start + step * i as isize;
-        if place >= 0 && place < 8 {
-            places[2 * i] = 2 * place as u8;
-            places[2 * i + 1] = 2 * place as u8 + 1;
-        }
-        i += 1;
-    }
-    places
 }
 
 /// Numbers in memory that become `i16` in vectors. Those with 16 bits stay as they are, so `u16` can

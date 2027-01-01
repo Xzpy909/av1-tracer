@@ -255,8 +255,8 @@ faster, and reading once more:
   lines. Each of these has its own strength.
 - **Overlapping blocks:** Vectors mix the edges of a block with the predictions of its neighbors.
 - **Directional filter and restoration:** They work right in the picture, without memory of their own.
-  The Wiener filter needs half of the multiplications with 10 bits, and the directions are found with
-  a few instructions of AVX-512.
+  The search for directions takes 8 blocks at once, and the Wiener filter needs half of the
+  multiplications with 10 bits.
 - **Rows of blocks:** Each one is drawn as soon as it is read, if there is more than one thread or
   only one picture. So nothing has to be kept for the whole frame.
 - **Film grain:** All of it uses vectors now. This step is faster than in dav1d.

@@ -11,7 +11,7 @@ use super::plan::Plan;
 use super::quality::FrameQuality;
 use crate::block::{flag, BlockInfo, TxSize};
 use crate::cdf::Cdfs;
-use crate::filter::cdef::{filter_directions, CodedBlocks, CodedFrame, REACH};
+use crate::filter::cdef::{filter_directions, CodedBlocks, CodedFrame, DirectionFilters, REACH};
 use crate::filter::deblock::Blocks;
 use crate::grid::{split_into_bands, Grid, GridMut};
 use crate::header::{FrameHeader, FrameSize, SequenceHeader};
@@ -167,11 +167,12 @@ impl Filters<'_> {
         inputs: &[Grid<u16>],
     ) -> Vec<Grid<u16>> {
         let frame = self.frame(header, cdef);
+        let filters = DirectionFilters::new(self.sequence, header);
         let mut outputs: Vec<_> =
             self.source.iter().map(|plane| Grid::new(plane.rows(), plane.columns(), 0)).collect();
         self.change_bands(&mut outputs, 0, |i, outputs| {
             let rows = i * BAND * 4..((i + 1) * BAND).min(header.size.mi_rows) * 4;
-            filter_directions(&frame, rows, inputs, outputs, false);
+            filter_directions(&frame, &filters, rows, inputs, outputs, false);
         });
         outputs
     }
@@ -184,6 +185,7 @@ impl Filters<'_> {
         planes: &mut [Grid<u16>],
     ) {
         let frame = self.frame(header, cdef);
+        let filters = DirectionFilters::new(self.sequence, header);
         // The filter also looks at rows that belong to the bands next to its own. These are the last
         // rows of each band and the first ones of the next, before any of them changes.
         let bands = self.grids.blocks.rows().end.div_ceil(BAND);
@@ -207,7 +209,7 @@ impl Filters<'_> {
             };
             let inputs: Vec<Grid<u16>> = planes.iter().zip(&edges).map(copy).collect();
             let rows = i * BAND * 4..((i + 1) * BAND).min(header.size.mi_rows) * 4;
-            filter_directions(&frame, rows, &inputs, planes, true);
+            filter_directions(&frame, &filters, rows, &inputs, planes, true);
         });
     }
 

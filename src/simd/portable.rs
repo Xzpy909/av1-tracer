@@ -561,6 +561,14 @@ impl<const L: usize> Bytes for Vector<[i8; 4], L> {
     }
 
     #[inline(always)]
+    fn to_shorts(self) -> Self::Shorts {
+        vector!(|i| {
+            let [a, b, c, d] = self.0[i].map(|byte| byte as u8);
+            [i16::from_le_bytes([a, b]), i16::from_le_bytes([c, d])]
+        })
+    }
+
+    #[inline(always)]
     fn store_start<T: Short>(self, output: &mut [T]) {
         assert!(output.len() <= 4 * L);
         for (output, &value) in output.iter_mut().zip(self.0.as_flattened()) {
@@ -884,6 +892,19 @@ impl<const L: usize> Shorts for Vector<[i16; 2], L> {
     }
 
     #[inline(always)]
+    fn swap_neighbors(self) -> Self {
+        vector!(|i| [self.0[i][1], self.0[i][0]])
+    }
+
+    #[inline(always)]
+    fn reverse_bytes(self) -> Self {
+        vector!(|i| {
+            let [first, second] = self.0[i ^ 1];
+            [second.swap_bytes(), first.swap_bytes()]
+        })
+    }
+
+    #[inline(always)]
     fn join_halves(self, other: Self) -> [Self; 2] {
         let mut results = [[[0; 2]; L]; 2];
         for (result, start) in results.iter_mut().zip([0, L / 2]) {
@@ -891,26 +912,6 @@ impl<const L: usize> Shorts for Vector<[i16; 2], L> {
             result[L / 2..].copy_from_slice(&other.0[start..][..L / 2]);
         }
         results.map(Vector)
-    }
-
-    #[inline(always)]
-    fn arrange(self, places: &[u8; 16]) -> Self {
-        let mut result = self;
-        for (part, input) in result
-            .0
-            .as_flattened_mut()
-            .chunks_exact_mut(8)
-            .zip(self.0.as_flattened().chunks_exact(8))
-        {
-            for (i, value) in part.iter_mut().enumerate() {
-                let byte = |place: u8| match place {
-                    0..16 => input[usize::from(place / 2)].to_le_bytes()[usize::from(place % 2)],
-                    _ => 0,
-                };
-                *value = i16::from_le_bytes([byte(places[2 * i]), byte(places[2 * i + 1])]);
-            }
-        }
-        result
     }
 
     #[inline(always)]
@@ -948,7 +949,7 @@ fn transpose<T: Copy + Default, const L: usize>(rows: &mut [Vector<T, L>]) {
 mod tests {
     use super::*;
     use crate::encode::tests::Random;
-    use crate::simd::{arrange, with_all_vectors};
+    use crate::simd::with_all_vectors;
 
     #[inline(always)]
     fn check_differences<S: Simd, const W: usize>(simd: S, _: [(); W]) {
@@ -1008,24 +1009,19 @@ mod tests {
     }
 
     #[inline(always)]
-    fn check_arrange<S: Simd, const L: usize>(simd: S, _: [(); L]) {
-        if 2 * S::LANES != L {
-            return;
-        }
-        let values: [i16; L] = std::array::from_fn(|i| 300 * i as i16 + 7);
-        for (start, step) in [(0, 1), (7, -1), (-3, 1), (5, 1), (0, 2), (1, 2), (2, -1)] {
-            let mut result = [1; L];
-            let arranged = simd.load_shorts::<_, L>(&values).arrange(&arrange(start, step));
-            arranged.store::<_, L>(&mut result);
-            let expected: [i16; L] = std::array::from_fn(|i| {
-                let place = start + step * (i % 8) as isize;
-                if (0..8).contains(&place) {
-                    values[i / 8 * 8 + place as usize]
-                } else {
-                    0
-                }
-            });
-            assert_eq!(result, expected, "from {start} in steps of {step}");
+    fn check_order<S: Simd, const L: usize>(simd: S, _: [(); L]) {
+        if L == 4 * S::LANES {
+            let bytes: [u8; L] = std::array::from_fn(|i| (37 * i) as u8);
+            let shorts = simd.load_bytes(&bytes).to_shorts();
+            let mut result = [0i16; L];
+            shorts.store_start(&mut result[..L / 2]);
+            shorts.swap_neighbors().store_start(&mut result[L / 2..]);
+            let pairs = bytes.as_chunks().0.iter().map(|&pair| i16::from_le_bytes(pair));
+            assert!(pairs.eq(result[..L / 2].iter().copied()));
+            assert!((0..L / 2).all(|i| result[L / 2 + i] == result[i ^ 1]));
+            shorts.reverse_bytes().store_start(&mut result[..L / 2]);
+            let reversed = result[..L / 2].iter().flat_map(|number| number.to_le_bytes());
+            assert!(reversed.eq((0..L).map(|i| bytes[i ^ 7])));
         }
     }
 
@@ -1069,10 +1065,10 @@ mod tests {
     }
 
     #[test]
-    fn numbers_are_arranged() {
-        with_all_vectors!(check_arrange([(); 8]));
-        with_all_vectors!(check_arrange([(); 16]));
-        with_all_vectors!(check_arrange([(); 32]));
+    fn order_changes() {
+        with_all_vectors!(check_order([(); 16]));
+        with_all_vectors!(check_order([(); 32]));
+        with_all_vectors!(check_order([(); 64]));
     }
 
     #[inline(always)]

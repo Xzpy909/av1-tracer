@@ -180,7 +180,7 @@ impl Offset {
         (self.y * stride as isize).wrapping_add(self.x)
     }
 
-    #[cfg(test)]
+    #[inline(always)]
     pub fn position(self) -> (isize, isize) {
         (self.y, self.x)
     }
@@ -324,6 +324,14 @@ impl<'a, T, const ARRAYS: usize> StripMut<'a, T, ARRAYS> {
             *start = start.wrapping_add(column);
         }
         RowsMut { starts, stride, height, values: PhantomData }
+    }
+
+    /// Some columns of an array.
+    #[inline(always)]
+    pub fn lines(&mut self, array: usize, column: usize, length: usize) -> LinesMut<'_, T> {
+        assert!(column <= self.width && self.width - column >= length);
+        let (start, count) = (self.starts[array].wrapping_add(column), self.height);
+        LinesMut { start, stride: self.stride, length, count, values: PhantomData }
     }
 }
 
@@ -480,7 +488,8 @@ mod tests {
         let mut strip = StripMut::new(arrays.each_mut().map(|array| (&mut array[..], 10)), 6, 2);
         strip.block::<3>(3).row(1)[2] = 1;
         strip.block::<3>(3).row(2)[0] = 2;
-        assert_eq!([arrays[0][15], arrays[1][3]], [1, 2]);
+        strip.lines(1, 4, 2).line(1)[1] = 3;
+        assert_eq!([arrays[0][15], arrays[1][3], arrays[1][15]], [1, 2, 3]);
     }
 
     #[test]
@@ -519,6 +528,12 @@ mod tests {
     #[should_panic]
     fn changed_blocks_must_be_in_the_strip() {
         StripMut::new([(&mut [0; 60], 10)], 6, 2).block::<3>(4);
+    }
+
+    #[test]
+    #[should_panic]
+    fn changed_lines_must_be_in_the_strip() {
+        StripMut::new([(&mut [0; 60], 10)], 6, 2).lines(0, 4, 3);
     }
 
     #[test]

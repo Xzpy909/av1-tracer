@@ -14,6 +14,7 @@ use crate::header::{FrameHeader, RestorationKind, SequenceHeader};
 use crate::pool::lock;
 use crate::sample::Sample;
 use crate::tile::RestorationUnit;
+use cdef::DirectionFilters;
 use deblock::Deblock;
 use restoration::Units;
 use std::ops::Range;
@@ -22,7 +23,8 @@ use std::sync::Mutex;
 /// What the filters need to know about a frame.
 pub(crate) struct FrameFilters {
     pub deblock: Deblock,
-    pub has_cdef: bool,
+    /// The directional filters, if the frame uses them.
+    pub cdef: Option<DirectionFilters>,
     /// The units for loop restoration in each plane that uses it, as far as they have been read.
     units: Mutex<Vec<Option<Units>>>,
 }
@@ -35,7 +37,7 @@ impl FrameFilters {
         });
         FrameFilters {
             deblock: Deblock::new(sequence, header),
-            has_cdef: cdef::is_used(header),
+            cdef: cdef::is_used(header).then(|| DirectionFilters::new(sequence, header)),
             units: Mutex::new(units.collect()),
         }
     }
@@ -105,12 +107,12 @@ pub(crate) fn finish_band<T: Sample>(
         true => narrow.iter_mut().map(Grid::view_mut).collect(),
         false => outputs.iter_mut().map(Grid::view_mut).collect(),
     };
-    if drawing.filters.has_cdef {
+    if let Some(filters) = &drawing.filters.cdef {
         let cdef::Region { blocks, choices } = region;
         let (sequence, header) = (&drawing.sequence, &drawing.header);
         let frame = cdef::CodedFrame { sequence, header, blocks, choices };
         let rows = picture.band_rows(band, 0);
-        cdef::filter_directions(&frame, rows, deblocked, &mut results, false);
+        cdef::filter_directions(&frame, filters, rows, deblocked, &mut results, false);
     } else {
         for (result, samples) in results.iter_mut().zip(&*deblocked) {
             let columns = result.columns();

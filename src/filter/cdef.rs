@@ -1,24 +1,22 @@
 //! The constrained directional enhancement filter (CDEF): removes noise around edges while
 //! following their direction.
 
+mod directions;
+
+pub(crate) use directions::find_directions;
+
 use crate::block::BlockSize;
 use crate::grid::Grid;
-use crate::header::{CdefStrength, FrameHeader, FrameSize, SequenceHeader};
+use crate::header::{CdefStrength, FrameHeader, SequenceHeader};
 use crate::sample::Sample;
 use crate::simd::{
-    arrange, dispatch, BlockLines, Bytes, Distances, Ints, LinesAround, LinesMut, Offset, Rows,
-    RowsMut, Short, Shorts, Simd, Strip, StripMut, Surroundings,
+    dispatch, Bytes, Distances, LinesAround, LinesMut, Offset, Rows, RowsMut, Short, Shorts, Simd,
+    Strip, StripMut, Surroundings,
 };
-use std::hint::black_box;
 use std::ops::{Add, DerefMut, Range, Sub};
 
 /// How far the filter looks, in samples.
 pub(crate) const REACH: usize = 2;
-/// Stands for samples outside of the frame. It is so different from all others that it has no
-/// influence on them. With a sign it is below all of them, and without one it is above.
-const OUTSIDE: u16 = 0x8000;
-/// How far rows are apart in the copy of an area at the edge of the frame.
-const STRIDE: usize = 64 + 2 * REACH;
 
 /// The blocks of 8x8 luma samples with coefficients, in a part of a frame. The others are not
 /// filtered. Each block has a bit, and a byte has those for 64 samples of a row.
@@ -111,142 +109,218 @@ pub(super) fn is_used(header: &FrameHeader) -> bool {
     cdef.luma.iter().chain(&cdef.chroma).any(|strength| *strength != CdefStrength::default())
 }
 
+/// The directional filters of a frame.
+pub(crate) struct DirectionFilters {
+    /// Those for luma, and those for both color planes.
+    planes: Vec<PlaneFilters>,
+    /// Whether the direction of lines is needed for blocks with each strength.
+    has_lines: [bool; 8],
+}
+
+impl DirectionFilters {
+    pub fn new(sequence: &SequenceHeader, header: &FrameHeader) -> Self {
+        let planes = 0..sequence.planes().min(2);
+        let planes: Vec<_> =
+            planes.map(|plane| PlaneFilters::new(sequence, header, plane)).collect();
+        let has_lines = |i: usize| planes.iter().any(|plane| plane.kinds[i].is_along_lines());
+        DirectionFilters { has_lines: std::array::from_fn(has_lines), planes }
+    }
+}
+
 /// Filters some rows of luma samples, and the same part of the other planes. If `is_copy` is set, the
 /// outputs already have the samples of the input. Otherwise those that stay the same are copied.
 pub(crate) fn filter_directions<T: Sample, D: DerefMut<Target = [T]>>(
     frame: &CodedFrame,
+    filters: &DirectionFilters,
     rows: Range<usize>,
     inputs: &[Grid<T>],
     outputs: &mut [Grid<T, D>],
     is_copy: bool,
 ) {
-    let cdef = &frame.header.cdef;
     let columns = frame.header.size.mi_cols;
-    // How to filter luma and color with each strength. Both color planes have the same filter.
-    let filters = [(0, cdef.luma), (1, cdef.chroma)].map(|(plane, strengths)| {
-        strengths.map(|strength| {
-            let is_used = strength != CdefStrength::default() && plane < inputs.len();
-            is_used.then(|| {
-                let filter = Filter::new(frame, plane, strength);
-                let kernels: [Kernel; CLARITIES] =
-                    std::array::from_fn(|clarity| filter.kernel_for(clarity));
-                (filter, kernels)
-            })
-        })
-    });
-    let (mut blocks, mut places) = (Vec::with_capacity(8), Vec::with_capacity(8));
+    let has_lines = |block: &Block| filters.has_lines[block.strength];
+    let mut blocks = Vec::with_capacity(columns.div_ceil(2));
     for row in (rows.start / 4..rows.end / 4).step_by(2) {
-        // Where the part of the luma plane and the others starts that still has to be copied.
-        // Copying long parts of a row at once is faster.
-        let mut waiting = [0; 2];
+        blocks.clear();
         for column in (0..columns).step_by(16) {
-            let Ok(index) = usize::try_from(frame.choices[(row / 16, column / 16)]) else {
-                continue;
+            if let Ok(strength) = usize::try_from(frame.choices[(row / 16, column / 16)]) {
+                add_blocks(frame, row, column, strength, &mut blocks);
+            }
+        }
+        for blocks in blocks.chunk_by_mut(|a, b| has_lines(a) == has_lines(b)) {
+            if has_lines(&blocks[0]) {
+                find_directions(blocks, &inputs[0], frame.sequence.info.bit_depth);
+            }
+        }
+        for (i, filters) in filters.planes.iter().enumerate() {
+            let planes = if i == 0 { 0..1 } else { 1..inputs.len() };
+            let (inputs, outputs) = (&inputs[planes.clone()], &mut outputs[planes]);
+            if !is_copy {
+                filters.copy_others(row, &blocks, inputs, outputs);
+            }
+            filters.apply(row, &blocks, inputs, outputs);
+        }
+    }
+}
+
+/// The filters for luma or for both color planes, which have the same.
+struct PlaneFilters {
+    /// For each strength in the header.
+    kinds: [Kind; 8],
+    /// For each strength and clarity. The last clarities do not exist.
+    kernels: [[Kernel; 16]; 8],
+    /// The direction of the filter for each strength and each direction of lines in a block.
+    directions: [[u8; 8]; 8],
+    shifts: (usize, usize),
+    /// The size of the plane in samples.
+    width: usize,
+    height: usize,
+}
+
+impl PlaneFilters {
+    fn new(sequence: &SequenceHeader, header: &FrameHeader, plane: usize) -> Self {
+        let strengths = if plane == 0 { &header.cdef.luma } else { &header.cdef.chroma };
+        let filters = strengths.map(|strength| Filter::new(sequence, header, plane, strength));
+        let kernels = |filter: &Filter| std::array::from_fn(|clarity| filter.kernel_for(clarity));
+        let (shifts, size) = (sequence.shifts(plane), &header.size);
+        PlaneFilters {
+            kinds: filters.each_ref().map(Filter::kind),
+            kernels: filters.each_ref().map(kernels),
+            directions: filters.each_ref().map(Filter::directions),
+            shifts,
+            width: (size.mi_cols * 4) >> shifts.0,
+            height: (size.mi_rows * 4) >> shifts.1,
+        }
+    }
+
+    fn kind(&self, block: &Block) -> Kind {
+        self.kinds[block.strength & 7]
+    }
+
+    /// The column where a block starts in this plane.
+    fn column(&self, block: &Block) -> usize {
+        block.place(self.shifts).1
+    }
+
+    /// Copies all samples of a row of blocks that stay the same. Copying long parts at once is
+    /// faster, so an area of 64 luma samples is only left out if all of its blocks are filtered.
+    fn copy_others<T: Sample, D: DerefMut<Target = [T]>>(
+        &self,
+        row: usize,
+        blocks: &[Block],
+        inputs: &[Grid<T>],
+        outputs: &mut [Grid<T, D>],
+    ) {
+        let rows = (row * 4) >> self.shifts.1..((row + 2) * 4) >> self.shifts.1;
+        let mut copy = |columns: Range<usize>| {
+            if !columns.is_empty() {
+                for (input, output) in inputs.iter().zip(&mut *outputs) {
+                    rows.clone().for_each(|row| output.copy_row(input, row, columns.clone()));
+                }
+            }
+        };
+        let (mut start, length, width) = (0, 64 >> self.shifts.0, 8 >> self.shifts.0);
+        for blocks in blocks.chunk_by(|a, b| a.column / 16 == b.column / 16) {
+            let first = self.column(&blocks[0]) / length * length;
+            let end = self.width.min(first + length);
+            if self.kind(&blocks[0]) != Kind::None && blocks.len() * width == end - first {
+                copy(start..first);
+                start = end;
+            }
+        }
+        copy(start..self.width);
+    }
+
+    /// Filters the blocks of a row.
+    fn apply<T: Sample, D: DerefMut<Target = [T]>>(
+        &self,
+        row: usize,
+        blocks: &[Block],
+        inputs: &[Grid<T>],
+        outputs: &mut [Grid<T, D>],
+    ) {
+        match (self.shifts.0, inputs, outputs) {
+            // Small blocks are filtered in both color planes at once.
+            (1, [u, v], [new_u, new_v]) => {
+                self.apply_to(row, blocks, [u, v], [new_u, new_v], [(); 4]);
+            }
+            (_, inputs, outputs) => {
+                for (input, output) in inputs.iter().zip(outputs) {
+                    self.apply_to(row, blocks, [input], [output], [(); 8]);
+                }
+            }
+        }
+    }
+
+    /// The last argument is only there for its size.
+    fn apply_to<T: Sample, D: DerefMut<Target = [T]>, const W: usize, const PLANES: usize>(
+        &self,
+        row: usize,
+        blocks: &[Block],
+        inputs: [&Grid<T>; PLANES],
+        mut outputs: [&mut Grid<T, D>; PLANES],
+        size: [(); W],
+    ) {
+        // Blocks at the edges of the frame are apart from the others, because they need more steps.
+        let first = blocks.partition_point(|block| self.column(block) == 0);
+        let last = blocks.partition_point(|block| self.column(block) + W < self.width).max(first);
+        let (y, height) = ((row * 4) >> self.shifts.1, 8 >> self.shifts.1);
+        // Blocks with less columns than rows are filtered in two parts.
+        for y in (y..y + height).step_by(W) {
+            let (edges, others) = if y == 0 || y + W == self.height {
+                ([blocks, &[]], &[][..])
+            } else {
+                ([&blocks[..first], &blocks[last..]], &blocks[first..last])
             };
-            blocks.clear();
-            add_blocks(frame, row, column, &mut blocks);
-            if cdef.luma[index].primary > 0 || cdef.chroma[index].primary > 0 {
-                find_directions(&mut blocks, &inputs[0], frame.sequence.info.bit_depth);
+            let place = inputs[0].index(y, 0);
+            let inputs = inputs.map(|input| (input.data(), input.stride()));
+            let mut outputs = outputs.each_mut().map(|output| {
+                let stride = output.stride();
+                (output.tail_mut(y, 0), stride)
+            });
+            if edges.iter().any(|blocks| !blocks.is_empty()) {
+                let outputs = outputs.each_mut().map(|(output, stride)| (&mut output[..], *stride));
+                filter_edges(self, y, edges, inputs, place, outputs, size);
             }
-            for (is_chroma, filters) in filters.iter().enumerate() {
-                let Some((filter, kernels)) = &filters[index] else { continue };
-                places.clear();
-                let all = blocks.iter().map(|block| filter.place(block));
-                places.extend(all.filter(|place| kernels[place.kernel].is_used()));
-                if places.is_empty() {
-                    continue;
-                }
-                let planes = planes(is_chroma, inputs.len());
-                let (inputs, outputs) = (&inputs[planes.clone()], &mut outputs[planes]);
-                if !is_copy {
-                    // Unless all blocks here are filtered, the area is copied too.
-                    let end = columns.min(column + 16);
-                    let is_full = places.len() == (end - column) / 2;
-                    let copied = waiting[is_chroma]..if is_full { column } else { end };
-                    copy_blocks(inputs, outputs, row, copied, filter.shifts);
-                    waiting[is_chroma] = end;
-                }
-                let y = (row * 4) >> filter.shifts.1;
-                filter.apply(y, &mut places, kernels, inputs, outputs);
-            }
-        }
-        if !is_copy {
-            for (is_chroma, waiting) in waiting.into_iter().enumerate() {
-                let (planes, shifts) = (planes(is_chroma, inputs.len()), frame.shifts(is_chroma));
-                let (inputs, outputs) = (&inputs[planes.clone()], &mut outputs[planes]);
-                copy_blocks(inputs, outputs, row, waiting..columns, shifts);
-            }
+            filter_row(self, others, inputs, place, outputs, size);
         }
     }
 }
 
-/// The luma plane, or all others.
-fn planes(is_chroma: usize, count: usize) -> Range<usize> {
-    if is_chroma > 0 {
-        1..count
-    } else {
-        0..1
-    }
+/// Which samples have an influence in a filter.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    None,
+    /// Only those above, below and next to a sample.
+    Across,
+    /// Only those along the lines in a block.
+    Along,
+    /// Those along the lines, and those in the directions between these and the ones across them.
+    Both,
 }
 
-/// Copies a row of blocks with 8x8 luma samples. The position is in units of 4 luma samples.
-fn copy_blocks<T: Sample, D: DerefMut<Target = [T]>>(
-    inputs: &[Grid<T>],
-    outputs: &mut [Grid<T, D>],
-    row: usize,
-    columns: Range<usize>,
-    (shift_x, shift_y): (usize, usize),
-) {
-    if columns.is_empty() {
-        return;
-    }
-    let columns = (columns.start * 4) >> shift_x..(columns.end * 4) >> shift_x;
-    for (input, output) in inputs.iter().zip(outputs) {
-        for row in (row * 4) >> shift_y..((row + 2) * 4) >> shift_y {
-            output.copy_row(input, row, columns.clone());
-        }
+impl Kind {
+    fn is_along_lines(self) -> bool {
+        matches!(self, Kind::Along | Kind::Both)
     }
 }
 
 /// Collects the blocks of 8x8 luma samples in a row that the filter does not leave out. The
-/// position is in units of 4 luma samples. The row ends with an area of 64x64 samples.
-pub(crate) fn add_blocks(frame: &CodedFrame, row: usize, column: usize, blocks: &mut Vec<Block>) {
+/// position is in units of 4 luma samples. The row ends with an area of 64x64 samples, in which all
+/// blocks have the same strength.
+pub(crate) fn add_blocks(
+    frame: &CodedFrame,
+    row: usize,
+    column: usize,
+    strength: usize,
+    blocks: &mut Vec<Block>,
+) {
     let count = (frame.header.size.mi_cols - column).div_ceil(2).min(8);
     let mut bits = frame.blocks.0[(row / 2, column / 16)] & (0xff >> (8 - count));
     while bits != 0 {
         let column = column + 2 * bits.trailing_zeros() as usize;
-        blocks.push(Block { row, column, direction: 0, clarity: 0 });
+        blocks.push(Block::new(row, column, strength));
         bits &= bits - 1;
-    }
-}
-
-/// Marks the samples around the frame, as far as they are close to some rows of luma samples.
-pub(crate) fn mark_outside(frame: &CodedFrame, rows: Range<usize>, planes: &mut [Grid<u16>]) {
-    for (plane, samples) in planes.iter_mut().enumerate() {
-        mark_outside_plane(samples, rows.clone(), &frame.header.size, frame.shifts(plane));
-    }
-}
-
-fn mark_outside_plane(
-    samples: &mut Grid<u16>,
-    rows: Range<usize>,
-    size: &FrameSize,
-    (shift_x, shift_y): (usize, usize),
-) {
-    let width = (size.mi_cols * 4) >> shift_x;
-    let height = (size.mi_rows * 4) >> shift_y;
-    let rows = rows.start >> shift_y..rows.end >> shift_y;
-    let stride = samples.stride();
-    for i in 0..rows.len() + 2 * REACH {
-        let start = samples.index(rows.start.wrapping_sub(REACH).wrapping_add(i), 0);
-        let row = &mut samples.data_mut()[start - REACH..][..width + 2 * REACH];
-        debug_assert!(row.len() <= stride);
-        if (rows.start + i).wrapping_sub(REACH) < height {
-            row[..REACH].fill(OUTSIDE);
-            row[REACH + width..].fill(OUTSIDE);
-        } else {
-            row.fill(OUTSIDE);
-        }
     }
 }
 
@@ -259,449 +333,80 @@ pub(crate) struct Block {
     direction: usize,
     /// How clear the direction is, in a few steps. This is 0 if there is none.
     pub clarity: usize,
+    /// Which of the strengths in the header it has.
+    strength: usize,
 }
 
 /// One more than the largest value of `Block::clarity`.
 pub(crate) const CLARITIES: usize = 14;
 
 impl Block {
+    /// A block whose direction is not known yet. The position is in units of 4 luma samples.
+    fn new(row: usize, column: usize, strength: usize) -> Self {
+        Block { row, column, direction: 0, clarity: 0, strength }
+    }
+
     /// The position in a plane, in samples.
     pub fn place(&self, (shift_x, shift_y): (usize, usize)) -> (usize, usize) {
         ((self.row * 4) >> shift_y, (self.column * 4) >> shift_x)
     }
-}
 
-dispatch! {
-    /// Finds the direction of lines in blocks.
-    pub(crate) fn find_directions[T: Sample](
-        blocks: &mut [Block],
-        luma: &Grid<T>,
-        bit_depth: u8,
-    ) = find_best_directions;
-}
-
-#[inline(always)]
-fn find_best_directions<S: Simd, T: Sample>(
-    simd: S,
-    blocks: &mut [Block],
-    luma: &Grid<T>,
-    bit_depth: u8,
-) {
-    for block in blocks {
-        let (y, x) = block.place((0, 0));
-        let samples = Rows::new((luma.tail(y, x), luma.stride()), 8);
-        let costs = compare_directions(simd, samples, bit_depth - 8);
-        // The first one of the highest costs. The direction is put below the cost, so that this
-        // needs no branches. They would be hard to predict, and have to wait for the costs.
-        let numbers: [i64; 8] = std::array::from_fn(|i| i64::from(costs[i]) << 3 | (7 - i as i64));
-        let best = numbers.into_iter().fold(i64::MIN, i64::max);
-        block.direction = 7 - (best & 7) as usize;
-        let variance = (costs[block.direction] - costs[(block.direction + 4) & 7]) as u32 >> 10;
-        let log2 = (variance >> 6 | 1).ilog2() as usize;
-        block.clarity = (1 + log2).min(CLARITIES - 1) * usize::from(variance > 0);
+    /// Its luma samples, and those to the right if there are more columns.
+    fn samples<'a, T, const W: usize>(&self, luma: &'a Grid<T>) -> Rows<'a, T, W>
+    where
+        T: Copy,
+    {
+        let (y, x) = self.place((0, 0));
+        Rows::new((luma.tail(y, x), luma.stride()), 8)
     }
 }
 
-/// Adds up the samples along the lines in each direction. The more the sums differ from the gray in
-/// the middle, the more similar the samples on each line are.
-#[inline(always)]
-fn compare_directions<S: Simd, T: Sample>(simd: S, samples: Rows<T, 8>, shift: u8) -> [i32; 8] {
-    if S::ADDS_UP_LINES {
-        compare_lines(simd, samples, shift)
-    } else if !S::IS_PORTABLE {
-        compare_with_vectors(simd, samples, shift)
-    } else {
-        compare_in_memory(samples, shift)
-    }
-}
-
-/// The number of the line that a sample lies on, for each direction.
-const fn line_through(direction: usize, (y, x): (usize, usize)) -> usize {
-    match direction {
-        0 => y + x,
-        1 => y + x / 2,
-        2 => y,
-        3 => 3 + y - x / 2,
-        4 => 7 + y - x,
-        5 => 3 - y / 2 + x,
-        6 => x,
-        _ => y / 2 + x,
-    }
-}
-
-/// The lines for [`compare_lines`], in groups of 16, and the factors for the squares of their sums.
-const LINES: ([BlockLines; 6], [[i32; 16]; 3]) = {
-    /// The direction of each 4 lines in a group, and which pair of them is the first. A pair has the
-    /// same number of samples on both lines, because these have the same distance from the middle.
-    const PARTS: [[(usize, usize); 4]; 6] = [
-        [(1, 0), (3, 0), (5, 0), (7, 0)],
-        [(0, 0), (4, 0), (0, 2), (4, 2)],
-        [(1, 4), (3, 4), (5, 4), (7, 4)],
-        [(1, 2), (3, 2), (5, 2), (7, 2)],
-        [(0, 4), (4, 4), (0, 6), (4, 6)],
-        [(2, 0), (6, 0), (2, 2), (6, 2)],
-    ];
-    let (mut groups, mut factors) = ([const { BlockLines::EMPTY }; 6], [[0; 16]; 3]);
-    let mut i = 0;
-    while i < 6 * 4 * 4 {
-        let (group, part) = (i / 16, i / 4 % 4);
-        let (direction, pair) = PARTS[group][part];
-        let last = match direction {
-            0 | 4 => 14,
-            2 | 6 => 7,
-            _ => 10,
-        };
-        let pair = pair + i % 4 / 2;
-        let line = if i % 2 == 0 { pair } else { last - pair };
-        let mut place = 0;
-        // The line in the middle can be alone.
-        while place < 64 && (i % 2 == 0 || line != pair) {
-            let sample = (place / 8, place % 8);
-            if line_through(direction, sample) == line {
-                let count = groups[group].add(i % 16, sample);
-                factors[group % 3][part * 4 + group / 3 * 2 + i % 4 / 2] = 840 / count;
-            }
-            place += 1;
-        }
-        i += 1;
-    }
-    (groups, factors)
-};
-
-/// Lets one instruction move all samples of 16 lines next to each other, and another one add them
-/// up. `LINES` has their order.
-#[inline(always)]
-fn compare_lines<S: Simd, T: Sample>(simd: S, samples: Rows<T, 8>, shift: u8) -> [i32; 8] {
-    const { assert!(S::LANES == 16 || !S::ADDS_UP_LINES) };
-    let sums = simd.add_up_lines(samples, shift.into(), &LINES.0);
-    let mut squares = [simd.ints(0); 3];
-    for (i, squares) in squares.iter_mut().enumerate() {
-        // Each part with 128 bits has two pairs of lines from both groups.
-        let sums = sums[i].pack(sums[i + 3]);
-        *squares = sums.multiply_pairs(sums) * simd.load_ints(&LINES.1[i]);
-    }
-    let [a, b, c] = squares;
-    let mut costs = [0; 16];
-    a.add_neighbors(b).add_neighbors(c).store(&mut costs);
-    [
-        costs[1] + costs[9],
-        costs[0] + costs[2],
-        costs[3] + costs[11],
-        costs[4] + costs[6],
-        costs[5] + costs[13],
-        costs[8] + costs[10],
-        costs[7] + costs[15],
-        costs[12] + costs[14],
-    ]
-}
-
-#[inline(always)]
-fn compare_with_vectors<S: Simd, T: Sample>(simd: S, samples: Rows<T, 8>, shift: u8) -> [i32; 8] {
-    /// Moves numbers up by each distance, and what falls out of the vector to the start of another.
-    const UP: [[u8; 16]; 8] = moves(0);
-    const OUT: [[u8; 16]; 8] = moves(8);
-    const fn moves(start: isize) -> [[u8; 16]; 8] {
-        let mut moves = [[0; 16]; 8];
-        let mut distance = 0;
-        while distance < 8 {
-            moves[distance] = arrange(start - distance as isize, 1);
-            distance += 1;
-        }
-        moves
-    }
-    /// The numbers with an even index, and all others
-    const EVEN: [u8; 16] = arrange(0, 2);
-    const ODD: [u8; 16] = arrange(1, 2);
-
-    // The first half of each vector has a row of the block, and the second one that of the block
-    // turned upside down. This changes one direction into another, so each step is for two of them.
-    let simd = simd.eight();
-    let mut rows = [simd.shorts(0); 8];
-    // The sums of two samples next to each other in a row, and of those below each other in two rows
-    let (mut pairs, mut sums_of_rows) = (rows, [simd.shorts(0); 4]);
-    for y in 0..8 {
-        let both = simd.load_parts(&[samples.row(y), samples.row(7 - y)]);
-        rows[y] = both.shift_right_unsigned(u32::from(shift)) - simd.shorts(128);
-        pairs[y] = rows[y].arrange(&EVEN) + rows[y].arrange(&ODD);
-        sums_of_rows[y / 2] = sums_of_rows[y / 2] + rows[y];
-    }
-
-    /// Moves each row by another distance, so that all samples of a line are below each other. Then
-    /// adds them up.
-    macro_rules! add_moved {
-        ($rows:ident, $distances:expr) => {{
-            let mut sums = [simd.shorts(0); 2];
-            for (row, distance) in $rows.into_iter().zip($distances) {
-                sums[0] = sums[0] + row.arrange(&UP[distance]);
-                sums[1] = sums[1] + row.arrange(&OUT[distance]);
-            }
-            sums
-        }};
-    }
-    /// Adds up the squares of the sums of all lines. Each is multiplied by 840 divided by the number
-    /// of samples on the line. The lines at both ends have the same number of samples, so the last
-    /// ones are put next to the first ones in the opposite order.
-    macro_rules! add_squares {
-        ($sums:expr, $last:expr, $factors:expr) => {{
-            const LAST: [u8; 16] = $last;
-            const FACTORS: [[i32; 8]; 2] = $factors;
-            let [first, last] = $sums;
-            let [low, high] = first.interleave(last.arrange(&LAST));
-            low.multiply_pairs(low) * simd.load_ints(&FACTORS[0])
-                + high.multiply_pairs(high) * simd.load_ints(&FACTORS[1])
-        }};
-    }
-    // Directions 0 and 4
-    let diagonal = add_squares!(
-        add_moved!(rows, 0..8),
-        arrange(6, -1),
-        [[840, 420, 280, 210, 840, 420, 280, 210], [168, 140, 120, 105, 168, 140, 120, 105]]
-    );
-    // Directions 1 and 3
-    let flat = add_squares!(
-        add_moved!(pairs, 0..8),
-        arrange(2, -1),
-        [[420, 210, 140, 105, 420, 210, 140, 105], [105; 8]]
-    );
-    // Directions 5 and 7
-    let steep = add_squares!(
-        add_moved!(sums_of_rows, (0..4).rev()),
-        arrange(2, -1),
-        [[420, 210, 140, 105, 420, 210, 140, 105], [105; 8]]
-    );
-    // Direction 6, where both halves are the same
-    let [a, b, c, d] = sums_of_rows;
-    let columns = a + b + c + d;
-    let columns = columns.multiply_pairs(columns) * 105;
-    // Direction 2: the first half has the sums of the upper four rows, the second half the others.
-    let line = |y: usize| pairs[y].multiply_pairs(simd.shorts(1));
-    let lines = line(0).add_neighbors(line(1)).add_neighbors(line(2).add_neighbors(line(3)));
-
-    let costs = diagonal.add_neighbors(flat).add_neighbors(steep.add_neighbors(columns));
-    let (mut both, mut upright) = ([0; 8], [0; 8]);
-    costs.store(&mut both);
-    (lines * lines).store(&mut upright);
-    let rows = upright.iter().sum::<i32>() * 105;
-    [both[0], both[1], rows, both[5], both[4], both[2], both[3], both[6]]
-}
-
-/// Does the same without moving numbers inside of vectors. The rows are written between zeros, so
-/// that they can be read from other places.
-#[inline(always)]
-fn compare_in_memory<T: Sample>(samples: Rows<T, 8>, shift: u8) -> [i32; 8] {
-    /// 840 divided by the number of samples on each line
-    const LONG: [i32; 16] =
-        [840, 420, 280, 210, 168, 140, 120, 105, 120, 140, 168, 210, 280, 420, 840, 0];
-    const SHORT: [i32; 16] = [420, 210, 140, 105, 105, 105, 105, 105, 140, 210, 420, 0, 0, 0, 0, 0];
-
-    /// Reads each row from another place, so that all samples of a line are below each other. Then
-    /// adds them up, and the squares of these sums.
-    #[inline(always)]
-    fn cost<const N: usize>(
-        rows: &[[i16; 24]; N],
-        start: impl Fn(usize) -> usize,
-        factors: &[i32; 16],
-    ) -> i32 {
-        let mut sums = [0; 16];
-        for (y, row) in rows.iter().enumerate() {
-            let row = &row[start(y)..][..16];
-            for x in 0..16 {
-                sums[x] += row[x];
-            }
-        }
-        let (sums, mut costs) = (black_box(sums), [0; 4]);
-        for (i, (&sum, factor)) in sums.iter().zip(factors).enumerate() {
-            costs[i % 4] += i32::from(sum) * i32::from(sum) * factor;
-        }
-        black_box(costs.iter().sum())
-    }
-
-    let (mut rows, mut pairs, mut sums_of_rows) = ([[0; 24]; 8], [[0; 24]; 8], [[0; 24]; 4]);
-    let (mut lines, mut columns) = ([0; 8], [0; 8]);
-    for y in 0..8 {
-        let (input, row) = (samples.row(y), &mut rows[y][8..16]);
-        for x in 0..8 {
-            row[x] = (input[x].to_u16() >> shift) as i16 - 128;
-            sums_of_rows[y / 2][8 + x] += row[x];
-            columns[x] += row[x];
-        }
-        let pairs = &mut pairs[y][8..12];
-        for x in 0..4 {
-            pairs[x] = row[2 * x] + row[2 * x + 1];
-        }
-        lines[y] = pairs.iter().sum();
-    }
-    let square = |sums: [i16; 8]| {
-        let sums = black_box(sums).map(i32::from);
-        black_box(sums.iter().map(|sum| sum * sum).sum::<i32>()) * 105
-    };
-    // Nothing is known about the numbers behind a black box. Otherwise, the compiler would try to
-    // find something better than vectors, which is slower.
-    let (rows, pairs, sums_of_rows) = black_box((&rows, &pairs, &sums_of_rows));
-    let (long, short) = black_box((&LONG, &SHORT));
-    [
-        cost(rows, |y| 8 - y, long),
-        cost(pairs, |y| 8 - y, short),
-        square(lines),
-        cost(pairs, |y| 1 + y, short),
-        cost(rows, |y| 1 + y, long),
-        cost(sums_of_rows, |y| 5 + y, short),
-        square(columns),
-        cost(sums_of_rows, |y| 8 - y, short),
-    ]
-}
-
-/// The filter for the blocks of a 64x64 area in one plane.
+/// A filter with some strength in a plane.
 pub(crate) struct Filter {
     strength: CdefStrength,
     damping: u8,
     bit_depth: u8,
     is_luma: bool,
     shifts: (usize, usize),
-    /// The size of the plane in samples.
-    height: usize,
-    width: usize,
 }
 
 impl Filter {
-    pub fn new(frame: &CodedFrame, plane: usize, strength: CdefStrength) -> Self {
-        let (shift_x, shift_y) = frame.shifts(plane);
+    pub fn new(
+        sequence: &SequenceHeader,
+        header: &FrameHeader,
+        plane: usize,
+        strength: CdefStrength,
+    ) -> Self {
         Filter {
             strength,
-            damping: frame.header.cdef.damping - u8::from(plane > 0),
-            bit_depth: frame.sequence.info.bit_depth,
+            damping: header.cdef.damping - u8::from(plane > 0),
+            bit_depth: sequence.info.bit_depth,
             is_luma: plane == 0,
-            shifts: (shift_x, shift_y),
-            height: (frame.header.size.mi_rows * 4) >> shift_y,
-            width: (frame.header.size.mi_cols * 4) >> shift_x,
+            shifts: sequence.shifts(plane),
         }
     }
 
-    fn block_size(&self) -> (usize, usize) {
-        (8 >> self.shifts.0, 8 >> self.shifts.1)
-    }
-
-    /// Filters blocks of an area in the row at `y`, in luma or both color planes.
-    fn apply<T: Sample, D: DerefMut<Target = [T]>>(
-        &self,
-        y: usize,
-        blocks: &mut [Place],
-        kernels: &[Kernel],
-        inputs: &[Grid<T>],
-        outputs: &mut [Grid<T, D>],
-    ) {
-        match (inputs, outputs) {
-            ([luma], [output]) => self.apply_to(y, blocks, kernels, [luma], [output]),
-            ([u, v], [new_u, new_v]) => self.apply_to(y, blocks, kernels, [u, v], [new_u, new_v]),
-            _ => unreachable!("there are always two color planes"),
+    fn kind(&self) -> Kind {
+        match (self.strength.primary, self.strength.secondary) {
+            (0, 0) => Kind::None,
+            (0, _) => Kind::Across,
+            (_, 0) => Kind::Along,
+            _ => Kind::Both,
         }
     }
 
-    fn apply_to<T: Sample, D: DerefMut<Target = [T]>, const PLANES: usize>(
-        &self,
-        y: usize,
-        blocks: &mut [Place],
-        kernels: &[Kernel],
-        inputs: [&Grid<T>; PLANES],
-        outputs: [&mut Grid<T, D>; PLANES],
-    ) {
-        let (Some(first), Some(last)) = (blocks.first(), blocks.last()) else { return };
-        let (width, height) = self.block_size();
-        let (start, end) = (first.x, last.x + width);
-        // The filter also looks at the samples around the blocks.
-        if start > 0 && end < self.width && y > 0 && y + height < self.height {
-            let samples = inputs.map(|input| (input.data(), input.stride()));
-            let mut outputs = outputs.map(|output| {
-                let stride = output.stride();
-                (output.tail_mut(y, 0), stride)
-            });
-            self.filter(blocks, kernels, &samples, inputs[0].index(y, 0), &mut outputs);
-            return;
-        }
-
-        let copies = inputs.map(|input| self.surroundings(input, y, start..end));
-        let (mut results, place) = (copies, REACH * STRIDE + REACH);
-        blocks.iter_mut().for_each(|block| block.x -= start);
-        let samples = copies.each_ref().map(|copy| (&copy[..], STRIDE));
-        let mut places = results.each_mut().map(|result| (&mut result[place..], STRIDE));
-        self.filter(blocks, kernels, &samples, place, &mut places);
-        for (result, output) in results.iter().zip(outputs) {
-            for (row, result) in (y..y + height).zip(result[place..].chunks(STRIDE)) {
-                for (sample, &result) in output.row_mut(row, start..end).iter_mut().zip(result) {
-                    *sample = T::new(result.into());
-                }
-            }
-        }
-    }
-
-    /// Copies blocks at the edge of the frame with the samples around them. Places outside of the
-    /// frame are marked.
-    fn surroundings<T: Sample>(
-        &self,
-        input: &Grid<T>,
-        y: usize,
-        columns: Range<usize>,
-    ) -> [u16; 12 * STRIDE] {
-        let (_, height) = self.block_size();
-        let mut result = [OUTSIDE; 12 * STRIDE];
-        let (start, end) = (columns.start.saturating_sub(REACH), columns.end + REACH);
-        for row in y.saturating_sub(REACH)..(y + height + REACH).min(self.height) {
-            let place = (row + REACH - y) * STRIDE + start + REACH - columns.start;
-            let samples = input.row(row, start..end.min(self.width));
-            for (result, sample) in result[place..].iter_mut().zip(samples) {
-                *result = sample.to_u16();
-            }
-        }
-        result
-    }
-
-    /// Filters blocks in a row that starts at `place`.
-    fn filter<T: Sample>(
-        &self,
-        blocks: &[Place],
-        kernels: &[Kernel],
-        inputs: &[Samples<T>],
-        place: usize,
-        outputs: &mut [SamplesMut<T>],
-    ) {
-        let (width, height) = self.block_size();
-        if self.strength.primary == 0 {
-            let constraint = kernels[0].secondary;
-            for blocks in blocks.chunk_by(|a, b| a.x + width == b.x) {
-                let (x, size) = (blocks[0].x, (blocks.len() * width, height));
-                for (input, (output, stride)) in inputs.iter().zip(&mut *outputs) {
-                    let output = (&mut output[x..], *stride);
-                    filter_lines(constraint, *input, place + x, output, size);
-                }
-            }
-        } else if let (4, [u, v], [new_u, new_v]) = (width, inputs, &mut *outputs) {
-            // Blocks this small are filtered in both planes at once.
-            for y in (0..height).step_by(4) {
-                let outputs = [&mut *new_u, new_v]
-                    .map(|(output, stride)| (&mut output[y * *stride..], *stride));
-                filter_blocks(blocks, kernels, [*u, *v], place + y * u.1, outputs, [(); 4]);
-            }
-        } else {
-            for (input, (output, stride)) in inputs.iter().zip(outputs) {
-                filter_blocks(blocks, kernels, [*input], place, [(output, *stride)], [(); 8]);
-            }
-        }
-    }
-
-    /// Where a block is in its row, and how to filter it.
-    fn place(&self, block: &Block) -> Place {
-        let (_, x) = block.place(self.shifts);
-        Place { x, direction: self.direction(block), kernel: block.clarity }
-    }
-
-    /// The direction of the lines in a block, in this plane. This is 0 if the filter has no strength
-    /// along the lines.
+    /// The direction of the filter in a block.
     pub fn direction(&self, block: &Block) -> usize {
+        self.directions()[block.direction].into()
+    }
+
+    /// The same for each direction of lines in luma. Lines become steeper if only the width of the
+    /// plane is smaller. All are 0 if the filter has no strength along the lines.
+    fn directions(&self) -> [u8; 8] {
         match self.shifts {
-            _ if self.strength.primary == 0 => 0,
-            (1, 0) => [7, 0, 2, 4, 5, 6, 6, 6][block.direction],
-            (0, 1) => [1, 2, 2, 2, 3, 4, 6, 0][block.direction],
-            _ => block.direction,
+            _ if self.strength.primary == 0 => [0; 8],
+            (1, 0) => [7, 0, 2, 4, 5, 6, 6, 6],
+            _ => [0, 1, 2, 3, 4, 5, 6, 7],
         }
     }
 
@@ -759,21 +464,6 @@ impl Kernel {
         let primary_taps = if strengths[0] >> shift & 1 == 0 { (4, 2) } else { (3, 3) };
         Kernel { primary, primary_taps, secondary }
     }
-
-    /// Whether this changes anything.
-    fn is_used(&self) -> bool {
-        self.primary.threshold > 0 || self.secondary.threshold > 0
-    }
-}
-
-/// A block in a row.
-#[derive(Clone, Copy)]
-struct Place {
-    /// The column of the first sample.
-    x: usize,
-    direction: usize,
-    /// Which of the kernels is for this block.
-    kernel: usize,
 }
 
 /// An array, and the distance between its rows.
@@ -781,98 +471,212 @@ type Samples<'a, T> = (&'a [T], usize);
 type SamplesMut<'a, T> = (&'a mut [T], usize);
 
 dispatch! {
-    /// Filters blocks in a row that starts at `place`, along the lines in them. Those with 8 rows and
-    /// columns are in one plane, and those with 4 are in both color planes. The last argument is only
-    /// there for its size.
-    fn filter_blocks[T: Sample, const W: usize, const PLANES: usize](
-        blocks: &[Place],
-        kernels: &[Kernel],
+    /// Filters blocks of a row that are not at an edge of the frame. Those with 8 rows and columns are
+    /// in one plane, and those with 4 are in both color planes. The row starts at `place` in the
+    /// inputs, and at the start of the outputs. The last argument is only there for its size.
+    fn filter_row[T: Sample, const W: usize, const PLANES: usize](
+        filters: &PlaneFilters,
+        blocks: &[Block],
         inputs: [Samples<T>; PLANES],
         place: usize,
         outputs: [SamplesMut<T>; PLANES],
         _size: [(); W],
-    ) = blocks_with_lines;
+    ) = blocks_of_row;
 
-    /// Filters neighboring blocks at once. Only the two closest samples in rows and columns have an
-    /// influence.
-    fn filter_lines[T: Sample](
-        constraint: Constraint,
-        input: Samples<T>,
+    /// The same for blocks at the edges of the frame, in the row at `y`.
+    fn filter_edges[T: Sample, const W: usize, const PLANES: usize](
+        filters: &PlaneFilters,
+        y: usize,
+        blocks: [&[Block]; 2],
+        inputs: [Samples<T>; PLANES],
         place: usize,
-        output: SamplesMut<T>,
-        size: (usize, usize),
-    ) = lines_of_any_kind;
+        outputs: [SamplesMut<T>; PLANES],
+        _size: [(); W],
+    ) = blocks_at_edges;
 }
 
 #[inline(always)]
-fn blocks_with_lines<S: Simd, T: Sample, const W: usize, const PLANES: usize>(
+fn blocks_of_row<S: Simd, T: Sample, const W: usize, const PLANES: usize>(
     simd: S,
-    blocks: &[Place],
-    kernels: &[Kernel],
+    filters: &PlaneFilters,
+    blocks: &[Block],
     inputs: [Samples<T>; PLANES],
     place: usize,
     outputs: [SamplesMut<T>; PLANES],
     _: [(); W],
 ) {
-    let (Some(first), Some(last)) = (blocks.first(), blocks.last()) else { return };
-    // Only the primary part of the kernels is different, and only for luma. Blocks with 4 columns are
-    // always color.
-    let first = kernels[first.kernel];
-    let width = last.x + W;
-    let distances = Distances::new(inputs[0].1, &OFFSETS);
-    let input = Strip::new(inputs, place, width, W);
-    let mut output = StripMut::new(outputs, width, W);
-    macro_rules! filter {
-        ($numbers:expr, $has_secondary:literal) => {
-            for block in blocks {
-                filter_block::<_, T, W, PLANES, $has_secondary>(
-                    $numbers,
-                    if W == 4 { first } else { kernels[block.kernel] },
-                    block.direction,
-                    &distances,
-                    input.block(block.x),
-                    output.block(block.x),
-                );
+    let Some(last) = blocks.last() else { return };
+    let width = filters.column(last) + W;
+    let mut samples = RowOfSamples::<T, W, PLANES>::new(inputs, place, outputs, width);
+    let kind = |block: &Block| filters.kind(block);
+    let mut rest = blocks;
+    while let Some(first) = rest.first() {
+        let count = rest.iter().position(|block| kind(block) != kind(first)).unwrap_or(rest.len());
+        let blocks;
+        (blocks, rest) = rest.split_at(count);
+        match kind(first) {
+            Kind::None => {}
+            // Neighbors are filtered at once, because that needs fewer steps.
+            Kind::Across => {
+                let is_next =
+                    |a: &Block, b: &Block| a.column + 2 == b.column && a.strength == b.strength;
+                for blocks in blocks.chunk_by(is_next) {
+                    let constraint = filters.kernels[blocks[0].strength & 7][0].secondary;
+                    let start = filters.column(&blocks[0]);
+                    for plane in 0..PLANES {
+                        let columns = start..start + blocks.len() * W;
+                        let (input, output) = ((inputs[plane], place), &mut samples.output);
+                        lines_of_any_kind(simd, constraint, input, output, plane, columns, W);
+                    }
+                }
             }
-        };
-        ($numbers:expr) => {
-            if first.secondary.threshold > 0 {
-                filter!($numbers, true)
-            } else {
-                filter!($numbers, false)
+            Kind::Along => {
+                for block in blocks {
+                    samples.filter::<_, false, false>(simd, filters, block, [0; 2]);
+                }
             }
-        };
-    }
-    // Larger vectors are slower, because it takes more steps to put rows together.
-    let simd = simd.eight();
-    if T::IS_BYTE {
-        filter!(InBytes(simd));
-    } else {
-        filter!(InShorts(simd));
+            Kind::Both => {
+                for block in blocks {
+                    samples.filter::<_, true, false>(simd, filters, block, [0; 2]);
+                }
+            }
+        }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn lines_of_any_kind<S: Simd, T: Sample>(
+fn blocks_at_edges<S: Simd, T: Sample, const W: usize, const PLANES: usize>(
+    simd: S,
+    filters: &PlaneFilters,
+    y: usize,
+    blocks: [&[Block]; 2],
+    inputs: [Samples<T>; PLANES],
+    place: usize,
+    outputs: [SamplesMut<T>; PLANES],
+    _: [(); W],
+) {
+    let width = filters.width;
+    let mut samples = RowOfSamples::<T, W, PLANES>::new(inputs, place, outputs, width);
+    let sides = |start, size| usize::from(start == 0) + 2 * usize::from(start + W == size);
+    for blocks in blocks {
+        for block in blocks {
+            let edges = [sides(y, filters.height), sides(filters.column(block), width)];
+            match filters.kind(block) {
+                Kind::None => {}
+                Kind::Along => samples.filter::<_, false, true>(simd, filters, block, edges),
+                _ => samples.filter::<_, true, true>(simd, filters, block, edges),
+            }
+        }
+    }
+}
+
+/// The samples of a row of blocks, before and after the filter.
+struct RowOfSamples<'a, T, const W: usize, const PLANES: usize> {
+    distances: Distances<8, 2>,
+    input: Strip<'a, T, PLANES>,
+    output: StripMut<'a, T, PLANES>,
+}
+
+impl<'a, T: Sample, const W: usize, const PLANES: usize> RowOfSamples<'a, T, W, PLANES> {
+    #[inline(always)]
+    fn new(
+        inputs: [Samples<'a, T>; PLANES],
+        place: usize,
+        outputs: [SamplesMut<'a, T>; PLANES],
+        width: usize,
+    ) -> Self {
+        RowOfSamples {
+            distances: Distances::new(inputs[0].1, &OFFSETS),
+            input: Strip::new(inputs, place, width, W),
+            output: StripMut::new(outputs, width, W),
+        }
+    }
+
+    /// Filters a block. The last argument tells at which edges of the frame it is, see [`Inside`].
+    #[inline(always)]
+    fn filter<S: Simd, const SECONDARY: bool, const AT_EDGE: bool>(
+        &mut self,
+        simd: S,
+        filters: &PlaneFilters,
+        block: &Block,
+        [rows, columns]: [usize; 2],
+    ) {
+        let (x, strength) = (filters.column(block), block.strength & 7);
+        let (input, mut output) = (self.input.block(x), self.output.block(x));
+        let kernel = &filters.kernels[strength][block.clarity & 15];
+        let direction = filters.directions[strength][block.direction & 7].into();
+        let inside = [&Inside::<W>::ROWS[rows], &Inside::<W>::COLUMNS[columns]];
+        macro_rules! filter {
+            ($numbers:expr) => {
+                filter_block::<_, _, W, PLANES, SECONDARY, AT_EDGE>(
+                    $numbers,
+                    kernel,
+                    (direction, &self.distances),
+                    inside,
+                    input,
+                    &mut output,
+                )
+            };
+        }
+        // Larger vectors are slower, because it takes more steps to put rows together.
+        if T::IS_BYTE {
+            filter!(InBytes(simd.eight()));
+        } else {
+            filter!(InShorts(simd.eight()));
+        }
+    }
+}
+
+/// Which samples around a block with `W` rows and columns are inside of the frame: 1 for those that
+/// are, and 0 for the others. The first index has a bit for each side where the frame ends: 1 for the
+/// first row or column of the block, and 2 for the last one. The second index is how many rows or
+/// columns away the samples are, from 0 for -2 to 4 for 2.
+struct Inside<const W: usize>;
+
+impl<const W: usize> Inside<W> {
+    const COLUMNS: [[[u8; 64]; 8]; 4] = Self::find(false);
+    const ROWS: [[[u8; 64]; 8]; 4] = Self::find(true);
+
+    const fn find(is_row: bool) -> [[[u8; 64]; 8]; 4] {
+        let mut result = [[[0; 64]; 8]; 4];
+        let mut i = 0;
+        while i < 4 * 8 * 64 {
+            let (sides, distance, sample) = (i / 512, i / 64 % 8, i % 64);
+            // Vectors have one row of a block after the other. Small ones have two blocks.
+            let place = distance + if is_row { sample / W % W } else { sample % W };
+            let is_outside = sides & 1 > 0 && place < 2 || sides & 2 > 0 && place >= W + 2;
+            result[sides][distance][sample] = !is_outside as u8;
+            i += 1;
+        }
+        result
+    }
+}
+
+/// Filters some columns of a plane at once. Only the two closest samples in rows and columns have an
+/// influence.
+#[inline(always)]
+fn lines_of_any_kind<S: Simd, T: Sample, const PLANES: usize>(
     simd: S,
     constraint: Constraint,
-    input: Samples<T>,
-    place: usize,
-    (output, stride): SamplesMut<T>,
-    (width, height): (usize, usize),
+    (input, place): (Samples<T>, usize),
+    output: &mut StripMut<T, PLANES>,
+    plane: usize,
+    columns: Range<usize>,
+    height: usize,
 ) {
-    let mut start = 0;
+    let mut start = columns.start;
     macro_rules! filter {
         ($numbers:expr, $length:expr) => {{
+            let length = (columns.end - start).min($length);
             let input = LinesAround::new(input, place + start, $length, height);
-            let length = (width - start).min($length);
-            let output = LinesMut::new((&mut output[start..], stride), length, height);
+            let output = output.lines(plane, start, length);
             filter_part($numbers, constraint, input, output, height);
             start += $length;
         }};
     }
-    while start < width {
-        let rest = width - start;
+    while start < columns.end {
+        let rest = columns.end - start;
         if T::IS_BYTE {
             if rest > 16 {
                 filter!(InBytes(simd.eight()), 32);
@@ -910,6 +714,14 @@ trait Numbers: Copy {
         rows: &mut RowsMut<T, W, B>,
         y: usize,
     );
+    /// Replaces the other samples for which one of two arrays has a zero by the samples. Then they
+    /// have no influence. All other numbers in the arrays are 1.
+    fn only_inside(
+        self,
+        samples: Self::Vector,
+        others: Self::Vector,
+        inside: [&[u8]; 2],
+    ) -> Self::Vector;
     fn min(self, samples: Self::Vector, others: Self::Vector) -> Self::Vector;
     fn max(self, samples: Self::Vector, others: Self::Vector) -> Self::Vector;
     /// The influence of other samples.
@@ -969,6 +781,12 @@ impl<S: Simd> Numbers for InShorts<S> {
         y: usize,
     ) {
         samples.store_rows(rows, y);
+    }
+
+    #[inline(always)]
+    fn only_inside(self, samples: S::Shorts, others: S::Shorts, inside: [&[u8]; 2]) -> S::Shorts {
+        let [a, b] = inside.map(|inside| self.zero() - self.0.load_line(inside));
+        samples + (others - samples).and(a).and(b)
     }
 
     #[inline(always)]
@@ -1048,6 +866,12 @@ impl<S: Simd> Numbers for InBytes<S> {
     }
 
     #[inline(always)]
+    fn only_inside(self, samples: S::Bytes, others: S::Bytes, inside: [&[u8]; 2]) -> S::Bytes {
+        let [a, b] = inside.map(|inside| self.zero() - self.0.load_bytes(inside));
+        samples + (others - samples).and(a).and(b)
+    }
+
+    #[inline(always)]
     fn min(self, samples: S::Bytes, others: S::Bytes) -> S::Bytes {
         samples.min(others)
     }
@@ -1100,7 +924,8 @@ impl<S: Simd> Numbers for InBytes<S> {
 }
 
 /// Filters a block, which can be in several planes. If only samples along the lines have an influence,
-/// the result always stays between them, so their range is not needed.
+/// the result always stays between them, so their range is not needed. `inside` is only used with
+/// `AT_EDGE`, see [`Inside`].
 #[inline(always)]
 fn filter_block<
     N: Numbers,
@@ -1108,13 +933,14 @@ fn filter_block<
     const W: usize,
     const PLANES: usize,
     const SECONDARY: bool,
+    const AT_EDGE: bool,
 >(
     numbers: N,
-    kernel: Kernel,
-    direction: usize,
-    distances: &Distances<8, 2>,
+    kernel: &Kernel,
+    (direction, distances): (usize, &Distances<8, 2>),
+    inside: [&[[u8; 64]; 8]; 2],
     input: Surroundings<T, W, PLANES>,
-    mut output: RowsMut<T, W, PLANES>,
+    output: &mut RowsMut<T, W, PLANES>,
 ) {
     let [along, across, other_across] = [0, 2, 6].map(|turn| (direction + turn) % 8);
     let rows = N::LENGTH / W;
@@ -1128,8 +954,19 @@ fn filter_block<
             macro_rules! influence {
                 ($constraint:expr, $number:expr) => {{
                     let [others, turned] = input.on_both_sides(distances, $number);
-                    let (others, turned) =
+                    let (mut others, mut turned) =
                         (numbers.load_rows(others, y), numbers.load_rows(turned, y));
+                    if AT_EDGE {
+                        let (direction, number) = $number;
+                        let (row, column) = OFFSETS[direction % 8][number % 2].position();
+                        let inside = |row: isize, column: isize| {
+                            let [rows, columns] = inside;
+                            let (row, column) = ((2 + row) as usize, (2 + column) as usize);
+                            [&rows[row & 7][y * W..], &columns[column & 7][y * W..]]
+                        };
+                        others = numbers.only_inside(samples, others, inside(row, column));
+                        turned = numbers.only_inside(samples, turned, inside(-row, -column));
+                    }
                     if SECONDARY {
                         min = numbers.min(min, numbers.min(others, turned));
                         max = numbers.max(max, numbers.max(others, turned));
@@ -1151,7 +988,7 @@ fn filter_block<
             if SECONDARY {
                 result = numbers.min(numbers.max(result, min), max);
             }
-            numbers.store_rows(result, &mut output, y);
+            numbers.store_rows(result, output, y);
         };
     }
     // The compiler makes much slower code for a loop, because it wants to count with a pointer for
@@ -1162,7 +999,7 @@ fn filter_block<
     repeat!(0 1 2 3);
 }
 
-/// Filters a part of [`filter_lines`] that has room in a vector.
+/// Filters a part of [`lines_of_any_kind`] that has room in a vector.
 #[inline(always)]
 fn filter_part<N: Numbers, T: Sample>(
     numbers: N,
@@ -1254,49 +1091,24 @@ const OFFSETS: [[Offset; 2]; 8] = [
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::directions::tests::{draw_lines, slow_search};
     use super::*;
-    use crate::encode::tests::Random;
-    use crate::simd::with_all_vectors;
+    use crate::encode::tests::{headers, Random};
+    use crate::header::ChromaLayout;
+    use crate::simd::with_each_level;
 
-    /// The distance between rows of the test pictures.
-    pub(crate) const STRIDE: usize = 80;
-    /// Where blocks start in them.
-    pub(crate) const PLACE: usize = 3 * STRIDE + 3;
-
-    /// Samples in and around a block, some of them outside of the frame.
-    pub(crate) fn surroundings(bit_depth: u8, random: &mut Random) -> Vec<u16> {
-        let max = (1 << bit_depth) - 1;
-        // Differences of all sizes are likely.
-        let (start, range) = (random.below(max), [4, 40, max][random.below(3)]);
-        let mut sample = || (start + random.below(range + 1)).min(max) as u16;
-        let mut samples: Vec<u16> = (0..14 * STRIDE).map(|_| sample()).collect();
-        for (row, samples) in samples.chunks_mut(STRIDE).enumerate() {
-            if start % 3 == 0 && row < 3 {
-                samples.fill(OUTSIDE);
-            }
-            if start % 5 == 0 {
-                samples[..3].fill(OUTSIDE);
-            }
-        }
-        samples
-    }
-
-    /// Filters one sample, like the specification.
-    pub(crate) fn slow_filter(
+    /// Filters one sample, like the specification. `samples` gives the one that is some rows and
+    /// columns away from it, if that is inside of the frame.
+    pub fn slow_filter(
         kernel: &Kernel,
         direction: usize,
-        input: &[u16],
-        place: usize,
+        samples: impl Fn(isize, isize) -> Option<u16>,
     ) -> u16 {
-        let sample = i32::from(input[place]);
+        let sample = i32::from(samples(0, 0).unwrap());
         let (mut sum, mut min, mut max) = (0, sample, sample);
         for (k, sign, turn) in (0..12).map(|i| (i % 2, [-1, 1][i / 2 % 2], [0, 2, 6][i / 4])) {
             let (y, x) = OFFSETS[(direction + turn) % 8][k].position();
-            let other = input[place.wrapping_add_signed(sign * (y * STRIDE as isize + x))];
-            if other == OUTSIDE {
-                continue;
-            }
-            let other = i32::from(other);
+            let Some(other) = samples(sign * y, sign * x).map(i32::from) else { continue };
             (min, max) = (min.min(other), max.max(other));
             let (constraint, tap) = match turn {
                 0 => (kernel.primary, [kernel.primary_taps.0, kernel.primary_taps.1][k]),
@@ -1309,133 +1121,110 @@ pub(crate) mod tests {
         (sample + ((8 + sum - i32::from(sum < 0)) >> 4)).clamp(min, max) as u16
     }
 
-    /// The costs of all directions, like in the specification. That of the best one is the highest.
-    fn slow_costs(samples: &[u16], stride: usize, shift: u8) -> [i32; 8] {
-        let mut lines = [[(0, 0); 15]; 8];
-        for (y, x) in (0..8).flat_map(|y| (0..8).map(move |x| (y, x))) {
-            let sample = i32::from(samples[y * stride + x] >> shift) - 128;
-            let places =
-                [y + x, y + x / 2, y, 3 + y - x / 2, 7 + y - x, 3 - y / 2 + x, x, y / 2 + x];
-            for (lines, place) in lines.iter_mut().zip(places) {
-                lines[place].0 += sample;
-                lines[place].1 += 1;
+    /// Filters a frame in the same way.
+    fn slow_filter_directions(frame: &CodedFrame, inputs: &[Grid<u16>]) -> Vec<Grid<u16>> {
+        let (cdef, size) = (&frame.header.cdef, &frame.header.size);
+        let mut outputs = inputs.to_vec();
+        let places = (0..size.mi_rows / 2).flat_map(|y| (0..size.mi_cols / 2).map(move |x| (y, x)));
+        for (row, column) in places {
+            let is_coded = frame.blocks.0[(row, column / 8)] >> (column % 8) & 1 > 0;
+            let choice = frame.choices[(row / 8, column / 8)];
+            if !is_coded || choice < 0 {
+                continue;
+            }
+            let mut block = Block::new(2 * row, 2 * column, choice as usize);
+            (block.direction, block.clarity) =
+                slow_search(&inputs[0], (8 * row, 8 * column), frame.sequence.info.bit_depth);
+            for (plane, (input, output)) in inputs.iter().zip(&mut outputs).enumerate() {
+                let strengths = if plane == 0 { &cdef.luma } else { &cdef.chroma };
+                let strength = strengths[block.strength];
+                let filter = Filter::new(frame.sequence, frame.header, plane, strength);
+                let (kernel, direction) =
+                    (filter.kernel_for(block.clarity), filter.direction(&block));
+                let (shift_x, shift_y) = frame.shifts(plane);
+                let (rows, columns) =
+                    ((size.mi_rows * 4) >> shift_y, (size.mi_cols * 4) >> shift_x);
+                let ((y, x), width, height) =
+                    (block.place((shift_x, shift_y)), 8 >> shift_x, 8 >> shift_y);
+                for (y, x) in (y..y + height).flat_map(|y| (x..x + width).map(move |x| (y, x))) {
+                    output[(y, x)] = slow_filter(&kernel, direction, |down, right| {
+                        let (y, x) = (y.wrapping_add_signed(down), x.wrapping_add_signed(right));
+                        (y < rows && x < columns).then(|| input[(y, x)])
+                    });
+                }
             }
         }
-        // The more samples there are on a line, the less the square of their sum counts.
-        lines.map(|lines| lines.iter().map(|&(sum, count)| sum * sum * 840 / count.max(1)).sum())
+        outputs
+    }
+
+    /// Filters a frame in two parts with each level, and compares it with the right samples. The
+    /// outputs are other memory at first, and then copies of the inputs.
+    fn check<T: Sample>(frame: &CodedFrame, inputs: &[Grid<u16>], expected: &[Grid<u16>]) {
+        let convert = |grid: &Grid<u16>| {
+            let data = grid.data().iter().map(|&sample| T::new(sample.into())).collect();
+            Grid::from_data_with_border(data, grid.stride(), 0, REACH)
+        };
+        let inputs: Vec<Grid<T>> = inputs.iter().map(convert).collect();
+        let (filters, size) =
+            (DirectionFilters::new(frame.sequence, frame.header), &frame.header.size);
+        let (height, middle) = (size.mi_rows * 4, size.mi_rows / 4 * 8);
+        with_each_level(|| {
+            for is_copy in [false, true] {
+                let mut outputs = inputs.clone();
+                if !is_copy {
+                    outputs.iter_mut().for_each(|plane| plane.data_mut().fill(T::default()));
+                }
+                for rows in [0..middle, middle..height] {
+                    filter_directions(frame, &filters, rows, &inputs, &mut outputs, is_copy);
+                }
+                for (plane, (output, expected)) in outputs.iter().zip(expected).enumerate() {
+                    let (shift_x, shift_y) = frame.shifts(plane);
+                    for row in 0..height >> shift_y {
+                        let columns = 0..(size.mi_cols * 4) >> shift_x;
+                        let samples = output.row(row, columns.clone()).iter();
+                        let samples: Vec<_> = samples.map(|sample| sample.to_u16()).collect();
+                        let expected = expected.row(row, columns);
+                        assert_eq!(samples, expected, "row {row} of plane {plane}");
+                    }
+                }
+            }
+        });
     }
 
     #[test]
-    fn directions_match_formula() {
-        let mut random = Random::new(2);
+    fn frames_match_formula() {
+        let layouts = [ChromaLayout::Yuv420, ChromaLayout::Yuv422, ChromaLayout::Yuv444];
+        let mut random = Random::new(1);
         for i in 0..200 {
-            let bit_depth = [8, 10, 12][i % 3];
-            let samples: Vec<u16> =
-                (0..8 * 11).map(|_| random.below(1 << bit_depth) as u16).collect();
-            let expected = slow_costs(&samples, 11, bit_depth - 8);
-            let rows = Rows::new((&samples[..], 11), 8);
-            fn check(simd: impl Simd, rows: Rows<u16, 8>, shift: u8, expected: [i32; 8]) {
-                assert_eq!(compare_directions(simd, rows, shift), expected);
+            let (bit_depth, layout) = ([8, 10, 12][i % 3], layouts[i / 3 % 3]);
+            let (columns, rows) = (1 + random.below(18), 1 + random.below(4));
+            let (mut sequence, mut header) = headers((8 * columns, 8 * rows), layout);
+            sequence.info.bit_depth = bit_depth;
+            header.cdef.damping = 3 + random.below(4) as u8;
+            for strength in header.cdef.luma.iter_mut().chain(&mut header.cdef.chroma) {
+                strength.primary = [0, random.below(16)][random.below(2)] as u8;
+                strength.secondary = [0, 1, 2, 4][random.below(4)];
             }
-            with_all_vectors!(check(rows, bit_depth - 8, expected));
-        }
-    }
-
-    /// Compares samples with those that [`slow_filter`] makes of some blocks.
-    fn compare<T: Sample>(
-        (output, stride): Samples<T>,
-        input: &[T],
-        blocks: &[Place],
-        kernels: &[Kernel],
-        (width, height): (usize, usize),
-    ) {
-        let input: Vec<_> = input.iter().map(|sample| sample.to_u16()).collect();
-        let mut expected = vec![0; output.len()];
-        for &Place { x, direction, kernel } in blocks {
-            for (y, x) in (0..height).flat_map(|y| (x..x + width).map(move |x| (y, x))) {
-                let place = PLACE + y * STRIDE + x;
-                expected[y * stride + x] = slow_filter(&kernels[kernel], direction, &input, place);
-            }
-        }
-        for (i, (sample, expected)) in output.iter().zip(expected).enumerate() {
-            assert_eq!(sample.to_u16(), expected, "row {}, column {}", i / stride, i % stride);
-        }
-    }
-
-    #[test]
-    fn blocks_match_formula() {
-        // The last argument is only there to choose the size.
-        fn check<S: Simd, T: Sample, const W: usize, const PLANES: usize>(
-            simd: S,
-            blocks: [Place; 3],
-            kernels: &[Kernel],
-            inputs: [&[T]; PLANES],
-            size: [(); W],
-        ) {
-            let mut outputs = inputs.map(|_| vec![T::default(); 8 * 30]);
-            let samples = inputs.map(|input| (input, STRIDE));
-            let places = outputs.each_mut().map(|output| (&mut output[..], 30));
-            blocks_with_lines(simd, &blocks, kernels, samples, PLACE, places, size);
-            for (input, output) in inputs.into_iter().zip(&outputs) {
-                compare((output, 30), input, &blocks, kernels, (W, W));
-            }
-        }
-
-        let mut random = Random::new(1);
-        for i in 0..600 {
-            let bit_depth = [8, 10, 12][i % 3];
-            let primary = 1 + random.below(15) as i32;
-            let secondary = [0, 1, 2, 4][random.below(4)];
-            let damping = 2 + random.below(5) as u8;
-            // Blocks without a clear direction have a weaker filter along the lines, or none.
-            let weaker = random.below(primary as usize + 1) as i32;
-            let kernels = [0, weaker, primary].map(|primary| {
-                let strengths = [primary, secondary].map(|strength| strength << (bit_depth - 8));
-                Kernel::new(strengths, damping, bit_depth)
+            // Areas with all blocks, with some of them, and some without a filter
+            let coded = (0..3 * rows).map(|_| [0xff, random.below(256) as u8][random.below(2)]);
+            let blocks = CodedBlocks(Grid::from_data(0..rows, 0..3, coded.collect()));
+            let choices = (0..3).map(|_| random.below(9) as i8 - 1).collect();
+            let choices = Grid::from_data(0..1, 0..3, choices);
+            let (sequence, header) = (&sequence, &header);
+            let frame = CodedFrame { sequence, header, blocks: &blocks, choices: &choices };
+            // The samples around the frame must not have an influence.
+            let planes = (0..3).map(|plane| {
+                let (shift_x, shift_y) = frame.shifts(plane);
+                let [width, height] =
+                    [(8 * columns) >> shift_x, (8 * rows) >> shift_y].map(|size| size + 2 * REACH);
+                let data = draw_lines(&mut random, width, height, (1 << bit_depth) - 1);
+                Grid::from_data_with_border(data, width, 0, REACH)
             });
-            let blocks = [0, 8, 20].map(|x| Place {
-                x,
-                direction: random.below(8),
-                kernel: random.below(kernels.len()),
-            });
-            let color = blocks.map(|block| Place { kernel: blocks[0].kernel, ..block });
-            let inputs = [(); 2].map(|()| surroundings(bit_depth, &mut random));
-            let [u, v] = &inputs;
-            with_all_vectors!(check(blocks, &kernels, [u], [(); 8]));
-            with_all_vectors!(check(color, &kernels, [u, v], [(); 4]));
-            if bit_depth == 8 && !inputs.concat().contains(&OUTSIDE) {
-                let inputs = inputs.each_ref().map(|input| to_bytes(input));
-                let [u, v] = &inputs;
-                with_all_vectors!(check(blocks, &kernels, [u], [(); 8]));
-                with_all_vectors!(check(color, &kernels, [u, v], [(); 4]));
-            }
-        }
-    }
-
-    fn to_bytes(samples: &[u16]) -> Vec<u8> {
-        samples.iter().map(|&sample| sample as u8).collect()
-    }
-
-    #[test]
-    fn whole_lines_match_formula() {
-        fn check<S: Simd, T: Sample>(simd: S, kernel: Kernel, input: &[T], size: (usize, usize)) {
-            let mut output = vec![T::default(); 8 * 70];
-            let samples = (input, STRIDE);
-            lines_of_any_kind(simd, kernel.secondary, samples, PLACE, (&mut output, 70), size);
-            let block = Place { x: 0, direction: 0, kernel: 0 };
-            compare((&output, 70), input, &[block], &[kernel], size);
-        }
-
-        let mut random = Random::new(1);
-        for i in 0..400 {
-            let bit_depth = [8, 10, 12][i % 3];
-            let input = surroundings(bit_depth, &mut random);
-            let strength = [1, 2, 4][random.below(3)] << (bit_depth - 8);
-            let kernel = Kernel::new([0, strength], 2 + random.below(5) as u8, bit_depth);
-            let size = (4 + 4 * random.below(16), [4, 8][random.below(2)]);
-            with_all_vectors!(check(kernel, &input, size));
-            if bit_depth == 8 && !input.contains(&OUTSIDE) {
-                with_all_vectors!(check(kernel, &to_bytes(&input), size));
+            let planes: Vec<_> = planes.collect();
+            let expected = slow_filter_directions(&frame, &planes);
+            check::<u16>(&frame, &planes, &expected);
+            if bit_depth == 8 {
+                check::<u8>(&frame, &planes, &expected);
             }
         }
     }

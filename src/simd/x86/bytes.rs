@@ -44,6 +44,11 @@ macro_rules! bytes {
             }
 
             #[inline(always)]
+            fn to_shorts(self) -> $shorts {
+                $shorts(self.0)
+            }
+
+            #[inline(always)]
             fn store_start<T: Short>(self, output: &mut [T]) {
                 assert!(T::IS_BYTE && output.len() <= size_of::<Self>());
                 run!($store_start(self.0, output.as_mut_ptr().cast(), output.len()));
