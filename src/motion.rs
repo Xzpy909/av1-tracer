@@ -11,7 +11,8 @@ use crate::header::{
     FrameHeader, SequenceHeader, ALTREF2_FRAME, ALTREF_FRAME, BWDREF_FRAME, GOLDEN_FRAME,
     INTRA_FRAME, LAST2_FRAME, LAST_FRAME,
 };
-use std::ops::Index;
+use crate::pool::Queue;
+use std::ops::{Index, Range};
 use std::sync::{Arc, OnceLock};
 
 /// The largest number of frames that a motion vector is stretched over.
@@ -103,21 +104,89 @@ impl SavingRules {
     }
 }
 
-/// Picks the vectors of a decoded frame that later frames can use. There are none after a frame
-/// without vectors.
-pub(crate) fn save_motion(
-    sequence: &SequenceHeader,
-    header: &FrameHeader,
-    blocks: &Grid<BlockInfo>,
-) -> Grid<SavedMotion> {
-    if header.frame_type.is_intra() {
-        return Grid::default();
+/// The motion of a frame that later ones can use, in bands of 64 lines. Other threads can already
+/// use the first ones while the rest of the frame is still being read.
+pub(crate) struct FrameMotion {
+    bands: Vec<OnceLock<Grid<SavedMotion>>>,
+    rows: usize,
+    columns: usize,
+    /// The work that is left. Whoever waits for a band can help.
+    queue: Option<Arc<Queue>>,
+}
+
+impl FrameMotion {
+    /// Makes room for the motion of a frame. There is none after a frame without vectors.
+    pub fn new(header: &FrameHeader, queue: Option<Arc<Queue>>) -> Self {
+        let (rows, columns) = match header.frame_type.is_intra() {
+            true => (0, 0),
+            false => (header.size.mi_rows / 2, header.size.mi_cols / 2),
+        };
+        FrameMotion { queue, ..Self::with_size(rows, columns) }
     }
-    let rules = SavingRules::new(sequence, header);
-    let (rows, columns) = (header.size.mi_rows / 2, header.size.mi_cols / 2);
-    let place = |row: usize, column: usize| rules.motion(&blocks[(2 * row + 1, 2 * column + 1)]);
-    let motion = (0..rows).flat_map(|row| (0..columns).map(move |column| place(row, column)));
-    Grid::from_data(0..rows, 0..columns, motion.collect())
+
+    fn with_size(rows: usize, columns: usize) -> Self {
+        let bands = (0..rows.div_ceil(BAND)).map(|_| OnceLock::new()).collect();
+        FrameMotion { bands, rows, columns, queue: None }
+    }
+
+    /// Picks the vectors of a decoded frame.
+    pub fn of_blocks(
+        sequence: &SequenceHeader,
+        header: &FrameHeader,
+        blocks: &Grid<BlockInfo>,
+    ) -> Self {
+        let saved = FrameMotion::new(header, None);
+        let rules = SavingRules::new(sequence, header);
+        let (rows, columns) = (0..saved.rows, 0..saved.columns);
+        let mut motion = Grid::new(rows.clone(), columns.clone(), SavedMotion::default());
+        for row in rows.clone() {
+            for (column, vector) in motion.row_mut(row, columns.clone()).iter_mut().enumerate() {
+                *vector = rules.motion(&blocks[(2 * row + 1, 2 * column + 1)]);
+            }
+        }
+        saved.add_rows(&motion, rows);
+        saved
+    }
+
+    /// Lets others use the motion in some rows. They start with a band, and end with one or with the
+    /// frame.
+    pub fn add_rows(&self, motion: &Grid<SavedMotion>, rows: Range<usize>) {
+        for (i, band) in self.bands.iter().enumerate().skip(rows.start / BAND) {
+            let rows = i * BAND..rows.end.min((i + 1) * BAND);
+            if rows.is_empty() {
+                return;
+            }
+            band.get_or_init(|| {
+                let mut vectors = Vec::with_capacity(rows.len() * self.columns);
+                for row in rows.clone() {
+                    vectors.extend_from_slice(motion.row(row, 0..self.columns));
+                }
+                Grid::from_data(rows, 0..self.columns, vectors)
+            });
+        }
+    }
+
+    /// Gives something to those who wait for a part that will never be there, because of an error.
+    pub fn give_up(&self) {
+        for (i, band) in self.bands.iter().enumerate() {
+            let rows = i * BAND..self.rows.min((i + 1) * BAND);
+            band.get_or_init(|| Grid::new(rows, 0..self.columns, SavedMotion::default()));
+        }
+    }
+
+    /// Whether nobody has to wait for a part of it.
+    pub fn is_complete(&self) -> bool {
+        self.bands.iter().all(|band| band.get().is_some())
+    }
+
+    /// The motion in a band. This waits until it is there.
+    fn band(&self, band: usize) -> &Grid<SavedMotion> {
+        let band = &self.bands[band];
+        if let Some(queue) = &self.queue {
+            while band.get().is_none() && queue.help_with_drawing() {}
+        }
+        band.wait()
+    }
 }
 
 /// The motion that passes through each 8x8 luma samples of a new frame.
@@ -132,7 +201,7 @@ pub(crate) struct MotionField {
 
 /// An earlier frame with vectors to follow.
 struct Source {
-    motion: Arc<Grid<SavedMotion>>,
+    motion: Arc<FrameMotion>,
     /// How far the new frame is away from it, in the direction of the vectors.
     distance: i32,
     /// 1 if the new frame comes first, and otherwise -1.
@@ -155,7 +224,7 @@ impl MotionField {
         let mut add = |frame: i8, direction: isize| {
             let Some(reference) = references[frame as usize] else { return false };
             let motion = &reference.motion;
-            let has_same_size = motion.rows().end == rows && motion.columns().end == columns;
+            let has_same_size = (motion.rows, motion.columns) == (rows, columns);
             if !has_same_size || reference.header.frame_type.is_intra() {
                 return false;
             }
@@ -184,6 +253,11 @@ impl MotionField {
         }
         let bands = (0..rows.div_ceil(BAND)).map(|_| OnceLock::new()).collect();
         MotionField { sources, bands, rows, columns }
+    }
+
+    /// Whether everything that it needs from other frames is there.
+    pub fn is_ready(&self) -> bool {
+        self.sources.iter().all(|source| source.motion.is_complete())
     }
 
     /// Follows all vectors now, instead of when they are needed. Another thread can already use
@@ -220,11 +294,12 @@ impl Source {
         /// Vectors end at most so many columns outside of their 64x64 samples.
         const MARGIN: usize = 8;
         let (rows, columns) = (target.rows(), target.columns().end);
+        let source = self.motion.band(rows.start / BAND);
         // The last motion, and how many rows and columns it goes on until the new frame. Most
         // often, the next one is the same.
         let mut last = (SavedMotion::default(), [0; 2]);
         for row in rows.clone() {
-            let motion = self.motion.row(row, 0..columns);
+            let motion = source.row(row, 0..columns);
             let mut column = 0;
             while column < columns {
                 let (start, saved) = (column, motion[column]);
@@ -275,7 +350,7 @@ mod tests {
             let (rows, columns) = (1 + random.below(30), 1 + random.below(60));
             // The last one is the longest that is saved.
             let limit = [100, 1000, 4095][i % 3];
-            let mut source = || {
+            let mut motion = || {
                 let mut motion = Grid::new(0..rows, 0..columns, SavedMotion::default());
                 for _ in 0..rows * columns / 8 {
                     let mut part = || random.below(2 * limit + 1) as i32 - limit as i32;
@@ -290,17 +365,17 @@ mod tests {
                 let direction = [1, -1][random.below(2)];
                 let distance = random.below(2 * MAX_FRAME_DISTANCE as usize + 1) as i32;
                 let distance = distance - MAX_FRAME_DISTANCE;
-                Source { motion: Arc::new(motion), distance, direction }
+                (motion, distance, direction)
             };
-            let sources: Vec<_> = (0..3).map(|_| source()).collect();
+            let motion: Vec<_> = (0..3).map(|_| motion()).collect();
 
             let mut expected = Grid::new(0..rows, 0..columns, SavedMotion::default());
-            for source in &sources {
+            for &(ref motion, distance, direction) in &motion {
                 for (row, column) in (0..rows).flat_map(|y| (0..columns).map(move |x| (y, x))) {
-                    let saved = source.motion[(row, column)];
-                    let mv = saved.over(source.distance);
+                    let saved = motion[(row, column)];
+                    let mv = saved.over(distance);
                     let target = |place: usize, mv: i16| {
-                        usize::try_from(place as isize + source.direction * isize::from(mv / 64))
+                        usize::try_from(place as isize + direction * isize::from(mv / 64))
                     };
                     let (Ok(y), Ok(x)) = (target(row, mv.row), target(column, mv.col)) else {
                         continue;
@@ -314,8 +389,18 @@ mod tests {
                 }
             }
 
+            let sources = motion.iter().map(|&(ref motion, distance, direction)| {
+                let saved = FrameMotion::with_size(rows, columns);
+                // The last rows can come first.
+                let middle = rows / 2 / BAND * BAND;
+                saved.add_rows(motion, middle..rows);
+                assert_eq!(saved.is_complete(), middle == 0);
+                saved.add_rows(motion, 0..middle);
+                assert!(saved.is_complete());
+                Source { motion: Arc::new(saved), distance, direction }
+            });
             let bands = (0..rows.div_ceil(BAND)).map(|_| OnceLock::new()).collect();
-            let field = MotionField { sources, bands, rows, columns };
+            let field = MotionField { sources: sources.collect(), bands, rows, columns };
             for (row, column) in (0..rows).flat_map(|y| (0..columns).map(move |x| (y, x))) {
                 let place = (row, column);
                 assert!(field[place] == expected[place], "{place:?} of {rows}x{columns}, run {i}");

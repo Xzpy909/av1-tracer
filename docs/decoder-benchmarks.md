@@ -272,6 +272,34 @@ those to reading:
 On average, videos are 1.44 times as fast as with version 0.3.0 on one thread, and 1.48 times on four.
 dav1d 1.6.0 is 1.24 times as fast on one thread, and 1.07 times on four.
 
+### Several frames at once
+
+Most often, one thread reads the data of a frame after the other, and cannot keep up with three others
+that make the samples. With `Decoder::set_delay`, which is off by default, several threads read the
+next frames at the same time. They still have to wait for each other: a frame needs the probabilities
+from the end of an earlier one, and the motion that others have at the same place.
+
+These are the times on four threads for a delay of 4 packets, as the median of 4 runs on the same
+server. By default, dav1d works on 2 frames at once if it has four threads. The last column is for 4
+frames (`--framedelay 4`):
+
+| Video | Usual | Delay of 4 | dav1d | dav1d, 4 frames |
+| --- | ---: | ---: | ---: | ---: |
+| Sports, SVT-AV1, 8 bits | 259 ms | 214 ms | 238 ms | 185 ms |
+| Baseball, SVT-AV1, 8 bits | 521 ms | 380 ms | 519 ms | 369 ms |
+| Animated graphics, libaom, 8 bits | 821 ms | 591 ms | 668 ms | 545 ms |
+| Game, libaom, 8 bits | 631 ms | 460 ms | 502 ms | 424 ms |
+| The same with 4 tiles | 311 ms | 321 ms | 256 ms | 236 ms |
+| HDR, SVT-AV1, 10 bits | 221 ms | 219 ms | 246 ms | 178 ms |
+| Vlog, film grain, SVT-AV1, 10 bits | 419 ms | 367 ms | 459 ms | 325 ms |
+| A lot of detail, SVT-AV1, 10 bits | 2768 ms | 1232 ms | 2235 ms | 1472 ms |
+| Sports, 3840x2160, SVT-AV1, 10 bits | 871 ms | 811 ms | 1068 ms | 755 ms |
+| The same with 4 tiles | 800 ms | 821 ms | 695 ms | 708 ms |
+
+With the delay, videos are 1.24 times as fast on average. That is 1.16 times as fast as dav1d with its
+default settings, but dav1d with 4 frames is still 1.11 times as fast. The delay needs 1.4 to 1.8 times
+as much memory.
+
 ## Older numbers from a desktop computer
 
 These were measured before the comparison above, with other videos in 1920x1080. They are frames per

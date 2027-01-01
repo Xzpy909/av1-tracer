@@ -119,3 +119,49 @@ fn threads_find_the_same_errors() {
         assert_eq!(decode(&packets, 1), decode(&packets, 4));
     }
 }
+
+/// A delay changes neither the errors nor the frames between them.
+#[test]
+fn delay_gives_the_same_results() {
+    let decode = |packets: &[Vec<u8>], threads, delay| {
+        let mut decoder = Decoder::new();
+        decoder.set_max_samples(1 << 18);
+        decoder.set_threads(threads);
+        decoder.set_delay(delay);
+        let mut results: Vec<_> = packets.iter().map(|packet| decoder.decode(packet)).collect();
+        results.extend(decoder.finish());
+        let results = results.into_iter().skip(delay.min(packets.len()));
+        results.map(|frames| frames.map(|frames| checksum(&frames))).collect::<Vec<_>>()
+    };
+    let mut random = Random(3);
+    for &(name, data, _) in VIDEOS {
+        let packets = packets(data);
+        // Most other damaged videos only give errors in the headers, and not in the tiles.
+        let runs = if name.starts_with("inter-422") { 60 } else { 12 };
+        for i in 0..runs {
+            let mut packets = packets.clone();
+            for _ in 0..1 + i % 3 {
+                let at = random.below(packets.len());
+                match random.below(4) {
+                    // Later packets refer to this one.
+                    0 => drop(packets.remove(at)),
+                    1 => packets[at].clear(),
+                    kind => {
+                        let packet = &mut packets[at];
+                        let end = if kind == 2 { packet.len().min(40) } else { packet.len() };
+                        if end > 0 {
+                            packet[random.below(end)] ^= 1 << random.below(8);
+                        }
+                    }
+                }
+                packets.extend(packets.is_empty().then(Vec::new));
+            }
+            let expected = decode(&packets, 1, 0);
+            assert_eq!(expected.len(), packets.len());
+            for (threads, delay) in [(1, 1), (4, 1 + i % 5)] {
+                let results = decode(&packets, threads, delay);
+                assert_eq!(results, expected, "{name}, run {i}, {threads} threads, delay {delay}");
+            }
+        }
+    }
+}

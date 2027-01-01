@@ -81,3 +81,52 @@ fn any_number_of_threads() {
         }
     }
 }
+
+/// With a delay, each call gives the frames of an earlier packet.
+#[test]
+fn any_delay() {
+    for (name, data, expected) in VIDEOS {
+        let packets = packets(data);
+        let usual: Vec<_> = {
+            let mut decoder = Decoder::new();
+            packets.iter().map(|packet| decoder.decode(packet).unwrap().len()).collect()
+        };
+        for (threads, delay) in [(1, 2), (2, 1), (4, 3), (3, 100)] {
+            let mut decoder = Decoder::new();
+            decoder.set_threads(threads);
+            decoder.set_delay(delay);
+            let mut results: Vec<Vec<Frame>> =
+                packets.iter().map(|packet| decoder.decode(packet).unwrap()).collect();
+            results.extend(decoder.finish().into_iter().map(|frames| frames.unwrap()));
+            assert!(decoder.finish().is_empty());
+            let first = delay.min(packets.len());
+            assert!(results[..first].iter().all(|frames| frames.is_empty()));
+            let counts: Vec<_> = results[first..].iter().map(|frames| frames.len()).collect();
+            assert_eq!(counts, usual, "{name} with {threads} threads, delay {delay}");
+            let frames: Vec<Frame> = results.into_iter().flatten().collect();
+            drop(decoder);
+            let sum = checksum(&frames);
+            assert_eq!(sum, *expected, "{name} with {threads} threads, delay {delay}");
+        }
+    }
+}
+
+/// Frames that were given out are finished even if the decoder is dropped while it reads ahead.
+#[test]
+fn stop_while_reading_ahead() {
+    for &(name, data, _) in VIDEOS {
+        let packets = packets(data);
+        let usual = Decoder::new().decode(&packets[0]).unwrap();
+        for count in 1..packets.len().min(5) {
+            let mut decoder = Decoder::new();
+            decoder.set_threads(4);
+            decoder.set_delay(count);
+            let mut frames = Vec::new();
+            for packet in &packets[..=count] {
+                frames = decoder.decode(packet).unwrap();
+            }
+            drop(decoder);
+            assert_eq!(checksum(&frames), checksum(&usual), "{name}");
+        }
+    }
+}

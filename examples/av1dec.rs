@@ -1,8 +1,9 @@
 //! Decodes an AV1 file and writes the raw samples, one frame after the other.
 //!
-//! Usage: `av1dec [--no-grain] [--threads COUNT] INPUT [OUTPUT]`. The input is an `.ivf` or `.obu` file, and `-` as
-//! output stands for the standard output. Samples with more than 8 bits are written as two bytes,
-//! the lower one first. With `--no-grain`, film grain is left out.
+//! Usage: `av1dec [--no-grain] [--threads COUNT] [--delay COUNT] INPUT [OUTPUT]`. The input is an
+//! `.ivf` or `.obu` file, and `-` as output stands for the standard output. Samples with more than 8
+//! bits are written as two bytes, the lower one first. With `--no-grain`, film grain is left out.
+//! `--delay` is the number of packets to read ahead, which is faster with several threads.
 
 #[path = "shared/version.rs"]
 mod version;
@@ -26,7 +27,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         threads = arguments.next().ok_or("the number of threads is missing")?.parse()?;
         decoder.set_threads(threads);
     }
-    let usage = "usage: av1dec [--no-grain] [--threads COUNT] INPUT [OUTPUT]";
+    if arguments.next_if_eq("--delay").is_some() {
+        let count = arguments.next().ok_or("the number of packets is missing")?;
+        decoder.set_delay(count.parse()?);
+    }
+    let usage = "usage: av1dec [--no-grain] [--threads COUNT] [--delay COUNT] INPUT [OUTPUT]";
     let input = arguments.next().ok_or(usage)?;
     let mut output: Option<Box<dyn Write>> = match arguments.next().as_deref() {
         None => None,
@@ -57,18 +62,30 @@ fn main() -> Result<(), Box<dyn Error>> {
             Ok(())
         }
     };
-    for unit in StreamReader::new(&data)? {
-        let frames = match decoder.decode(&unit?) {
-            Ok(frames) => frames,
-            Err(error) => {
-                waiting.drain(..).try_for_each(finish)?;
-                return Err(error.into());
+    let mut units = StreamReader::new(&data)?;
+    let mut is_done = false;
+    while !is_done {
+        let results = match units.next() {
+            Some(Ok(unit)) => vec![decoder.decode(&unit)],
+            end => {
+                is_done = true;
+                let error = end.and_then(|unit| unit.err()).map(Err);
+                decoder.finish().into_iter().chain(error).collect()
             }
         };
-        count += frames.len();
-        waiting.extend(frames);
-        while waiting.len() > reserve {
-            waiting.pop_front().map_or(Ok(()), &mut finish)?;
+        for result in results {
+            let frames = match result {
+                Ok(frames) => frames,
+                Err(error) => {
+                    waiting.drain(..).try_for_each(finish)?;
+                    return Err(error.into());
+                }
+            };
+            count += frames.len();
+            waiting.extend(frames);
+            while waiting.len() > reserve {
+                waiting.pop_front().map_or(Ok(()), &mut finish)?;
+            }
         }
     }
     waiting.drain(..).try_for_each(finish)?;

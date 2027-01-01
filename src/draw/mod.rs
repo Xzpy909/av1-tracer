@@ -13,7 +13,7 @@ use crate::filter::{self, CodedFrame, FilterBuffers, FrameFilters};
 use crate::frame::{Picture, BAND_OFFSET};
 use crate::grid::Grid;
 use crate::header::{FrameHeader, SequenceHeader};
-use crate::pool::{Pool, Queue, Shared};
+use crate::pool::{Queue, Shared};
 use crate::predict::inter::Scale;
 use crate::predict::warp::Warp;
 use crate::sample::Sample;
@@ -109,7 +109,7 @@ impl<T: Sample> Drawing<T> {
         global_warps: [Option<Warp>; 8],
         decoded: Decoded,
         picture: Arc<Picture>,
-        pool: &Pool,
+        queue: &Arc<Queue>,
     ) {
         let Decoded { blocks, tx_sizes, cdef, delta_lf, restoration, plans, .. } = decoded;
         let drawing = Arc::new(Drawing {
@@ -125,11 +125,11 @@ impl<T: Sample> Drawing<T> {
             cdef,
             delta_lf,
             picture,
-            queue: pool.queue().clone(),
+            queue: queue.clone(),
         });
         for (row, plans) in plans.into_iter().enumerate() {
             let drawing = drawing.clone();
-            pool.add(Box::new(move |scratch| {
+            queue.add(Box::new(move |scratch| {
                 drawing.draw_row(row, &plans, T::memory(scratch));
                 drawing.queue.keep_plans(plans, drawing.handovers.len());
             }));

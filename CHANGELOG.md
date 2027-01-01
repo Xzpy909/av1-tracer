@@ -17,6 +17,9 @@
 - Videos in which the camera moves fast are smaller at the same quality: some anime scenes by 5 %, a
   game that scrolls by 29 %. Encoding videos also takes 3 to 5 % less time
 - Decoding videos is about 1.45 times as fast, on one thread and on four
+- The decoder can read several frames at once (`Decoder::set_delay`, and `--delay` in `av1dec`). On four
+  threads, most videos are decoded 1.1 to 1.4 times as fast with it, and up to 2.2 times at a high
+  bitrate. Frames and errors come a few packets later then, so this is off by default
 
 ## 0.3.0 "Atsuko" (2026-12-30)
 

@@ -316,6 +316,27 @@ By default, there is one thread per CPU core. `Decoder::set_threads`, `avif::Opt
 `EncoderSettings::threads` and `avif::EncodeOptions::threads` change that. The result does not depend
 on it. Use 1 if your program already works on several files at once.
 
+The decoder reads the data of one frame after the other, which limits how much the threads can do. It
+can also read some packets ahead:
+
+```rust
+let mut decoder = Decoder::new();
+decoder.set_delay(4);
+for packet in StreamReader::new(&file)? {
+    // These are the frames of the fourth packet before this one.
+    show(decoder.decode(&packet?)?);
+}
+for frames in decoder.finish() {
+    show(frames?);
+}
+```
+
+The frames stay the same, but they come later, and so do errors. This also needs up to twice as much
+memory, so it is off by default. About as many packets as there are threads are enough.
+[On four threads](decoder-benchmarks.md#several-frames-at-once), most videos are decoded 1.1 to 1.4
+times as fast, and up to 2.2 times at a high bitrate. Videos with tiles gain nothing. For `av1dec`, the
+option is `--delay 4`.
+
 The encoder works on several frames of a video at the same time, and on several rows of blocks in
 each of them. So it can make use of many cores. With many threads, up to 64 frames are in work at
 once, which needs more memory.

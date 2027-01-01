@@ -20,7 +20,7 @@ use crate::cdf::Cdfs;
 use crate::error::{DecodeError, Result};
 use crate::grid::Grid;
 use crate::header::{FrameHeader, SequenceHeader};
-use crate::motion::{MotionField, SavedMotion, SavingRules};
+use crate::motion::{FrameMotion, MotionField, SavedMotion, SavingRules};
 use crate::pool::{BlockGrids, Queue};
 use crate::predict::inter::Scale;
 use crate::symbol::SymbolDecoder;
@@ -49,6 +49,8 @@ pub(crate) struct FrameContext<'a> {
     pub motion_field: Option<&'a MotionField>,
     /// Which motion later frames can use.
     pub saving_rules: &'a SavingRules,
+    /// Where they find it.
+    pub saved_motion: &'a FrameMotion,
 }
 
 /// What the tiles of a frame say about its blocks. This can also be for only one of the tiles.
@@ -336,6 +338,11 @@ impl<'a> Tile<'a> {
             self.plan.reserve_like(&plan);
             let first_row = self.output.blocks.rows().start;
             self.output.plans[(row - first_row) / size].push(plan);
+            // Other threads may already be waiting for the motion.
+            if self.columns == (0..self.frame.header.size.mi_cols) {
+                let rows = row / 2..(row + size).min(self.rows.end) / 2;
+                self.frame.saved_motion.add_rows(&self.output.motion, rows);
+            }
         }
         self.level_rows.store(&mut self.cdfs.coeffs);
         Ok(self.cdfs)

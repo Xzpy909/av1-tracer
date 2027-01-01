@@ -5,7 +5,7 @@ use crate::cdf::Cdfs;
 use crate::error::EncodeError;
 use crate::grid::Grid;
 use crate::header::{ChromaLayout, ColorInfo, FrameHeader, FrameSize};
-use crate::motion::SavedMotion;
+use crate::motion::FrameMotion;
 use crate::pool::{lock, wait, Queue};
 use crate::sample::Sample;
 use std::fmt;
@@ -239,8 +239,8 @@ impl Drop for Picture {
     fn drop(&mut self) {
         let samples = std::mem::replace(&mut self.samples, Samples::Finished(Vec::new()));
         let Some(queue) = &self.queue else { return };
-        // Enough for two pictures
-        let limit = 2 * self.layout.planes();
+        // Most often, this is enough for two pictures.
+        let limit = (2 + queue.more_frames()) * self.layout.planes();
         match samples {
             Samples::Finished(_) => {}
             Samples::Bytes(canvas, _) => queue.keep(canvas.into_samples(), limit),
@@ -249,17 +249,30 @@ impl Drop for Picture {
     }
 }
 
-/// A frame that later frames can refer to.
+/// A frame that later frames can refer to. Other threads may still be working on it.
 pub(crate) struct Reference {
     pub header: Arc<FrameHeader>,
     /// The samples without film grain.
     pub picture: Arc<Picture>,
-    /// The probabilities at the end of the frame.
+    /// The motion of each 8x8 luma samples. This is empty if all blocks come from this frame.
+    pub motion: Arc<FrameMotion>,
+    /// What is known as soon as all tiles are read.
+    pub ending: OnceLock<Ending>,
+}
+
+/// What the tiles of a frame leave behind for later ones.
+pub(crate) struct Ending {
+    /// The probabilities at the end.
     pub cdfs: Cdfs,
     /// The segment of each block, if there are segments.
     pub segments: Option<Grid<u8>>,
-    /// The motion of each 8x8 luma samples. This is empty if all blocks come from this frame.
-    pub motion: Arc<Grid<SavedMotion>>,
+}
+
+impl Reference {
+    /// The probabilities at the end of the frame, whose tiles have to be read before.
+    pub fn cdfs(&self) -> &Cdfs {
+        &self.ending.get().expect("the tiles are read").cdfs
+    }
 }
 
 /// A frame of a video: one that was decoded, or one to encode.

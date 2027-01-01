@@ -7,7 +7,7 @@
 use crate::frame::Picture;
 use crate::grid::{Grid, GridMut};
 use crate::header::{ChromaMix, FilmGrain, ScalingCurve};
-use crate::pool::Pool;
+use crate::pool::Queue;
 use crate::sample::Sample;
 use crate::simd::{dispatch, Ints, Short, Shorts, Simd};
 use crate::tables::noise::GAUSSIAN;
@@ -23,9 +23,13 @@ const BLOCK_SIZE: usize = 32;
 /// The number of the color matrix of RGB video, where all planes have the same range.
 const MATRIX_IDENTITY: u8 = 0;
 
-/// Gives a copy of the picture with film grain, which is made by tasks for the pool.
-pub(crate) fn add_grain(picture: &Arc<Picture>, grain: &FilmGrain, pool: &Pool) -> Arc<Picture> {
-    let output = Arc::new(picture.new_like(pool.queue()));
+/// Gives a copy of the picture with film grain, which is made by new tasks.
+pub(crate) fn add_grain(
+    picture: &Arc<Picture>,
+    grain: &FilmGrain,
+    queue: &Arc<Queue>,
+) -> Arc<Picture> {
+    let output = Arc::new(picture.new_like(queue));
     let job = Arc::new(Job {
         source: picture.clone(),
         output: output.clone(),
@@ -34,7 +38,7 @@ pub(crate) fn add_grain(picture: &Arc<Picture>, grain: &FilmGrain, pool: &Pool) 
     });
     for band in 0..output.band_count() {
         let job = job.clone();
-        pool.add(Box::new(move |_| match job.source.bit_depth {
+        queue.add(Box::new(move |_| match job.source.bit_depth {
             8 => job.fill_band::<u8>(band),
             _ => job.fill_band::<u16>(band),
         }));

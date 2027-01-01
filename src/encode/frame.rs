@@ -17,13 +17,13 @@ use super::search::SUPERBLOCK_LOG2;
 use super::tile::{search_frame, SearchedFrame};
 use crate::block::{mode, BlockInfo, BlockSize};
 use crate::cdf::Cdfs;
-use crate::frame::{Conversion, Frame, Picture, Reference};
+use crate::frame::{Conversion, Ending, Frame, Picture, Reference};
 use crate::grid::Grid;
 use crate::header::{
     FilmGrain, FrameHeader, FrameSize, GlobalMotion, MotionKind, SequenceHeader, StreamInfo,
     BWDREF_FRAME,
 };
-use crate::motion::{save_motion, MotionField};
+use crate::motion::{FrameMotion, MotionField};
 use crate::obu::ObuKind;
 use crate::predict::warp::Warp;
 use crate::threads::Threads;
@@ -351,7 +351,7 @@ pub(super) fn encode_frame(
     let references = others.as_ref().map(|&(references, _)| references);
     let primary = header.primary_ref.and_then(|i| references?[i + 1].as_ref());
     let mut cdfs = match primary {
-        Some(primary) => primary.reference.cdfs.clone(),
+        Some(primary) => primary.reference.cdfs().clone(),
         None => Cdfs::new(header.quantization.base_index),
     };
     let inter = others.map(|(references, motion)| {
@@ -414,10 +414,11 @@ pub(super) fn encode_frame(
     let content = join_tiles(sequence, &mut header, previous, &tiles);
     let mut data = Vec::new();
     write_obu(ObuKind::Frame, &content, &mut data);
-    let motion = Arc::new(save_motion(sequence, &header, &blocks));
+    let motion = Arc::new(FrameMotion::of_blocks(sequence, &header, &blocks));
     let StreamInfo { bit_depth, layout, color, .. } = sequence.info;
     let picture = Arc::new(Picture::from_planes(size, bit_depth, layout, color, planes));
-    (data, Reference { header: Arc::new(header), picture, cdfs, segments: None, motion })
+    let ending = Ending { cdfs, segments: None }.into();
+    (data, Reference { header: Arc::new(header), picture, motion, ending })
 }
 
 /// Puts the header and the tiles of a frame together. `previous` is the header of the primary
