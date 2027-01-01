@@ -1,6 +1,6 @@
 [package]
 name = "av1-tracer"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.89"
 description = "An AV1 video and AVIF image decoder and encoder in pure Rust, with no dependencies."
@@ -12,7 +12,7 @@ exclude = [".github", "assets", "docs", "CLAUDE.md"]
 
 [package.metadata]
 # Each version has a new one, also if only the last number changes. The programs show it.
-codename = "Atsuko"
+codename = "Golden"
 
 [[example]]
 name = "av1enc"

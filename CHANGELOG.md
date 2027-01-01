@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+## 0.4.0 "Golden" (2027-01-01)
+
 - Videos keep more weak lines in dark areas, like the folds of a black coat. Anime gains the most
 - Scenes with a fade are about 10 % smaller at the same quality, and up to 44 % if nothing moves
 - Large areas of videos where not much happens can be one block of 128x128 samples. Dark and flat
