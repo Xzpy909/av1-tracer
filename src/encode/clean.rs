@@ -223,6 +223,7 @@ impl Cleaner<'_> {
             column: column * width,
             width,
             height,
+            rows: height,
             mv,
             shift_x,
             shift_y,

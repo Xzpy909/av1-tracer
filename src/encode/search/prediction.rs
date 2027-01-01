@@ -443,7 +443,8 @@ fn source<'a>(frame: &FrameContext<'a>, name: i8, plane: usize) -> Source<'a, u1
 fn motion(frame: &FrameContext, area: Area, mv: Mv, filters: [u8; 2]) -> Motion {
     let (shift_x, shift_y) = frame.shifts(area.plane);
     let Area { row, column, width, height, .. } = area;
-    Motion { row, column, width, height, mv, shift_x, shift_y, scale: Scale::NONE, filters }
+    let (rows, scale) = (height, Scale::NONE);
+    Motion { row, column, width, height, rows, mv, shift_x, shift_y, scale, filters }
 }
 
 #[cfg(test)]

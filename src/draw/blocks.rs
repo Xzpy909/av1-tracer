@@ -145,8 +145,7 @@ impl<'a, T: Sample> Painter<'a, T> {
 
     /// Lets the row below use the last line of a superblock.
     fn finish_superblock(&self, size: usize) {
-        let columns = self.known.superblock.1..self.known.superblock.1 + size;
-        self.drawing.hand_over_line(self.index, self.planes, columns);
+        self.drawing.hand_over_line(self.index, self.planes, self.known.superblock.1 + size);
     }
 
     /// The block at a position, if it is in the current tile.

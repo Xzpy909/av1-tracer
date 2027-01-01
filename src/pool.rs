@@ -91,18 +91,26 @@ pub(crate) struct Shared<T> {
 struct SharedState<T> {
     value: T,
     has_failed: bool,
+    /// How many threads wait for a change.
+    waiting: usize,
 }
 
 impl<T> Shared<T> {
     pub fn new(value: T) -> Self {
-        let state = Mutex::new(SharedState { value, has_failed: false });
+        let state = Mutex::new(SharedState { value, has_failed: false, waiting: 0 });
         Shared { state, changed: Condvar::new() }
     }
 
     /// Changes the value, and lets the others know.
     pub fn change(&self, change: impl FnOnce(&mut T)) {
-        change(&mut lock(&self.state).value);
-        self.changed.notify_all();
+        let mut state = lock(&self.state);
+        change(&mut state.value);
+        let has_waiting = state.waiting > 0;
+        drop(state);
+        // This asks the system, which takes a while even if nobody waits.
+        if has_waiting {
+            self.changed.notify_all();
+        }
     }
 
     /// Waits until something can be found in the value.
@@ -113,7 +121,9 @@ impl<T> Shared<T> {
                 return found;
             }
             assert!(!state.has_failed, "another thread has panicked");
+            state.waiting += 1;
             state = wait(&self.changed, state);
+            state.waiting -= 1;
         }
     }
 

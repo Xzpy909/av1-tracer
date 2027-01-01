@@ -233,25 +233,25 @@ impl<T: Sample> Drawing<T> {
         }
     }
 
-    /// Keeps a part of the last line for the row below. The columns are in units of 4 luma samples.
-    fn hand_over_line(&self, row: usize, planes: &[Grid<T>], columns: Range<usize>) {
-        let Some(handover) = self.handovers.get(row).filter(|_| row + 1 < self.handovers.len())
-        else {
+    /// Keeps the last line for the row below, up to a column in units of 4 luma samples. Without
+    /// other threads, nobody needs it before it is complete.
+    fn hand_over_line(&self, row: usize, planes: &[Grid<T>], end: usize) {
+        let (is_last, columns) = (row + 1 == self.handovers.len(), self.header.size.mi_cols);
+        if is_last || end < columns && self.queue.threads() == 1 {
             return;
-        };
-        let columns = columns.start..columns.end.min(self.header.size.mi_cols);
-        handover.change(|handover| {
+        }
+        let end = end.min(columns);
+        self.handovers[row].change(|handover| {
             if handover.line.is_empty() {
-                handover.line =
-                    (0..planes.len()).map(|i| vec![T::default(); self.coded_width(i)]).collect();
+                let widths = (0..planes.len()).map(|plane| self.coded_width(plane));
+                handover.line = widths.map(Vec::with_capacity).collect();
             }
             for (plane, (samples, line)) in planes.iter().zip(&mut handover.line).enumerate() {
                 let (shift_x, shift_y) = self.shifts(plane);
-                let columns = (columns.start * 4) >> shift_x..(columns.end * 4) >> shift_x;
                 let last = (self.lines(row).end >> shift_y) - 1;
-                line[columns.clone()].copy_from_slice(samples.row(last, columns));
+                line.extend_from_slice(samples.row(last, line.len()..(end * 4) >> shift_x));
             }
-            handover.ready = columns.end;
+            handover.ready = end;
         });
     }
 
@@ -287,7 +287,12 @@ impl<T: Sample> Drawing<T> {
     }
 
     fn take_tail(&self, row: usize, planes: &mut [Grid<T>]) {
-        let tail = self.handovers[row - 1].wait_for(|handover| handover.tail.take());
+        let tail = self.handovers[row - 1].wait_for(|handover| {
+            let tail = handover.tail.take()?;
+            // Nobody needs the line any longer, so the next row can use its memory.
+            handover.line = Vec::new();
+            Some(tail)
+        });
         for (plane, (samples, tail)) in planes.iter_mut().zip(&tail).enumerate() {
             let shift_y = self.shifts(plane).1;
             let start = self.first_line(row, shift_y);

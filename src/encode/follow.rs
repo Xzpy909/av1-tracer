@@ -119,6 +119,7 @@ impl Search<'_> {
             column: column * SIZE,
             width: size,
             height: size,
+            rows: size,
             mv,
             shift_x: 0,
             shift_y: 0,

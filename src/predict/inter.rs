@@ -339,21 +339,22 @@ impl<'a, T: Sample> Source<'a, T> {
     }
 
     /// Asks the processor to load the samples for a block that is predicted soon, so that there is less
-    /// to wait for then. This leaves out what is not finished, and blocks at the edges of the plane.
+    /// to wait for then. This leaves out what is not finished.
     #[inline]
     pub fn load_early(&self, motion: &Motion) {
         // The usual filters need 2 samples before the block. Finding out if there is a filter at all
         // takes longer than loading a bit more.
-        let place = |position: usize, mv: i16, shift: usize| {
-            position as isize + isize::from(mv >> (3 + shift)) - 2
+        let range = |position: usize, mv: i16, shift: usize, count: usize, end: usize| {
+            let start = position as isize + isize::from(mv >> (3 + shift)) - 2;
+            let end = (start + count as isize).clamp(0, end as isize);
+            start.max(0) as usize..end as usize
         };
-        let row = place(motion.row, motion.mv.row, motion.shift_y);
-        let column = place(motion.column, motion.mv.col, motion.shift_x);
-        let (rows, columns) = (motion.height + 5, motion.width + 8);
-        let (y, x) = (row as usize, column as usize);
-        let is_inside = row >= 0 && column >= 0 && x + columns <= self.width;
-        if is_inside && y + rows <= self.finished {
-            load_early(&self.samples[y * self.stride + x..], self.stride, rows, columns);
+        let Motion { row, column, mv, shift_x, shift_y, .. } = *motion;
+        let rows = range(row, mv.row, shift_y, motion.rows + 5, self.height);
+        let columns = range(column, mv.col, shift_x, motion.width + 8, self.width);
+        if !rows.is_empty() && !columns.is_empty() && rows.end <= self.finished {
+            let samples = &self.samples[rows.start * self.stride + columns.start..];
+            load_early(samples, self.stride, rows.len(), columns.len());
         }
     }
 
@@ -435,6 +436,9 @@ pub(crate) struct Motion {
     pub column: usize,
     pub width: usize,
     pub height: usize,
+    /// How many of the rows are needed: all, or a multiple of 4 if the others lie behind the end of
+    /// the frame. What these will have does not matter.
+    pub rows: usize,
     pub mv: Mv,
     /// How much smaller the plane is than luma, as powers of two.
     pub shift_x: usize,
@@ -489,9 +493,10 @@ pub(crate) fn predict<T: Sample, R: Rounding>(
     if width < 4 || height < 4 {
         // Such blocks are parts of larger ones, which are just as fast.
         let mut larger = [R::Sample::default(); 16 * 4];
-        let motion = Motion { width: width.max(4), height: height.max(4), ..*motion };
-        predict(source, &motion, bit_depth, buffers, rounding, &mut larger, motion.width);
-        let rows = larger.chunks_exact(motion.width).take(height);
+        let (larger_width, rows) = (width.max(4), height.max(4));
+        let motion = Motion { width: larger_width, height: rows, rows, ..*motion };
+        predict(source, &motion, bit_depth, buffers, rounding, &mut larger, larger_width);
+        let rows = larger.chunks_exact(larger_width).take(height);
         for (output, samples) in output.chunks_mut(stride).zip(rows) {
             output[..width].copy_from_slice(&samples[..width]);
         }
@@ -521,6 +526,7 @@ pub(crate) fn predict<T: Sample, R: Rounding>(
         _ => Work::BothWithSix,
     };
     // Which samples are needed, without any that would be multiplied with zero
+    let count = motion.rows;
     let mut columns = ((x >> 4) as isize, width);
     if has_rows {
         let (before, room) = match (width, needs_eight) {
@@ -530,7 +536,7 @@ pub(crate) fn predict<T: Sample, R: Rounding>(
         };
         columns = (columns.0 - before, width + room);
     }
-    let mut rows = ((y >> 4) as isize, height);
+    let mut rows = ((y >> 4) as isize, count);
     if has_columns {
         let before = if needs_eight {
             3
@@ -539,12 +545,12 @@ pub(crate) fn predict<T: Sample, R: Rounding>(
         } else {
             2
         };
-        rows = (rows.0 - before, height + 2 * before as usize + 1);
+        rows = (rows.0 - before, count + 2 * before as usize + 1);
     }
     let input = source.fetch(rows, columns, &mut buffers.fetched);
     let taps = [&SUBPEL_FILTERS[kinds[0]][phases[0]], &SUBPEL_FILTERS[kinds[1]][phases[1]]];
     let shift = first_shift(bit_depth);
-    filter(input, taps, work, shift, rounding, (output, stride), (width, height));
+    filter(input, taps, work, shift, rounding, (output, stride), (width, count));
 }
 
 /// The same for a frame with another size. Each row and each sample can need another filter.
@@ -1072,6 +1078,7 @@ mod tests {
                             column: 16,
                             width: w,
                             height: h,
+                            rows: h,
                             mv: Mv { row, col },
                             shift_x: 1,
                             shift_y: 0,

@@ -49,6 +49,14 @@ struct Area {
     height: usize,
 }
 
+impl<T: Sample> Drawing<T> {
+    /// How many rows of an area lie inside of the frame.
+    fn visible_rows(&self, area: Area) -> usize {
+        let end = (self.header.size.mi_rows * 4) >> self.shifts(area.plane).1;
+        area.height.min(end - area.row)
+    }
+}
+
 impl<T: Sample> Painter<'_, T> {
     /// Loads the samples early that a block needs from other frames.
     pub fn load_early(&mut self, block: &PlannedBlock) {
@@ -61,11 +69,19 @@ impl<T: Sample> Painter<'_, T> {
             for (plane, source) in sources[..count].iter_mut().enumerate() {
                 let (shift_x, shift_y) = self.drawing.shifts(plane);
                 let size = if plane > 0 { block.uv_size } else { info.size };
-                source.load_early(&Motion {
+                let area = Area {
+                    plane,
                     row: (block.row >> shift_y) * 4,
                     column: (block.column >> shift_x) * 4,
                     width: size.width(),
                     height: size.height(),
+                };
+                source.load_early(&Motion {
+                    row: area.row,
+                    column: area.column,
+                    width: area.width,
+                    height: area.height,
+                    rows: self.drawing.visible_rows(area),
                     mv,
                     shift_x,
                     shift_y,
@@ -422,6 +438,7 @@ impl<'a: 'b, 'b, T: Sample> Predictor<'a, 'b, T> {
             column: area.column,
             width: area.width,
             height: area.height,
+            rows: self.drawing.visible_rows(area),
             mv: self.source.mv[list],
             shift_x: self.shifts.0,
             shift_y: self.shifts.1,
