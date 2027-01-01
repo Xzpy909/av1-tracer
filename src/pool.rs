@@ -1,13 +1,10 @@
 //! Threads that share the work on the samples.
 
-use crate::block::{BlockInfo, TxSize};
 use crate::canvas::{new_samples, SharedSamples};
 use crate::draw::Scratch;
-use crate::grid::Grid;
 use crate::sample::Sample;
 use crate::tile::Plan;
 use std::collections::VecDeque;
-use std::ops::Range;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -31,10 +28,7 @@ pub(crate) struct Queue {
     spare: Mutex<Vec<Scratch>>,
     /// Memory of pictures that nobody uses any longer.
     buffers: SampleBuffers,
-    /// The same for what is known about the blocks of frames.
-    frames: Mutex<Vec<BlockGrids>>,
-    /// The same for tiles that are read on their own.
-    tiles: Mutex<Vec<BlockGrids>>,
+    /// The same for what is known about the blocks of a row.
     plans: Mutex<Vec<Plan>>,
     /// The number of threads, together with the one that adds the tasks.
     threads: usize,
@@ -59,9 +53,6 @@ struct State {
     idle: usize,
     is_closed: bool,
 }
-
-/// The blocks and transforms at each place of a frame.
-pub(crate) type BlockGrids = (Grid<BlockInfo>, Grid<TxSize>);
 
 /// The memory of so many frames is kept, or more if several are read at the same time.
 const MAX_FRAMES: usize = 4;
@@ -96,11 +87,6 @@ struct SharedState<T> {
 }
 
 impl<T> Shared<T> {
-    pub fn new(value: T) -> Self {
-        let state = Mutex::new(SharedState { value, has_failed: false, waiting: 0 });
-        Shared { state, changed: Condvar::new() }
-    }
-
     /// Changes the value, and lets the others know.
     pub fn change(&self, change: impl FnOnce(&mut T)) {
         let mut state = lock(&self.state);
@@ -150,8 +136,6 @@ impl Pool {
                 changed: Condvar::new(),
                 spare: Mutex::default(),
                 buffers: SampleBuffers::default(),
-                frames: Mutex::default(),
-                tiles: Mutex::default(),
                 plans: Mutex::default(),
                 threads: threads.max(1),
                 more_frames: AtomicUsize::new(0),
@@ -272,43 +256,6 @@ impl Queue {
         buffers.drain(..excess);
     }
 
-    /// Gives arrays for the blocks of a frame, which can still have old values.
-    pub fn block_grids(&self, rows: usize, columns: usize) -> BlockGrids {
-        let mut frames = lock(&self.frames);
-        while let Some(grids) = frames.pop() {
-            if grids.0.rows().end == rows && grids.0.columns().end == columns {
-                return grids;
-            }
-        }
-        drop(frames);
-        (
-            Grid::new(0..rows, 0..columns, BlockInfo::default()),
-            Grid::new(0..rows, 0..columns, TxSize::T4x4),
-        )
-    }
-
-    pub fn keep_block_grids(&self, grids: BlockGrids) {
-        let mut frames = lock(&self.frames);
-        if frames.len() < MAX_FRAMES + self.more_frames() {
-            frames.push(grids);
-        }
-    }
-
-    /// Gives arrays for the blocks of a tile, which can still have old values.
-    pub fn tile_grids(&self, rows: Range<usize>, columns: Range<usize>) -> BlockGrids {
-        let mut grids = lock(&self.tiles).pop().unwrap_or_default();
-        grids.0.reuse(rows.clone(), columns.clone(), BlockInfo::default());
-        grids.1.reuse(rows, columns, TxSize::T4x4);
-        grids
-    }
-
-    pub fn keep_tile_grids(&self, grids: BlockGrids) {
-        let mut tiles = lock(&self.tiles);
-        if tiles.len() < self.threads {
-            tiles.push(grids);
-        }
-    }
-
     /// The number of threads, together with the one that adds the tasks.
     pub fn threads(&self) -> usize {
         self.threads
@@ -324,7 +271,7 @@ impl Queue {
         self.more_frames.store(count, Ordering::Relaxed);
     }
 
-    /// Gives an empty plan.
+    /// Gives an empty plan, whose memory was used not long ago.
     pub fn plan(&self) -> Plan {
         lock(&self.plans).pop().unwrap_or_default()
     }

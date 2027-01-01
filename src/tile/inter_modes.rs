@@ -30,7 +30,7 @@ pub(crate) enum Compound {
     /// The closer frame has more weight.
     Distance,
     /// Each prediction is used on one side of a line.
-    Wedge { index: usize, sign: bool },
+    Wedge { index: u8, sign: bool },
     /// The weights depend on the difference between the predictions.
     Difference { inverse: bool },
 }
@@ -40,7 +40,7 @@ pub(crate) enum Compound {
 pub(crate) struct InterIntra {
     pub mode: u8,
     /// Which line separates the predictions. Without one, the intra prediction fades out.
-    pub wedge: Option<usize>,
+    pub wedge: Option<u8>,
 }
 
 impl Tile<'_> {
@@ -362,7 +362,8 @@ impl Tile<'_> {
         const MODES: [u8; 4] = [mode::DC, mode::V, mode::H, mode::SMOOTH];
         let mode = MODES[self.symbols.symbol(&mut modes.inter_intra_mode[size.group() - 1])];
         let has_wedge = self.symbols.flag(&mut modes.wedge_inter_intra[size as usize]);
-        let wedge = has_wedge.then(|| self.symbols.symbol(&mut modes.wedge_index[size as usize]));
+        let index = &mut modes.wedge_index[size as usize];
+        let wedge = has_wedge.then(|| self.symbols.symbol(index) as u8);
         block.info.references[1] = INTRA_FRAME;
         block.inter_intra = Some(InterIntra { mode, wedge });
     }
@@ -430,7 +431,7 @@ impl Tile<'_> {
         }
         let is_wedge = size.has_wedges() && !symbols.flag(&mut modes.compound_type[size as usize]);
         block.compound = if is_wedge {
-            let index = symbols.symbol(&mut modes.wedge_index[size as usize]);
+            let index = symbols.symbol(&mut modes.wedge_index[size as usize]) as u8;
             Compound::Wedge { index, sign: symbols.bit() }
         } else {
             Compound::Difference { inverse: symbols.bit() }

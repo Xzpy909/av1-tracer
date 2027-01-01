@@ -6,7 +6,6 @@
 mod edges;
 mod smooth;
 
-use super::CodedFrame;
 use crate::block::{flag, mode, BlockInfo, TxSize};
 use crate::grid::Grid;
 use crate::header::{FrameHeader, SequenceHeader, INTRA_FRAME};
@@ -24,6 +23,17 @@ pub(crate) struct Edges {
     layouts: [Layout; 2],
     /// The edges in up to 4 rows.
     found: Vec<u8>,
+}
+
+/// The blocks of a frame, if all of them are known before the filter starts.
+#[derive(Clone, Copy)]
+pub(crate) struct Blocks<'a> {
+    pub header: &'a FrameHeader,
+    /// The block at each place, and the size of its luma transform there.
+    pub blocks: &'a Grid<BlockInfo>,
+    pub tx_sizes: &'a Grid<TxSize>,
+    /// Changes of the levels for each 64x64 samples, if there are any.
+    pub level_changes: Option<&'a Grid<[i8; 4]>>,
 }
 
 /// The settings for all edges of a frame.
@@ -85,72 +95,70 @@ impl Deblock {
         }
     }
 
-    /// Prepares the search for edges in some rows, given in units of 4 luma samples. The blocks are
-    /// still missing, apart from those right above the rows.
-    pub fn start(&self, edges: &mut Edges, frame: &CodedFrame, rows: Range<usize>) {
-        let columns = frame.header.size.mi_cols;
+    /// Prepares the search for edges in some rows with `columns` columns, in units of 4 luma samples.
+    /// The blocks are still missing, and also the row above.
+    pub fn start(&self, edges: &mut Edges, rows: Range<usize>, columns: usize) {
         for (plane, layout) in edges.layouts.iter_mut().enumerate() {
             let (shift_x, shift_y) = self.shifts(plane);
             let first = (rows.start >> shift_y).wrapping_sub(1);
             let count = rows.len().div_ceil(1 << shift_y) + 1;
             layout.start(first, count, columns.div_ceil(1 << shift_x));
         }
-        if let Some(above) = rows.start.checked_sub(1) {
-            self.add_row(edges, frame, above);
-        }
     }
 
-    /// The same together with the blocks.
-    pub fn find_edges(&self, edges: &mut Edges, frame: &CodedFrame, rows: Range<usize>) {
-        let rows = rows.start..rows.end.min(frame.header.size.mi_rows);
-        self.start(edges, frame, rows.clone());
-        rows.for_each(|row| self.add_row(edges, frame, row));
+    /// The same together with the blocks, and those right above the rows.
+    pub fn find_edges(&self, edges: &mut Edges, frame: &Blocks, rows: Range<usize>) {
+        let size = &frame.header.size;
+        let rows = rows.start..rows.end.min(size.mi_rows);
+        self.start(edges, rows.clone(), size.mi_cols);
+        for row in rows.start.saturating_sub(1)..rows.end {
+            self.add_row(edges, frame, row);
+        }
     }
 
     /// Adds the parts of blocks that are in a row.
-    fn add_row(&self, edges: &mut Edges, frame: &CodedFrame, row: usize) {
+    fn add_row(&self, edges: &mut Edges, frame: &Blocks, row: usize) {
         let mut column = 0;
         while column < frame.header.size.mi_cols {
             let (block, size) = (&frame.blocks[(row, column)], frame.tx_sizes[(row, column)]);
-            self.add(edges, frame, (block, size), row..row + 1, column);
-            column += block.size.width4();
+            let changes = frame.level_changes.map(|changes| changes[(row / 16, column / 16)]);
+            let (rows, changes) = (row..row + 1, changes.unwrap_or_default());
+            self.add(edges, frame.header, (block, size), changes, rows.clone(), column);
+            let end = column + block.size.width4();
+            if !block.is_intra() && !block.has(flag::SKIP) && size.width4() < block.size.width4() {
+                // The transforms can have different sizes.
+                let end = end.min(frame.header.size.mi_cols);
+                while column < end {
+                    let size = frame.tx_sizes[(row, column)];
+                    self.add_part(edges, rows.clone(), column, size);
+                    column += size.width4();
+                }
+            }
+            column = end;
         }
     }
 
-    /// Adds some rows of a block. It comes with the size of any of its luma transforms. Blocks to the
-    /// right have to come later.
+    /// Adds some rows of a block. It comes with the size of any of its luma transforms, and with
+    /// changes of the levels. Blocks to the right have to come later.
     pub fn add(
         &self,
         edges: &mut Edges,
-        frame: &CodedFrame,
+        header: &FrameHeader,
         (block, size): (&BlockInfo, TxSize),
+        changes: [i8; 4],
         rows: Range<usize>,
         column: usize,
     ) {
-        let rows = rows.start..rows.end.min(frame.header.size.mi_rows);
-        let [vertical, horizontal, u, v] = self.levels(frame, block, (rows.start, column));
+        let [vertical, horizontal, u, v] = self.levels(header, block, changes);
         // Within a block there is nothing to smooth if it is only a prediction from another frame.
         let is_whole = block.has(flag::SKIP) && !block.is_intra();
-        let luma = &mut edges.layouts[0];
         let [mut x, mut y] = sides(size);
         if is_whole {
             let [width, height] = sides_of_block(block.size);
             (x, y) = (x | width, y | height);
         }
-        luma.fill(rows.clone(), column, block.size.width4(), [x, y, vertical, horizontal]);
-        let is_divided = size.width() < block.size.width() || size.height() < block.size.height();
-        if is_divided && !is_whole && !block.is_intra() {
-            // The transforms can have different sizes.
-            let end = (column + block.size.width4()).min(frame.header.size.mi_cols);
-            for row in rows.clone() {
-                let mut column = column;
-                while column < end {
-                    let size = frame.tx_sizes[(row, column)];
-                    luma.fill_sizes(row, column, sides(size));
-                    column += size.width4();
-                }
-            }
-        }
+        let values = [x, y, vertical, horizontal];
+        edges.layouts[0].fill(rows.clone(), column, block.size.width4(), values);
 
         if !self.is_used[1] && !self.is_used[2] {
             return;
@@ -164,7 +172,7 @@ impl Deblock {
         }
         let [mut x, mut y] = [0; 2];
         if let Some(size) = block.size.subsampled(shift_x, shift_y) {
-            if !frame.header.lossless[usize::from(block.segment_id)] {
+            if !header.lossless[usize::from(block.segment_id)] {
                 [x, y] = sides(size.uv_tx_size());
             }
             if is_whole {
@@ -175,18 +183,36 @@ impl Deblock {
         edges.layouts[1].fill(rows, columns.start, columns.len(), [x, y, u, v]);
     }
 
-    fn levels(&self, frame: &CodedFrame, block: &BlockInfo, place: (usize, usize)) -> Levels {
+    /// Adds the size of a luma transform, for some rows of a part of a block that was added before.
+    /// Parts to the right have to come later.
+    pub fn add_part(&self, edges: &mut Edges, rows: Range<usize>, column: usize, size: TxSize) {
+        rows.for_each(|row| edges.layouts[0].fill_sizes(row, column, sides(size)));
+    }
+
+    /// What the rows below need to know about the blocks at the end of these.
+    pub fn end(&self, edges: &Edges) -> Vec<u8> {
+        edges.layouts.iter().flat_map(Layout::last_row).copied().collect()
+    }
+
+    /// Adds the end of the rows above.
+    pub fn add_above(&self, edges: &mut Edges, mut end: &[u8]) {
+        for layout in &mut edges.layouts {
+            let row = layout.first_row_mut();
+            let (first, rest) = end.split_at(row.len());
+            row.copy_from_slice(first);
+            end = rest;
+        }
+    }
+
+    fn levels(&self, header: &FrameHeader, block: &BlockInfo, mut changes: [i8; 4]) -> Levels {
         let reference = block.references[0].max(INTRA_FRAME) as usize;
         let is_global = matches!(block.mode, mode::GLOBAL_MV | mode::GLOBAL_GLOBAL_MV);
         let kind = usize::from(block.mode >= mode::NEAREST_MV && !is_global);
-        if let Some(changes) = frame.delta_lf {
-            let mut changes = changes[(place.0 / 16, place.1 / 16)];
-            if !frame.header.deltas.loop_filter_multi {
-                changes = [changes[0]; 4];
-            }
-            if changes != [0; 4] {
-                return compute_levels(frame.header, (block.segment_id, reference, kind), changes);
-            }
+        if !header.deltas.loop_filter_multi {
+            changes = [changes[0]; 4];
+        }
+        if changes != [0; 4] {
+            return compute_levels(header, (block.segment_id, reference, kind), changes);
         }
         self.levels[usize::from(block.segment_id)][reference][kind]
     }
@@ -327,16 +353,19 @@ mod tests {
     use crate::header::{ChromaLayout, LAST_FRAME};
     use edges::{LONG, LONGEST};
 
+    /// The row and column of a transform, and its size.
+    type Part = (usize, usize, TxSize);
+
     /// A frame that is divided into random blocks.
     struct Frame {
         sequence: SequenceHeader,
         header: FrameHeader,
         blocks: Grid<BlockInfo>,
         tx_sizes: Grid<TxSize>,
-        cdef: Grid<i8>,
-        delta_lf: Grid<[i8; 4]>,
-        /// Where the blocks start, in the order in which they are decoded.
-        places: Vec<(usize, usize)>,
+        level_changes: Grid<[i8; 4]>,
+        /// Where the blocks start, in the order in which they are decoded. Those that can have
+        /// different transforms come with the places and sizes of these.
+        places: Vec<((usize, usize), Vec<Part>)>,
     }
 
     impl Frame {
@@ -353,18 +382,17 @@ mod tests {
             header.lossless[1] = true;
             let (rows, columns) = (header.size.mi_rows, header.size.mi_cols);
             // All parts of a superblock have the same changes of the levels.
-            let mut delta_lf = Grid::new(0..8, 0..8, [0; 4]);
+            let mut level_changes = Grid::new(0..8, 0..8, [0; 4]);
             for (row, column) in squares((0, 0), (8, 8), 2) {
                 let changes = [0; 4].map(|_| random.below(20) as i8 - 10);
-                delta_lf.fill(row..row + 2, column..column + 2, changes);
+                level_changes.fill(row..row + 2, column..column + 2, changes);
             }
             let mut frame = Frame {
                 sequence,
                 header,
                 blocks: Grid::new(0..rows, 0..columns, BlockInfo::default()),
                 tx_sizes: Grid::new(0..rows, 0..columns, TxSize::T4x4),
-                cdef: Grid::default(),
-                delta_lf,
+                level_changes,
                 places: Vec::new(),
             };
             for (row, column) in squares((0, 0), (rows, columns), 32) {
@@ -373,14 +401,12 @@ mod tests {
             frame
         }
 
-        fn coded(&self) -> CodedFrame<'_> {
-            CodedFrame {
-                sequence: &self.sequence,
+        fn blocks(&self) -> Blocks<'_> {
+            Blocks {
                 header: &self.header,
                 blocks: &self.blocks,
                 tx_sizes: &self.tx_sizes,
-                cdef: &self.cdef,
-                delta_lf: self.header.deltas.loop_filter.then_some(&self.delta_lf),
+                level_changes: self.header.deltas.loop_filter.then_some(&self.level_changes),
             }
         }
 
@@ -435,19 +461,45 @@ mod tests {
             } else if !is_inter && random.below(2) > 0 {
                 largest = largest.split();
             }
-            self.places.push((row, column));
             let end = (self.header.size.mi_rows, self.header.size.mi_cols);
             let inside = |(row, column): (usize, usize), (height, width): (usize, usize)| {
                 (row..(row + height).min(end.0), column..(column + width).min(end.1))
             };
             let (rows, columns) = inside((row, column), (size.height4(), size.width4()));
             self.blocks.fill(rows.clone(), columns.clone(), block);
+            let mut parts = Vec::new();
             for row in rows.step_by(largest.height4()) {
                 for column in columns.clone().step_by(largest.width4()) {
                     let is_split = is_inter && !block.has(flag::SKIP) && random.below(3) == 0;
                     let size = if is_split { largest.split() } else { largest };
-                    let area = inside((row, column), (largest.height4(), largest.width4()));
-                    self.tx_sizes.fill(area.0, area.1, size);
+                    let (rows, columns) =
+                        inside((row, column), (largest.height4(), largest.width4()));
+                    self.tx_sizes.fill(rows.clone(), columns.clone(), size);
+                    for row in rows.step_by(size.height4()) {
+                        let columns = columns.clone().step_by(size.width4());
+                        parts.extend(columns.map(|column| (row, column, size)));
+                    }
+                }
+            }
+            if !is_inter || block.has(flag::SKIP) {
+                parts.clear();
+            }
+            self.places.push(((row, column), parts));
+        }
+
+        /// Adds the blocks in some rows one after the other.
+        fn add_blocks(&self, deblock: &Deblock, edges: &mut Edges, rows: Range<usize>) {
+            let places = self.places.iter().filter(|(place, _)| rows.contains(&place.0));
+            for &((row, column), ref parts) in places {
+                let (block, size) = (&self.blocks[(row, column)], self.tx_sizes[(row, column)]);
+                let rows = row..row + block.size.height4();
+                let mut changes = [0; 4];
+                if self.header.deltas.loop_filter {
+                    changes = self.level_changes[(row / 16, column / 16)];
+                }
+                deblock.add(edges, &self.header, (block, size), changes, rows, column);
+                for &(row, column, size) in parts {
+                    deblock.add_part(edges, row..row + size.height4(), column, size);
                 }
             }
         }
@@ -471,7 +523,7 @@ mod tests {
                 };
                 let mut changes = [0; 4];
                 if self.header.deltas.loop_filter {
-                    changes = self.delta_lf[(place.0 / 16, place.1 / 16)];
+                    changes = self.level_changes[(place.0 / 16, place.1 / 16)];
                     if !self.header.deltas.loop_filter_multi {
                         changes = [changes[0]; 4];
                     }
@@ -556,22 +608,22 @@ mod tests {
         ];
         for layout in layouts.into_iter().cycle().take(40) {
             let frame = Frame::new(layout, &mut random);
-            let (coded, size) = (frame.coded(), frame.header.size);
+            let size = frame.header.size;
             let deblock = Deblock::new(&frame.sequence, &frame.header);
-            let mut edges = Edges::default();
+            let [mut whole, mut edges] = [Edges::default(), Edges::default()];
+            let mut above: Option<Vec<u8>> = None;
             for start in (0..size.mi_rows).step_by(32) {
                 // The blocks can come from the frame, or one after the other.
-                deblock.find_edges(&mut edges, &coded, start..start + 32);
-                frame.check(&edges, start..start + 32);
-                deblock.start(&mut edges, &coded, start..start + 32);
-                let places = frame.places.iter().filter(|place| place.0 / 32 == start / 32);
-                for &(row, column) in places {
-                    let (block, size) =
-                        (&frame.blocks[(row, column)], frame.tx_sizes[(row, column)]);
-                    let rows = row..row + block.size.height4();
-                    deblock.add(&mut edges, &coded, (block, size), rows, column);
+                let rows = start..start + 32;
+                deblock.find_edges(&mut whole, &frame.blocks(), rows.clone());
+                frame.check(&whole, rows.clone());
+                deblock.start(&mut edges, rows.clone(), size.mi_cols);
+                if let Some(above) = &above {
+                    deblock.add_above(&mut edges, above);
                 }
-                frame.check(&edges, start..start + 32);
+                frame.add_blocks(&deblock, &mut edges, rows.clone());
+                frame.check(&edges, rows);
+                above = Some(deblock.end(&edges));
             }
         }
     }

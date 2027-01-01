@@ -8,56 +8,53 @@ pub(crate) mod deblock;
 pub(crate) mod restoration;
 mod superres;
 
-use crate::block::{BlockInfo, TxSize};
 use crate::draw::Drawing;
 use crate::grid::{Grid, GridMut};
-use crate::header::{FrameHeader, SequenceHeader};
+use crate::header::{FrameHeader, RestorationKind, SequenceHeader};
+use crate::pool::lock;
 use crate::sample::Sample;
 use crate::tile::RestorationUnit;
 use deblock::Deblock;
 use restoration::Units;
 use std::ops::Range;
-
-/// A frame whose blocks are known, as the filters see it.
-#[derive(Clone, Copy)]
-pub(crate) struct CodedFrame<'a> {
-    pub sequence: &'a SequenceHeader,
-    pub header: &'a FrameHeader,
-    pub blocks: &'a Grid<BlockInfo>,
-    pub tx_sizes: &'a Grid<TxSize>,
-    /// The directional filter chosen for each 64x64 samples, or -1.
-    pub cdef: &'a Grid<i8>,
-    /// Changes of the strengths for smoothing edges, if there are any.
-    pub delta_lf: Option<&'a Grid<[i8; 4]>>,
-}
-
-impl CodedFrame<'_> {
-    /// How much smaller a plane is than luma, as powers of two.
-    pub fn shifts(&self, plane: usize) -> (usize, usize) {
-        self.sequence.shifts(plane)
-    }
-}
+use std::sync::Mutex;
 
 /// What the filters need to know about a frame.
 pub(crate) struct FrameFilters {
     pub deblock: Deblock,
-    has_cdef: bool,
-    /// The units for loop restoration in each plane that uses it.
-    units: Vec<Option<Units>>,
+    pub has_cdef: bool,
+    /// The units for loop restoration in each plane that uses it, as far as they have been read.
+    units: Mutex<Vec<Option<Units>>>,
 }
 
 impl FrameFilters {
-    pub fn new(
-        sequence: &SequenceHeader,
-        header: &FrameHeader,
-        restoration: &[RestorationUnit],
-    ) -> Self {
-        let units = |plane| Units::new(sequence, header, plane, restoration);
+    pub fn new(sequence: &SequenceHeader, header: &FrameHeader) -> Self {
+        let units = (0..sequence.planes()).map(|plane| {
+            let is_used = header.restoration[plane].kind != RestorationKind::None;
+            is_used.then(|| Units::new(sequence, header, plane))
+        });
         FrameFilters {
             deblock: Deblock::new(sequence, header),
             has_cdef: cdef::is_used(header),
-            units: (0..sequence.planes()).map(units).collect(),
+            units: Mutex::new(units.collect()),
         }
+    }
+
+    /// Adds more units for loop restoration. Only those with a filter are needed.
+    pub fn add_units<'a>(&self, units: impl Iterator<Item = &'a RestorationUnit>) {
+        let mut all = lock(&self.units);
+        for unit in units {
+            if let Some(all) = &mut all[unit.plane] {
+                all.filters[(unit.row, unit.column)] = Some(unit.filter);
+            }
+        }
+    }
+
+    /// The units in some rows of each plane, if one of them has a filter.
+    fn units_in(&self, outputs: &[GridMut<impl Copy>]) -> Vec<Option<Units>> {
+        let all = lock(&self.units);
+        let units = all.iter().zip(outputs);
+        units.map(|(units, output)| units.as_ref()?.in_rows(output.rows())).collect()
     }
 }
 
@@ -82,9 +79,11 @@ impl<T: Sample> FilterBuffers<T> {
     }
 }
 
-/// Runs all filters after deblocking for a band, and writes its final samples to `outputs`.
+/// Runs all filters after deblocking for a band, and writes its final samples to `outputs`. `region` has
+/// the blocks that it touches.
 pub(crate) fn finish_band<T: Sample>(
     drawing: &Drawing<T>,
+    region: &cdef::Region,
     band: usize,
     deblocked: &mut [Grid<T>],
     outputs: &mut [GridMut<T>],
@@ -92,13 +91,13 @@ pub(crate) fn finish_band<T: Sample>(
 ) {
     let picture = &drawing.picture;
     let size = &drawing.header.size;
-    let filters = &drawing.filters;
+    let all_units = drawing.filters.units_in(outputs);
     let has_superres = size.uses_superres();
     // Planes with other filters behind the directional one need memory for the step between them.
     let mut steps = Vec::with_capacity(outputs.len());
     for (plane, output) in outputs.iter().enumerate() {
         let columns = 0..(size.mi_cols * 4) >> drawing.shifts(plane).0;
-        let is_final = !has_superres && filters.units[plane].is_none();
+        let is_final = !has_superres && all_units[plane].is_none();
         steps.push((!is_final).then(|| buffers.grid(output.rows(), columns)));
     }
     let results = steps.iter_mut().zip(outputs.iter_mut());
@@ -107,9 +106,12 @@ pub(crate) fn finish_band<T: Sample>(
         None => output.view_mut(),
     });
     let mut results: Vec<_> = results.collect();
-    if filters.has_cdef {
+    if drawing.filters.has_cdef {
+        let cdef::Region { blocks, choices } = region;
+        let (sequence, header) = (&drawing.sequence, &drawing.header);
+        let frame = cdef::CodedFrame { sequence, header, blocks, choices };
         let rows = picture.band_rows(band, 0);
-        cdef::filter_directions(&drawing.coded(), rows, deblocked, &mut results, false);
+        cdef::filter_directions(&frame, rows, deblocked, &mut results, false);
     } else {
         for (result, samples) in results.iter_mut().zip(&*deblocked) {
             let columns = result.columns();
@@ -123,7 +125,7 @@ pub(crate) fn finish_band<T: Sample>(
     for (plane, ((step, deblocked), output)) in planes {
         let Some(mut filtered) = step else { continue };
         let (rows, columns) = (output.rows(), output.columns());
-        let units = &filters.units[plane];
+        let units = &all_units[plane];
         let mut wide_deblocked = None;
         if has_superres {
             if units.is_none() {

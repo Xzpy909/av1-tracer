@@ -4,9 +4,8 @@ use super::Filters;
 use crate::encode::quality::{BIT_PRICE, WEIGHT_SIZE};
 use crate::filter::cdef::{
     add_blocks, add_primary, add_secondary, change, find_directions, mark_outside, neighbors,
-    Block, Constraint, Filter, Kernel, CLARITIES,
+    Block, CodedFrame, Constraint, Filter, Kernel, CLARITIES,
 };
-use crate::filter::CodedFrame;
 use crate::grid::Grid;
 use crate::header::{Cdef, CdefStrength, FrameHeader};
 use crate::simd::{dispatch, Ints, Rows, Shorts, Simd, Surroundings};

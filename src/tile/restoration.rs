@@ -82,7 +82,7 @@ impl Tile<'_> {
                 for column in columns.clone() {
                     if let Some(filter) = self.read_restoration_filter(plane, restoration.kind) {
                         let unit = RestorationUnit { plane, row, column, filter };
-                        self.output.restoration.push(unit);
+                        self.plan.restoration.push(unit);
                     }
                 }
             }

@@ -2,7 +2,8 @@
 
 use super::inter::{Predictions, Sources};
 use super::Drawing;
-use crate::block::{flag, mode, neighbors, BlockInfo, TxSize};
+use crate::block::{flag, mode, TxSize};
+use crate::filter::cdef::Region;
 use crate::filter::deblock::Edges;
 use crate::grid::Grid;
 use crate::predict::cfl::{luma_end, LumaChanges};
@@ -26,8 +27,9 @@ pub(super) struct Painter<'a, T> {
     pub predictions: &'a mut Predictions<T>,
     pub sources: Sources<'a, T>,
     coefficients: &'a mut Coefficients,
-    /// What the filter needs to know about the blocks.
+    /// What the filters need to know about the blocks.
     edges: &'a mut Edges,
+    region: &'a mut Region,
     /// Where the current tile is.
     rows: Range<usize>,
     columns: Range<usize>,
@@ -57,7 +59,7 @@ impl<'a, T: Sample> Painter<'a, T> {
         planes: &'a mut [Grid<T>],
         predictions: &'a mut Predictions<T>,
         coefficients: &'a mut Coefficients,
-        edges: &'a mut Edges,
+        (edges, region): (&'a mut Edges, &'a mut Region),
         is_above_known: bool,
     ) -> Self {
         Painter {
@@ -71,6 +73,7 @@ impl<'a, T: Sample> Painter<'a, T> {
             }),
             coefficients,
             edges,
+            region,
             rows: 0..0,
             columns: 0..0,
             known: KnownParts::new(drawing.shifts(1), &drawing.header.size),
@@ -78,44 +81,58 @@ impl<'a, T: Sample> Painter<'a, T> {
         }
     }
 
-    /// Makes the blocks of a tile.
+    /// Makes the blocks of a tile, which is a part of the frame.
     pub fn draw(&mut self, plan: &Plan) {
         self.rows = plan.rows.clone();
         self.columns = plan.columns.clone();
         let size = self.drawing.sequence.superblock_size() / 4;
+        let mut parts = &plan.parts[..];
+        let mut overlaps = &plan.overlaps[..];
         let mut transforms = &plan.transforms[..];
         let mut coefficients = &plan.coefficients[..];
         let mut colors = &plan.colors[..];
         let mut color_indices = &plan.color_indices[..];
         let mut warp_samples = plan.warp_samples.iter();
+        let mut level_changes = plan.level_changes.iter();
         let mut is_first = true;
-        let deblock = &self.drawing.filters.deblock;
-        let has_edges = deblock.is_used();
-        let frame = self.drawing.coded();
+        let (deblock, header) = (&self.drawing.filters.deblock, &self.drawing.header);
+        let mut changes = [0; 4];
+        self.region.add_choices(&plan.cdef);
         for (i, block) in plan.blocks.iter().enumerate() {
             if let Some(next) = plan.blocks.get(i + 1).filter(|next| next.info.has(flag::INTER)) {
                 self.load_early(next);
             }
-            if has_edges {
-                let rows = block.row..block.row + block.info.size.height4();
-                let sizes = (&block.info, block.tx_size);
-                deblock.add(self.edges, &frame, sizes, rows, block.column);
-            }
-            let superblock = (block.row & !(size - 1), block.column & !(size - 1));
+            let (row, column) = block.place();
+            let superblock = (row & !(size - 1), column & !(size - 1));
             if is_first || superblock != self.known.superblock {
                 if !is_first {
                     self.finish_superblock(size);
                 }
                 is_first = false;
                 self.known.start(superblock, size, (self.rows.end, self.columns.end));
+                changes = level_changes.next().copied().unwrap_or_default();
+            }
+            if deblock.is_used() {
+                let rows = row..row + block.info.size.height4();
+                let sizes = (&block.info, block.tx_size);
+                deblock.add(self.edges, header, sizes, changes, rows, column);
+                for part in take(&mut parts, usize::from(block.parts)) {
+                    let (row, column) =
+                        (row + usize::from(part.row), column + usize::from(part.column));
+                    deblock.add_part(self.edges, row..row + part.size.height4(), column, part.size);
+                }
+            }
+            if !block.info.has(flag::SKIP) {
+                self.region.blocks.add((row, column), block.info.size);
             }
 
             if block.info.has(flag::INTER) {
-                self.predict_inter(block, &mut warp_samples);
+                let overlaps = take(&mut overlaps, usize::from(block.overlaps));
+                self.predict_inter(&plan.blocks[..=i], overlaps, &mut warp_samples);
                 for plane in 0..if block.has_chroma { 3 } else { 1 } {
                     let (shift_x, shift_y) = self.drawing.shifts(plane);
                     let size = if plane > 0 { block.uv_size } else { block.info.size };
-                    let place = (block.row >> shift_y, block.column >> shift_x);
+                    let place = (row >> shift_y, column >> shift_x);
                     self.known.mark(plane, place, (size.width4(), size.height4()));
                 }
             }
@@ -125,7 +142,7 @@ impl<'a, T: Sample> Painter<'a, T> {
                 let indices = areas.map(|(width, height)| take(&mut color_indices, width * height));
                 palettes = Some(Palettes { colors: &take(&mut colors, 1)[0], indices });
             }
-            for transform in take(&mut transforms, block.transforms) {
+            for transform in take(&mut transforms, usize::from(block.transforms)) {
                 let (plane, size) = (usize::from(transform.plane), transform.size);
                 let place = (usize::from(transform.row), usize::from(transform.column));
                 if !block.info.has(flag::INTER) {
@@ -148,13 +165,6 @@ impl<'a, T: Sample> Painter<'a, T> {
         self.drawing.hand_over_line(self.index, self.planes, self.known.superblock.1 + size);
     }
 
-    /// The block at a position, if it is in the current tile.
-    pub fn block_at(&self, row: Option<usize>, column: Option<usize>) -> Option<BlockInfo> {
-        let (row, column) = (row?, column?);
-        let inside = self.rows.contains(&row) && self.columns.contains(&column);
-        inside.then(|| self.drawing.blocks[(row, column)])
-    }
-
     /// Predicts the area of a transform. The position is in units of 4 samples of the plane.
     fn predict_transform(
         &mut self,
@@ -173,7 +183,7 @@ impl<'a, T: Sample> Painter<'a, T> {
                 let mode = IntraMode {
                     mode: [block.info.mode, block.info.uv_mode()][kind],
                     angle_delta: block.angle_delta[kind],
-                    filter: block.filter_intra.filter(|_| plane == 0),
+                    filter: block.filter_intra.filter(|_| plane == 0).map(usize::from),
                 };
                 self.predict_intra(block, plane, place, size, mode);
                 if mode.mode == mode::CFL {
@@ -208,8 +218,9 @@ impl<'a, T: Sample> Painter<'a, T> {
         palettes: &Palettes,
     ) {
         let (shift_x, shift_y) = self.drawing.shifts(plane);
-        let y = (row - (block.row >> shift_y)) * 4;
-        let x = (column - (block.column >> shift_x)) * 4;
+        let first = block.place();
+        let y = (row - (first.0 >> shift_y)) * 4;
+        let x = (column - (first.1 >> shift_x)) * 4;
         let colors = &palettes.colors[plane];
         let block_size = if plane > 0 { block.uv_size } else { block.info.size };
         let width = block_size.width();
@@ -237,11 +248,9 @@ impl<'a, T: Sample> Painter<'a, T> {
         let bit_depth = self.drawing.sequence.info.bit_depth;
         let mut predictor = IntraPredictor::new(size.width_log2(), size.height_log2(), bit_depth);
 
-        // The neighbors of this block. Those of the color planes can be further away.
-        let places = neighbors((block.row, block.column), (shift_x, shift_y));
-        let [above, left] = places.map(|(row, column)| self.block_at(row, column));
-        let have_above = above.is_some() || row > block.row >> shift_y;
-        let have_left = left.is_some() || column > block.column >> shift_x;
+        // Samples of other tiles cannot be used.
+        let have_above = row > self.rows.start >> shift_y;
+        let have_left = column > self.columns.start >> shift_x;
         let (above_count, left_count) =
             self.known.samples_around(plane, (row, column), size, (have_above, have_left));
 
@@ -257,7 +266,7 @@ impl<'a, T: Sample> Painter<'a, T> {
         predictor.load_edges(&self.planes[plane], (y, x), above_count, left_count);
 
         let edge_filter = || {
-            let is_smooth = [above, left].into_iter().flatten().any(|b| b.is_smooth(plane));
+            let is_smooth = block.has_smooth_neighbors[plane.min(1)];
             let filter = EdgeFilter::new(is_smooth, (y, x), size, self.known.plane_end(plane));
             self.drawing.sequence.intra_edge_filter.then_some(filter)
         };
@@ -277,7 +286,7 @@ impl<'a, T: Sample> Painter<'a, T> {
         let (luma, color) = self.planes.split_at_mut(1);
         let frame_size = &self.drawing.header.size;
         let luma_size = if block.lossless { TxSize::T4x4 } else { block.tx_size };
-        let end = luma_end((block.row, block.column), block.info.size, luma_size, frame_size);
+        let end = luma_end(block.place(), block.info.size, luma_size, frame_size);
         let shifts = self.drawing.shifts(plane);
         let mut changes = LumaChanges::default();
         changes.update(&luma[0], (row, column), size, shifts, end);

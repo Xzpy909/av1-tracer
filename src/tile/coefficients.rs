@@ -654,7 +654,8 @@ impl Tile<'_> {
         if set.len() > 1 && block.has_quantizer {
             let modes = &mut self.cdfs.modes;
             let square = size.shorter();
-            let mode = mode_for_type(block.info.mode, block.filter_intra);
+            let filter = block.filter_intra.map(usize::from);
+            let mode = mode_for_type(block.info.mode, filter);
             let symbol = match (is_inter, set.len()) {
                 (true, 16) => self.symbols.symbol(&mut modes.inter_tx_type_1[square]),
                 (true, 12) => self.symbols.symbol(&mut modes.inter_tx_type_2),

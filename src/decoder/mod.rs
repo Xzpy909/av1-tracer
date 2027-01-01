@@ -2,6 +2,7 @@
 
 mod ahead;
 mod reading;
+mod rows;
 
 use crate::bits::BitReader;
 use crate::error::{DecodeError, Result};
@@ -436,8 +437,12 @@ impl Decoder {
         if let Some(ahead) = &mut self.ahead {
             ahead.add(setup, packet.to_shared(), places);
         } else {
-            let decoded = setup.read(packet, places, queue)?;
-            setup.draw(decoded, queue);
+            // Changing between reading and drawing takes time, because both need other things in the
+            // caches. So a single thread reads videos frame by frame. Photos would need more memory.
+            let is_open = queue.threads() > 1 || setup.frame.header.frame_type.is_intra();
+            let rows = setup.rows(is_open, queue);
+            setup.read(&rows, packet, places, queue)?;
+            rows.open();
             queue.catch_up();
         }
         if frame.header.show_frame {

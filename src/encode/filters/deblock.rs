@@ -195,13 +195,12 @@ impl Filters<'_> {
 
     /// Smooths the edges in all planes, if the filter is on.
     pub(super) fn smooth_edges(&self, header: &FrameHeader, planes: &mut [Grid<u16>]) {
-        let cdef = Grid::default();
-        let frame = self.frame(header, &cdef);
+        let blocks = self.blocks(header);
         let deblock = Deblock::new(self.sequence, header);
         self.change_bands(planes, 0, |i, planes| {
             let rows = i * BAND..(i + 1) * BAND;
             let mut edges = Edges::default();
-            deblock.find_edges(&mut edges, &frame, rows.clone());
+            deblock.find_edges(&mut edges, &blocks, rows.clone());
             deblock.smooth_vertical_edges(&mut edges, header, planes, rows.clone());
             deblock.smooth_horizontal_edges(&mut edges, header, planes, rows.start + 1..rows.end);
         });
@@ -209,7 +208,7 @@ impl Filters<'_> {
         self.change_bands(planes, BAND / 2, |i, planes| {
             let row = (i + 1) * BAND;
             let mut edges = Edges::default();
-            deblock.find_edges(&mut edges, &frame, row..row + 2);
+            deblock.find_edges(&mut edges, &blocks, row..row + 2);
             deblock.smooth_horizontal_edges(&mut edges, header, planes, row..row + 1);
         });
     }
@@ -226,10 +225,9 @@ impl Filters<'_> {
         let end = self.grids.blocks.rows().end;
         let around = rows.start.saturating_sub(REACH)..(rows.end + REACH).min(end);
         let mut samples = self.copy_rows(plane, input, &around);
-        let cdef = Grid::default();
         let deblock = Deblock::new(self.sequence, header);
         let mut edges = Edges::default();
-        deblock.find_edges(&mut edges, &self.frame(header, &cdef), around.clone());
+        deblock.find_edges(&mut edges, &self.blocks(header), around.clone());
         deblock.smooth_vertical_in_plane(&mut edges, header, plane, &mut samples, around);
         // The edges below the last row change samples above them too.
         let rows = rows.start..rows.end + 1;

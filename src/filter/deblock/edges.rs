@@ -109,6 +109,16 @@ impl Layout {
         }
     }
 
+    /// Everything about the last row.
+    pub fn last_row(&self) -> &[u8] {
+        &self.numbers[self.numbers.len() - LINES * self.stride..]
+    }
+
+    /// The same for the first row, to replace it.
+    pub fn first_row_mut(&mut self) -> &mut [u8] {
+        &mut self.numbers[..LINES * self.stride]
+    }
+
     fn line(&self, row: usize, line: Line, columns: usize) -> &[u8] {
         let start = self.place(row, line, 0);
         &self.numbers[start..start + columns.next_multiple_of(64)]

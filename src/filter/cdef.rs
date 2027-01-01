@@ -1,10 +1,9 @@
 //! The constrained directional enhancement filter (CDEF): removes noise around edges while
 //! following their direction.
 
-use super::CodedFrame;
-use crate::block::flag;
+use crate::block::BlockSize;
 use crate::grid::Grid;
-use crate::header::{CdefStrength, FrameHeader, FrameSize};
+use crate::header::{CdefStrength, FrameHeader, FrameSize, SequenceHeader};
 use crate::sample::Sample;
 use crate::simd::{
     arrange, dispatch, Bytes, Distances, Ints, LinesAround, LinesMut, Offset, Rows, RowsMut, Short,
@@ -20,6 +19,91 @@ pub(crate) const REACH: usize = 2;
 const OUTSIDE: u16 = 0x8000;
 /// How far rows are apart in the copy of an area at the edge of the frame.
 const STRIDE: usize = 64 + 2 * REACH;
+
+/// The blocks of 8x8 luma samples with coefficients, in a part of a frame. The others are not
+/// filtered. Each block has a bit, and a byte has those for 64 samples of a row.
+#[derive(Default)]
+pub(crate) struct CodedBlocks(pub Grid<u8>);
+
+impl CodedBlocks {
+    /// Adds a block with coefficients. Its position is in units of 4 luma samples.
+    pub fn add(&mut self, (row, column): (usize, usize), size: BlockSize) {
+        let (width, height) = (size.width4().div_ceil(2), size.height4().div_ceil(2));
+        let (row, column) = (row / 2, column / 2);
+        let bits = (0xff >> (8 - width.min(8))) << (column % 8);
+        for column in (column..column + width).step_by(8) {
+            for row in row..row + height {
+                self.0[(row, column / 8)] |= bits;
+            }
+        }
+    }
+}
+
+/// What the filter needs to know about some rows of superblocks, and about the blocks right above.
+#[derive(Default)]
+pub(crate) struct Region {
+    pub blocks: CodedBlocks,
+    /// See [`CodedFrame`].
+    pub choices: Grid<i8>,
+}
+
+/// The same for only the last row of blocks.
+#[derive(Default)]
+pub(crate) struct RegionEnd {
+    blocks: Vec<u8>,
+    choices: Vec<i8>,
+}
+
+impl Region {
+    /// Prepares for other rows, given in units of 4 luma samples like the number of columns. The
+    /// blocks are still missing.
+    pub fn start(&mut self, rows: Range<usize>, columns: usize) {
+        // Blocks may reach behind the edge of the frame.
+        let columns = columns.div_ceil(32) * 2;
+        let Region { blocks: CodedBlocks(blocks), choices } = self;
+        blocks.reuse(0..1 + rows.len() / 2, 0..columns, 0);
+        blocks.move_to(rows.start / 2, 1);
+        blocks.data_mut().fill(0);
+        choices.reuse(0..1 + rows.len() / 16, 0..columns, -1);
+        choices.move_to(rows.start / 16, 1);
+    }
+
+    /// Adds the choices for a tile.
+    pub fn add_choices(&mut self, choices: &Grid<i8>) {
+        choices.rows().for_each(|row| self.choices.copy_row(choices, row, choices.columns()));
+    }
+
+    /// Takes over the blocks above, which are the last ones of another region.
+    pub fn add_above(&mut self, end: &RegionEnd) {
+        self.blocks.0.data_mut()[..end.blocks.len()].copy_from_slice(&end.blocks);
+        self.choices.data_mut()[..end.choices.len()].copy_from_slice(&end.choices);
+    }
+
+    /// The last blocks, for the rows below.
+    pub fn end(&self) -> RegionEnd {
+        fn last_row<T: Copy>(grid: &Grid<T>) -> Vec<T> {
+            grid.data()[grid.data().len() - grid.stride()..].to_vec()
+        }
+        RegionEnd { blocks: last_row(&self.blocks.0), choices: last_row(&self.choices) }
+    }
+}
+
+/// A frame whose blocks are known, as the filter sees it. This can also be a part of the frame.
+#[derive(Clone, Copy)]
+pub(crate) struct CodedFrame<'a> {
+    pub sequence: &'a SequenceHeader,
+    pub header: &'a FrameHeader,
+    pub blocks: &'a CodedBlocks,
+    /// The filter chosen for each 64x64 samples, or -1 if there are no blocks to filter.
+    pub choices: &'a Grid<i8>,
+}
+
+impl CodedFrame<'_> {
+    /// How much smaller a plane is than luma, as powers of two.
+    pub fn shifts(&self, plane: usize) -> (usize, usize) {
+        self.sequence.shifts(plane)
+    }
+}
 
 /// Whether a frame uses the filter at all.
 pub(super) fn is_used(header: &FrameHeader) -> bool {
@@ -56,7 +140,7 @@ pub(crate) fn filter_directions<T: Sample, D: DerefMut<Target = [T]>>(
         // Copying long parts of a row at once is faster.
         let mut waiting = [0; 2];
         for column in (0..columns).step_by(16) {
-            let Ok(index) = usize::try_from(frame.cdef[(row / 16, column / 16)]) else {
+            let Ok(index) = usize::try_from(frame.choices[(row / 16, column / 16)]) else {
                 continue;
             };
             blocks.clear();
@@ -127,12 +211,12 @@ fn copy_blocks<T: Sample, D: DerefMut<Target = [T]>>(
 /// Collects the blocks of 8x8 luma samples in a row that the filter does not leave out. The
 /// position is in units of 4 luma samples. The row ends with an area of 64x64 samples.
 pub(crate) fn add_blocks(frame: &CodedFrame, row: usize, column: usize, blocks: &mut Vec<Block>) {
-    let columns = column..frame.header.size.mi_cols.min(column + 16);
-    let [upper, lower] = [row, row + 1].map(|row| frame.blocks.row(row, columns.clone()));
-    for (i, (upper, lower)) in upper.chunks_exact(2).zip(lower.chunks_exact(2)).enumerate() {
-        if !upper.iter().chain(lower).all(|block| block.has(flag::SKIP)) {
-            blocks.push(Block { row, column: column + 2 * i, direction: 0, clarity: 0 });
-        }
+    let count = (frame.header.size.mi_cols - column).div_ceil(2).min(8);
+    let mut bits = frame.blocks.0[(row / 2, column / 16)] & (0xff >> (8 - count));
+    while bits != 0 {
+        let column = column + 2 * bits.trailing_zeros() as usize;
+        blocks.push(Block { row, column, direction: 0, clarity: 0 });
+        bits &= bits - 1;
     }
 }
 

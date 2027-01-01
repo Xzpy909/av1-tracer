@@ -144,22 +144,22 @@ impl FrameMotion {
                 *vector = rules.motion(&blocks[(2 * row + 1, 2 * column + 1)]);
             }
         }
-        saved.add_rows(&motion, rows);
+        saved.add_rows(&[&motion], rows);
         saved
     }
 
     /// Lets others use the motion in some rows. They start with a band, and end with one or with the
-    /// frame.
-    pub fn add_rows(&self, motion: &Grid<SavedMotion>, rows: Range<usize>) {
+    /// frame. `parts` are those of the frame from left to right.
+    pub fn add_rows(&self, parts: &[&Grid<SavedMotion>], rows: Range<usize>) {
         for (i, band) in self.bands.iter().enumerate().skip(rows.start / BAND) {
-            let rows = i * BAND..rows.end.min((i + 1) * BAND);
+            let rows = i * BAND..rows.end.min((i + 1) * BAND).min(self.rows);
             if rows.is_empty() {
                 return;
             }
             band.get_or_init(|| {
                 let mut vectors = Vec::with_capacity(rows.len() * self.columns);
                 for row in rows.clone() {
-                    vectors.extend_from_slice(motion.row(row, 0..self.columns));
+                    parts.iter().for_each(|p| vectors.extend_from_slice(p.row(row, p.columns())));
                 }
                 Grid::from_data(rows, 0..self.columns, vectors)
             });
@@ -393,9 +393,9 @@ mod tests {
                 let saved = FrameMotion::with_size(rows, columns);
                 // The last rows can come first.
                 let middle = rows / 2 / BAND * BAND;
-                saved.add_rows(motion, middle..rows);
+                saved.add_rows(&[motion], middle..rows);
                 assert_eq!(saved.is_complete(), middle == 0);
-                saved.add_rows(motion, 0..middle);
+                saved.add_rows(&[motion], 0..middle);
                 assert!(saved.is_complete());
                 Source { motion: Arc::new(saved), distance, direction }
             });

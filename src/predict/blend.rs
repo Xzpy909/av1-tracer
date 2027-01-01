@@ -131,14 +131,14 @@ static WEDGE_MASKS: [[[u8; 64]; 64]; 6] = {
 };
 
 /// Makes a mask that separates two predictions along a line.
-pub(crate) fn wedge_mask(mask: &mut Mask, size: BlockSize, index: usize, sign: bool) {
+pub(crate) fn wedge_mask(mask: &mut Mask, size: BlockSize, index: u8, sign: bool) {
     let (width, height) = (size.width(), size.height());
     let shape = match width.cmp(&height) {
         std::cmp::Ordering::Less => 0,
         std::cmp::Ordering::Greater => 1,
         std::cmp::Ordering::Equal => 2,
     };
-    let (direction, x, y) = WEDGES[shape][index];
+    let (direction, x, y) = WEDGES[shape][usize::from(index)];
     let (x, y) = (32 - x * width / 8, 32 - y * height / 8);
     let rows = &WEDGE_MASKS[direction][y..y + height];
     // The first prediction is always used in the upper left corner without the sign.

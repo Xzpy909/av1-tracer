@@ -1,6 +1,6 @@
 //! Reading how each block is predicted.
 
-use super::{set_few, Block, Tile};
+use super::{set_few, Block, Tile, TransformPart};
 use crate::block::{flag, mode, BlockInfo, BlockSize, TxSize};
 use crate::error::{DecodeError, Result};
 use crate::header::{Feature, TxMode};
@@ -146,7 +146,7 @@ impl Tile<'_> {
             && largest_side <= 32
             && self.symbols.flag(&mut modes.filter_intra[size as usize])
         {
-            block.filter_intra = Some(self.symbols.symbol(&mut modes.filter_intra_mode));
+            block.filter_intra = Some(self.symbols.symbol(&mut modes.filter_intra_mode) as u8);
         }
     }
 
@@ -221,13 +221,13 @@ impl Tile<'_> {
             return;
         }
         let (row, column) = (block.row / 16, block.column / 16);
-        if self.output.cdef[(row, column)] != -1 {
+        if self.plan.cdef[(row, column)] != -1 {
             return;
         }
         let index = self.symbols.bits(u32::from(header.cdef.bits)) as i8;
         let rows = row..row + block.info.size.height4().div_ceil(16);
         let columns = column..column + block.info.size.width4().div_ceil(16);
-        self.output.cdef.fill(rows, columns, index);
+        self.plan.cdef.fill(rows, columns, index);
     }
 
     /// Reads changes of the quantizer and the loop filter, once for each superblock.
@@ -278,9 +278,7 @@ impl Tile<'_> {
             }
         }
         if deltas.loop_filter {
-            let count = self.frame.sequence.superblock_size() / 64;
-            let (row, column) = (block.row / 16, block.column / 16);
-            self.output.delta_lf.fill(row..row + count, column..column + count, self.delta_lf);
+            self.plan.level_changes.push(self.delta_lf);
         }
     }
 
@@ -295,11 +293,17 @@ impl Tile<'_> {
         let (width, height) = (size.width4(), size.height4());
         let (above, left) = (self.above.index(0, column), self.left.index(0, row));
         if select && block.info.has(flag::INTER) && !block.info.has(flag::SKIP) {
+            let first = self.plan.parts.len();
             for row in (row..row + height).step_by(max.height4()) {
                 for column in (column..column + width).step_by(max.width4()) {
                     self.read_tx_tree(block, row, column, max, 0);
                 }
             }
+            if self.plan.parts[first..].iter().all(|part| part.size == max) {
+                // The size of the block is enough.
+                self.plan.parts.truncate(first);
+            }
+            block.parts = first..self.plan.parts.len();
             return;
         }
 
@@ -334,7 +338,7 @@ impl Tile<'_> {
         }
     }
 
-    /// Keeps the transform size of an area, given in units of 4 samples.
+    /// Keeps the transform size along the edges of an area, given in units of 4 samples.
     fn set_tx_size(
         &mut self,
         row: usize,
@@ -342,10 +346,6 @@ impl Tile<'_> {
         (width, height): (usize, usize),
         size: TxSize,
     ) {
-        let frame_size = &self.frame.header.size;
-        let rows = row..(row + height).min(frame_size.mi_rows);
-        let columns = column..(column + width).min(frame_size.mi_cols);
-        self.output.tx_sizes.fill(rows, columns, size);
         let above = self.above.index(0, column);
         set_few(&mut self.above.tx_sizes, above, width, size.width() as u8);
         let left = self.left.index(0, row);
@@ -374,6 +374,8 @@ impl Tile<'_> {
         if !split {
             self.set_tx_size(row, column, (size.width4(), size.height4()), size);
             block.tx_size = size;
+            let [row, column] = [row - block.row, column - block.column].map(|place| place as u8);
+            self.plan.parts.push(TransformPart { row, column, size });
             return;
         }
         let part = size.split();

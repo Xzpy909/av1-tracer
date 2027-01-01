@@ -1,8 +1,8 @@
 //! Reading everything that the data of a frame says about its blocks.
 
-use crate::block::BlockInfo;
+use super::rows::Rows;
 use crate::cdf::Cdfs;
-use crate::draw::Drawing;
+use crate::draw::{DrawRows, Drawing};
 use crate::error::{DecodeError, Result};
 use crate::frame::{Ending, Picture, Reference};
 use crate::grid::Grid;
@@ -11,7 +11,8 @@ use crate::motion::{FrameMotion, MotionField, SavingRules};
 use crate::pool::{Queue, Shared};
 use crate::predict::inter::Scale;
 use crate::predict::warp::Warp;
-use crate::tile::{Decoded, FrameContext, Tile};
+use crate::sample::Sample;
+use crate::tile::{FrameContext, Tile};
 use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -63,6 +64,7 @@ pub(super) struct Setup {
 /// The tiles of a frame that several threads read at the same time.
 struct Reading {
     setup: Arc<Setup>,
+    rows: Arc<Rows>,
     data: Arc<[u8]>,
     places: Vec<Place>,
     /// The index of the next one that no thread has started yet.
@@ -71,10 +73,9 @@ struct Reading {
     queue: Arc<Queue>,
 }
 
-/// What has been read so far.
+/// What has been read so far, apart from the blocks.
 #[derive(Default)]
 struct Results {
-    decoded: Option<Decoded>,
     final_cdfs: Option<Box<Cdfs>>,
     /// How many tiles are done.
     count: usize,
@@ -163,86 +164,94 @@ impl Setup {
         frame.ending.get()?.segments.as_ref().filter(|_| has_same_size)
     }
 
-    /// The segments of the blocks in this frame, for later frames.
-    fn segments(&self, blocks: &Grid<BlockInfo>) -> Option<Grid<u8>> {
-        let header = &self.frame.header;
-        if !header.segmentation.enabled {
-            return None;
-        }
-        if !header.segmentation.update_map {
-            return self.previous_segments().cloned();
-        }
-        let (rows, columns) = (0..header.size.mi_rows, 0..header.size.mi_cols);
-        let mut segments = Grid::new(rows.clone(), columns.clone(), 0);
-        for row in rows {
-            let output = segments.row_mut(row, columns.clone());
-            for (segment, block) in output.iter_mut().zip(blocks.row(row, columns.clone())) {
-                *segment = block.segment_id;
-            }
-        }
-        Some(segments)
+    /// The height of the superblocks in units of 4 luma samples.
+    pub fn superblock_size(&self) -> usize {
+        self.sequence.superblock_size() / 4
     }
 
-    /// Reads all tiles. Later frames can use this one then, and it can be drawn.
+    /// Prepares to draw the rows of superblocks. Those of the frames before have to be passed on
+    /// first, so without `is_open`, they wait for that.
+    pub fn rows(self: &Arc<Self>, is_open: bool, queue: &Arc<Queue>) -> Arc<Rows> {
+        let drawing = match self.sequence.info.bit_depth {
+            8 => self.drawing::<u8>(queue),
+            _ => self.drawing::<u16>(queue),
+        };
+        Arc::new(Rows::new(self.clone(), drawing, is_open))
+    }
+
+    fn drawing<T: Sample>(&self, queue: &Arc<Queue>) -> Arc<dyn DrawRows> {
+        Arc::new(Drawing::<T>::new(
+            (self.sequence.clone(), self.frame.header.clone()),
+            self.references.each_ref().map(|r| r.as_ref().map(|r| r.picture.clone())),
+            self.scales,
+            self.global_warps,
+            self.frame.picture.clone(),
+            queue.clone(),
+        ))
+    }
+
+    /// Reads all tiles, and passes on the rows of superblocks. Later frames can use this one then.
     pub fn read(
         self: &Arc<Self>,
+        rows: &Arc<Rows>,
         data: &PacketData,
         places: Vec<Place>,
         queue: &Arc<Queue>,
-    ) -> Result<Decoded> {
+    ) -> Result<()> {
         let header = &self.frame.header;
         // Other threads can help with the motion, unless they would have to wait for it.
         let field = self.motion_field.clone().filter(|field| field.is_ready());
         if let Some(field) = field.filter(|_| queue.threads() > 1) {
             queue.add_urgent(Box::new(move |_| field.complete()));
         }
-        let decoded = Decoded::new(&self.sequence, header, queue);
-        let (mut decoded, final_cdfs) = match queue.threads().min(places.len()) {
-            0 | 1 => self.read_tiles(data.bytes(), places, decoded, queue)?,
+        let final_cdfs = match queue.threads().min(places.len()) {
+            0 | 1 => self.read_tiles(rows, data.bytes(), places, queue)?,
             threads => {
                 let reading = Reading {
                     setup: self.clone(),
+                    rows: rows.clone(),
                     data: data.to_shared(),
                     places,
                     next: AtomicUsize::new(0),
-                    results: Shared::new(Results { decoded: Some(decoded), ..Results::default() }),
+                    results: Shared::default(),
                     queue: queue.clone(),
                 };
                 Arc::new(reading).run(threads)?
             }
         };
-        let motion = std::mem::take(&mut decoded.motion);
-        self.frame.motion.add_rows(&motion, 0..motion.rows().end);
         let mut cdfs = match final_cdfs {
             Some(cdfs) if !header.disable_frame_end_update_cdf => *cdfs,
             _ => self.cdfs().into_owned(),
         };
         cdfs.reset_counters();
-        let segments = self.segments(&decoded.blocks);
+        let segmentation = &header.segmentation;
+        let segments = match segmentation.enabled && !segmentation.update_map {
+            true => self.previous_segments().cloned(),
+            false => rows.take_segments(),
+        };
         self.frame.ending.get_or_init(|| Ending { cdfs, segments });
-        Ok(decoded)
+        Ok(())
     }
 
-    /// Reads tiles one after the other. Gives what they say, and the probabilities to keep if one of
-    /// them has these.
+    /// Reads tiles one after the other. Gives the probabilities to keep if one of them has these.
     fn read_tiles(
         &self,
+        rows: &Rows,
         data: &[u8],
         places: Vec<Place>,
-        mut decoded: Decoded,
         queue: &Queue,
-    ) -> Result<(Decoded, Option<Box<Cdfs>>)> {
+    ) -> Result<Option<Box<Cdfs>>> {
         let cdfs = self.cdfs();
         let context = self.context(&cdfs);
         let mut final_cdfs = None;
-        for Place { number, rows, columns, bytes } in places {
-            let tile = Tile::new(&context, rows, columns, &data[bytes], &mut decoded, queue);
-            let cdfs = tile.decode()?;
-            if number == self.frame.header.tiles.context_update_tile {
+        for place in places {
+            let tile = Tile::new(&context, place.rows, place.columns, &data[place.bytes], queue);
+            let cdfs = tile.decode(|plan| rows.add(plan))?;
+            if place.number == self.frame.header.tiles.context_update_tile {
                 final_cdfs = Some(cdfs);
             }
         }
-        Ok((decoded, final_cdfs))
+        Ok(final_cdfs)
     }
 
     /// What the tiles need.
@@ -255,33 +264,14 @@ impl Setup {
             scales: self.scales,
             motion_field: self.motion_field.as_deref(),
             saving_rules: &self.saving_rules,
-            saved_motion: &self.frame.motion,
         }
-    }
-
-    /// Starts to make the samples. This has to happen in the order of the frames.
-    pub fn draw(&self, decoded: Decoded, queue: &Arc<Queue>) {
-        let start = match self.sequence.info.bit_depth {
-            8 => Drawing::<u8>::start,
-            _ => Drawing::<u16>::start,
-        };
-        start(
-            self.sequence.clone(),
-            self.frame.header.clone(),
-            self.references.each_ref().map(|r| r.as_ref().map(|r| r.picture.clone())),
-            self.scales,
-            self.global_warps,
-            decoded,
-            self.frame.picture.clone(),
-            queue,
-        );
     }
 }
 
 impl Reading {
-    /// Reads all tiles together with other threads. Gives what they say, and the probabilities to
-    /// keep if one of them has these.
-    fn run(self: Arc<Self>, threads: usize) -> Result<(Decoded, Option<Box<Cdfs>>)> {
+    /// Reads all tiles together with other threads. Gives the probabilities to keep if one of them has
+    /// these.
+    fn run(self: Arc<Self>, threads: usize) -> Result<Option<Box<Cdfs>>> {
         for _ in 1..threads {
             let reading = self.clone();
             self.queue.add_urgent(Box::new(move |_| reading.work()));
@@ -293,7 +283,7 @@ impl Reading {
             }
             Some(match results.error.take() {
                 Some((_, error)) => Err(error),
-                None => Ok((results.decoded.take()?, results.final_cdfs.take())),
+                None => Ok(results.final_cdfs.take()),
             })
         })
     }
@@ -310,10 +300,8 @@ impl Reading {
             }
         }
         let _guard = Guard(self);
-        let setup = &*self.setup;
-        let header = &setup.frame.header;
-        let cdfs = setup.cdfs();
-        let context = setup.context(&cdfs);
+        let cdfs = self.setup.cdfs();
+        let context = self.setup.context(&cdfs);
         loop {
             let index = self.next.fetch_add(1, Ordering::Relaxed);
             let Some(place) = self.places.get(index) else { return };
@@ -323,20 +311,14 @@ impl Reading {
             let result = is_needed.then(|| {
                 let (rows, columns) = (place.rows.clone(), place.columns.clone());
                 let data = &self.data[place.bytes.clone()];
-                let (sequence, queue) = (&setup.sequence, &self.queue);
-                let mut output =
-                    Decoded::for_tile(sequence, header, rows.clone(), columns.clone(), queue);
-                let tile = Tile::new(&context, rows, columns, data, &mut output, queue);
-                tile.decode().map(|cdfs| (output, cdfs))
+                let tile = Tile::new(&context, rows, columns, data, &self.queue);
+                tile.decode(|plan| self.rows.add(plan))
             });
             self.results.change(|results| {
                 results.count += 1;
                 match result {
-                    Some(Ok((output, cdfs))) => {
-                        if let Some(decoded) = &mut results.decoded {
-                            decoded.add_tile(&setup.sequence, output, &self.queue);
-                        }
-                        if place.number == header.tiles.context_update_tile {
+                    Some(Ok(cdfs)) => {
+                        if place.number == context.header.tiles.context_update_tile {
                             results.final_cdfs = Some(cdfs);
                         }
                     }

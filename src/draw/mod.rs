@@ -2,14 +2,14 @@
 //!
 //! Each row of superblocks is a task of its own, so several threads can work on a frame. A row
 //! needs very little from the one above: the last line for predicting intra blocks, and the last
-//! few lines for the filters.
+//! few lines for the filters. The rows below can still be missing, because nothing depends on them.
 
 mod blocks;
 mod inter;
 
-use crate::block::{BlockInfo, TxSize};
+use crate::filter::cdef::{Region, RegionEnd};
 use crate::filter::deblock::Edges;
-use crate::filter::{self, CodedFrame, FilterBuffers, FrameFilters};
+use crate::filter::{self, FilterBuffers, FrameFilters};
 use crate::frame::{Picture, BAND_OFFSET};
 use crate::grid::Grid;
 use crate::header::{FrameHeader, SequenceHeader};
@@ -17,7 +17,7 @@ use crate::pool::{Queue, Shared};
 use crate::predict::inter::Scale;
 use crate::predict::warp::Warp;
 use crate::sample::Sample;
-use crate::tile::{Decoded, Plan};
+use crate::tile::Plan;
 use crate::transform::Coefficients;
 use blocks::Painter;
 use inter::Predictions;
@@ -39,11 +39,6 @@ pub(crate) struct Drawing<T> {
     pub scales: [Scale; 8],
     /// Motion of the whole frame that is more than a translation.
     pub global_warps: [Option<Warp>; 8],
-    pub blocks: Grid<BlockInfo>,
-    pub tx_sizes: Grid<TxSize>,
-    /// The filter chosen for each 64x64 samples, or -1.
-    pub cdef: Grid<i8>,
-    pub delta_lf: Grid<[i8; 4]>,
     pub filters: FrameFilters,
     /// What each row of superblocks leaves behind for the next one.
     handovers: Vec<Shared<Handover<T>>>,
@@ -64,7 +59,9 @@ pub(crate) struct Memory<T: Sample> {
     planes: Vec<Grid<T>>,
     predictions: Predictions<T>,
     coefficients: Coefficients,
+    /// What the filters need to know about the blocks.
     edges: Edges,
+    region: Region,
     filters: FilterBuffers<T>,
 }
 
@@ -75,8 +72,17 @@ struct Handover<T> {
     ready: usize,
     /// The last line of each plane before the filters.
     line: Vec<Vec<T>>,
+    tail: Option<Tail<T>>,
+}
+
+/// What the filters need from a row of superblocks for the next one.
+#[derive(Default)]
+struct Tail<T> {
     /// The last lines of each plane, with all edges smoothed except for the one below.
-    tail: Option<Vec<Vec<T>>>,
+    lines: Vec<Vec<T>>,
+    /// What is known about the last blocks, for smoothing edges and for the directional filter.
+    edges: Vec<u8>,
+    region: RegionEnd,
 }
 
 /// Lets the others know if a thread panics, so that they do not wait forever.
@@ -91,66 +97,50 @@ impl<T> Drop for FailureGuard<'_, T> {
     }
 }
 
-impl<T> Drop for Drawing<T> {
-    fn drop(&mut self) {
-        let grids = (std::mem::take(&mut self.blocks), std::mem::take(&mut self.tx_sizes));
-        self.queue.keep_block_grids(grids);
+/// A drawing with any kind of samples.
+pub(crate) trait DrawRows: Send + Sync {
+    /// Adds a task for the next row of superblocks. It comes with the plans of all tiles from left to
+    /// right.
+    fn add_row(self: Arc<Self>, row: usize, plans: Vec<Plan>);
+}
+
+impl<T: Sample> DrawRows for Drawing<T> {
+    fn add_row(self: Arc<Self>, row: usize, plans: Vec<Plan>) {
+        self.filters.add_units(plans.iter().flat_map(|plan| &plan.restoration));
+        let queue = self.queue.clone();
+        queue.add(Box::new(move |scratch| {
+            self.draw_row(row, &plans, T::memory(scratch));
+            self.queue.keep_plans(plans, self.handovers.len());
+        }));
     }
 }
 
 impl<T: Sample> Drawing<T> {
-    /// Adds a task for each row of superblocks.
-    #[allow(clippy::too_many_arguments)]
-    pub fn start(
-        sequence: Arc<SequenceHeader>,
-        header: Arc<FrameHeader>,
+    /// Prepares to draw the rows of superblocks.
+    pub fn new(
+        (sequence, header): (Arc<SequenceHeader>, Arc<FrameHeader>),
         references: [Option<Arc<Picture>>; 8],
         scales: [Scale; 8],
         global_warps: [Option<Warp>; 8],
-        decoded: Decoded,
         picture: Arc<Picture>,
-        queue: &Arc<Queue>,
-    ) {
-        let Decoded { blocks, tx_sizes, cdef, delta_lf, restoration, plans, .. } = decoded;
-        let drawing = Arc::new(Drawing {
-            filters: FrameFilters::new(&sequence, &header, &restoration),
-            handovers: plans.iter().map(|_| Shared::default()).collect(),
+        queue: Arc<Queue>,
+    ) -> Self {
+        Drawing {
+            filters: FrameFilters::new(&sequence, &header),
+            handovers: (0..picture.band_count()).map(|_| Shared::default()).collect(),
             sequence,
             header,
             references,
             scales,
             global_warps,
-            blocks,
-            tx_sizes,
-            cdef,
-            delta_lf,
             picture,
-            queue: queue.clone(),
-        });
-        for (row, plans) in plans.into_iter().enumerate() {
-            let drawing = drawing.clone();
-            queue.add(Box::new(move |scratch| {
-                drawing.draw_row(row, &plans, T::memory(scratch));
-                drawing.queue.keep_plans(plans, drawing.handovers.len());
-            }));
+            queue,
         }
     }
 
     /// How much smaller a plane is than luma, as powers of two.
     pub fn shifts(&self, plane: usize) -> (usize, usize) {
         self.sequence.shifts(plane)
-    }
-
-    /// The frame as the filters see it.
-    pub fn coded(&self) -> CodedFrame<'_> {
-        CodedFrame {
-            sequence: &self.sequence,
-            header: &self.header,
-            blocks: &self.blocks,
-            tx_sizes: &self.tx_sizes,
-            cdef: &self.cdef,
-            delta_lf: self.header.deltas.loop_filter.then_some(&self.delta_lf),
-        }
     }
 
     /// The luma lines of a row of superblocks. The last one can go beyond the frame.
@@ -176,38 +166,35 @@ impl<T: Sample> Drawing<T> {
 
     fn draw_row(&self, row: usize, plans: &[Plan], memory: &mut Memory<T>) {
         let _guard = FailureGuard(self, row);
-        let Memory { planes, predictions, coefficients, edges, filters } = memory;
+        let Memory { planes, predictions, coefficients, edges, region, filters } = memory;
         self.make_room(row, planes);
         let lines = self.lines(row);
-        let is_last = row + 1 == self.handovers.len();
+        let (rows, columns) = (lines.start / 4..lines.end / 4, self.header.size.mi_cols);
+        let (deblock, header) = (&self.filters.deblock, &self.header);
+        deblock.start(edges, rows.clone(), columns);
+        region.start(rows.clone(), columns);
         // Copied blocks need everything above, and there are no filters in such frames.
-        let has_tail = row == 0 || self.header.intrabc;
+        let has_tail = row == 0 || header.intrabc;
         if row > 0 && has_tail {
-            self.take_tail(row, planes);
+            self.take_tail(row, planes, edges, region);
         }
 
-        let (deblock, header) = (&self.filters.deblock, &self.header);
-        let rows = lines.start / 4..lines.end / 4;
-        if deblock.is_used() {
-            deblock.start(edges, &self.coded(), rows.clone());
-        }
+        let marks = (&mut *edges, &mut *region);
         let mut painter =
-            Painter::new(self, row, planes, predictions, coefficients, edges, has_tail);
-        for plan in plans {
-            painter.draw(plan);
-        }
+            Painter::new(self, row, planes, predictions, coefficients, marks, has_tail);
+        plans.iter().for_each(|plan| painter.draw(plan));
 
         deblock.smooth_vertical_edges(edges, header, planes, rows.clone());
         deblock.smooth_horizontal_edges(edges, header, planes, rows.start + 1..rows.end);
-        if !is_last {
-            self.hand_over_tail(row, planes);
+        if row + 1 < self.handovers.len() {
+            self.hand_over_tail(row, planes, edges, region);
         }
         if !has_tail {
-            self.take_tail(row, planes);
+            self.take_tail(row, planes, edges, region);
             deblock.smooth_horizontal_edges(edges, header, planes, rows.start..rows.start + 1);
         }
         let mut band = self.picture.fill(row);
-        filter::finish_band(self, row, planes, &mut band.planes(), filters);
+        filter::finish_band(self, region, row, planes, &mut band.planes(), filters);
         self.picture.finish(band);
     }
 
@@ -272,8 +259,8 @@ impl<T: Sample> Drawing<T> {
         })
     }
 
-    fn hand_over_tail(&self, row: usize, planes: &[Grid<T>]) {
-        let tail = planes.iter().enumerate().map(|(plane, samples)| {
+    fn hand_over_tail(&self, row: usize, planes: &[Grid<T>], edges: &Edges, region: &Region) {
+        let lines = planes.iter().enumerate().map(|(plane, samples)| {
             let shift_y = self.shifts(plane).1;
             let end = self.lines(row).end >> shift_y;
             let width = self.coded_width(plane);
@@ -282,18 +269,25 @@ impl<T: Sample> Drawing<T> {
             lines.for_each(|y| tail.extend_from_slice(samples.row(y, 0..width)));
             tail
         });
-        let tail = tail.collect();
+        let (edges, region) = (self.filters.deblock.end(edges), region.end());
+        let tail = Tail { lines: lines.collect(), edges, region };
         self.handovers[row].change(|handover| handover.tail = Some(tail));
     }
 
-    fn take_tail(&self, row: usize, planes: &mut [Grid<T>]) {
+    fn take_tail(
+        &self,
+        row: usize,
+        planes: &mut [Grid<T>],
+        edges: &mut Edges,
+        region: &mut Region,
+    ) {
         let tail = self.handovers[row - 1].wait_for(|handover| {
             let tail = handover.tail.take()?;
             // Nobody needs the line any longer, so the next row can use its memory.
             handover.line = Vec::new();
             Some(tail)
         });
-        for (plane, (samples, tail)) in planes.iter_mut().zip(&tail).enumerate() {
+        for (plane, (samples, tail)) in planes.iter_mut().zip(&tail.lines).enumerate() {
             let shift_y = self.shifts(plane).1;
             let start = self.first_line(row, shift_y);
             let width = self.coded_width(plane);
@@ -301,5 +295,7 @@ impl<T: Sample> Drawing<T> {
                 samples.row_mut(start + y, 0..width).copy_from_slice(line);
             }
         }
+        self.filters.deblock.add_above(edges, &tail.edges);
+        region.add_above(&tail.region);
     }
 }

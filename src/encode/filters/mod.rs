@@ -9,10 +9,10 @@ pub(super) use restoration::UnitFilters;
 use super::effort::Effort;
 use super::plan::Plan;
 use super::quality::FrameQuality;
-use crate::block::{BlockInfo, TxSize};
+use crate::block::{flag, BlockInfo, TxSize};
 use crate::cdf::Cdfs;
-use crate::filter::cdef::{filter_directions, REACH};
-use crate::filter::CodedFrame;
+use crate::filter::cdef::{filter_directions, CodedBlocks, CodedFrame, REACH};
+use crate::filter::deblock::Blocks;
 use crate::grid::{split_into_bands, Grid, GridMut};
 use crate::header::{FrameHeader, FrameSize, SequenceHeader};
 use crate::threads::Threads;
@@ -22,6 +22,7 @@ use std::ops::Range;
 pub(super) struct BlockGrids {
     pub blocks: Grid<BlockInfo>,
     tx_sizes: Grid<TxSize>,
+    coded: CodedBlocks,
 }
 
 impl BlockGrids {
@@ -29,9 +30,12 @@ impl BlockGrids {
     pub fn new(rows: &Range<usize>, columns: &Range<usize>) -> Self {
         // Blocks can reach behind the end of the frame.
         let [rows, columns] = [rows, columns].map(|tile| tile.start..tile.end.next_multiple_of(16));
+        let (coded_rows, bytes) =
+            (rows.start / 2..rows.end / 2, columns.start / 16..columns.end / 16);
         BlockGrids {
             blocks: Grid::new(rows.clone(), columns.clone(), BlockInfo::default()),
             tx_sizes: Grid::new(rows, columns, TxSize::T4x4),
+            coded: CodedBlocks(Grid::new(coded_rows, bytes, 0)),
         }
     }
 
@@ -43,6 +47,7 @@ impl BlockGrids {
         let mut frame = Self::new(&(0..size.mi_rows), &(0..size.mi_cols));
         fill_from_parts(&mut frame.blocks, tiles.iter().map(|tile| &tile.blocks), threads);
         fill_from_parts(&mut frame.tx_sizes, tiles.iter().map(|tile| &tile.tx_sizes), threads);
+        fill_from_parts(&mut frame.coded.0, tiles.iter().map(|tile| &tile.coded.0), threads);
         frame
     }
 
@@ -50,7 +55,11 @@ impl BlockGrids {
     pub fn add(&mut self, plan: &Plan, size: &FrameSize) {
         for block in &plan.blocks {
             let (rows, columns) = block.places();
-            self.blocks.fill(rows.clone(), columns.clone(), block.info());
+            let info = block.info();
+            if !info.has(flag::SKIP) {
+                self.coded.add((rows.start, columns.start), info.size);
+            }
+            self.blocks.fill(rows.clone(), columns.clone(), info);
             self.tx_sizes.fill(rows, columns, block.tx_size);
             if block.tx_splits != 0 {
                 for ((row, column), size) in block.transforms(0, (0, 0), size) {
@@ -226,10 +235,16 @@ impl Filters<'_> {
         Grid::from_data(rows, columns, data)
     }
 
-    fn frame<'a>(&'a self, header: &'a FrameHeader, cdef: &'a Grid<i8>) -> CodedFrame<'a> {
-        let BlockGrids { blocks, tx_sizes } = &self.grids;
-        let delta_lf = header.deltas.loop_filter.then_some(&self.level_changes);
-        CodedFrame { sequence: self.sequence, header, blocks, tx_sizes, cdef, delta_lf }
+    /// What the directional filter needs to know.
+    fn frame<'a>(&'a self, header: &'a FrameHeader, choices: &'a Grid<i8>) -> CodedFrame<'a> {
+        CodedFrame { sequence: self.sequence, header, blocks: &self.grids.coded, choices }
+    }
+
+    /// What the filter for the edges needs to know.
+    fn blocks<'a>(&'a self, header: &'a FrameHeader) -> Blocks<'a> {
+        let BlockGrids { blocks, tx_sizes, .. } = &self.grids;
+        let level_changes = header.deltas.loop_filter.then_some(&self.level_changes);
+        Blocks { header, blocks, tx_sizes, level_changes }
     }
 
     /// The sum of the squared differences between an area of a plane and the source. Each one counts

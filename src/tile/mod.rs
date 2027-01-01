@@ -15,13 +15,13 @@ pub(crate) mod palette;
 mod plan;
 pub(crate) mod restoration;
 
-use crate::block::{flag, BlockInfo, BlockSize, TxSize};
+use crate::block::{flag, mode, neighbors, BlockInfo, BlockSize, TxSize};
 use crate::cdf::Cdfs;
 use crate::error::{DecodeError, Result};
 use crate::grid::Grid;
 use crate::header::{FrameHeader, SequenceHeader};
-use crate::motion::{FrameMotion, MotionField, SavedMotion, SavingRules};
-use crate::pool::{BlockGrids, Queue};
+use crate::motion::{MotionField, SavingRules};
+use crate::pool::Queue;
 use crate::predict::inter::Scale;
 use crate::symbol::SymbolDecoder;
 use crate::transform::TxType;
@@ -31,7 +31,9 @@ use coefficients::{AllLevelRows, Levels};
 pub(crate) use inter_modes::{Compound, InterIntra, MotionMode};
 use neighbors::Neighbors;
 use palette::Palettes;
-pub(crate) use plan::{palette_areas, Plan, PlannedBlock, PlannedTransform};
+pub(crate) use plan::{
+    palette_areas, Overlap, Plan, PlannedBlock, PlannedTransform, TransformPart,
+};
 pub(crate) use restoration::{RestorationFilter, RestorationUnit};
 use std::ops::Range;
 
@@ -49,99 +51,10 @@ pub(crate) struct FrameContext<'a> {
     pub motion_field: Option<&'a MotionField>,
     /// Which motion later frames can use.
     pub saving_rules: &'a SavingRules,
-    /// Where they find it.
-    pub saved_motion: &'a FrameMotion,
 }
 
-/// What the tiles of a frame say about its blocks. This can also be for only one of the tiles.
-pub(crate) struct Decoded {
-    /// The block at each place.
-    pub blocks: Grid<BlockInfo>,
-    /// The luma transform at each place.
-    pub tx_sizes: Grid<TxSize>,
-    /// The motion for later frames, for each 8x8 luma samples. This is empty if there is none.
-    pub motion: Grid<SavedMotion>,
-    /// The filter chosen for each 64x64 samples, or -1 if all blocks there are skipped.
-    pub cdef: Grid<i8>,
-    /// Changes of the loop filter strengths for each 64x64 samples.
-    pub delta_lf: Grid<[i8; 4]>,
-    pub restoration: Vec<RestorationUnit>,
-    /// For each row of superblocks, the blocks of all tiles from left to right. The first one is
-    /// where the arrays start.
-    pub plans: Vec<Vec<Plan>>,
-}
-
-impl Decoded {
-    /// Makes room for a frame.
-    pub fn new(sequence: &SequenceHeader, header: &FrameHeader, queue: &Queue) -> Self {
-        let (rows, columns) = (header.size.mi_rows, header.size.mi_cols);
-        Self::with_grids(sequence, header, queue.block_grids(rows, columns))
-    }
-
-    /// Makes room for a single tile.
-    pub fn for_tile(
-        sequence: &SequenceHeader,
-        header: &FrameHeader,
-        rows: Range<usize>,
-        columns: Range<usize>,
-        queue: &Queue,
-    ) -> Self {
-        Self::with_grids(sequence, header, queue.tile_grids(rows, columns))
-    }
-
-    fn with_grids(
-        sequence: &SequenceHeader,
-        header: &FrameHeader,
-        (blocks, tx_sizes): BlockGrids,
-    ) -> Self {
-        // Blocks may reach behind the edge of the frame.
-        let large = |r: Range<usize>| r.start / 16..r.end.next_multiple_of(32) / 16;
-        let (large_rows, large_columns) = (large(blocks.rows()), large(blocks.columns()));
-        let superblock_rows = blocks.rows().len().div_ceil(sequence.superblock_size() / 4);
-        let halves = |r: Range<usize>| r.start / 2..r.end / 2;
-        let motion = match header.frame_type.is_intra() {
-            true => Grid::default(),
-            false => {
-                let (rows, columns) = (halves(blocks.rows()), halves(blocks.columns()));
-                Grid::new(rows, columns, SavedMotion::default())
-            }
-        };
-        Decoded {
-            motion,
-            cdef: Grid::new(large_rows.clone(), large_columns.clone(), -1),
-            delta_lf: Grid::new(large_rows, large_columns, [0; 4]),
-            blocks,
-            tx_sizes,
-            restoration: Vec::new(),
-            plans: (0..superblock_rows).map(|_| Vec::new()).collect(),
-        }
-    }
-
-    /// Takes over what a single tile says. The tiles can come in any order.
-    pub fn add_tile(&mut self, sequence: &SequenceHeader, tile: Decoded, queue: &Queue) {
-        let (rows, columns) = (tile.blocks.rows(), tile.blocks.columns());
-        for row in rows.clone() {
-            self.blocks.copy_row(&tile.blocks, row, columns.clone());
-            self.tx_sizes.copy_row(&tile.tx_sizes, row, columns.clone());
-        }
-        for row in tile.motion.rows() {
-            self.motion.copy_row(&tile.motion, row, tile.motion.columns());
-        }
-        // What lies behind the edges of the tile is not part of it.
-        for row in rows.start / 16..rows.end.div_ceil(16) {
-            let columns = columns.start / 16..columns.end.div_ceil(16);
-            self.cdef.copy_row(&tile.cdef, row, columns.clone());
-            self.delta_lf.copy_row(&tile.delta_lf, row, columns);
-        }
-        self.restoration.extend(tile.restoration);
-        let first = rows.start / (sequence.superblock_size() / 4);
-        for (all, plans) in self.plans[first..].iter_mut().zip(tile.plans) {
-            let place = all.partition_point(|plan| plan.columns.start < columns.start);
-            all.splice(place..place, plans);
-        }
-        queue.keep_tile_grids((tile.blocks, tile.tx_sizes));
-    }
-}
+/// How many rows above the current superblocks are kept. Blocks look for motion up to 5 rows away.
+const ROWS_ABOVE: usize = 5;
 
 /// What the blocks along an edge leave behind for the next ones. There is one entry for every 4
 /// samples of a plane.
@@ -217,11 +130,12 @@ pub(crate) struct Tile<'a> {
     cdfs: Box<Cdfs>,
     /// The probabilities of levels, which are not up to date in `cdfs`.
     level_rows: Box<AllLevelRows>,
-    output: &'a mut Decoded,
     /// Where to get memory.
     queue: &'a Queue,
-    /// The current row of superblocks.
+    /// What is needed to make the samples of the current row of superblocks.
     plan: Plan,
+    /// The block at each place of it, and of some rows above.
+    blocks: Grid<BlockInfo>,
     above: Edge,
     left: Edge,
     /// How many rows of the current superblocks have been decoded, for each column.
@@ -257,9 +171,13 @@ struct Block {
     has_quantizer: bool,
     /// The size of the last transform that was read.
     tx_size: TxSize,
+    /// Where the plan has the luma transforms, if they are different.
+    parts: Range<usize>,
     /// Changes of the prediction angle for luma and color, in steps of 3 degrees.
     angle_delta: [i8; 2],
-    filter_intra: Option<usize>,
+    /// Whether a block next to this one uses a smooth mode, for luma and for color.
+    has_smooth_neighbors: [bool; 2],
+    filter_intra: Option<u8>,
     /// How strongly the color planes follow luma.
     cfl_alpha: [i8; 2],
     /// Whether the block is copied from an earlier part of the same frame.
@@ -281,13 +199,12 @@ impl Block {
 }
 
 impl<'a> Tile<'a> {
-    /// Prepares to read a tile from its bytes. The results go to their places in `output`.
+    /// Prepares to read a tile from its bytes.
     pub fn new(
         frame: &'a FrameContext<'a>,
         rows: Range<usize>,
         columns: Range<usize>,
         data: &'a [u8],
-        output: &'a mut Decoded,
         queue: &'a Queue,
     ) -> Self {
         let (shift_x, shift_y) = frame.sequence.info.layout.shifts();
@@ -300,9 +217,14 @@ impl<'a> Tile<'a> {
             symbols: SymbolDecoder::new(data, !frame.header.disable_cdf_update),
             level_rows: Box::new(AllLevelRows::new(&cdfs.coeffs)),
             cdfs,
-            output,
             queue,
-            plan: queue.plan(),
+            plan: Plan::default(),
+            // Blocks may reach behind the edge of the frame.
+            blocks: Grid::new(
+                0..ROWS_ABOVE + frame.sequence.superblock_size() / 4,
+                columns.clone(),
+                BlockInfo::default(),
+            ),
             above: Edge::new(columns.len().next_multiple_of(32), columns.start, shift_x),
             left: Edge::new(32, rows.start, shift_y),
             decoded_rows: vec![0; columns.len().next_multiple_of(32)],
@@ -318,34 +240,38 @@ impl<'a> Tile<'a> {
         }
     }
 
-    /// Reads the whole tile. Returns the probabilities at the end.
-    pub fn decode(mut self) -> Result<Box<Cdfs>> {
+    /// Reads the whole tile, and passes on each row of superblocks as soon as it is complete. Returns
+    /// the probabilities at the end.
+    pub fn decode(mut self, mut finish_row: impl FnMut(Plan)) -> Result<Box<Cdfs>> {
         let log2 = self.frame.sequence.superblock_size().ilog2() as usize;
         let size = 1 << (log2 - 2);
+        let has_motion = !self.frame.header.frame_type.is_intra();
+        let mut counts = [0; 3];
         for row in self.rows.clone().step_by(size) {
+            self.plan = self.queue.plan();
+            let place = (self.rows.clone(), self.columns.clone());
+            self.plan.start((row, size), place, has_motion, counts);
+            self.move_blocks(row);
             self.left.restart(row, self.shift_y);
-            self.plan.rows = self.rows.clone();
-            self.plan.columns = self.columns.clone();
             self.decoded_rows.fill(0);
             for column in self.columns.clone().step_by(size) {
                 self.read_deltas = self.frame.header.deltas.quantizer;
                 self.read_restoration_units(row, column, size);
                 self.decode_partition(row, column, log2)?;
             }
-            let next = self.queue.plan();
-            let plan = std::mem::replace(&mut self.plan, next);
-            // The next row probably needs about as much memory.
-            self.plan.reserve_like(&plan);
-            let first_row = self.output.blocks.rows().start;
-            self.output.plans[(row - first_row) / size].push(plan);
-            // Other threads may already be waiting for the motion.
-            if self.columns == (0..self.frame.header.size.mi_cols) {
-                let rows = row / 2..(row + size).min(self.rows.end) / 2;
-                self.frame.saved_motion.add_rows(&self.output.motion, rows);
-            }
+            counts = self.plan.counts();
+            finish_row(std::mem::take(&mut self.plan));
         }
         self.level_rows.store(&mut self.cdfs.coeffs);
         Ok(self.cdfs)
+    }
+
+    /// Uses the array of blocks for the superblocks that start at a row. Keeps some rows above.
+    fn move_blocks(&mut self, row: usize) {
+        let count = ROWS_ABOVE * self.blocks.stride();
+        let blocks = self.blocks.data_mut();
+        blocks.copy_within(blocks.len() - count.., 0);
+        self.blocks.move_to(row, ROWS_ABOVE);
     }
 
     /// How much smaller a plane is than luma, as powers of two.
@@ -365,7 +291,7 @@ impl<'a> Tile<'a> {
             motion_field: self.frame.motion_field,
             rows: &self.rows,
             columns: &self.columns,
-            blocks: &self.output.blocks,
+            blocks: &self.blocks,
             decoded_rows: Some(&self.decoded_rows),
         }
     }
@@ -477,7 +403,9 @@ impl<'a> Tile<'a> {
             lossless: false,
             has_quantizer: false,
             tx_size: TxSize::T4x4,
+            parts: 0..0,
             angle_delta: [0; 2],
+            has_smooth_neighbors: [false; 2],
             filter_intra: None,
             cfl_alpha: [0; 2],
             use_intrabc: false,
@@ -491,24 +419,28 @@ impl<'a> Tile<'a> {
         self.read_mode_info(&mut block)?;
         self.read_palette_colors(&block);
         self.read_tx_sizes(&mut block);
+        block.has_smooth_neighbors = self.has_smooth_neighbors(&block);
         if block.info.has(flag::SKIP) {
             self.reset_coefficient_contexts(&block);
         }
         let frame_size = &self.frame.header.size;
         let rows = row..(row + height).min(frame_size.mi_rows);
         let columns = column..(column + width).min(frame_size.mi_cols);
-        self.output.blocks.fill(rows.clone(), columns.clone(), block.info);
+        self.blocks.fill(rows.clone(), columns.clone(), block.info);
         if !self.frame.header.frame_type.is_intra() {
             // Of very small blocks, only the last one of four counts.
             let rows = rows.start / 2..rows.end / 2;
             let columns = columns.start / 2..columns.end / 2;
             let motion = self.frame.saving_rules.motion(&block.info);
-            self.output.motion.fill(rows, columns, motion);
+            self.plan.motion.fill(rows, columns, motion);
         }
         let end = row % (self.frame.sequence.superblock_size() / 4) + height;
         set_few(&mut self.decoded_rows, column - self.columns.start, width, end as u8);
         self.plan.add_block(&block);
         self.plan.add_palettes(&block, &self.palettes);
+        if block.motion_mode == MotionMode::Overlapped {
+            self.add_overlaps(&block);
+        }
         if !block.info.has(flag::SKIP) {
             self.set_quantizer(&mut block);
         }
@@ -516,6 +448,50 @@ impl<'a> Tile<'a> {
             self.read_transforms(&block);
         }
         Ok(())
+    }
+
+    /// Whether a block next to this one uses a smooth mode, for luma and for color. Most modes do not
+    /// depend on this.
+    fn has_smooth_neighbors(&self, block: &Block) -> [bool; 2] {
+        let (info, place) = (&block.info, (block.row, block.column));
+        if !self.frame.sequence.intra_edge_filter || info.has(flag::INTER) {
+            return [false; 2];
+        }
+        let modes = [info.mode, info.uv_mode()];
+        [0, 1].map(|plane| {
+            mode::is_directional(modes[plane])
+                && neighbors(place, self.shifts(plane))
+                    .into_iter()
+                    .filter_map(|(row, column)| self.block_at(row, column))
+                    .any(|other| other.is_smooth(plane))
+        })
+    }
+
+    /// Adds the neighbors whose vectors are used along the edges of a block.
+    fn add_overlaps(&mut self, block: &Block) {
+        let size = block.info.size;
+        let frame_size = &self.frame.header.size;
+        for (is_above, length, rest) in [
+            (true, size.width4(), frame_size.mi_cols - block.column),
+            (false, size.height4(), frame_size.mi_rows - block.row),
+        ] {
+            let (mut start, mut count) = (0, 0);
+            while count < length.ilog2().min(4) && start < length.min(rest) {
+                let place = match is_above {
+                    true => (block.row.checked_sub(1), Some((block.column + start) | 1)),
+                    false => (Some((block.row + start) | 1), block.column.checked_sub(1)),
+                };
+                let Some(info) = self.block_at(place.0, place.1) else { break };
+                let side = if is_above { info.size.width4() } else { info.size.height4() };
+                let length = side.clamp(2, 16);
+                if !info.is_intra() {
+                    count += 1;
+                    let (start, length) = (start as u8, length as u8);
+                    self.plan.add_overlap(Overlap { is_above, start, length, info });
+                }
+                start += length;
+            }
+        }
     }
 
     /// Skipped blocks have no coefficients.
@@ -535,11 +511,18 @@ impl<'a> Tile<'a> {
     fn read_transforms(&mut self, block: &Block) {
         let size = block.info.size;
         let planes = if block.has_chroma { 3 } else { 1 };
+        let mut parts = block.parts.clone();
         // Large blocks are divided into parts of 64x64 samples.
         for chunk_row in (0..size.height4()).step_by(16) {
             for chunk_column in (0..size.width4()).step_by(16) {
-                for plane in 0..planes {
-                    self.read_chunk(block, plane, chunk_row, chunk_column);
+                let chunk = (chunk_row, chunk_column);
+                if block.parts.is_empty() {
+                    self.read_chunk(block, 0, chunk);
+                } else {
+                    self.read_parts(block, &mut parts, chunk);
+                }
+                for plane in 1..planes {
+                    self.read_chunk(block, plane, chunk);
                 }
             }
         }
@@ -547,47 +530,47 @@ impl<'a> Tile<'a> {
 
     /// Reads the transforms of one plane in up to 64x64 luma samples. The position is the one
     /// inside the block.
-    fn read_chunk(&mut self, block: &Block, plane: usize, chunk_row: usize, chunk_column: usize) {
+    fn read_chunk(
+        &mut self,
+        block: &Block,
+        plane: usize,
+        (chunk_row, chunk_column): (usize, usize),
+    ) {
         let (shift_x, shift_y) = self.shifts(plane);
         let block_size = if plane > 0 { block.uv_size } else { block.info.size };
         let row = (block.row + chunk_row) >> shift_y;
         let column = (block.column + chunk_column) >> shift_x;
         let rows = row..row + block_size.height4().min(16 >> shift_y);
         let columns = column..column + block_size.width4().min(16 >> shift_x);
-        let is_tree = block.info.has(flag::INTER) && !block.lossless && plane == 0;
         let tx_size = match plane {
-            _ if block.lossless => TxSize::T4x4,
-            0 if is_tree => block_size.max_tx_size(),
             0 => block.tx_size,
+            _ if block.lossless => TxSize::T4x4,
             _ => block_size.uv_tx_size(),
         };
         for y in rows.step_by(tx_size.height4()) {
             for x in columns.clone().step_by(tx_size.width4()) {
-                if is_tree {
-                    self.read_tree(block, y, x, tx_size);
-                } else {
-                    self.read_transform(block, plane, (y, x), tx_size);
-                }
+                self.read_transform(block, plane, (y, x), tx_size);
             }
         }
     }
 
-    /// Reads the luma transforms in an area, whose sizes have been read before.
-    fn read_tree(&mut self, block: &Block, row: usize, column: usize, area: TxSize) {
-        let frame_size = &self.frame.header.size;
-        if row >= frame_size.mi_rows || column >= frame_size.mi_cols {
-            return;
-        }
-        let size = self.output.tx_sizes[(row, column)];
-        if area.width() <= size.width() && area.height() <= size.height() {
-            self.read_transform(block, 0, (row, column), area);
-            return;
-        }
-        let part = area.split();
-        for y in (0..area.height4()).step_by(part.height4()) {
-            for x in (0..area.width4()).step_by(part.width4()) {
-                self.read_tree(block, row + y, column + x, part);
+    /// Reads the luma transforms of a block that is divided into different ones, in the same area.
+    /// Takes them from `parts`.
+    fn read_parts(
+        &mut self,
+        block: &Block,
+        parts: &mut Range<usize>,
+        (chunk_row, chunk_column): (usize, usize),
+    ) {
+        while let Some(&TransformPart { row, column, size }) =
+            self.plan.parts[parts.clone()].first()
+        {
+            let (row, column) = (usize::from(row), usize::from(column));
+            if row & !15 != chunk_row || column & !15 != chunk_column {
+                return;
             }
+            parts.next();
+            self.read_transform(block, 0, (block.row + row, block.column + column), size);
         }
     }
 

@@ -5,7 +5,7 @@ use crate::grid::{Grid, GridMut};
 use crate::header::{FrameHeader, SequenceHeader};
 use crate::sample::Sample;
 use crate::simd::{dispatch, Ints, Short, Shorts, Simd};
-use crate::tile::{RestorationFilter, RestorationUnit};
+use crate::tile::RestorationFilter;
 use std::ops::Range;
 
 /// The filters use samples up to this far away.
@@ -18,9 +18,11 @@ const MAX_WIDTH: usize = 384;
 /// The width of the samples of a unit together with those around it.
 pub(crate) const STRIDE: usize = MAX_WIDTH + 16;
 
-/// The filters for the parts of a plane.
+/// The filters for the parts of a plane, or for those in some rows.
 pub(crate) struct Units {
     pub filters: Grid<Option<RestorationFilter>>,
+    /// How many rows of units the whole plane has.
+    rows: usize,
     /// The width and height of a unit. The last one gets the rest of the plane.
     size: usize,
     width: usize,
@@ -41,36 +43,33 @@ pub(crate) struct Part {
 }
 
 impl Units {
-    /// Collects the units of a plane, if there are any.
-    pub fn new(
-        sequence: &SequenceHeader,
-        header: &FrameHeader,
-        plane: usize,
-        units: &[RestorationUnit],
-    ) -> Option<Self> {
-        let mut units = units.iter().filter(|unit| unit.plane == plane).peekable();
-        units.peek()?;
-        let mut all = Self::without_filters(sequence, header, plane);
-        for unit in units {
-            all.filters[(unit.row, unit.column)] = Some(unit.filter);
-        }
-        Some(all)
-    }
-
-    /// The units of a plane before they have filters.
-    pub fn without_filters(sequence: &SequenceHeader, header: &FrameHeader, plane: usize) -> Self {
+    /// The units of a plane, before they have filters.
+    pub fn new(sequence: &SequenceHeader, header: &FrameHeader, plane: usize) -> Self {
         let (shift_x, shift_y) = sequence.shifts(plane);
         let (width, height) = header.size.plane_size(shift_x, shift_y);
         let restoration = &header.restoration[plane];
         let (rows, columns) = (restoration.unit_count(height), restoration.unit_count(width));
         Units {
             filters: Grid::new(0..rows, 0..columns, None),
+            rows,
             size: 1 << restoration.unit_size_log2,
             width,
             height,
             shift_y,
             bit_depth: sequence.info.bit_depth,
         }
+    }
+
+    /// The units in some rows of the plane, if one of them has a filter.
+    pub fn in_rows(&self, rows: Range<usize>) -> Option<Self> {
+        let first = self.unit_row(rows.start);
+        let (units, columns) = (first..self.unit_row(rows.end - 1) + 1, self.filters.columns());
+        let count = units.len() * columns.len();
+        let filters = &self.filters.tail(first, 0)[..count];
+        filters
+            .iter()
+            .any(|filter| filter.is_some())
+            .then(|| Units { filters: Grid::from_data(units, columns, filters.to_vec()), ..*self })
     }
 
     /// Filters a band of the plane. The samples around a stripe are taken from `deblocked`, a
@@ -97,6 +96,11 @@ impl Units {
         }
     }
 
+    /// Which units have a row of the plane.
+    fn unit_row(&self, row: usize) -> usize {
+        ((row + (STRIPE_OFFSET >> self.shift_y)) / self.size).min(self.rows - 1)
+    }
+
     /// The parts of the units in some rows of the plane.
     pub fn parts(&self, rows: Range<usize>) -> impl Iterator<Item = Part> + '_ {
         let offset = STRIPE_OFFSET >> self.shift_y;
@@ -108,8 +112,7 @@ impl Units {
             let stripe = start.saturating_sub(offset)..start + height - offset;
             let rows = y..stripe.end.min(last);
             y = rows.end;
-            let unit = (start / self.size).min(self.filters.rows().end - 1);
-            (!rows.is_empty()).then_some((unit, rows, stripe))
+            (!rows.is_empty()).then(|| (self.unit_row(rows.start), rows, stripe))
         });
         stripes.flat_map(move |(row, rows, stripe)| {
             self.filters.columns().map(move |unit| {

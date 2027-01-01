@@ -12,7 +12,7 @@ use crate::predict::inter::{
 use crate::predict::intra::IntraMode;
 use crate::predict::warp::Warp;
 use crate::sample::Sample;
-use crate::tile::{Compound, MotionMode, PlannedBlock, WarpSamples};
+use crate::tile::{Compound, MotionMode, Overlap, PlannedBlock, WarpSamples};
 
 /// Space for predictions that will be combined.
 pub(super) struct Predictions<T> {
@@ -60,7 +60,7 @@ impl<T: Sample> Drawing<T> {
 impl<T: Sample> Painter<'_, T> {
     /// Loads the samples early that a block needs from other frames.
     pub fn load_early(&mut self, block: &PlannedBlock) {
-        let info = &block.info;
+        let (info, place) = (&block.info, block.place());
         let predictions = info.references.into_iter().zip(info.mv);
         for (reference, mv) in predictions.take(1 + usize::from(info.is_compound())) {
             let reference = reference.max(0) as usize;
@@ -71,8 +71,8 @@ impl<T: Sample> Painter<'_, T> {
                 let size = if plane > 0 { block.uv_size } else { info.size };
                 let area = Area {
                     plane,
-                    row: (block.row >> shift_y) * 4,
-                    column: (block.column >> shift_x) * 4,
+                    row: (place.0 >> shift_y) * 4,
+                    column: (place.1 >> shift_x) * 4,
                     width: size.width(),
                     height: size.height(),
                 };
@@ -92,19 +92,19 @@ impl<T: Sample> Painter<'_, T> {
         }
     }
 
-    /// Predicts all planes of a block. If it is warped, this takes the next samples.
+    /// Predicts all planes of the last block, which comes with those before it. If it is warped, this
+    /// takes the next samples.
     pub fn predict_inter<'s>(
         &mut self,
-        block: &PlannedBlock,
+        blocks: &[PlannedBlock],
+        overlaps: &[Overlap],
         warp_samples: &mut impl Iterator<Item = &'s WarpSamples>,
     ) {
-        let size = block.info.size;
+        let Some((block, earlier)) = blocks.split_last() else { return };
+        let (size, (row, column)) = (block.info.size, block.place());
         let warp = match block.motion_mode {
             MotionMode::Warped => {
-                let center = (
-                    block.row * 4 + size.height() / 2 - 1,
-                    block.column * 4 + size.width() / 2 - 1,
-                );
+                let center = (row * 4 + size.height() / 2 - 1, column * 4 + size.width() / 2 - 1);
                 let samples = warp_samples.next().map_or(&[][..], WarpSamples::as_slice);
                 Warp::estimate(center, block.info.mv[0], samples)
             }
@@ -115,8 +115,8 @@ impl<T: Sample> Painter<'_, T> {
             let plane_size = if plane > 0 { block.uv_size } else { size };
             let area = Area {
                 plane,
-                row: (block.row >> shift_y) * 4,
-                column: (block.column >> shift_x) * 4,
+                row: (row >> shift_y) * 4,
+                column: (column >> shift_x) * 4,
                 width: plane_size.width(),
                 height: plane_size.height(),
             };
@@ -130,46 +130,29 @@ impl<T: Sample> Painter<'_, T> {
                 let mode = IntraMode { mode: inter_intra.mode, ..IntraMode::default() };
                 self.predict_intra(block, plane, position, size, mode);
             }
-            let own_width = size.width() >> shift_x;
-            let own_height = size.height() >> shift_y;
-            let is_shared = own_width < area.width || own_height < area.height;
-            if is_shared && self.are_all_inter(block, area) {
-                // Each part of the color planes is predicted like the luma block at its place.
-                let first_row = (block.row >> shift_y) << shift_y;
-                let first_column = (block.column >> shift_x) << shift_x;
-                for (r, y) in (0..area.height).step_by(own_height).enumerate() {
-                    for (c, x) in (0..area.width).step_by(own_width).enumerate() {
-                        let source = self.drawing.blocks[(first_row + r, first_column + c)];
-                        let part = Area {
-                            row: area.row + y,
-                            column: area.column + x,
-                            width: own_width,
-                            height: own_height,
-                            ..area
-                        };
-                        self.predict_area(block, &source, part, None);
-                    }
+            // Several very small blocks can share an area of the color planes. These are always the last
+            // ones, and they have the same size.
+            let (width, height) = (size.width() >> shift_x, size.height() >> shift_y);
+            let columns = area.width.div_ceil(width);
+            let count = columns * area.height.div_ceil(height);
+            let others = &earlier[earlier.len() - (count - 1)..];
+            if count > 1 && others.iter().all(|other| !other.info.is_intra()) {
+                // Each part is predicted like the luma block at its place.
+                for (i, source) in others.iter().chain([block]).enumerate() {
+                    let (row, column) = (i / columns * height, i % columns * width);
+                    let (row, column) = (area.row + row, area.column + column);
+                    let part = Area { row, column, width, height, plane };
+                    self.predict_area(block, &source.info, part, None);
                 }
             } else {
                 self.predict_area(block, &block.info, area, warp.as_ref());
             }
-            if block.motion_mode == MotionMode::Overlapped {
-                self.mix_with_neighbors(block, plane_size, area);
+            for overlap in overlaps {
+                if !overlap.is_above || plane_size >= BlockSize::B8x8 {
+                    self.mix_with_neighbor(block, overlap, area);
+                }
             }
         }
-    }
-
-    /// Whether all blocks that share an area of a color plane are predicted from other frames.
-    fn are_all_inter(&self, block: &PlannedBlock, area: Area) -> bool {
-        let (shift_x, shift_y) = self.drawing.shifts(area.plane);
-        let row = (block.row >> shift_y) << shift_y;
-        let column = (block.column >> shift_x) << shift_x;
-        (row..row + ((area.height / 4) << shift_y)).all(|row| {
-            let columns = column..column + ((area.width / 4) << shift_x);
-            columns
-                .into_iter()
-                .all(|column| self.block_at(Some(row), Some(column)).is_some_and(|b| !b.is_intra()))
-        })
     }
 
     /// Predicts an area with the reference frames and vectors of `source`, which usually is the
@@ -256,74 +239,34 @@ impl<T: Sample> Painter<'_, T> {
         blend::mix_with_mask(parts, mask, shifts, bit_depth, output, stride, area.width);
     }
 
-    /// Mixes the edges of a block with predictions that use the vectors of its neighbors.
-    fn mix_with_neighbors(&mut self, block: &PlannedBlock, plane_size: BlockSize, area: Area) {
-        let size = block.info.size;
-        let frame_size = &self.drawing.header.size;
-        let (shift_x, shift_y) = self.drawing.shifts(area.plane);
-        if self.block_at(block.row.checked_sub(1), Some(block.column)).is_some()
-            && plane_size >= BlockSize::B8x8
-        {
-            let limit = (size.width_log2() - 2).min(4);
-            let end = (block.column + size.width4()).min(frame_size.mi_cols);
-            let mut column = block.column;
-            let mut count = 0;
-            while count < limit && column < end {
-                let other = self.drawing.blocks[(block.row - 1, column | 1)];
-                let step = other.size.width4().clamp(2, 16);
-                if !other.is_intra() {
-                    count += 1;
-                    let part = Area {
-                        column: (column * 4) >> shift_x,
-                        width: area.width.min((step * 4) >> shift_x),
-                        height: (area.height / 2).min(32 >> shift_y),
-                        ..area
-                    };
-                    self.mix_with_neighbor(block, &other, part, true);
-                }
-                column += step;
+    /// Mixes an edge of a block with a prediction that uses the vector of one of its neighbors.
+    fn mix_with_neighbor(&mut self, block: &PlannedBlock, overlap: &Overlap, whole: Area) {
+        let (shift_x, shift_y) = self.drawing.shifts(whole.plane);
+        let [start, length] = [overlap.start, overlap.length].map(|count| 4 * usize::from(count));
+        let area = if overlap.is_above {
+            Area {
+                column: whole.column + (start >> shift_x),
+                width: whole.width.min(length >> shift_x),
+                height: (whole.height / 2).min(32 >> shift_y),
+                ..whole
             }
-        }
-        if self.block_at(Some(block.row), block.column.checked_sub(1)).is_some() {
-            let limit = (size.height_log2() - 2).min(4);
-            let end = (block.row + size.height4()).min(frame_size.mi_rows);
-            let mut row = block.row;
-            let mut count = 0;
-            while count < limit && row < end {
-                let other = self.drawing.blocks[(row | 1, block.column - 1)];
-                let step = other.size.height4().clamp(2, 16);
-                if !other.is_intra() {
-                    count += 1;
-                    let part = Area {
-                        row: (row * 4) >> shift_y,
-                        width: (area.width / 2).min(32 >> shift_x),
-                        height: area.height.min((step * 4) >> shift_y),
-                        ..area
-                    };
-                    self.mix_with_neighbor(block, &other, part, false);
-                }
-                row += step;
+        } else {
+            Area {
+                row: whole.row + (start >> shift_y),
+                width: (whole.width / 2).min(32 >> shift_x),
+                height: whole.height.min(length >> shift_y),
+                ..whole
             }
-        }
-    }
-
-    fn mix_with_neighbor(
-        &mut self,
-        block: &PlannedBlock,
-        other: &BlockInfo,
-        area: Area,
-        is_above: bool,
-    ) {
-        let shifts = self.drawing.shifts(area.plane);
+        };
         let predictions = &mut self.predictions;
         let mut predictor = Predictor {
             drawing: self.drawing,
             sources: &mut self.sources,
             buffers: &mut predictions.buffers,
             block,
-            source: other,
+            source: &overlap.info,
             area,
-            shifts,
+            shifts: (shift_x, shift_y),
             warp: None,
         };
         let rounding = ToSamples::new(self.drawing.sequence.info.bit_depth);
@@ -334,7 +277,7 @@ impl<T: Sample> Painter<'_, T> {
         let stride = grid.stride();
         let output = grid.tail_mut(area.row, area.column);
         let size = (area.width, area.height);
-        if is_above {
+        if overlap.is_above {
             blend::mix_from_above(samples, output, stride, size);
         } else {
             blend::mix_from_left(samples, output, stride, size);
