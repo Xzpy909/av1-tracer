@@ -222,7 +222,7 @@ fn find_best_directions<S: Simd, T: Sample>(
 /// the middle, the more similar the samples on each line are.
 #[inline(always)]
 fn compare_directions<S: Simd, T: Sample>(simd: S, samples: Rows<T, 8>, shift: u8) -> [i32; 8] {
-    if S::CAN_ARRANGE {
+    if !S::IS_PORTABLE {
         compare_with_vectors(simd, samples, shift)
     } else {
         compare_in_memory(samples, shift)

@@ -27,6 +27,15 @@ pub(crate) use x86::with_each_level;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use x86::{Level, Xmm, Ymm, Zmm};
 
+/// Whether there are vectors whose instructions were not chosen by the compiler.
+#[inline(always)]
+pub(crate) fn has_vectors() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return !matches!(Level::get(), Level::Lower);
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
 /// The name of the vector instructions that the decoder and the encoder use on this processor, for
 /// example `AVX2`. There is none if the compiler had to choose them.
 pub fn vector_instructions() -> Option<&'static str> {
@@ -49,8 +58,8 @@ pub(crate) trait Simd: Copy {
     const LANES: usize;
     /// Whether numbers that do not fit into a byte become 0 or 255 if they are stored as bytes.
     const LIMITS_BYTES: bool;
-    /// Whether [`Shorts::arrange`] is fast.
-    const CAN_ARRANGE: bool;
+    /// Whether the compiler has to find the instructions. [`Shorts::arrange`] is slow then.
+    const IS_PORTABLE: bool;
     type Floats: Floats<Ints = Self::Ints>;
     type Ints: Ints<Shorts = Self::Shorts, Mask = Self::Mask>;
     type Shorts: Shorts<Ints = Self::Ints>;
@@ -124,6 +133,14 @@ pub(crate) trait Simd: Copy {
         rows: Rows<T, W, B>,
         y: usize,
     ) -> Self::Shorts;
+    /// Loads as many numbers with 32 bits as the vector has room for. Those that need more than 16 bits
+    /// become the closest number that does not.
+    fn shorts_from_ints(self, values: &[i32]) -> Self::Shorts;
+    /// Gives each part with 128 bits 4 numbers, which take its first half. The vector has up to 256
+    /// bits.
+    fn spread(self, values: <Self::Four as Simd>::Shorts) -> Self::Shorts;
+    /// Takes the first 4 numbers of each part with 128 bits. The vector has up to 256 bits.
+    fn gather(self, values: Self::Shorts) -> <Self::Four as Simd>::Shorts;
     /// Loads 8 numbers from each of several places, as many as the vector has room for.
     fn load_parts<T: Short>(self, parts: &[&[T; 8]]) -> Self::Shorts;
 
@@ -253,6 +270,8 @@ pub(crate) trait Shorts: Copy + Add<Output = Self> + Sub<Output = Self> {
     fn clamp(self, lowest: i16, highest: i16) -> Self;
     /// Adds numbers. If a sum needs more than 16 bits, the result is the closest number that does not.
     fn add_and_limit(self, other: Self) -> Self;
+    /// The same for the difference.
+    fn subtract_and_limit(self, other: Self) -> Self;
     /// Divides by a power of two, and rounds down.
     fn shift_right(self, bits: u32) -> Self;
     /// The same for numbers from 0 to 65535.
@@ -282,6 +301,10 @@ pub(crate) trait Shorts: Copy + Add<Output = Self> + Sub<Output = Self> {
     /// Takes numbers from both vectors in turns. The first result has the first 4 of each part, and
     /// the second the last 4.
     fn interleave(self, other: Self) -> [Self; 2];
+    /// Exchanges the first 4 numbers of each part with 128 bits and the last 4.
+    fn swap_halves(self) -> Self;
+    /// Makes a vector of the first halves of both, and one of the second halves. They have 256 bits.
+    fn join_halves(self, other: Self) -> [Self; 2];
     /// Takes the bytes at these places, in each part with 128 bits. Those with the upper bit set give
     /// zeros. [`arrange`] helps to make the places.
     fn arrange(self, places: &[u8; 16]) -> Self;
@@ -406,7 +429,7 @@ impl<T> DerefMut for Aligned<T> {
 
 /// The first values, which have to be there.
 #[inline(always)]
-fn first<T, const N: usize>(values: &[T]) -> &[T; N] {
+pub(crate) fn first<T, const N: usize>(values: &[T]) -> &[T; N] {
     values.first_chunk().expect("there are enough values")
 }
 

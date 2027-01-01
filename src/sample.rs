@@ -10,6 +10,13 @@ use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::sync::Mutex;
 
+/// Samples of one of the two kinds. Large functions are faster to compile if they only make a
+/// difference where they use the samples.
+pub(crate) enum AnySamples<'a> {
+    Bytes(&'a mut [u8]),
+    Shorts(&'a mut [u16]),
+}
+
 /// A sample in memory.
 pub(crate) trait Sample: Short + Debug + PartialEq {
     /// Takes a number that fits. If it does not, its upper bits are lost.
@@ -21,6 +28,7 @@ pub(crate) trait Sample: Short + Debug + PartialEq {
         i32::from(self.to_u16())
     }
 
+    fn any(samples: &mut [Self]) -> AnySamples<'_>;
     /// The planes of a picture that was finished from the start.
     fn finished(samples: &Samples) -> Option<&[Grid<Self>]>;
     /// The planes of a picture that is made in bands.
@@ -41,6 +49,11 @@ impl Sample for u8 {
     #[inline(always)]
     fn to_u16(self) -> u16 {
         self.into()
+    }
+
+    #[inline(always)]
+    fn any(samples: &mut [Self]) -> AnySamples<'_> {
+        AnySamples::Bytes(samples)
     }
 
     fn finished(_: &Samples) -> Option<&[Grid<Self>]> {
@@ -77,6 +90,11 @@ impl Sample for u16 {
     #[inline(always)]
     fn to_u16(self) -> u16 {
         self
+    }
+
+    #[inline(always)]
+    fn any(samples: &mut [Self]) -> AnySamples<'_> {
+        AnySamples::Shorts(samples)
     }
 
     #[inline]

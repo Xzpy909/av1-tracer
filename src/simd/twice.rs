@@ -10,7 +10,7 @@ pub(crate) struct Twice<T>(pub T, pub T);
 impl<S: Simd> Simd for Twice<S> {
     const LANES: usize = 2 * S::LANES;
     const LIMITS_BYTES: bool = S::LIMITS_BYTES;
-    const CAN_ARRANGE: bool = S::CAN_ARRANGE;
+    const IS_PORTABLE: bool = S::IS_PORTABLE;
     type Floats = Twice<S::Floats>;
     type Ints = Twice<S::Ints>;
     type Shorts = Twice<S::Shorts>;
@@ -142,6 +142,21 @@ impl<S: Simd> Simd for Twice<S> {
         y: usize,
     ) -> Self::Shorts {
         Twice(self.0.load_rows(rows, y), self.1.load_rows(rows, y + 2 * S::LANES / W))
+    }
+
+    #[inline(always)]
+    fn shorts_from_ints(self, values: &[i32]) -> Self::Shorts {
+        Twice(self.0.shorts_from_ints(values), self.1.shorts_from_ints(&values[8..]))
+    }
+
+    #[inline(always)]
+    fn spread(self, values: S::Shorts) -> Self::Shorts {
+        Twice(values, values.swap_halves())
+    }
+
+    #[inline(always)]
+    fn gather(self, values: Self::Shorts) -> S::Shorts {
+        values.0.swap_halves().slide(1, values.1)
     }
 
     #[inline(always)]
@@ -409,6 +424,11 @@ impl<T: Shorts> Shorts for Twice<T> {
     }
 
     #[inline(always)]
+    fn subtract_and_limit(self, other: Self) -> Self {
+        Twice(self.0.subtract_and_limit(other.0), self.1.subtract_and_limit(other.1))
+    }
+
+    #[inline(always)]
     fn shift_right(self, bits: u32) -> Self {
         Twice(self.0.shift_right(bits), self.1.shift_right(bits))
     }
@@ -485,6 +505,16 @@ impl<T: Shorts> Shorts for Twice<T> {
     fn interleave(self, other: Self) -> [Self; 2] {
         let ([a, b], [c, d]) = (self.0.interleave(other.0), self.1.interleave(other.1));
         [Twice(a, c), Twice(b, d)]
+    }
+
+    #[inline(always)]
+    fn swap_halves(self) -> Self {
+        Twice(self.0.swap_halves(), self.1.swap_halves())
+    }
+
+    #[inline(always)]
+    fn join_halves(self, other: Self) -> [Self; 2] {
+        [Twice(self.0, other.0), Twice(self.1, other.1)]
     }
 
     #[inline(always)]

@@ -500,8 +500,6 @@ fn apply<F: Floats, const N: usize>(kernel: Kernel, values: &mut [F; N]) {
         Kernel::Adst | Kernel::FlipAdst if N == 4 => adst4(values),
         Kernel::Adst | Kernel::FlipAdst => adst(values),
         Kernel::Identity => identity(values),
-        // Lossless blocks have their own forward transform.
-        Kernel::WalshHadamard => {}
     }
 }
 

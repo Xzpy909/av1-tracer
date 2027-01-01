@@ -417,11 +417,11 @@ fn same8(part: __m128i) -> __m128i {
 macro_rules! shorts {
     ($($shorts:ident, $ints:ident {
         store: $store:ident, $store_rows:ident, $store_start:ident,
-        limits: $max:ident, $min:ident, $set:ident, $add_and_limit:ident,
+        limits: $max:ident, $min:ident, $set:ident, $add_and_limit:ident, $subtract_and_limit:ident,
         unsigned: $min_unsigned:ident, $reduce:ident,
         others: $shift:ident, $shift_unsigned:ident, $abs:ident, $negate_with:ident,
         masks: $above:ident, $and:ident, $replace:ident, $is_zero:ident,
-        order: $slide:ident, $low:ident, $high:ident,
+        order: $slide:ident, $low:ident, $high:ident, $shuffle_ints:ident, $join_halves:ident,
         arrange: $shuffle:ident, $repeat:ident,
         multiply: $multiply:ident, $multiply_high:ident, $multiply_low:ident,
     })*) => {$(
@@ -458,6 +458,11 @@ macro_rules! shorts {
             #[inline(always)]
             fn add_and_limit(self, other: Self) -> Self {
                 run!($shorts($add_and_limit(self.0, other.0)))
+            }
+
+            #[inline(always)]
+            fn subtract_and_limit(self, other: Self) -> Self {
+                run!($shorts($subtract_and_limit(self.0, other.0)))
             }
 
             #[inline(always)]
@@ -536,6 +541,16 @@ macro_rules! shorts {
             }
 
             #[inline(always)]
+            fn swap_halves(self) -> Self {
+                run!($shorts($shuffle_ints::<0b01_00_11_10>(self.0)))
+            }
+
+            #[inline(always)]
+            fn join_halves(self, other: Self) -> [Self; 2] {
+                $join_halves(self, other)
+            }
+
+            #[inline(always)]
             fn arrange(self, places: &[u8; 16]) -> Self {
                 run!($shorts($shuffle(self.0, $repeat(_mm_loadu_si128(places.as_ptr().cast())))))
             }
@@ -555,31 +570,31 @@ macro_rules! shorts {
 shorts! {
     Shorts8, Ints4 {
         store: store_shorts8, store_rows8, store_start16,
-        limits: _mm_max_epi16, _mm_min_epi16, _mm_set1_epi16, _mm_adds_epi16,
+        limits: _mm_max_epi16, _mm_min_epi16, _mm_set1_epi16, _mm_adds_epi16, _mm_subs_epi16,
         unsigned: _mm_min_epu16, _mm_subs_epu16,
         others: _mm_sra_epi16, _mm_srl_epi16, _mm_abs_epi16, negate_with8,
         masks: is_short_above8, _mm_and_si128, replace_shorts8, is_zero8,
-        order: slide8, _mm_unpacklo_epi16, _mm_unpackhi_epi16,
+        order: slide8, _mm_unpacklo_epi16, _mm_unpackhi_epi16, _mm_shuffle_epi32, join_halves8,
         arrange: _mm_shuffle_epi8, same8,
         multiply: _mm_madd_epi16, _mm_mulhrs_epi16, _mm_mullo_epi16,
     }
     Shorts16, Ints8 {
         store: store_shorts16, store_rows16, store_start32,
-        limits: _mm256_max_epi16, _mm256_min_epi16, _mm256_set1_epi16, _mm256_adds_epi16,
+        limits: _mm256_max_epi16, _mm256_min_epi16, _mm256_set1_epi16, _mm256_adds_epi16, _mm256_subs_epi16,
         unsigned: _mm256_min_epu16, _mm256_subs_epu16,
         others: _mm256_sra_epi16, _mm256_srl_epi16, _mm256_abs_epi16, negate_with16,
         masks: is_short_above16, _mm256_and_si256, replace_shorts16, is_zero16,
-        order: slide16, _mm256_unpacklo_epi16, _mm256_unpackhi_epi16,
+        order: slide16, _mm256_unpacklo_epi16, _mm256_unpackhi_epi16, _mm256_shuffle_epi32, join_halves16,
         arrange: _mm256_shuffle_epi8, _mm256_broadcastsi128_si256,
         multiply: _mm256_madd_epi16, _mm256_mulhrs_epi16, _mm256_mullo_epi16,
     }
     Shorts32, Ints16 {
         store: store_shorts32, store_rows32, store_start64,
-        limits: _mm512_max_epi16, _mm512_min_epi16, _mm512_set1_epi16, _mm512_adds_epi16,
+        limits: _mm512_max_epi16, _mm512_min_epi16, _mm512_set1_epi16, _mm512_adds_epi16, _mm512_subs_epi16,
         unsigned: _mm512_min_epu16, _mm512_subs_epu16,
         others: _mm512_sra_epi16, _mm512_srl_epi16, _mm512_abs_epi16, negate_with32,
         masks: is_short_above32, _mm512_and_si512, replace_shorts32, is_zero32,
-        order: slide32, _mm512_unpacklo_epi16, _mm512_unpackhi_epi16,
+        order: slide32, _mm512_unpacklo_epi16, _mm512_unpackhi_epi16, _mm512_shuffle_epi32, join_halves32,
         arrange: _mm512_shuffle_epi8, _mm512_broadcast_i32x4,
         multiply: _mm512_madd_epi16, _mm512_mulhrs_epi16, _mm512_mullo_epi16,
     }
@@ -594,6 +609,7 @@ macro_rules! instructions {
         quarter: $load_quarter:ident, $from_bytes:ident,
         half: $load_half:ident, $from_signed:ident, $from_unsigned:ident, $to_floats:ident,
         shorts: $load_shorts:ident, $load_rows:ident, $load_parts:ident, $sum_bytes:ident,
+        narrow: $shorts_from_ints:ident, $spread:ident, $gather:ident,
         repeat_bytes: $repeat_bytes:ident,
         rows: $bytes:ident, $repeat_byte:ident, $load_bytes:ident,
         bytes: $block:ty, $load_block:ident, $find_closest:ident,
@@ -602,7 +618,7 @@ macro_rules! instructions {
         impl Simd for $simd {
             const LANES: usize = $lanes;
             const LIMITS_BYTES: bool = true;
-            const CAN_ARRANGE: bool = true;
+            const IS_PORTABLE: bool = false;
             type Floats = $floats;
             type Ints = $ints;
             type Shorts = $shorts;
@@ -734,6 +750,21 @@ macro_rules! instructions {
             }
 
             #[inline(always)]
+            fn shorts_from_ints(self, values: &[i32]) -> $shorts {
+                $shorts_from_ints(first(values))
+            }
+
+            #[inline(always)]
+            fn spread(self, values: Shorts8) -> $shorts {
+                $spread(values)
+            }
+
+            #[inline(always)]
+            fn gather(self, values: $shorts) -> Shorts8 {
+                $gather(values)
+            }
+
+            #[inline(always)]
             fn load_parts<T: Short>(self, parts: &[&[T; 8]]) -> $shorts {
                 $load_parts(parts)
             }
@@ -784,6 +815,7 @@ instructions! {
         quarter: _mm_loadu_si32, _mm_cvtepu8_epi32,
         half: _mm_loadl_epi64, _mm_cvtepi16_epi32, _mm_cvtepu16_epi32, _mm_cvtepi32_ps,
         shorts: load_shorts8, load_rows8, load_parts8, sum_bytes8,
+        narrow: shorts8_from_ints, spread8, gather8,
         repeat_bytes: repeat_bytes8,
         rows: Bytes16, repeat16, load16,
         bytes: [__m128i; 4], load_block16, find_closest16,
@@ -797,6 +829,7 @@ instructions! {
         quarter: _mm_loadl_epi64, _mm256_cvtepu8_epi32,
         half: _mm_loadu_si128, _mm256_cvtepi16_epi32, _mm256_cvtepu16_epi32, _mm256_cvtepi32_ps,
         shorts: load_shorts16, load_rows16, load_parts16, sum_bytes16,
+        narrow: shorts16_from_ints, spread16, gather16,
         repeat_bytes: repeat_bytes16,
         rows: Bytes32, repeat32, load32,
         bytes: [__m256i; 4], load_block32, find_closest32,
@@ -810,6 +843,7 @@ instructions! {
         quarter: _mm_loadu_si128, _mm512_cvtepu8_epi32,
         half: _mm256_loadu_si256, _mm512_cvtepi16_epi32, _mm512_cvtepu16_epi32, _mm512_cvtepi32_ps,
         shorts: load_shorts32, load_rows32, load_parts32, sum_bytes32,
+        narrow: shorts32_from_ints, spread32, gather32,
         repeat_bytes: repeat_bytes32,
         rows: Bytes64, repeat64, load64,
         bytes: [__m256i; 4], load_block32, find_closest32,
@@ -1098,6 +1132,76 @@ fn load_parts16<T: Short>(parts: &[&[T; 8]]) -> Shorts16 {
 #[inline(always)]
 fn load_parts32<T: Short>(parts: &[&[T; 8]]) -> Shorts32 {
     join16(load_parts16(parts), load_parts16(&parts[2..]))
+}
+
+#[inline(always)]
+fn shorts8_from_ints(values: &[i32; 8]) -> Shorts8 {
+    let start = values.as_ptr();
+    run!(Shorts8(_mm_packs_epi32(
+        _mm_loadu_si128(start.cast()),
+        _mm_loadu_si128(start.add(4).cast())
+    )))
+}
+
+#[inline(always)]
+fn shorts16_from_ints(values: &[i32; 16]) -> Shorts16 {
+    let start = values.as_ptr();
+    run! {
+        let (first, second) =
+            (_mm256_loadu_si256(start.cast()), _mm256_loadu_si256(start.add(8).cast()));
+        Shorts16(_mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packs_epi32(first, second)))
+    }
+}
+
+#[inline(always)]
+fn shorts32_from_ints(values: &[i32; 32]) -> Shorts32 {
+    join16(shorts16_from_ints(first(values)), shorts16_from_ints(first(&values[16..])))
+}
+
+/// See [`Simd::spread`].
+#[inline(always)]
+fn spread8(values: Shorts8) -> Shorts8 {
+    values
+}
+
+#[inline(always)]
+fn spread16(values: Shorts8) -> Shorts16 {
+    run!(Shorts16(_mm256_permute4x64_epi64::<0b01_01_00_00>(_mm256_castsi128_si256(values.0))))
+}
+
+fn spread32(_: Shorts8) -> Shorts32 {
+    panic!("the vector is too large");
+}
+
+#[inline(always)]
+fn gather8(values: Shorts8) -> Shorts8 {
+    values
+}
+
+#[inline(always)]
+fn gather16(values: Shorts16) -> Shorts8 {
+    run!(Shorts8(_mm256_castsi256_si128(_mm256_permute4x64_epi64::<0b10_00>(values.0))))
+}
+
+fn gather32(_: Shorts32) -> Shorts8 {
+    panic!("the vector is too large");
+}
+
+/// See [`Shorts::join_halves`].
+fn join_halves8(_: Shorts8, _: Shorts8) -> [Shorts8; 2] {
+    panic!("the vector is too small");
+}
+
+#[inline(always)]
+fn join_halves16(first: Shorts16, second: Shorts16) -> [Shorts16; 2] {
+    run!([
+        Shorts16(_mm256_permute2x128_si256::<0x20>(first.0, second.0)),
+        Shorts16(_mm256_permute2x128_si256::<0x31>(first.0, second.0))
+    ])
+}
+
+fn join_halves32(_: Shorts32, _: Shorts32) -> [Shorts32; 2] {
+    panic!("the vector is too large");
 }
 
 /// The places for repeating each byte 4 times, with a zero behind it. Each part with 128 bits has

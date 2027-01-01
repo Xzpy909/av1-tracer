@@ -25,7 +25,7 @@ macro_rules! vector {
 impl<const L: usize> Simd for Portable<L> {
     const LANES: usize = L;
     const LIMITS_BYTES: bool = false;
-    const CAN_ARRANGE: bool = false;
+    const IS_PORTABLE: bool = true;
     type Floats = Vector<f32, L>;
     type Ints = Vector<i32, L>;
     type Shorts = Vector<[i16; 2], L>;
@@ -179,6 +179,34 @@ impl<const L: usize> Simd for Portable<L> {
             for (number, value) in numbers.iter_mut().zip(rows.row(y + i)) {
                 *number = value.to_i16();
             }
+        }
+        Vector(result)
+    }
+
+    #[inline(always)]
+    fn shorts_from_ints(self, values: &[i32]) -> Self::Shorts {
+        let mut result = [[0; 2]; L];
+        for (pair, values) in result.iter_mut().zip(values[..2 * L].chunks_exact(2)) {
+            *pair =
+                [values[0], values[1]].map(|value| value.clamp(-(1 << 15), (1 << 15) - 1) as i16);
+        }
+        Vector(result)
+    }
+
+    #[inline(always)]
+    fn spread(self, values: Vector<[i16; 2], 4>) -> Self::Shorts {
+        let mut result = [[0; 2]; L];
+        for (part, values) in result.chunks_exact_mut(4).zip(values.0.chunks_exact(2)) {
+            part[..2].copy_from_slice(values);
+        }
+        Vector(result)
+    }
+
+    #[inline(always)]
+    fn gather(self, values: Self::Shorts) -> Vector<[i16; 2], 4> {
+        let mut result = [[0; 2]; 4];
+        for (result, part) in result.chunks_exact_mut(2).zip(values.0.chunks_exact(4)) {
+            result.copy_from_slice(&part[..2]);
         }
         Vector(result)
     }
@@ -715,6 +743,15 @@ impl<const L: usize> Shorts for Vector<[i16; 2], L> {
     }
 
     #[inline(always)]
+    fn subtract_and_limit(self, other: Self) -> Self {
+        let mut result = self;
+        for (a, b) in result.0.as_flattened_mut().iter_mut().zip(other.0.as_flattened()) {
+            *a = a.saturating_sub(*b);
+        }
+        result
+    }
+
+    #[inline(always)]
     fn shift_right(self, bits: u32) -> Self {
         vector!(|i| [self.0[i][0] >> bits, self.0[i][1] >> bits])
     }
@@ -830,6 +867,21 @@ impl<const L: usize> Shorts for Vector<[i16; 2], L> {
                 let from = k / 4 * 4 + 2 * i + k % 4 / 2;
                 *pair = [self.0[from][k % 2], other.0[from][k % 2]];
             }
+        }
+        results.map(Vector)
+    }
+
+    #[inline(always)]
+    fn swap_halves(self) -> Self {
+        vector!(|i| self.0[i ^ 2])
+    }
+
+    #[inline(always)]
+    fn join_halves(self, other: Self) -> [Self; 2] {
+        let mut results = [[[0; 2]; L]; 2];
+        for (result, start) in results.iter_mut().zip([0, L / 2]) {
+            result[..L / 2].copy_from_slice(&self.0[start..][..L / 2]);
+            result[L / 2..].copy_from_slice(&other.0[start..][..L / 2]);
         }
         results.map(Vector)
     }
