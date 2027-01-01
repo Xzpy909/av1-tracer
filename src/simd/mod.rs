@@ -60,6 +60,8 @@ pub(crate) trait Simd: Copy {
     const LIMITS_BYTES: bool;
     /// Whether the compiler has to find the instructions. [`Shorts::arrange`] is slow then.
     const IS_PORTABLE: bool;
+    /// Whether there is [`look_up`](Self::look_up).
+    const CAN_LOOK_UP: bool = false;
     type Floats: Floats<Ints = Self::Ints>;
     type Ints: Ints<Shorts = Self::Shorts, Mask = Self::Mask>;
     type Shorts: Shorts<Ints = Self::Ints>;
@@ -143,6 +145,11 @@ pub(crate) trait Simd: Copy {
     fn gather(self, values: Self::Shorts) -> <Self::Four as Simd>::Shorts;
     /// Loads 8 numbers from each of several places, as many as the vector has room for.
     fn load_parts<T: Short>(self, parts: &[&[T; 8]]) -> Self::Shorts;
+    /// Loads two bytes from each place in a table. The places are numbers from 0 to 255, and the last
+    /// two bytes of the table have to be the same.
+    fn look_up(self, _table: &[u8; 257], _places: Self::Shorts) -> Self::Shorts {
+        panic!("there is no instruction for this");
+    }
 
     fn load_block(self, rows: Rows<u8, 8>) -> Self::Block;
     /// Compares a block with 8 others, which start next to each other. Returns the lowest sum of a
@@ -258,6 +265,8 @@ pub(crate) trait Shorts: Copy + Add<Output = Self> + Sub<Output = Self> {
 
     /// Stores the first `N` numbers, see [`Simd::load_shorts`].
     fn store<T: Short, const N: usize>(self, output: &mut [T]);
+    /// Stores all numbers.
+    fn store_line<T: Short>(self, output: &mut [T]);
     /// Stores as many of the first numbers as there is room for. This is a multiple of 4. The
     /// numbers in memory have 16 bits.
     fn store_start<T: Short>(self, output: &mut [T]);

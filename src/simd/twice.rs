@@ -395,6 +395,12 @@ impl<T: Shorts> Shorts for Twice<T> {
     }
 
     #[inline(always)]
+    fn store_line<S: Short>(self, output: &mut [S]) {
+        self.0.store_line(output);
+        self.1.store_line(&mut output[8..]);
+    }
+
+    #[inline(always)]
     fn store_start<S: Short>(self, output: &mut [S]) {
         let (first, last) = output.split_at_mut(output.len().min(8));
         self.0.store_start(first);

@@ -435,6 +435,11 @@ macro_rules! shorts {
             }
 
             #[inline(always)]
+            fn store_line<T: Short>(self, output: &mut [T]) {
+                self.store::<T, { size_of::<$shorts>() / 2 }>(output);
+            }
+
+            #[inline(always)]
             fn store_start<T: Short>(self, output: &mut [T]) {
                 assert!(size_of::<T>() == 2 && 2 * output.len() <= size_of::<Self>());
                 // The array has twice as many bytes as numbers, and all of them are in the vector.
@@ -610,6 +615,7 @@ macro_rules! instructions {
         half: $load_half:ident, $from_signed:ident, $from_unsigned:ident, $to_floats:ident,
         shorts: $load_shorts:ident, $load_rows:ident, $load_parts:ident, $sum_bytes:ident,
         narrow: $shorts_from_ints:ident, $spread:ident, $gather:ident,
+        $(look_up: $look_up:ident,)?
         repeat_bytes: $repeat_bytes:ident,
         rows: $bytes:ident, $repeat_byte:ident, $load_bytes:ident,
         bytes: $block:ty, $load_block:ident, $find_closest:ident,
@@ -619,6 +625,14 @@ macro_rules! instructions {
             const LANES: usize = $lanes;
             const LIMITS_BYTES: bool = true;
             const IS_PORTABLE: bool = false;
+            $(
+                const CAN_LOOK_UP: bool = true;
+
+                #[inline(always)]
+                fn look_up(self, table: &[u8; 257], places: $shorts) -> $shorts {
+                    $look_up(table, places)
+                }
+            )?
             type Floats = $floats;
             type Ints = $ints;
             type Shorts = $shorts;
@@ -844,6 +858,7 @@ instructions! {
         half: _mm256_loadu_si256, _mm512_cvtepi16_epi32, _mm512_cvtepu16_epi32, _mm512_cvtepi32_ps,
         shorts: load_shorts32, load_rows32, load_parts32, sum_bytes32,
         narrow: shorts32_from_ints, spread32, gather32,
+        look_up: look_up32,
         repeat_bytes: repeat_bytes32,
         rows: Bytes64, repeat64, load64,
         bytes: [__m256i; 4], load_block32, find_closest32,
@@ -1185,6 +1200,21 @@ fn gather16(values: Shorts16) -> Shorts8 {
 
 fn gather32(_: Shorts32) -> Shorts8 {
     panic!("the vector is too large");
+}
+
+/// See [`Simd::look_up`]. An instruction can search in 128 bytes.
+#[inline(always)]
+fn look_up32(table: &[u8; 257], places: Shorts32) -> Shorts32 {
+    let (parts, _) = table.as_chunks::<64>();
+    run!({
+        let load = |part: &[u8; 64]| _mm512_loadu_si512(part.as_ptr().cast());
+        // The upper bytes are for the next places. There is none after the last one.
+        let places = _mm512_mullo_epi16(places.0, _mm512_set1_epi16(0x101));
+        let places = _mm512_adds_epu8(places, _mm512_set1_epi16(0x100));
+        let low = _mm512_permutex2var_epi8(load(&parts[0]), places, load(&parts[1]));
+        let high = _mm512_permutex2var_epi8(load(&parts[2]), places, load(&parts[3]));
+        Shorts32(_mm512_mask_blend_epi8(_mm512_movepi8_mask(places), low, high))
+    })
 }
 
 /// See [`Shorts::join_halves`].
