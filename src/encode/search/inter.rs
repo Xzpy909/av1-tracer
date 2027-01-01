@@ -190,7 +190,7 @@ fn is_close(a: Mv, b: Mv) -> bool {
 
 impl InterMode {
     /// Takes the motion of the best candidate, and nothing else that needs many bits.
-    fn nearest(references: [i8; 2], candidates: &Candidates) -> Self {
+    pub(super) fn nearest(references: [i8; 2], candidates: &Candidates) -> Self {
         let is_pair = references[1] != NONE;
         InterMode {
             mode: if is_pair { mode::NEAREST_NEAREST_MV } else { mode::NEAREST_MV },
@@ -484,7 +484,7 @@ impl Search<'_> {
     }
 
     /// How to predict a block with skip mode.
-    fn skip_mode(&mut self, block: &PlannedBlock) -> InterMode {
+    pub(super) fn skip_mode(&mut self, block: &PlannedBlock) -> InterMode {
         let references = self.frame.header.skip_mode.expect("the frame allows this");
         InterMode::nearest(references, &self.find_candidates(block, references))
     }
@@ -580,7 +580,11 @@ impl Search<'_> {
     }
 
     /// Finds candidates for the vectors of the current block, or remembers them.
-    fn find_candidates(&mut self, block: &PlannedBlock, references: [i8; 2]) -> Candidates {
+    pub(super) fn find_candidates(
+        &mut self,
+        block: &PlannedBlock,
+        references: [i8; 2],
+    ) -> Candidates {
         let known = self.inter.candidates.iter().find(|(others, _)| *others == references);
         if let Some((_, candidates)) = known {
             return *candidates;
@@ -598,7 +602,7 @@ impl Search<'_> {
     }
 
     /// How many motion modes there are for a block with one of the reference frames, for each name.
-    fn count_motion_modes(&self, block: &PlannedBlock) -> [u8; 8] {
+    pub(super) fn count_motion_modes(&self, block: &PlannedBlock) -> [u8; 8] {
         let info = BlockInfo { size: block.size, ..BlockInfo::default() };
         let located = Located { row: block.row, column: block.column, info: &info };
         let surroundings = self.surroundings();
@@ -721,7 +725,7 @@ impl Search<'_> {
     }
 
     /// Whether a block is distorted like the whole frame.
-    fn follows_camera(&self, mode: &InterMode) -> bool {
+    pub(super) fn follows_camera(&self, mode: &InterMode) -> bool {
         let mut names = mode.references.iter().filter(|&&name| name > 0);
         names.any(|&name| self.frame.camera_warp(mode.mode, name).is_some())
     }
@@ -800,6 +804,21 @@ impl Search<'_> {
         };
         let width = block.plane_size(plane).width();
         predictor.predict_plane(block, plane, &mut self.prediction[..], width);
+    }
+
+    /// Predicts the samples of a block in a plane into some other place without gaps.
+    pub(super) fn predict_inter_into(
+        &mut self,
+        block: &PlannedBlock,
+        plane: usize,
+        output: &mut [u16],
+    ) {
+        let mut predictor = Predictor {
+            frame: self.frame,
+            surroundings: self.frame.surroundings(&self.tile_rows, &self.columns, &self.blocks),
+            room: &mut self.inter.room,
+        };
+        predictor.predict_plane(block, plane, output, block.plane_size(plane).width());
     }
 
     /// Encodes a block that is predicted from other frames in a certain way. Returns the cost, or
@@ -935,7 +954,7 @@ impl Search<'_> {
     /// plan. `number` is 0 for the largest transform, and 1 to 4 for the parts of it. `gains` is what
     /// it probably saves to split each of them. If the cost is clearly more than the limit, it can
     /// be higher than necessary.
-    fn encode_tree(
+    pub(super) fn encode_tree(
         &mut self,
         block: &mut PlannedBlock,
         place: (usize, usize),
@@ -1024,7 +1043,12 @@ impl Search<'_> {
 
     /// Encodes the transforms of a color plane. `start` is where those of the block start in the
     /// plan.
-    fn encode_color(&mut self, block: &PlannedBlock, plane: usize, start: Mark) -> Outcome {
+    pub(super) fn encode_color(
+        &mut self,
+        block: &PlannedBlock,
+        plane: usize,
+        start: Mark,
+    ) -> Outcome {
         let shifts = self.frame.shifts(plane);
         let mut outcome = Outcome::default();
         for (place, size) in block.transforms(plane, shifts, &self.frame.header.size) {
@@ -1110,9 +1134,10 @@ impl Search<'_> {
     }
 
     /// Adds the levels of a block to its prediction.
-    fn rebuild(&mut self, block: &PlannedBlock, start: Mark) {
+    pub(super) fn rebuild(&mut self, block: &PlannedBlock, start: Mark) {
         let mut plan = self.plan.read_from(start);
-        for plane in 0..block.planes(self.planes.len()) {
+        let planes = block.planes(self.planes.len());
+        for (block, plane) in block.parts().flat_map(|part| (0..planes).map(move |i| (part, i))) {
             let samples = &mut self.planes[plane];
             let stride = samples.stride();
             let shifts = self.frame.shifts(plane);
@@ -1129,7 +1154,7 @@ impl Search<'_> {
 
 /// What the levels of a block bring.
 #[derive(Clone, Copy, Default)]
-struct Outcome {
+pub(super) struct Outcome {
     /// The cost of all bits.
     bits: f32,
     /// What the error of the prediction would cost without any levels.
@@ -1139,13 +1164,13 @@ struct Outcome {
 }
 
 impl Outcome {
-    fn add(&mut self, other: Self) {
+    pub fn add(&mut self, other: Self) {
         self.bits += other.bits;
         self.first_error += other.first_error;
         self.error += other.error;
     }
 
-    fn cost(&self) -> f32 {
+    pub fn cost(&self) -> f32 {
         self.bits + self.error
     }
 }

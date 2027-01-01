@@ -161,6 +161,25 @@ impl FrameContext<'_> {
         self.header.lossless[0]
     }
 
+    /// The size of superblocks in units of 4 luma samples.
+    pub fn superblock(&self) -> usize {
+        self.sequence.superblock_size() / 4
+    }
+
+    /// The size of blocks that fill a whole superblock.
+    pub fn superblock_block(&self) -> BlockSize {
+        match self.sequence.superblock_128 {
+            true => BlockSize::B128x128,
+            false => BlockSize::B64x64,
+        }
+    }
+
+    /// The number of the part of its superblock with 64x64 samples that has a place.
+    pub fn part(&self, row: usize, column: usize) -> u8 {
+        let parts = self.superblock() / 16;
+        (row / 16 % parts * parts + column / 16 % parts) as u8
+    }
+
     /// How much smaller a plane is than luma, as powers of two.
     pub fn shifts(&self, plane: usize) -> (usize, usize) {
         self.sequence.shifts(plane)

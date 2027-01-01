@@ -62,7 +62,8 @@ impl BlockGrids {
             self.blocks.fill(rows.clone(), columns.clone(), info);
             self.tx_sizes.fill(rows, columns, block.tx_size);
             if block.tx_splits != 0 {
-                for ((row, column), size) in block.transforms(0, (0, 0), size) {
+                let transforms = block.parts().flat_map(|part| part.transforms(0, (0, 0), size));
+                for ((row, column), size) in transforms {
                     let rows = row..row + size.height4();
                     self.tx_sizes.fill(rows, column..column + size.width4(), size);
                 }

@@ -159,7 +159,8 @@ impl CellSearch<'_> {
         for number in self.lists.places((row, column)).take(MAX_PLACES) {
             let other = (number / columns, number % columns);
             let place = (y / SUPERBLOCK, x / SUPERBLOCK);
-            let end = end_of_known(place, (other.0 + SIZE - 1) / SUPERBLOCK, per_row) * SUPERBLOCK;
+            let end =
+                end_of_known(place, (other.0 + SIZE - 1) / SUPERBLOCK, per_row, 1) * SUPERBLOCK;
             let distances = [y.abs_diff(other.0), x.abs_diff(other.1)];
             if self.hashes[other] != hash
                 || other.1 + SIZE > end

@@ -205,10 +205,18 @@ impl Recording {
         std::mem::replace(self, Recording { address: 0, entries })
     }
 
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn truncate(&mut self, length: usize) {
+        self.entries.truncate(length);
+    }
+
     /// Goes on with a superblock, whose symbols will come with these probabilities.
     pub fn start_superblock(&mut self, cdfs: &Cdfs) {
         self.address = cdfs.address();
-        self.entries.push(Gap::Superblock as u32);
+        self.entries.push(Gap::Superblock.entry());
     }
 }
 
@@ -239,7 +247,7 @@ impl SymbolSink for Recording {
     }
 
     fn leave_gap(&mut self, gap: Gap) {
-        self.entries.push(gap as u32);
+        self.entries.push(gap.entry());
     }
 }
 
@@ -262,11 +270,33 @@ fn add_signs(entries: &mut Vec<u32>, levels: &[i32], mark: u32) {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Gap {
     /// What belongs to the start of a superblock.
-    Superblock = 1 << 30,
-    /// The directional filter of a superblock.
-    DirectionalFilter,
+    Superblock,
     /// The changes of the deblocking levels for a superblock.
     LevelChanges,
+    /// The directional filter of a part of a superblock with 64x64 samples, which has this number.
+    DirectionalFilter(u8),
+}
+
+impl Gap {
+    /// The entries for gaps are the largest ones.
+    const FIRST: u32 = 1 << 30;
+
+    fn entry(self) -> u32 {
+        Self::FIRST
+            + match self {
+                Gap::Superblock => 0,
+                Gap::LevelChanges => 1,
+                Gap::DirectionalFilter(part) => 2 + u32::from(part),
+            }
+    }
+
+    fn from_entry(entry: u32) -> Option<Self> {
+        Some(match entry.checked_sub(Self::FIRST)? {
+            0 => Gap::Superblock,
+            1 => Gap::LevelChanges,
+            part => Gap::DirectionalFilter((part - 2) as u8),
+        })
+    }
 }
 
 impl SymbolList {
@@ -347,7 +377,7 @@ impl SymbolSink for SymbolList {
     }
 
     fn leave_gap(&mut self, gap: Gap) {
-        self.entries.push(gap as u32);
+        self.entries.push(gap.entry());
     }
 }
 
@@ -356,9 +386,8 @@ impl SymbolEncoder {
     pub fn list(&mut self, list: &SymbolList, mut fill: impl FnMut(&mut Self, Gap)) {
         for entries in list.recorded.iter().chain([&list.entries]) {
             for &entry in entries {
-                if let Some(gap) = entry.checked_sub(Gap::Superblock as u32) {
-                    let gaps = [Gap::Superblock, Gap::DirectionalFilter, Gap::LevelChanges];
-                    fill(self, gaps[gap as usize]);
+                if let Some(gap) = Gap::from_entry(entry) {
+                    fill(self, gap);
                     continue;
                 }
                 let (low, high) = (entry % WHOLE, entry >> 9 & 1023);
@@ -604,14 +633,14 @@ mod tests {
         let mut list = SymbolList::default();
         list.leave_gap(Gap::Superblock);
         list.symbol(2, &mut cdf.clone());
-        list.leave_gap(Gap::DirectionalFilter);
+        list.leave_gap(Gap::DirectionalFilter(3));
         list.leave_gap(Gap::LevelChanges);
         list.symbol(3, &mut cdf.clone());
 
         let mut encoder = SymbolEncoder::new();
         encoder.list(&list, |encoder, gap| match gap {
             Gap::Superblock => encoder.symbol(4, &mut cdf.clone()),
-            Gap::DirectionalFilter => encoder.bits(5, 3),
+            Gap::DirectionalFilter(_) => encoder.bits(5, 3),
             Gap::LevelChanges => encoder.bits(1, 2),
         });
         let bytes = encoder.finish();

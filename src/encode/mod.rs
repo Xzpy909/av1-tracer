@@ -313,6 +313,7 @@ impl Encoder {
                 Some(false) => Choice::Off,
                 _ => Choice::PerFrame,
             },
+            superblock_128: true,
             ..usual
         };
         if self.sequence.as_ref().is_some_and(|first| *first != sequence) {
@@ -393,13 +394,13 @@ impl Encoder {
     /// either. It is enough to keep many of them busy.
     fn delay(&self) -> usize {
         // At the start, it matters more to find the right quality soon.
-        self.frames_for_threads(32).min((self.next_number / 4).max(GROUP_SIZE))
+        self.frames_for_threads(16).min((self.next_number / 4).max(GROUP_SIZE))
     }
 
     /// The number of frames that keep so many threads busy.
     fn frames_for_threads(&self, threads: usize) -> usize {
         let Some(sequence) = &self.sequence else { return 0 };
-        let count = |length: u32| (length as usize).div_ceil(1 << SUPERBLOCK_LOG2);
+        let count = |length: u32| (length as usize).div_ceil(sequence.superblock_size());
         let (columns, rows) = (count(sequence.info.max_width), count(sequence.info.max_height));
         // In a frame, each row of superblocks stays two of them behind the one above. So only
         // `columns * rows / (columns + 2 * rows)` threads can work on it at the same time. On
@@ -567,7 +568,7 @@ pub(crate) fn encode_image(
         data.extend(lossless_frame(original, &sequence, size, speed, threads, progress)?);
         return Ok((sequence.info, data));
     };
-    let repeats = Repeats::find(&original, threads);
+    let repeats = Repeats::find(&original, 1 << SUPERBLOCK_LOG2, threads);
     // Repeated parts are most often letters and symbols, and texture hides less there.
     let masking = if repeats.is_some() { visibility::TEXT } else { visibility::PHOTO };
     let mut weights = visibility::weights(&original, masking, threads);
@@ -1190,7 +1191,9 @@ pub(crate) mod tests {
             ..key_frame_header(&sequence, size, quality.base)
         };
         let sources = match tools {
-            Tools::Copies => Sources::SameFrame(Repeats::find(&original, threads).expect(&name)),
+            Tools::Copies => {
+                Sources::SameFrame(Repeats::find(&original, 64, threads).expect(&name))
+            }
             _ => Sources::Nowhere,
         };
         let mut data = Vec::new();
@@ -1688,6 +1691,28 @@ pub(crate) mod tests {
                         EncoderSettings { key_distance: 18, speed, ..settings(quantizer) };
                     check(&frames, settings);
                 }
+            }
+        }
+    }
+
+    /// Two areas that move in different ways, and get darker or brighter in some places. Most of this
+    /// fits into large blocks, with and without coefficients.
+    #[test]
+    fn decoder_gets_the_same_large_blocks() {
+        let formats = [8, 10, 12, 10].into_iter().zip(ALL_LAYOUTS);
+        for ((bit_depth, layout), speed) in formats.zip([1, 4, 6, 8]) {
+            let max = ((1 << bit_depth) - 1) as f64;
+            let frame = |i: usize| {
+                draw((400, 300), bit_depth, layout, |plane, x, y| {
+                    let (x, y) = if x < 192 { (x + 3 * i, y + i) } else { (x, y) };
+                    let (x, y, i) = (x as f64, y as f64, i as f64);
+                    let light = 1.0 + (i / 9.0 + x / 150.0).sin() * (y / 90.0).cos() / 8.0;
+                    (max * (0.1 + 0.6 * light * waves(x / 3.0, y / 3.0, plane))) as usize
+                })
+            };
+            let frames: Vec<Frame> = (0..17).map(frame).collect();
+            for quantizer in [70, 140, 210] {
+                check(&frames, EncoderSettings { speed, ..settings(quantizer) });
             }
         }
     }

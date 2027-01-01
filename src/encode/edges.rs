@@ -49,6 +49,58 @@ impl Default for Edge {
     }
 }
 
+/// The edges around the parts of a superblock that have 64x64 samples each. There can be one or four
+/// of them, and `Edges` is for one at a time.
+#[derive(Clone, Copy, Default)]
+pub(super) struct PartEdges {
+    /// The lowest edge so far for each column of parts.
+    above: [Edge; 2],
+    /// The last edge for each row of parts, with the segments above it.
+    left: [(Edge, [Option<u8>; 16]); 2],
+}
+
+impl PartEdges {
+    /// The edge above the parts in a column. Positions are in units of 4 luma samples.
+    pub fn above(&self, column: usize) -> &Edge {
+        &self.above[column / 16 % 2]
+    }
+
+    /// There is nothing above the first row of a tile.
+    pub fn clear_above(&mut self) {
+        self.above = Default::default();
+    }
+
+    pub fn set_above(&mut self, column: usize, edge: Edge) {
+        self.above[column / 16 % 2] = edge;
+    }
+
+    /// The edges around the part at a position.
+    pub fn around(&self, (row, column): (usize, usize)) -> Edges {
+        let (left, corner_segments) = self.left[row / 16 % 2];
+        Edges { above: self.above[column / 16 % 2], left, corner_segments }
+    }
+
+    /// Keeps the edges behind a large block.
+    pub fn finish_large(&mut self, block: &PlannedBlock, shifts: (usize, usize)) {
+        for part in block.parts() {
+            let place = (part.row, part.column);
+            let mut edges = self.around(place);
+            if block.skip {
+                edges.clear_coefficients(&part, shifts);
+            }
+            // The positions inside of a part are the same for the whole block.
+            edges.finish_block(block, shifts);
+            self.keep(place, &edges);
+        }
+    }
+
+    /// Keeps the edges behind the last block of a part.
+    pub fn keep(&mut self, (row, column): (usize, usize), edges: &Edges) {
+        self.above[column / 16 % 2] = edges.above;
+        self.left[row / 16 % 2] = (edges.left, edges.corner_segments);
+    }
+}
+
 /// The edges above and to the left of the blocks that come next in a superblock.
 ///
 /// Positions are in units of 4 luma samples, unless a comment says something else. They can be
@@ -186,7 +238,7 @@ impl Edges {
     ) -> (usize, usize) {
         let above = &self.above.coefficients[plane][column % 16..][..size.width4()];
         let left = &self.left.coefficients[plane][row % 16..][..size.height4()];
-        contexts(block.plane_size(plane), plane, size, above, left)
+        contexts(block.whole_size(plane), plane, size, above, left)
     }
 
     /// Keeps what a transform leaves behind. Its position and the end of the frame are in units of
@@ -215,8 +267,8 @@ impl Edges {
             let (shift_x, shift_y) = if plane > 0 { shifts } else { (0, 0) };
             let (row, column) = (block.row >> shift_y, block.column >> shift_x);
             let size = block.plane_size(plane);
-            self.above.coefficients[plane][column % 16..][..size.width4()].fill(0);
-            self.left.coefficients[plane][row % 16..][..size.height4()].fill(0);
+            self.above.coefficients[plane][column % 16..][..size.width4().min(16)].fill(0);
+            self.left.coefficients[plane][row % 16..][..size.height4().min(16)].fill(0);
         }
     }
 
@@ -225,7 +277,7 @@ impl Edges {
         let (size, uv_size, tx_size) = (block.size, block.uv_size, block.tx_size);
         let info = block.info();
         let set = |edge: &mut Edge, start: usize, length: usize, side: usize, tx_side: usize| {
-            let range = start % 16..start % 16 + length;
+            let range = start % 16..start % 16 + length.min(16);
             edge.sizes[range.clone()].fill(side.ilog2() as u8);
             edge.luma_modes[range.clone()].fill(info.mode);
             edge.skips[range.clone()].fill(info.has(flag::SKIP));
@@ -242,15 +294,16 @@ impl Edges {
             }
         };
         let (row, column) = (block.row, block.column);
-        self.corner_segments[row % 16..][..size.height4()].fill(Some(block.segment));
-        self.corner_segments[row % 16] = self.above.segments[column % 16 + size.width4() - 1];
+        self.corner_segments[row % 16..][..size.height4().min(16)].fill(Some(block.segment));
+        self.corner_segments[row % 16] =
+            self.above.segments[column % 16 + size.width4().min(16) - 1];
         set(&mut self.above, column, size.width4(), size.width(), tx_size.width());
         set(&mut self.left, row, size.height4(), size.height(), tx_size.height());
         if block.has_chroma {
             let (row, column) = (row >> shift_y, column >> shift_x);
-            let above = &mut self.above.chroma_modes[column % 16..][..uv_size.width4()];
+            let above = &mut self.above.chroma_modes[column % 16..][..uv_size.width4().min(16)];
             above.fill(block.chroma.mode);
-            let left = &mut self.left.chroma_modes[row % 16..][..uv_size.height4()];
+            let left = &mut self.left.chroma_modes[row % 16..][..uv_size.height4().min(16)];
             left.fill(block.chroma.mode);
         }
     }
@@ -259,6 +312,7 @@ impl Edges {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encode::plan::tests::inter_block;
 
     #[test]
     fn counts_skipped_neighbors() {
@@ -274,6 +328,31 @@ mod tests {
         ] {
             let square = Square { row, column, log2 };
             assert_eq!(edges.share_of_skips(square), share, "{square:?}");
+        }
+    }
+
+    /// A block at the right side of a superblock, next to one that is much smaller
+    #[test]
+    fn keeps_edges_of_large_blocks() {
+        let shifts = (1, 1);
+        let small = PlannedBlock { segment: 5, ..inter_block((32, 44), BlockSize::B16x16, shifts) };
+        let large = PlannedBlock {
+            segment: 3,
+            skip: true,
+            ..inter_block((32, 48), BlockSize::B64x128, shifts)
+        };
+        let mut edges = PartEdges::default();
+        let mut first = edges.around((32, 32));
+        first.finish_block(&small, shifts);
+        edges.keep((32, 32), &first);
+        edges.finish_large(&large, shifts);
+
+        let [below_small, below] = [32, 48].map(|column| edges.around((64, column)).above);
+        assert_eq!(below_small.sizes, [[255; 12].as_slice(), &[4; 4]].concat()[..]);
+        assert_eq!((below.sizes, below.skips), ([6; 16], [true; 16]));
+        for row in [32, 48] {
+            let next = edges.around((row, 64));
+            assert_eq!((next.left.sizes, next.left.segments), ([7; 16], [Some(3); 16]), "{row}");
         }
     }
 

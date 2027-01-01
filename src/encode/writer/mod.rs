@@ -4,7 +4,7 @@ mod inter;
 mod palette;
 
 use super::coefficients::{CoefficientWriter, LevelRoom, TypeContext};
-use super::edges::Edges;
+use super::edges::{Edges, PartEdges};
 use super::frame::FrameContext;
 use super::plan::{parts, PlanReader, PlannedBlock, Square};
 use super::symbol::{Gap, SymbolSink};
@@ -15,6 +15,9 @@ use crate::predict::intra::IntraMode;
 use crate::tile::candidates::Surroundings;
 use crate::tile::modes::code_segment;
 use crate::tile::Partition;
+
+/// The base 2 logarithm of the size of the parts of superblocks.
+const PART_LOG2: usize = 6;
 
 /// Writes what is known about blocks. With another receiver for the symbols, this can also count
 /// how many bits something takes, or let the probabilities adapt.
@@ -27,8 +30,8 @@ pub(super) struct BlockWriter<'a, S> {
     pub surroundings: Surroundings<'a>,
     /// This is for `CoefficientWriter`.
     pub level_room: &'a mut LevelRoom,
-    /// Whether the directional filter of the superblock is still missing. It belongs to the first
-    /// block with coefficients.
+    /// Whether the directional filter is still missing for the current part of the superblock with
+    /// 64x64 samples. It belongs to the first block with coefficients.
     pub needs_filter: bool,
     /// Whether the changes of the deblocking levels are still missing. They belong to the first block
     /// of the superblock, except if that is all of it and has no coefficients.
@@ -36,6 +39,37 @@ pub(super) struct BlockWriter<'a, S> {
 }
 
 impl<S: SymbolSink> BlockWriter<'_, S> {
+    /// Writes a superblock with all blocks inside of it.
+    pub fn superblock(&mut self, square: Square, plan: &mut PlanReader, edges: &mut PartEdges) {
+        self.needs_level_changes = true;
+        if square.log2 == PART_LOG2 {
+            return self.part(square, plan, edges);
+        }
+        let partition = plan.partition();
+        *self.edges = edges.around((square.row, square.column));
+        self.partition(square, partition);
+        if partition != Partition::Split {
+            for _ in square.blocks(partition, &self.frame.header.size) {
+                self.large_block(plan, edges);
+            }
+            return;
+        }
+        for part in square.quarters() {
+            if part.is_inside(&self.frame.header.size) {
+                self.part(part, plan, edges);
+            }
+        }
+    }
+
+    /// Writes a part of a superblock with 64x64 samples.
+    pub fn part(&mut self, square: Square, plan: &mut PlanReader, edges: &mut PartEdges) {
+        let place = (square.row, square.column);
+        *self.edges = edges.around(place);
+        self.needs_filter = true;
+        self.square(square, plan);
+        edges.keep(place, self.edges);
+    }
+
     /// Writes a square with all blocks inside of it.
     pub fn square(&mut self, square: Square, plan: &mut PlanReader) {
         let frame_size = &self.frame.header.size;
@@ -62,6 +96,7 @@ impl<S: SymbolSink> BlockWriter<'_, S> {
         let modes = &mut self.cdfs.modes;
         let cdf: &mut [u16] = match log2 {
             3 => &mut modes.partition_8[context],
+            7 => &mut modes.partition_128[context],
             _ => &mut modes.partition_16_to_64[log2 - 4][context],
         };
         if has_rows && has_columns {
@@ -71,49 +106,73 @@ impl<S: SymbolSink> BlockWriter<'_, S> {
         }
     }
 
+    /// Writes a block with more than 64 samples on one side.
+    fn large_block(&mut self, plan: &mut PlanReader, edges: &mut PartEdges) {
+        let block = plan.block();
+        *self.edges = edges.around((block.row, block.column));
+        self.needs_filter = true;
+        self.start_block(block);
+        if !block.skip {
+            for part in block.parts() {
+                *self.edges = edges.around((part.row, part.column));
+                self.tx_tree(&part);
+                edges.keep((part.row, part.column), self.edges);
+            }
+            for part in block.parts() {
+                *self.edges = edges.around((part.row, part.column));
+                self.transforms(&part, plan);
+                edges.keep((part.row, part.column), self.edges);
+            }
+        }
+        edges.finish_large(block, self.frame.shifts(1));
+    }
+
     fn block(&mut self, plan: &mut PlanReader) {
         let block = plan.block();
+        self.start_block(block);
+        if block.inter.is_some() {
+            if !block.skip {
+                self.tx_tree(block);
+            }
+        } else {
+            self.luma_mode(block, block.luma);
+            if block.has_chroma {
+                self.chroma_mode(block);
+            }
+            let palettes = plan.palettes(block);
+            self.luma_palette(block, palettes[0]);
+            self.chroma_palette(block, palettes[1]);
+            self.filter_intra(block, block.luma);
+            for (plane, palette) in palettes.into_iter().enumerate() {
+                if let Some(palette) = palette {
+                    self.palette_indices(block, plane, palette);
+                    self.edges.keep_colors(block, plane, palette);
+                }
+            }
+            self.tx_size(block);
+        }
+        self.transforms(block, plan);
+        self.edges.finish_block(block, self.frame.shifts(1));
+    }
+
+    /// Writes what comes first in a block, and everything about its motion if it has any.
+    fn start_block(&mut self, block: &PlannedBlock) {
         self.skip(block);
         self.segment(block);
         if !block.skip && std::mem::take(&mut self.needs_filter) {
-            self.symbols.leave_gap(Gap::DirectionalFilter);
+            let part = self.frame.part(block.row, block.column);
+            self.symbols.leave_gap(Gap::DirectionalFilter(part));
         }
-        let is_empty = block.skip && block.size == BlockSize::B64x64;
+        let is_empty = block.skip && block.size == self.frame.superblock_block();
         if std::mem::take(&mut self.needs_level_changes) && !is_empty {
             self.symbols.leave_gap(Gap::LevelChanges);
         }
         if !block.skip_mode {
             self.is_inter(block);
-        }
-        match &block.inter {
-            Some(inter) => {
-                if !block.skip_mode {
-                    self.inter_mode(block, inter);
-                }
-                if !block.skip {
-                    self.tx_tree(block);
-                }
-            }
-            None => {
-                self.luma_mode(block, block.luma);
-                if block.has_chroma {
-                    self.chroma_mode(block);
-                }
-                let palettes = plan.palettes(block);
-                self.luma_palette(block, palettes[0]);
-                self.chroma_palette(block, palettes[1]);
-                self.filter_intra(block, block.luma);
-                for (plane, palette) in palettes.into_iter().enumerate() {
-                    if let Some(palette) = palette {
-                        self.palette_indices(block, plane, palette);
-                        self.edges.keep_colors(block, plane, palette);
-                    }
-                }
-                self.tx_size(block);
+            if let Some(mode) = &block.inter {
+                self.inter_mode(block, mode);
             }
         }
-        self.transforms(block, plan);
-        self.edges.finish_block(block, self.frame.shifts(1));
     }
 
     /// Writes whether a block has no coefficients, or even no details at all.

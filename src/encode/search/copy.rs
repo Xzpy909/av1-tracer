@@ -102,7 +102,8 @@ impl Search<'_> {
         let source_row = superblock(block.row, block.size.height(), mv.row);
         let source_column = superblock(block.column, block.size.width(), mv.col);
         let place = (block.row / SUPERBLOCK, block.column / SUPERBLOCK);
-        source_column < end_of_known(place, source_row, self.columns.len().div_ceil(SUPERBLOCK))
+        let (per_row, size) = (self.columns.len().div_ceil(SUPERBLOCK), self.frame.superblock());
+        source_column < end_of_known(place, source_row, per_row, size / SUPERBLOCK)
     }
 
     /// Estimates what a block costs that is copied from a certain place.

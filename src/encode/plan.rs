@@ -66,8 +66,10 @@ pub(super) struct PlannedBlock {
     /// How the block is predicted from other frames, if it is.
     pub inter: Option<InterMode>,
     /// Which luma transforms of such a block are split: the largest one in bit 0, and the parts of
-    /// it in the next bits.
-    pub tx_splits: u8,
+    /// it in the next bits. A large block has 8 bits for each of its parts.
+    pub tx_splits: u32,
+    /// Whether this is only a part of a large block.
+    pub is_part: bool,
 }
 
 /// How a block is predicted from other frames.
@@ -157,6 +159,43 @@ impl PlannedBlock {
     pub fn places(&self) -> (Range<usize>, Range<usize>) {
         let rows = self.row..self.row + self.size.height4();
         (rows, self.column..self.column + self.size.width4())
+    }
+
+    /// The parts of the block that have at most 64x64 luma samples. Their transforms come one after
+    /// the other.
+    pub fn parts(&self) -> impl Iterator<Item = PlannedBlock> {
+        let block = *self;
+        let (rows, columns) = self.places();
+        let places = rows
+            .step_by(16)
+            .flat_map(move |row| columns.clone().step_by(16).map(move |column| (row, column)));
+        let is_large = self.is_large();
+        places.enumerate().map(move |(i, (row, column))| {
+            if !is_large {
+                return block;
+            }
+            let [x, y] = [
+                block.size.width_log2() - block.uv_size.width_log2(),
+                block.size.height_log2() - block.uv_size.height_log2(),
+            ];
+            let uv_size = BlockSize::from_log2(6 - x, 6 - y).expect("the parts have valid sizes");
+            let tx_splits = block.tx_splits >> (8 * i) & 255;
+            let size = BlockSize::B64x64;
+            PlannedBlock { row, column, size, uv_size, tx_splits, is_part: true, ..block }
+        })
+    }
+
+    /// Whether the block has more than 64 samples on one side.
+    pub fn is_large(&self) -> bool {
+        self.size.width_log2().max(self.size.height_log2()) > 6
+    }
+
+    /// The size of the block in a plane, for selecting probabilities.
+    pub fn whole_size(&self, plane: usize) -> BlockSize {
+        match self.is_part {
+            true => BlockSize::B128x128,
+            false => self.plane_size(plane),
+        }
     }
 
     /// The size of the block in a plane.
@@ -256,7 +295,7 @@ impl Areas {
 
     /// Adds a transform, or its parts if it is split. This is the case if the lowest bit of
     /// `splits` is set, and the next bits are for the parts.
-    fn add_tree(&mut self, place: (usize, usize), size: TxSize, splits: u8) {
+    fn add_tree(&mut self, place: (usize, usize), size: TxSize, splits: u32) {
         if splits & 1 == 0 {
             return self.add(place, size);
         }
@@ -292,6 +331,12 @@ impl Plan {
             transforms: self.transforms.len(),
             levels: self.levels.len(),
         }
+    }
+
+    /// Adds the transforms between two marks of another plan.
+    pub fn add_transforms(&mut self, other: &Plan, start: Mark, end: Mark) {
+        self.transforms.extend_from_slice(&other.transforms[start.transforms..end.transforms]);
+        self.levels.extend_from_slice(&other.levels[start.levels..end.levels]);
     }
 
     /// Removes everything behind a mark.
@@ -430,5 +475,76 @@ impl Square {
             let size = BlockSize::from_log2(self.log2 - part.width, self.log2 - part.height)?;
             (row < end.0 && column < end.1).then_some((row, column, size))
         })
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+
+    /// A block that is the same as in another frame, except for its coefficients.
+    pub fn inter_block(
+        (row, column): (usize, usize),
+        size: BlockSize,
+        (shift_x, shift_y): (usize, usize),
+    ) -> PlannedBlock {
+        let global = InterMode {
+            mode: mode::GLOBAL_MV,
+            references: [1, -1],
+            mv: [Mv::ZERO; 2],
+            predicted: [Mv::ZERO; 2],
+            index: 0,
+            filters: [0; 2],
+            motion_mode: MotionMode::Simple,
+            motion_modes: 1,
+            warp: None,
+            contexts: ModeContexts::default(),
+        };
+        PlannedBlock {
+            row,
+            column,
+            size,
+            has_chroma: true,
+            uv_size: size.subsampled(shift_x, shift_y).expect("a valid size"),
+            tx_size: size.max_tx_size(),
+            is_lossless: false,
+            luma: IntraMode::default(),
+            chroma: IntraMode::default(),
+            cfl_alpha: [0; 2],
+            palette_sizes: [0; 2],
+            skip: false,
+            skip_mode: false,
+            segment: 0,
+            inter: Some(global),
+            tx_splits: 0,
+            is_part: false,
+        }
+    }
+
+    #[test]
+    fn only_large_blocks_have_parts() {
+        for (shifts, uv_size) in
+            [((0, 0), BlockSize::B64x64), ((1, 0), BlockSize::B32x64), ((1, 1), BlockSize::B32x32)]
+        {
+            let block = inter_block((32, 48), BlockSize::B128x64, shifts);
+            let parts: Vec<PlannedBlock> =
+                PlannedBlock { tx_splits: 0x1d01, ..block }.parts().collect();
+            let places = parts.iter().map(|part| (part.row, part.column, part.tx_splits));
+            assert!(places.eq([(32, 48, 0x01), (32, 64, 0x1d)]), "{shifts:?}");
+            for part in parts {
+                assert!(part.is_part && !part.is_large() && part.size == BlockSize::B64x64);
+                assert_eq!((part.uv_size, part.whole_size(1)), (uv_size, BlockSize::B128x128));
+            }
+            let usual = inter_block((32, 48), BlockSize::B64x32, (0, 0));
+            let parts: Vec<PlannedBlock> = usual.parts().collect();
+            assert!(parts.len() == 1 && !parts[0].is_part && parts[0].size == usual.size);
+        }
+        let places = inter_block((0, 32), BlockSize::B128x128, (1, 1)).parts();
+        assert!(places.map(|part| (part.row, part.column)).eq([
+            (0, 32),
+            (0, 48),
+            (16, 32),
+            (16, 48)
+        ]));
     }
 }

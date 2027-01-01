@@ -133,7 +133,7 @@ impl Search<'_> {
             _ => &[0, 1],
         };
         for &tx_splits in splits {
-            let block = PlannedBlock { tx_splits, ..block };
+            let block = PlannedBlock { tx_splits: u32::from(tx_splits), ..block };
             let bits = self.count_parts(|writer| writer.tx_tree(&block));
             self.try_samples(&mut contest, block, None, bits);
         }

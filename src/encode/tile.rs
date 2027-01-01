@@ -1,11 +1,11 @@
 //! Encoding the tiles of a frame, which do not depend on each other.
 
 use super::coefficients::LevelRoom;
-use super::edges::{Edge, Edges};
+use super::edges::{Edge, Edges, PartEdges};
 use super::filters::{with_border, BlockGrids, ChosenFilters};
 use super::frame::FrameContext;
 use super::plan::{Plan, Square};
-use super::search::{RowEnd, Search, SUPERBLOCK, SUPERBLOCK_LOG2};
+use super::search::{RowEnd, Search};
 use super::symbol::{Gap, Recording, SymbolEncoder, SymbolList, SymbolSink};
 use super::writer::BlockWriter;
 use crate::cdf::Cdfs;
@@ -41,11 +41,12 @@ pub(super) fn search_frame(frame: &FrameContext, threads: &Threads) -> SearchedF
     let areas = rows.flat_map(|rows| columns.clone().map(move |columns| (rows.clone(), columns)));
     let mut planes: Vec<Grid<u16>> = frame.source.iter().map(with_border).collect();
     let rows = frame.source[0].rows();
-    let bands = split_into_bands(&mut planes, rows, SUPERBLOCK * 4, |plane| frame.shifts(plane).1);
+    let size = frame.superblock();
+    let bands = split_into_bands(&mut planes, rows, size * 4, |plane| frame.shifts(plane).1);
     // There can be several tiles next to each other.
     let bands: Vec<_> = bands.into_iter().map(Mutex::new).collect();
     let tiles = threads.in_parallel(areas.collect(), |(rows, columns)| {
-        let outputs = &bands[rows.start / SUPERBLOCK..];
+        let outputs = &bands[rows.start / size..];
         search_tile(frame, rows, columns, outputs, threads)
     });
     let (grids, tiles) = tiles.into_iter().unzip();
@@ -62,7 +63,8 @@ fn search_tile(
     outputs: &[Mutex<Vec<GridMut<u16>>>],
     threads: &Threads,
 ) -> (BlockGrids, ListedTile) {
-    let starts: Vec<usize> = rows.clone().step_by(SUPERBLOCK).collect();
+    let size = frame.superblock();
+    let starts: Vec<usize> = rows.clone().step_by(size).collect();
     let ends: Vec<Mutex<RowEnd>> = starts.iter().map(|_| Mutex::default()).collect();
     type Finished = Mutex<Option<(Plan, Recording)>>;
     let finished: Vec<Finished> = starts.iter().map(|_| Mutex::default()).collect();
@@ -81,7 +83,7 @@ fn search_tile(
     // Those that have finished a row can go through another one.
     let unused: Mutex<Vec<Box<Search>>> = Mutex::default();
     let searches = starts.iter().map(|_| None).collect();
-    let count = columns.len().div_ceil(SUPERBLOCK);
+    let count = columns.len().div_ceil(size);
     // Each row stays two superblocks behind the one above.
     threads.in_rows(searches, count, 2, |i, started: &mut Option<Box<Search>>| {
         let mut search = started.take().unwrap_or_else(|| match lock(&unused).pop() {
@@ -129,7 +131,7 @@ struct Listing<'a> {
     /// above.
     all_cdfs: Option<Vec<u16>>,
     level_room: Box<LevelRoom>,
-    /// The lower edges of the last row, for each superblock.
+    /// The lower edges of the last row, for each part of it that is as wide as 64 luma samples.
     above: Vec<Edge>,
 }
 
@@ -145,7 +147,7 @@ impl<'a> Listing<'a> {
             cdfs: Box::new(frame.cdfs.clone()),
             all_cdfs: frame.effort.adapts.then(|| frame.cdfs.to_list()),
             level_room: Default::default(),
-            above: vec![Edge::default(); columns.len().div_ceil(SUPERBLOCK)],
+            above: vec![Edge::default(); columns.len().div_ceil(16)],
         }
     }
 
@@ -157,11 +159,15 @@ impl<'a> Listing<'a> {
             self.finished += 1;
             return;
         }
-        let row = self.rows.start + self.finished * SUPERBLOCK;
-        let mut edges = Edges::default();
+        let size = self.frame.superblock();
+        let row = self.rows.start + self.finished * size;
+        let (mut edges, mut part_edges) = (Edges::default(), PartEdges::default());
         let mut plan = plan.read();
-        for (column, above) in self.columns.clone().step_by(SUPERBLOCK).zip(&mut self.above) {
-            edges.above = *above;
+        let columns = self.columns.clone().step_by(size).zip(self.above.chunks_mut(size / 16));
+        for (column, above) in columns {
+            for (i, above) in above.iter().enumerate() {
+                part_edges.set_above(column + i * 16, *above);
+            }
             self.symbols.leave_gap(Gap::Superblock);
             let blocks = &self.grids.blocks;
             let mut writer = BlockWriter {
@@ -174,8 +180,11 @@ impl<'a> Listing<'a> {
                 needs_filter: true,
                 needs_level_changes: true,
             };
-            writer.square(Square { row, column, log2: SUPERBLOCK_LOG2 }, &mut plan);
-            *above = edges.above;
+            let square = Square { row, column, log2: size.ilog2() as usize + 2 };
+            writer.superblock(square, &mut plan, &mut part_edges);
+            for (i, above) in above.iter_mut().enumerate() {
+                *above = *part_edges.above(column + i * 16);
+            }
         }
         self.finished += 1;
     }
@@ -184,8 +193,8 @@ impl<'a> Listing<'a> {
 impl ListedTile {
     /// Writes the tile. Gives its bytes, and the probabilities at the end.
     pub fn write(mut self, frame: &FrameContext, filters: &ChosenFilters) -> (Vec<u8>, Box<Cdfs>) {
-        let columns = self.columns.step_by(SUPERBLOCK);
-        let rows = self.rows.step_by(SUPERBLOCK);
+        let size = frame.superblock();
+        let (columns, rows) = (self.columns.step_by(size), self.rows.step_by(size));
         let mut places = rows.flat_map(|row| columns.clone().map(move |column| (row, column)));
         let mut place = (0, 0);
         let modes = &mut self.cdfs.modes;
@@ -199,8 +208,10 @@ impl ListedTile {
                 let cdf = &mut modes.use_wiener;
                 frame.write_restoration_units(place, units, &mut previous, symbols, cdf);
             }
-            Gap::DirectionalFilter => {
-                let index = filters.cdef[(place.0 / SUPERBLOCK, place.1 / SUPERBLOCK)];
+            Gap::DirectionalFilter(part) => {
+                let (part, parts) = (usize::from(part), size / 16);
+                let index =
+                    filters.cdef[(place.0 / 16 + part / parts, place.1 / 16 + part % parts)];
                 // If all strengths are zero, there is nothing to choose.
                 if let Ok(index) = u32::try_from(index) {
                     symbols.bits(index, u32::from(frame.header.cdef.bits));
@@ -210,7 +221,7 @@ impl ListedTile {
                 if !frame.header.deltas.loop_filter {
                     return;
                 }
-                let changes = filters.level_changes[(place.0 / SUPERBLOCK, place.1 / SUPERBLOCK)];
+                let changes = filters.level_changes[(place.0 / 16, place.1 / 16)];
                 // The quantizer never changes.
                 symbols.symbol(0, &mut modes.delta_q);
                 let count = if frame.sequence.planes() > 1 { 4 } else { 2 };

@@ -79,6 +79,9 @@ pub(super) struct Effort {
     pub uneven_parts: Rule,
     /// The modes for a quick look at each square before the search.
     pub drafted_modes: &'static [u8],
+    /// A superblock of 128x128 samples does not need a search if it costs less than this as a single
+    /// block with the motion of its neighbors, and without coefficients.
+    pub enough: f32,
 
     /// Whether to encode a block that will probably cost more than the other ways to split a square
     /// have left for it.
@@ -428,6 +431,7 @@ impl Effort {
             reserve: if is_inter { 0.9 } else { 0.0 },
             uneven_parts: rule(if is_inter { 8.0 } else { 8.5 }, 1.0, 0.0, 1.0, 1),
             drafted_modes: if speed < 5 { &ALL_MODES } else { &COMMON_MODES },
+            enough: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 16.0, 16.0, 16.0, 24.0, 32.0][speed],
             blocks: rule(10.0, 1.0, 0.0, 6.0, 1),
             references: match speed {
                 0..2 => &ALL_REFERENCES,

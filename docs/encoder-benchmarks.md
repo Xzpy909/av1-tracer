@@ -50,6 +50,9 @@ This is for
 - 15 scenes from anime with 84 to 383 frames and 960x544 pixels. They were also used to check changes
   of the encoder. None of the others were used while it was developed.
 
+The rows for videos are from version 0.3.0, here and in the other tables with several encoders or
+speeds. Since then, videos have become smaller and take a bit longer.
+
 Images have 8 bits per sample, and all encoders store the videos with 10. The times are from a server
 with AVX-512. Without that, our encoder needs 3 to 4 % more.
 
@@ -134,6 +137,32 @@ times as long as libaom. The 10 screenshots are 35 % smaller than those from lib
 than PNG files, and take 1.4 times as long as libaom. Lossless WebP is better at this: its files are
 13 % smaller for the photos, and 54 % for the screenshots.
 
+## Large blocks
+
+Where not much happens in a video, one block of up to 128x128 samples can take the place of many small
+ones, and describe the motion of all of them at once. The encoder first looks for the best blocks with
+up to 64x64 samples. Then it compares them with larger ones. These only get motion that the small ones
+have, or that needs hardly any data, so there is not much to try. At speeds 6 to 10, it begins with a
+single block of 128x128 samples that moves like those around it. If this is good enough without any
+details, nothing else is tried.
+
+This is how much time videos take, and how much smaller they are, compared with a version whose
+largest blocks have 64x64 samples. It is the average for 7 videos in 1080p, 6 of them anime:
+
+| Speed | Time | Same SSIMULACRA2 | Same Butteraugli | Same PSNR |
+| ---: | ---: | ---: | ---: | ---: |
+| 2 | 1.13 times | -5 % | -3 % | -5 % |
+| 5 | 1.17 times | -6 % | -9 % | -7 % |
+| 8 | 1.16 times | -13 % | -13 % | -14 % |
+| 9 | 1.14 times | -14 % | -14 % | -15 % |
+| 10 | 1.17 times | -13 % | -12 % | -13 % |
+
+Dark and flat scenes gain the most, up to 20 %, and those full of detail 0 to 3 %. At speed 5, 79 clips
+with 960x544 samples and 21 clips in HDR are 2 % smaller, and 8 with 640x360 samples 4 %. Recordings
+of screens are 5 to 13 % smaller, except for one of a spreadsheet, which is 6 % larger. With 16
+threads, the encoder needs 0.4 GB more memory for 1080p than before and 0.9 GB more for 4K. More frames
+have to be in work at the same time, because each of them has only half as many rows of blocks.
+
 ## Anime
 
 In anime, many frames show the same drawing as the one before, and much of the rest stands still for
@@ -153,10 +182,11 @@ moves gain the least. The size of 16 other videos stays the same on average.
 
 Weak lines, like the folds of a black coat, are hardly stronger than noise, and the filter that
 smooths the edges of blocks takes them for such edges. The encoder looks for them and gives them more
-data. In each area of 64x64 samples, this filter is off, as strong as elsewhere or stronger, whatever
-comes closest to the original. Where lines are, the filter against noise only works along them, not
-across. At speed 2, lines in the dark areas of 22 scenes need 7 % less data for the same contrast with
-this. SSIMULACRA2 and Butteraugli stay the same, and so does how visible the edges of blocks are.
+data. In each area of 128x128 samples, this filter is off, as strong as elsewhere or stronger,
+whatever comes closest to the original. Where lines are, the filter against noise only works along
+them, not across. At speed 2, lines in the dark areas of 22 scenes need 7 % less data for the same
+contrast with this. SSIMULACRA2 and Butteraugli stay the same, and so does how visible the edges of
+blocks are.
 
 The frames of a fade are close to the average of its first and last one, but only if no other frames
 are in the same group. So groups end where a fade starts or ends. If nothing moves in it, a fade is

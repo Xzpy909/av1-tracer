@@ -13,6 +13,7 @@ mod division;
 mod draft;
 mod inter;
 mod keys;
+mod large;
 mod lossless;
 mod luma;
 mod memory;
@@ -28,7 +29,7 @@ mod worth;
 use super::coefficients::LevelRoom;
 use super::costs::{BitCounter, LevelCosts, VectorCosts, PART_PRICE};
 use super::differences::Samples;
-use super::edges::{Edge, Edges};
+use super::edges::{Edge, Edges, PartEdges};
 use super::effort::Effort;
 use super::frame::FrameContext;
 use super::palette::PartErrors;
@@ -47,6 +48,7 @@ use crate::tile::Partition;
 use contrast::Contrasts;
 use draft::Draft;
 use inter::InterSearch;
+use large::PartResults;
 use lossless::AreaCosts;
 use luma::Candidate;
 use results::Results;
@@ -57,7 +59,7 @@ use std::sync::Mutex;
 use transform::TransformCoder;
 use worth::Worth;
 
-/// The base 2 logarithm of the size of superblocks.
+/// The base 2 logarithm of the size of superblocks, or of each part of a large one.
 pub(super) const SUPERBLOCK_LOG2: usize = 6;
 /// The size in units of 4 luma samples.
 pub(super) const SUPERBLOCK: usize = 1 << (SUPERBLOCK_LOG2 - 2);
@@ -70,7 +72,7 @@ const ROWS_ABOVE: usize = 8;
 pub(super) struct RowEnd {
     /// The last line of each plane, as far as the superblocks are done.
     lines: Vec<Vec<u16>>,
-    /// For each superblock that is done.
+    /// For every 64 luma samples of the superblocks that are done.
     edges: Vec<Edge>,
     /// The last rows of blocks of each superblock.
     blocks: Vec<BlockInfo>,
@@ -93,7 +95,9 @@ pub(super) struct Search<'a> {
     /// row.
     planes: Vec<Grid<u16>>,
     known: KnownParts,
+    /// The edges for the current part of the superblock, and those for all parts.
     edges: Edges,
+    part_edges: PartEdges,
     cdfs: Box<Cdfs>,
     /// How well the superblock should look.
     quality: Quality,
@@ -118,7 +122,9 @@ pub(super) struct Search<'a> {
     prediction: Box<[u16; 64 * 64]>,
     inter: InterSearch,
     /// The state after the best way to encode an area, for each kind of area.
-    saved: [Saved; 7],
+    saved: [Saved; 8],
+    /// Room for what is known about the parts of a large superblock.
+    part_results: Option<Box<PartResults>>,
     /// What the last square costs as a single block, or infinity if this is not known.
     whole_cost: f32,
     draft: Draft,
@@ -140,6 +146,7 @@ struct Saved {
 const LUMA: usize = 4;
 const CHROMA: usize = 5;
 const WHOLE: usize = 6;
+const SUPERBLOCK_SLOT: usize = 7;
 
 /// The samples around an area, and how to smooth them for directional modes.
 type Around = (IntraPredictor, Option<EdgeFilter>);
@@ -192,6 +199,7 @@ impl<'a> Search<'a> {
             planes: vec![Grid::default(); frame.sequence.planes()],
             known: KnownParts::new(frame.shifts(1), &frame.header.size),
             edges: Edges::default(),
+            part_edges: PartEdges::default(),
             cdfs: Box::new(frame.cdfs.clone()),
             quality: Quality::new(
                 frame.sequence,
@@ -213,6 +221,7 @@ impl<'a> Search<'a> {
             prediction: Box::new([0; 64 * 64]),
             inter: InterSearch::default(),
             saved: Default::default(),
+            part_results: None,
             whole_cost: 0.0,
             draft: Draft::default(),
             contrasts: Contrasts::default(),
@@ -231,21 +240,25 @@ impl<'a> Search<'a> {
 
     /// Prepares to go through another row in the same tile.
     pub fn move_to(&mut self, row: usize) {
-        (self.row, self.finished, self.edges) = (row, 0, Edges::default());
-        let columns = self.columns.start..self.columns.end.next_multiple_of(SUPERBLOCK);
+        (self.row, self.finished, self.part_edges) = (row, 0, PartEdges::default());
+        let size = self.frame.superblock();
+        let columns = self.columns.start..self.columns.end.next_multiple_of(size);
         for (plane, samples) in self.planes.iter_mut().enumerate() {
             let (shift_x, shift_y) = self.frame.shifts(plane);
             let start = (row * 4) >> shift_y;
-            let rows = start.saturating_sub(1)..start + (64 >> shift_y);
+            let rows = start.saturating_sub(1)..start + ((size * 4) >> shift_y);
             samples.reuse(rows, (columns.start * 4) >> shift_x..(columns.end * 4) >> shift_x, 0);
             if self.frame.is_exact() {
                 // The decoder will get the same samples.
                 let source = &self.frame.source[plane];
-                samples.rows().for_each(|row| samples.copy_row(source, row, samples.columns()));
+                let columns = until(samples.columns(), source.columns());
+                for row in until(samples.rows(), source.rows()) {
+                    samples.copy_row(source, row, columns.clone());
+                }
             }
         }
         if self.frame.has_vectors() {
-            let rows = row.saturating_sub(ROWS_ABOVE)..row + SUPERBLOCK;
+            let rows = row.saturating_sub(ROWS_ABOVE)..row + size;
             self.blocks.reuse(rows, columns, BlockInfo::default());
             // None of them has been decided.
             self.blocks.data_mut().fill(BlockInfo::default());
@@ -257,18 +270,15 @@ impl<'a> Search<'a> {
     pub fn search_next(&mut self, above: Option<&Mutex<RowEnd>>, below: &Mutex<RowEnd>) {
         match above {
             Some(above) => self.take_row_above(&mut lock(above)),
-            None => self.edges.above = Edge::default(),
+            None => self.part_edges.clear_above(),
         }
+        let size = self.frame.superblock();
         let square = Square {
             row: self.row,
-            column: self.columns.start + self.finished * SUPERBLOCK,
-            log2: SUPERBLOCK_LOG2,
+            column: self.columns.start + self.finished * size,
+            log2: size.ilog2() as usize + 2,
         };
         self.search_superblock(square);
-        if let Some(copies) = self.frame.copies {
-            let place = (square.row / SUPERBLOCK, square.column / SUPERBLOCK);
-            copies.finished.add(place, self.superblock_samples(square));
-        }
         self.leave_row_end(&mut lock(below));
         self.finished += 1;
     }
@@ -282,8 +292,10 @@ impl<'a> Search<'a> {
     /// frame, and returns what has been decided. There are only symbols if the probabilities adapt.
     /// The next row uses the memory of another plan.
     pub fn finish(&mut self, outputs: &mut [GridMut<u16>], mut other: Plan) -> (Plan, Recording) {
-        for (samples, output) in self.planes.iter().zip(outputs) {
-            output.rows().for_each(|row| output.copy_row(samples, row, samples.columns()));
+        for (plane, (samples, output)) in self.planes.iter().zip(outputs).enumerate() {
+            let (shift_x, _) = self.frame.shifts(plane);
+            let columns = (self.columns.start * 4) >> shift_x..(self.columns.end * 4) >> shift_x;
+            output.rows().for_each(|row| output.copy_row(samples, row, columns.clone()));
         }
         other.clear();
         (std::mem::replace(&mut self.plan, other), self.recording.take())
@@ -291,7 +303,7 @@ impl<'a> Search<'a> {
 
     /// The number of superblocks in the row.
     fn count(&self) -> usize {
-        self.columns.len().div_ceil(SUPERBLOCK)
+        self.columns.len().div_ceil(self.frame.superblock())
     }
 
     /// Takes what is known about the superblock above the next one, and the one to the right of
@@ -300,12 +312,15 @@ impl<'a> Search<'a> {
         let i = self.finished;
         let needed = (i + 2).min(self.count());
         let first = if i > 0 { i + 1 } else { 0 };
-        self.edges.above = end.edges[i];
+        let size = self.frame.superblock();
+        for part in i * size / SUPERBLOCK..(i + 1) * size / SUPERBLOCK {
+            self.part_edges.set_above(self.columns.start + part * SUPERBLOCK, end.edges[part]);
+        }
         if i == 0 {
             self.cdfs = end.cdfs.take().expect("the first superblocks are done");
         }
         for (plane, (samples, line)) in self.planes.iter_mut().zip(&end.lines).enumerate() {
-            let width = 64 >> self.frame.shifts(plane).0;
+            let width = (size * 4) >> self.frame.shifts(plane).0;
             let start = samples.columns().start;
             let columns = start + first.min(needed) * width..start + needed * width;
             let part = &line[columns.start - start..columns.end - start];
@@ -314,18 +329,18 @@ impl<'a> Search<'a> {
         }
         if self.frame.has_vectors() {
             for i in first.min(needed)..needed {
-                let start = self.columns.start + i * SUPERBLOCK;
-                let blocks = &end.blocks[i * ROWS_ABOVE * SUPERBLOCK..];
-                let rows = blocks.chunks_exact(SUPERBLOCK).take(ROWS_ABOVE);
+                let start = self.columns.start + i * size;
+                let blocks = &end.blocks[i * ROWS_ABOVE * size..];
+                let rows = blocks.chunks_exact(size).take(ROWS_ABOVE);
                 for (row, blocks) in (self.row - ROWS_ABOVE..).zip(rows) {
-                    let columns = start..start + SUPERBLOCK;
+                    let columns = start..start + size;
                     self.blocks.row_mut(row, columns).copy_from_slice(blocks);
                 }
             }
         }
     }
 
-    /// The samples of a superblock in all planes.
+    /// The samples of a superblock, or of a part of a large one, in all planes.
     fn superblock_samples(&self, square: Square) -> Vec<Grid<u16>> {
         let planes = self.planes.iter().enumerate().map(|(plane, samples)| {
             let (shift_x, shift_y) = self.frame.shifts(plane);
@@ -339,22 +354,24 @@ impl<'a> Search<'a> {
     }
 
     fn leave_row_end(&self, end: &mut RowEnd) {
-        let i = self.finished;
+        let (i, size) = (self.finished, self.frame.superblock());
         let left = self.count() - i;
         end.lines.resize(self.planes.len(), Vec::new());
         for (plane, (samples, line)) in self.planes.iter().zip(&mut end.lines).enumerate() {
-            let width = 64 >> self.frame.shifts(plane).0;
+            let width = (size * 4) >> self.frame.shifts(plane).0;
             let start = samples.columns().start + i * width;
             line.reserve_exact(left * width);
             line.extend_from_slice(samples.row(samples.rows().end - 1, start..start + width));
         }
-        end.edges.push(self.edges.above);
+        for part in i * size / SUPERBLOCK..(i + 1) * size / SUPERBLOCK {
+            end.edges.push(*self.part_edges.above(self.columns.start + part * SUPERBLOCK));
+        }
         if self.frame.has_vectors() {
-            let start = self.columns.start + i * SUPERBLOCK;
-            let row_end = self.row + SUPERBLOCK;
-            end.blocks.reserve_exact(left * ROWS_ABOVE * SUPERBLOCK);
+            let start = self.columns.start + i * size;
+            let row_end = self.row + size;
+            end.blocks.reserve_exact(left * ROWS_ABOVE * size);
             for row in row_end - ROWS_ABOVE..row_end {
-                let blocks = self.blocks.row(row, start..start + SUPERBLOCK);
+                let blocks = self.blocks.row(row, start..start + size);
                 end.blocks.extend_from_slice(blocks);
             }
         }
@@ -364,20 +381,65 @@ impl<'a> Search<'a> {
     }
 
     fn search_superblock(&mut self, square: Square) {
-        let (edges, start) = (self.edges, self.plan.mark());
         let tile_end = (self.tile_rows.end, self.columns.end);
-        self.known.start((square.row, square.column), SUPERBLOCK, tile_end);
-        self.inter.clear();
+        self.known.start((square.row, square.column), square.length4(), tile_end);
+        if self.effort.adapts {
+            self.recording.start_superblock(&self.cdfs);
+        }
+        match square.log2 {
+            SUPERBLOCK_LOG2 => {
+                self.find_contrasts(square);
+                self.search_part(square, true);
+            }
+            _ => self.search_large(square),
+        }
+    }
+
+    /// Splits a large superblock into four parts, and searches each of them. Returns the cost.
+    fn search_parts(&mut self, square: Square, contrasts: &mut [Contrasts; 4]) -> f32 {
+        self.edges = self.part_edges.around((square.row, square.column));
+        let mut cost = self.count_bits(|writer| writer.partition(square, Partition::Split));
+        self.plan.partitions.push(Partition::Split);
+        if self.effort.adapts {
+            self.record(false, |writer| writer.partition(square, Partition::Split));
+        }
+        let parts = square.quarters().into_iter().zip(contrasts).enumerate();
+        for (i, (part, contrasts)) in parts {
+            if part.is_inside(&self.frame.header.size) {
+                std::mem::swap(&mut self.contrasts, contrasts);
+                cost += self.search_part(part, i == 0);
+                std::mem::swap(&mut self.contrasts, contrasts);
+            }
+        }
+        cost
+    }
+
+    /// Lets the costs of all symbols follow the probabilities.
+    fn update_costs(&mut self) {
         if self.effort.adapts || self.finished == 0 {
             self.costs.restart(&self.cdfs);
             if self.frame.inter.is_some() {
                 self.vector_costs.update(&self.cdfs.modes.mv[0], self.frame.header);
             }
         }
-        let is_lossless = self.frame.is_exact();
-        if is_lossless {
-            self.find_area_costs(square);
+    }
+
+    /// Writes a superblock to the recording.
+    fn record_superblock(&mut self, square: Square, start: Mark) {
+        let plan = std::mem::take(&mut self.plan);
+        let mut edges = std::mem::take(&mut self.part_edges);
+        let reader = &mut plan.read_from(start);
+        match self.effort.adapts {
+            true => self.record(true, |writer| writer.superblock(square, reader, &mut edges)),
+            false => {
+                self.count_bits(|writer| writer.superblock(square, reader, &mut edges));
+            }
         }
+        (self.plan, self.part_edges) = (plan, edges);
+    }
+
+    /// Measures the contrast in a superblock, or in a part of a large one.
+    fn find_contrasts(&mut self, square: Square) {
         let luma = &self.frame.source[0];
         self.contrasts.start((luma.tail(square.row * 4, square.column * 4), luma.stride()));
         if self.effort.intra_differences > 0.0 {
@@ -386,24 +448,52 @@ impl<'a> Search<'a> {
         if self.quality.contrast_weights != [0.0; 2] {
             self.contrasts.find_parts();
         }
+    }
+
+    /// Searches a superblock, or a part of a large one.
+    fn search_part(&mut self, square: Square, is_first: bool) -> f32 {
+        let place = (square.row, square.column);
+        self.edges = self.part_edges.around(place);
+        let (edges, start) = (self.edges, self.plan.mark());
+        self.inter.clear();
+        self.update_costs();
+        let is_lossless = self.frame.is_exact();
+        if is_lossless {
+            self.find_area_costs(square);
+        }
         if self.frame.inter.is_none() && !is_lossless {
             self.draft = Draft::default();
             self.draw_draft(square);
         }
-        self.search_square(square, f32::INFINITY);
+        let cost = self.search_square(square, f32::INFINITY);
         if is_lossless {
             self.edges = edges;
-            self.known.start((square.row, square.column), SUPERBLOCK, tile_end);
+            let area = self.square_area(square);
+            for plane in 0..self.planes.len() {
+                self.known.unmark(plane, area.places[plane.min(1)], area.sizes[plane.min(1)]);
+            }
             self.add_transforms(start);
         }
-        if !self.effort.adapts {
-            return;
+        if self.effort.adapts {
+            // Lets the probabilities adapt to what has been decided.
+            let after = std::mem::replace(&mut self.edges, edges);
+            let plan = std::mem::take(&mut self.plan);
+            self.record(is_first, |writer| writer.square(square, &mut plan.read_from(start)));
+            self.plan = plan;
+            // Without any loss, `after` knows nothing about the coefficients.
+            debug_assert!(is_lossless || self.edges == after);
         }
+        self.part_edges.keep(place, &self.edges);
+        if let Some(copies) = self.frame.copies {
+            let place = (square.row / SUPERBLOCK, square.column / SUPERBLOCK);
+            copies.finished.add(place, self.superblock_samples(square));
+        }
+        cost
+    }
 
-        // Lets the probabilities adapt to what has been decided.
-        let after = std::mem::replace(&mut self.edges, edges);
-        self.recording.start_superblock(&self.cdfs);
-        let mut writer = BlockWriter {
+    /// Writes a part of a superblock to the recording, so that the probabilities adapt to it.
+    fn record(&mut self, is_first: bool, write: impl FnOnce(&mut BlockWriter<Recording>)) {
+        write(&mut BlockWriter {
             frame: self.frame,
             symbols: &mut self.recording,
             cdfs: &mut self.cdfs,
@@ -411,11 +501,8 @@ impl<'a> Search<'a> {
             surroundings: self.frame.surroundings(&self.tile_rows, &self.columns, &self.blocks),
             level_room: &mut self.level_room,
             needs_filter: true,
-            needs_level_changes: true,
-        };
-        writer.square(square, &mut self.plan.read_from(start));
-        // Without any loss, `after` knows nothing about the coefficients.
-        debug_assert!(is_lossless || self.edges == after);
+            needs_level_changes: is_first,
+        });
     }
 
     /// Finds the best way to split a square. Returns its cost, or infinity if all ways cost more
@@ -645,6 +732,7 @@ impl<'a> Search<'a> {
             segment: self.quality.segment,
             inter: None,
             tx_splits: 0,
+            is_part: false,
         };
         // Images have so many levels that the bits for the segments do not matter
         if !self.frame.sequence.info.still_picture {
@@ -889,4 +977,9 @@ impl Area {
             (row * 4..(row + height) * 4).map(move |row| (plane, row, columns.clone()))
         })
     }
+}
+
+/// A range that ends where another one ends, if it is longer.
+fn until(range: Range<usize>, other: Range<usize>) -> Range<usize> {
+    range.start..range.end.min(other.end)
 }

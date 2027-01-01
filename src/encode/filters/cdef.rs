@@ -1,6 +1,7 @@
 //! Choosing the strengths of the directional filter (CDEF).
 
 use super::Filters;
+use crate::block::flag;
 use crate::encode::quality::{BIT_PRICE, WEIGHT_SIZE};
 use crate::filter::cdef::{
     add_blocks, add_primary, add_secondary, change, find_directions, mark_outside, neighbors,
@@ -130,12 +131,38 @@ impl Filters<'_> {
                 errors.extend(more);
             }
         }
+        let groups = self.join_large_blocks(&areas, &mut errors);
         let (cdef, chosen) = choose_strengths(&errors, self.effort.color_strengths);
         header.cdef = Cdef { damping: header.cdef.damping, ..cdef };
-        for (area, choice) in areas.into_iter().zip(chosen) {
-            choices[area] = choice as i8;
+        for (area, group) in areas.into_iter().zip(groups) {
+            choices[area] = chosen[group] as i8;
         }
         choices
+    }
+
+    /// Blocks with coefficients that are larger than an area have the same strengths everywhere.
+    /// Adds up the errors of their areas, and returns where to find those for each area.
+    fn join_large_blocks(&self, areas: &[(usize, usize)], errors: &mut Errors) -> Vec<usize> {
+        let mut groups = Vec::new();
+        let find_group = |&(row, column): &(usize, usize)| {
+            let block = &self.grids.blocks[(row * 16, column * 16)];
+            // Blocks start at multiples of their size.
+            let first = match block.has(flag::SKIP) {
+                true => (row, column),
+                false => (row & !(block.size.height4() / 32), column & !(block.size.width4() / 32)),
+            };
+            if first == (row, column) {
+                groups.push(first);
+            }
+            groups.iter().rposition(|&group| group == first).expect("the first area comes first")
+        };
+        let numbers: Vec<usize> = areas.iter().map(find_group).collect();
+        for errors in errors.iter_mut().flatten() {
+            let mut sums = vec![0.0; groups.len()];
+            numbers.iter().zip(&*errors).for_each(|(&group, error)| sums[group] += error);
+            *errors = sums;
+        }
+        numbers
     }
 
     /// Adds the errors for the blocks of an area.

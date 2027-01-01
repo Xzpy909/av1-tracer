@@ -5,7 +5,7 @@ use crate::grid::Grid;
 use std::ops::Range;
 use std::sync::OnceLock;
 
-/// The size of superblocks in luma samples.
+/// The size of superblocks in luma samples, or of each part of a large one.
 const SUPERBLOCK: usize = 64;
 
 /// What is needed to copy blocks.
@@ -53,20 +53,24 @@ impl Finished {
     }
 }
 
-/// The end of the superblocks in a row that a block can be copied from. `row` and `column` are the
-/// position of the superblock with the block, and `per_row` is how many there are in a row.
+/// The end of the parts of an image in a row that a block can be copied from. All positions are in
+/// units of 64 luma samples: `row` and `column` are those of the part with the block, and `per_row`
+/// is how many there are in a row. `superblock` is the size of superblocks.
 ///
-/// The specification wants copies to come from at least 4 superblocks before, in the order in
-/// which they are decoded, and not from the upper right. Also, each row is encoded only at least
-/// one superblock ahead of the one below.
+/// The specification wants copies to come from at least 4 parts before, in the order in which
+/// superblocks with 64x64 samples are decoded, and not from the upper right. Also, each row of
+/// superblocks is encoded only at least one of them ahead of the one below.
 pub(super) fn end_of_known(
     (row, column): (usize, usize),
     source_row: usize,
     per_row: usize,
+    superblock: usize,
 ) -> usize {
-    let Some(distance) = row.checked_sub(source_row) else { return 0 };
-    let ahead = if distance > 1 { distance + 1 } else { distance };
-    (distance * per_row + column).saturating_sub(4).min(column + ahead)
+    let Some(distance) = (row / superblock).checked_sub(source_row / superblock) else { return 0 };
+    let early = (distance * per_row + column).saturating_sub(4);
+    let left = (column + (4 + superblock) * distance).saturating_sub(4);
+    let ahead = if distance > 0 { distance + 1 } else { 0 };
+    early.min(left).min((column / superblock + ahead) * superblock)
 }
 
 #[cfg(test)]
@@ -76,23 +80,27 @@ mod tests {
     /// Compares with the rules of the specification for all places.
     #[test]
     fn only_known_superblocks_are_copied() {
-        let is_known = |place: (i32, i32), source: (i32, i32), per_row: i32| {
-            let distance = place.0 - source.0;
+        let is_known = |place: (i32, i32), source: (i32, i32), per_row: i32, size: i32| {
+            let distance = place.0 / size - source.0 / size;
             let is_early = source.1 < distance * per_row + place.1 - 4;
-            let is_left = source.1 < place.1 - 4 + 5 * distance;
+            let is_left = source.1 < place.1 - 4 + (4 + size) * distance;
             // When a superblock is encoded, one more is finished in the row above, and so on.
-            let is_finished = source.1 <= place.1 + distance;
+            let (own, other) = (place.1 / size, source.1 / size);
+            let is_finished = other < own || distance > 0 && other <= own + distance;
             distance >= 0 && is_early && is_left && is_finished
         };
-        for per_row in 1..15 {
+        for (per_row, size) in (1..15).flat_map(|per_row| [(per_row, 1), (per_row, 2)]) {
             for (row, column) in (0..9).flat_map(|row| (0..per_row).map(move |c| (row, c))) {
                 for source_row in 0..10 {
-                    let known =
-                        |&source: &i32| is_known((row, column), (source_row, source), per_row);
+                    let known = |&source: &i32| {
+                        is_known((row, column), (source_row, source), per_row, size)
+                    };
                     let expected = (0..per_row).filter(known).count();
                     let place = (row as usize, column as usize);
-                    let end = end_of_known(place, source_row as usize, per_row as usize);
-                    assert_eq!(end.min(per_row as usize), expected, "{place:?} of {per_row}");
+                    let [source_row, per_row, size] =
+                        [source_row, per_row, size].map(|i| i as usize);
+                    let end = end_of_known(place, source_row, per_row, size);
+                    assert_eq!(end.min(per_row), expected, "{place:?} of {per_row}");
                 }
             }
         }

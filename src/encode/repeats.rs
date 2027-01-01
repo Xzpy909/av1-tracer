@@ -67,8 +67,9 @@ pub(super) struct Repeats {
 impl Repeats {
     /// Looks for repeated parts. Gives nothing if there are only a few, because images with copies
     /// have to go without all filters.
-    pub fn find(original: &Original, threads: &Threads) -> Option<Self> {
-        Self::find_enough(original, RANGE, &MIN_SHARES, threads)
+    /// Superblocks can have 64 or 128 luma samples in each direction.
+    pub fn find(original: &Original, superblock: usize, threads: &Threads) -> Option<Self> {
+        Self::find_enough(original, superblock, RANGE, &MIN_SHARES, threads)
     }
 
     /// Looks for repeated parts of an image that is stored without any loss. Even a few are enough.
@@ -80,7 +81,8 @@ impl Repeats {
         threads: &Threads,
     ) -> Option<Self> {
         let range = speed.map_or(RANGE, lossless_range);
-        let repeats = Self::find_enough(original, range, &MIN_SHARES_LOSSLESS, threads)?;
+        let repeats =
+            Self::find_enough(original, SUPERBLOCK, range, &MIN_SHARES_LOSSLESS, threads)?;
         let cells = match speed {
             Some(_) => Cells::new(original.planes(), &original.picture.size, threads),
             None => Cells::default(),
@@ -90,6 +92,7 @@ impl Repeats {
 
     fn find_enough(
         original: &Original,
+        superblock: usize,
         range: Range,
         min_shares: &[(usize, f32); 2],
         threads: &Threads,
@@ -101,14 +104,14 @@ impl Repeats {
         for (step, min_share) in min_shares.iter().map(|&(step, share)| (step * factor, share)) {
             let costs = usual_costs(original, step, threads);
             let limit = |square| most_difference(costs[square], original.picture.bit_depth);
-            let similar = find_similar(plane, range, step, limit, threads);
-            let equal = find_equal(plane, step, threads);
+            let similar = find_similar(plane, superblock, range, step, limit, threads);
+            let equal = find_equal(plane, superblock, step, threads);
             if share_of_repeats(original, &costs, [&similar, &equal], step) < min_share {
                 return None;
             }
         }
-        let similar = find_similar(plane, range, 1, |_| i16::MAX, threads);
-        let equal = find_equal(plane, 1, threads);
+        let similar = find_similar(plane, superblock, range, 1, |_| i16::MAX, threads);
+        let equal = find_equal(plane, superblock, 1, threads);
         Some(Repeats { similar, equal, cells: Cells::default() })
     }
 
@@ -265,6 +268,7 @@ fn saved_by_copy(
 /// Their samples have to differ by less than the limit for the square.
 fn find_similar(
     plane: &SmallPlane,
+    superblock: usize,
     range: Range,
     step: usize,
     limit: impl Fn((usize, usize)) -> i16 + Sync,
@@ -276,11 +280,11 @@ fn find_similar(
     let used: Mutex<Vec<AreaRoom>> = Mutex::default();
     let found = threads.in_parallel((0..rows).collect(), |row| {
         let room = lock(&used).pop().unwrap_or_default();
-        let Some(area) = SearchArea::new(plane, range, row * size, room) else {
+        let Some(area) = SearchArea::new(plane, superblock, range, row * size, room) else {
             return vec![None; columns];
         };
         let find = |column: usize| {
-            let square = Square::new(plane, row * size, column * size);
+            let square = Square::new(plane, superblock, row * size, column * size);
             square.look_around(&area, limit((row, column)))
         };
         let places = (0..columns).map(find).collect();
@@ -315,8 +319,14 @@ const HALF: usize = SIZE / 2;
 
 impl SearchArea {
     /// Everything that is not too far above the squares in a row, if there is anything.
-    fn new(plane: &SmallPlane, (up, reach): Range, row: usize, mut room: AreaRoom) -> Option<Self> {
-        let last = (row / SUPERBLOCK * SUPERBLOCK).checked_sub(SIZE)?;
+    fn new(
+        plane: &SmallPlane,
+        superblock: usize,
+        (up, reach): Range,
+        row: usize,
+        mut room: AreaRoom,
+    ) -> Option<Self> {
+        let last = (row / superblock * superblock).checked_sub(SIZE)?;
         let rows = last.saturating_sub(up)..=last;
         // Places behind the last one are never used, but they are compared too.
         let stride = plane.width + SIZE + PLACES;
@@ -420,23 +430,27 @@ fn compare_with_vectors<S: Simd>(
 /// A square of 8x8 samples in an image.
 struct Square<'a> {
     plane: &'a SmallPlane,
+    /// The size of superblocks.
+    superblock: usize,
     row: usize,
     column: usize,
     pairs: [[u8; 2 * SIZE]; SIZE / 2],
 }
 
 impl<'a> Square<'a> {
-    fn new(plane: &'a SmallPlane, row: usize, column: usize) -> Self {
+    fn new(plane: &'a SmallPlane, superblock: usize, row: usize, column: usize) -> Self {
         let samples = plane.tail(row as isize, column as isize);
         let pairs = std::array::from_fn(|i| line_pair(&samples[i * plane.stride..], plane.stride));
-        Square { plane, row, column, pairs }
+        Square { plane, superblock, row, column, pairs }
     }
 
     /// The end of the columns that the square can be copied from, if the first row there is `y`.
     fn end(&self, y: usize) -> usize {
         let place = (self.row / SUPERBLOCK, self.column / SUPERBLOCK);
         let per_row = self.plane.width.div_ceil(SUPERBLOCK);
-        let end = end_of_known(place, (y + SIZE - 1) / SUPERBLOCK, per_row) * SUPERBLOCK;
+        let source_row = (y + SIZE - 1) / SUPERBLOCK;
+        let size = self.superblock / SUPERBLOCK;
+        let end = end_of_known(place, source_row, per_row, size) * SUPERBLOCK;
         end.min(self.plane.width)
     }
 
@@ -524,7 +538,7 @@ fn line_pair(samples: &[u8], stride: usize) -> [u8; 2 * SIZE] {
 }
 
 /// Finds a place with exactly the same samples, for one of `step` squares in each direction.
-fn find_equal(plane: &SmallPlane, step: usize, threads: &Threads) -> Places {
+fn find_equal(plane: &SmallPlane, superblock: usize, step: usize, threads: &Threads) -> Places {
     let size = SIZE * step;
     let (rows, columns) = (plane.height.div_ceil(size), plane.width.div_ceil(size));
     let mut found = Grid::new(0..rows, 0..columns, None);
@@ -544,7 +558,8 @@ fn find_equal(plane: &SmallPlane, step: usize, threads: &Threads) -> Places {
         known.add(candidates);
         for row in rows.clone().filter(|row| row / SUPERBLOCK == band) {
             for column in columns.clone() {
-                found[(row / size, column / size)] = known.find(&Square::new(plane, row, column));
+                found[(row / size, column / size)] =
+                    known.find(&Square::new(plane, superblock, row, column));
             }
         }
     }
@@ -772,7 +787,7 @@ mod tests {
             true => noise[row % 64 * 256 + column],
             false => 100,
         });
-        let repeats = Repeats::find(&original, &Threads::new(2)).unwrap();
+        let repeats = Repeats::find(&original, 64, &Threads::new(2)).unwrap();
         let place = |row: usize, column: usize| repeats.offsets((row, column), (8, 8)).last();
         assert_eq!(place(0, 64), None);
         assert_eq!(place(2 * 64, 64), Some((-2 * 64, 0)));
@@ -795,8 +810,8 @@ mod tests {
             _ => noise[(row - 64) * 400 + column] + (row + column) % 3,
         });
         let plane = &original.luma.planes[0];
-        assert!(find_equal(plane, 1, &Threads::new(2)).data().iter().all(Option::is_none));
-        let places = find_similar(plane, RANGE, 1, |_| i16::MAX, &Threads::new(2));
+        assert!(find_equal(plane, 64, 1, &Threads::new(2)).data().iter().all(Option::is_none));
+        let places = find_similar(plane, 64, RANGE, 1, |_| i16::MAX, &Threads::new(2));
         for (row, column) in (0..16).flat_map(|row| (1..48).map(move |column| (row, column))) {
             let expected = (row >= 8).then_some((-64, -5));
             assert_eq!(places[(row, column)], expected, "{row}, {column}");
@@ -829,7 +844,7 @@ mod tests {
         let original =
             image(100, 128, |row, column| 20 + noise[row * 100 + column] / (1 + column / 20));
         let plane = &original.luma.planes[0];
-        let area = SearchArea::new(plane, RANGE, 120, AreaRoom::default()).unwrap();
+        let area = SearchArea::new(plane, 64, RANGE, 120, AreaRoom::default()).unwrap();
         for (row, column) in [(0, 0), (0, 30), (17, 5), (56, 44)] {
             let line = |i: usize| plane.tail((64 + i) as isize, column as isize);
             let square = std::array::from_fn(|i| std::array::from_fn(|x| line(i)[x].into()));
@@ -892,7 +907,7 @@ mod tests {
             let start = if is_middle { 0 } else { kind * 64 * 64 };
             noise[start + row * 64 + column]
         });
-        let places = find_equal(&original.luma.planes[0], 1, &Threads::new(2));
+        let places = find_equal(&original.luma.planes[0], 64, 1, &Threads::new(2));
         let offset = |row: usize| places[(row * 8 + 3, 4 * 8 + 3)].map(|offset| offset.0);
         assert_eq!([1, 2, 4, 5].map(offset), [Some(-64), Some(-64), Some(-64), Some(-5 * 64)]);
     }
@@ -915,7 +930,7 @@ mod tests {
             image(7, 5, |row, column| 9 * row + column),
         ];
         for (i, original) in images.iter().enumerate() {
-            assert!(Repeats::find(original, &Threads::new(2)).is_none(), "image {i}");
+            assert!(Repeats::find(original, 64, &Threads::new(2)).is_none(), "image {i}");
         }
     }
 }

@@ -2,7 +2,6 @@
 
 use super::filters::UnitFilters;
 use super::frame::FrameContext;
-use super::search::SUPERBLOCK_LOG2;
 use super::symbol::SymbolSink;
 use crate::header::RestorationKind;
 use crate::tile::restoration::{Previous, WIENER_LIMITS};
@@ -21,7 +20,7 @@ impl FrameContext<'_> {
         symbols: &mut impl SymbolSink,
         cdf: &mut [u16; 3],
     ) {
-        let size = 1 << (SUPERBLOCK_LOG2 - 2);
+        let size = self.sequence.superblock_size() / 4;
         for (plane, (filters, previous)) in filters.iter().zip(previous).enumerate() {
             let restoration = &self.header.restoration[plane];
             if restoration.kind == RestorationKind::None {

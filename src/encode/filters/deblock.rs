@@ -1,7 +1,7 @@
 //! Choosing how strongly the edges between blocks are smoothed.
 
 use super::{Filters, BAND};
-use crate::block::{flag, BlockSize};
+use crate::block::flag;
 use crate::encode::quality::BIT_PRICE;
 use crate::filter::deblock::{Deblock, Edges};
 use crate::grid::Grid;
@@ -65,29 +65,33 @@ impl Filters<'_> {
         let steps = [off, 0, 1];
         const USUAL: usize = 1;
 
-        let errors = steps.map(|step| self.area_errors(header, luma, step << shift));
+        let errors = steps.map(|step| self.superblock_errors(header, luma, step << shift));
         let prices = steps.map(|a| steps.map(|b| change_price(a - b)));
-        let mut changes = Grid::new(errors[0].rows(), errors[0].columns(), [0; 4]);
+        let size = self.sequence.superblock_size() / 4;
+        let parts = size / SUPERBLOCK;
+        let [rows, columns] = [errors[0].rows(), errors[0].columns()];
+        let mut changes = Grid::new(0..rows.end * parts, 0..columns.end * parts, [0; 4]);
         let mut gain = -HEADER_BITS * BIT_PRICE;
         let tiles = [&header.tiles.row_starts, &header.tiles.column_starts];
-        let [rows, columns] = tiles.map(|starts| {
-            starts.windows(2).map(|ends| ends[0] / SUPERBLOCK..ends[1].div_ceil(SUPERBLOCK))
-        });
+        let [rows, columns] = tiles
+            .map(|starts| starts.windows(2).map(|ends| ends[0] / size..ends[1].div_ceil(size)));
         for (rows, columns) in rows.flat_map(|rows| columns.clone().map(move |c| (rows.clone(), c)))
         {
             let places = rows.flat_map(|row| columns.clone().map(move |column| (row, column)));
             let places: Vec<(usize, usize)> = places.collect();
             let costs = places.iter().map(|&place| {
-                let block = &self.grids.blocks[(place.0 * SUPERBLOCK, place.1 * SUPERBLOCK)];
+                let block = &self.grids.blocks[(place.0 * size, place.1 * size)];
                 // A block without coefficients that fills the superblock has no place for a change.
-                let is_fixed = block.size == BlockSize::B64x64 && block.has(flag::SKIP);
+                let fills = [block.size.width4(), block.size.height4()] == [size; 2];
+                let is_fixed = fills && block.has(flag::SKIP);
                 (errors.each_ref().map(|errors| errors[place]), is_fixed)
             });
             let (cost, choices) = cheapest_way(costs, USUAL, &prices);
             gain += places.iter().map(|&place| errors[USUAL][place]).sum::<f32>() - cost;
-            for (place, choice) in places.into_iter().zip(choices) {
+            for ((row, column), choice) in places.into_iter().zip(choices) {
                 let change = steps[choice] << shift;
-                changes[place] = [change, change, 0, 0];
+                let [rows, columns] = [row, column].map(|i| i * parts..(i + 1) * parts);
+                changes.fill(rows, columns, [change, change, 0, 0]);
             }
         }
         if gain > 0.0 {
@@ -103,7 +107,7 @@ impl Filters<'_> {
     }
 
     /// The errors of luma in each superblock if both levels of the frame change by a number.
-    fn area_errors(&self, header: &FrameHeader, luma: &Grid<u16>, change: i8) -> Grid<f32> {
+    fn superblock_errors(&self, header: &FrameHeader, luma: &Grid<u16>, change: i8) -> Grid<f32> {
         let mut header = header.clone();
         for level in &mut header.loop_filter.levels[..2] {
             *level = level.saturating_add_signed(change).min(MAX_LEVEL);
@@ -122,7 +126,12 @@ impl Filters<'_> {
             };
             (0..columns).map(error).collect::<Vec<f32>>()
         });
-        Grid::from_data(0..rows, 0..columns, errors.concat())
+        let parts = self.sequence.superblock_size() / 64;
+        let mut sums = Grid::new(0..rows.div_ceil(parts), 0..columns.div_ceil(parts), 0.0);
+        for (i, error) in errors.concat().into_iter().enumerate() {
+            sums[(i / columns / parts, i % columns / parts)] += error;
+        }
+        sums
     }
 
     /// Looks for a better value for some of the levels, which all have the same one. The steps

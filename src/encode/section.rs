@@ -427,7 +427,8 @@ impl Section {
         let cleaned = self.clean(0, 0, quality.base, threads);
         let original = cleaned.as_ref().unwrap_or(&self.frames[0]);
         let is_screen = self.is_screen(0, threads);
-        let repeats = if is_screen { Repeats::find(original, threads) } else { None };
+        let superblock = self.sequence.superblock_size();
+        let repeats = is_screen.then(|| Repeats::find(original, superblock, threads)).flatten();
         let header = FrameHeader {
             disable_frame_end_update_cdf: false,
             order_hint: order_hint(sequence, self.first_number),
