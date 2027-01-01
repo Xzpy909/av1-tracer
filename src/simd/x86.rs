@@ -2,7 +2,8 @@
 #![allow(unsafe_code)]
 
 use super::{
-    first, first_mut, Aligned, Floats, Ints, Mask, Rows, RowsMut, Short, Shorts, Simd, Twice,
+    first, first_mut, Aligned, BlockLines, Floats, Ints, Mask, Rows, RowsMut, Short, Shorts, Simd,
+    Twice,
 };
 use std::arch::x86_64::*;
 use std::ops::{Add, Mul, Neg, Sub};
@@ -615,7 +616,7 @@ macro_rules! instructions {
         half: $load_half:ident, $from_signed:ident, $from_unsigned:ident, $to_floats:ident,
         shorts: $load_shorts:ident, $load_rows:ident, $load_parts:ident, $sum_bytes:ident,
         narrow: $shorts_from_ints:ident, $spread:ident, $gather:ident,
-        $(look_up: $look_up:ident,)?
+        $(special: $look_up:ident, $add_up_lines:ident,)?
         repeat_bytes: $repeat_bytes:ident,
         rows: $bytes:ident, $repeat_byte:ident, $load_bytes:ident,
         bytes: $block:ty, $load_block:ident, $find_closest:ident,
@@ -631,6 +632,18 @@ macro_rules! instructions {
                 #[inline(always)]
                 fn look_up(self, table: &[u8; 257], places: $shorts) -> $shorts {
                     $look_up(table, places)
+                }
+
+                const ADDS_UP_LINES: bool = true;
+
+                #[inline(always)]
+                fn add_up_lines<T: Short, const N: usize>(
+                    self,
+                    block: Rows<T, 8>,
+                    shift: u32,
+                    lines: &[BlockLines; N],
+                ) -> [$ints; N] {
+                    $add_up_lines(block, shift, lines)
                 }
             )?
             type Floats = $floats;
@@ -858,7 +871,7 @@ instructions! {
         half: _mm256_loadu_si256, _mm512_cvtepi16_epi32, _mm512_cvtepu16_epi32, _mm512_cvtepi32_ps,
         shorts: load_shorts32, load_rows32, load_parts32, sum_bytes32,
         narrow: shorts32_from_ints, spread32, gather32,
-        look_up: look_up32,
+        special: look_up32, add_up_lines32,
         repeat_bytes: repeat_bytes32,
         rows: Bytes64, repeat64, load64,
         bytes: [__m256i; 4], load_block32, find_closest32,
@@ -1215,6 +1228,49 @@ fn look_up32(table: &[u8; 257], places: Shorts32) -> Shorts32 {
         let high = _mm512_permutex2var_epi8(load(&parts[2]), places, load(&parts[3]));
         Shorts32(_mm512_mask_blend_epi8(_mm512_movepi8_mask(places), low, high))
     })
+}
+
+/// See [`Simd::add_up_lines`]. An instruction moves any bytes, and another one adds up 4 products.
+#[inline(always)]
+fn add_up_lines32<T: Short, const N: usize>(
+    block: Rows<T, 8>,
+    shift: u32,
+    lines: &[BlockLines; N],
+) -> [Ints16; N] {
+    let samples = if T::IS_BYTE {
+        let mut pairs = [run!(_mm_setzero_si128()); 4];
+        for (i, pair) in pairs.iter_mut().enumerate() {
+            let (above, below) = (block.row(2 * i).as_ptr(), block.row(2 * i + 1).as_ptr());
+            *pair = run! {
+                let (above, below) =
+                    (_mm_loadl_epi64(above.cast()), _mm_loadl_epi64(below.cast()));
+                _mm_unpacklo_epi64(above, below)
+            };
+        }
+        let [a, b, c, d] = pairs;
+        join16(join8(Shorts8(a), Shorts8(b)), join8(Shorts8(c), Shorts8(d))).0
+    } else {
+        let above = load_parts32(&[block.row(0), block.row(1), block.row(2), block.row(3)]);
+        let below = load_parts32(&[block.row(4), block.row(5), block.row(6), block.row(7)]);
+        let (above, below) = (above.shift_right_unsigned(shift), below.shift_right_unsigned(shift));
+        // The result has rows from both halves in turns.
+        run! {
+            let rows = _mm512_packus_epi16(above.0, below.0);
+            _mm512_permutexvar_epi64(_mm512_set_epi64(7, 5, 3, 1, 6, 4, 2, 0), rows)
+        }
+    };
+    let mut sums = [Ints16(samples); N];
+    for (sums, lines) in sums.iter_mut().zip(lines) {
+        sums.0 = run!(_mm512_loadu_si512(lines.start.as_ptr().cast()));
+        for i in 0..2 {
+            sums.0 = run! {
+                let places = _mm512_loadu_si512(lines.places[i].as_ptr().cast());
+                let exists = _mm512_loadu_si512(lines.exists[i].as_ptr().cast());
+                _mm512_dpbusd_epi32(sums.0, _mm512_permutexvar_epi8(places, samples), exists)
+            };
+        }
+    }
+    sums
 }
 
 /// See [`Shorts::join_halves`].

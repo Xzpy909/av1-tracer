@@ -170,9 +170,15 @@ impl UnitSearch<'_> {
     /// Runs the filters in a band. Returns the samples, and by how much each part gets better.
     fn restore_band(&self, (plane, rows): Band) -> (Grid<u16>, Vec<f32>) {
         let (deblocked, samples) = (&self.deblocked[plane], &self.samples[plane]);
-        let mut restored = Grid::new(rows.clone(), samples.columns(), 0);
-        let units = &self.units[plane];
-        units.restore(deblocked, samples, &mut restored.view_mut(), &mut Buffers::default());
+        // The filters change a copy, and look at some rows more.
+        let more_rows =
+            rows.start.saturating_sub(REACH)..(rows.end + REACH).min(samples.rows().end);
+        let mut restored = Grid::new(more_rows.clone(), samples.columns(), 0);
+        for row in more_rows {
+            restored.copy_row(samples, row, samples.columns());
+        }
+        let (units, output) = (&self.units[plane], &mut restored.view_mut());
+        units.restore(deblocked, output, rows.clone(), &mut Buffers::default());
         let gain = |part: Part| {
             let error = |samples: &Grid<u16>| {
                 let (rows, columns) = (part.rows.clone(), part.columns.clone());

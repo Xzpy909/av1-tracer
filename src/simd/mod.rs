@@ -64,6 +64,8 @@ pub(crate) trait Simd: Copy {
     const IS_PORTABLE: bool;
     /// Whether there is [`look_up`](Self::look_up).
     const CAN_LOOK_UP: bool = false;
+    /// Whether there are instructions for [`add_up_lines`](Self::add_up_lines).
+    const ADDS_UP_LINES: bool = false;
     type Floats: Floats<Ints = Self::Ints>;
     type Ints: Ints<Shorts = Self::Shorts, Mask = Self::Mask>;
     type Shorts: Shorts<Ints = Self::Ints>;
@@ -153,6 +155,17 @@ pub(crate) trait Simd: Copy {
         panic!("there is no instruction for this");
     }
 
+    /// Adds up samples of a block along lines. They are divided by a power of two before, so that a
+    /// byte has room for them, and 128 is taken away from each.
+    fn add_up_lines<T: Short, const N: usize>(
+        self,
+        _block: Rows<T, 8>,
+        _shift: u32,
+        _lines: &[BlockLines; N],
+    ) -> [Self::Ints; N] {
+        panic!("there is no instruction for this");
+    }
+
     fn load_block(self, rows: Rows<u8, 8>) -> Self::Block;
     /// Compares a block with 8 others, which start next to each other. Returns the lowest sum of a
     /// price and the absolute differences, and the first place that has it. Sums do not get larger
@@ -180,6 +193,32 @@ pub(crate) trait Simd: Copy {
         others: [Rows<u8, W>; 4],
         height: usize,
     ) -> [u32; 4];
+}
+
+/// Up to 16 lines through a block of 8x8 samples, for [`Simd::add_up_lines`].
+pub(crate) struct BlockLines {
+    /// Where the first 4 samples of each line are in the block, and the other ones. The last array
+    /// has 1 for those that exist, and 0 for the others.
+    places: [[u8; 64]; 2],
+    exists: [[i8; 64]; 2],
+    /// -128 for each sample
+    start: [i32; 16],
+}
+
+impl BlockLines {
+    /// Makes lines that have no samples yet.
+    pub const EMPTY: Self =
+        BlockLines { places: [[0; 64]; 2], exists: [[0; 64]; 2], start: [0; 16] };
+
+    /// Adds a sample to a line. Returns how many it has then.
+    pub const fn add(&mut self, line: usize, (row, column): (usize, usize)) -> i32 {
+        let count = (-self.start[line] / 128) as usize;
+        let i = 4 * line + count % 4;
+        self.places[count / 4][i] = (8 * row + column) as u8;
+        self.exists[count / 4][i] = 1;
+        self.start[line] -= 128;
+        count as i32 + 1
+    }
 }
 
 /// `Simd::LANES` floating point numbers.

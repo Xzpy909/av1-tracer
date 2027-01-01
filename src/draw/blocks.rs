@@ -95,6 +95,8 @@ impl<'a, T: Sample> Painter<'a, T> {
         let mut warp_samples = plan.warp_samples.iter();
         let mut level_changes = plan.level_changes.iter();
         let mut is_first = true;
+        // The first block of the superblock that is not marked as known yet
+        let mut unmarked = 0;
         let (deblock, header) = (&self.drawing.filters.deblock, &self.drawing.header);
         let mut changes = [0; 4];
         self.region.add_choices(&plan.cdef);
@@ -110,6 +112,7 @@ impl<'a, T: Sample> Painter<'a, T> {
                 }
                 is_first = false;
                 self.known.start(superblock, size, (self.rows.end, self.columns.end));
+                unmarked = i;
                 changes = level_changes.next().copied().unwrap_or_default();
             }
             if deblock.is_used() {
@@ -126,15 +129,15 @@ impl<'a, T: Sample> Painter<'a, T> {
                 self.region.blocks.add((row, column), block.info.size);
             }
 
-            if block.info.has(flag::INTER) {
+            let is_inter = block.info.has(flag::INTER);
+            if !is_inter || block.inter_intra.is_some() {
+                // Only few blocks of inter frames are predicted from others around them.
+                plan.blocks[unmarked..i].iter().for_each(|block| self.mark_known(block));
+                unmarked = if is_inter { i } else { i + 1 };
+            }
+            if is_inter {
                 let overlaps = take(&mut overlaps, usize::from(block.overlaps));
                 self.predict_inter(&plan.blocks[..=i], overlaps, &mut warp_samples);
-                for plane in 0..if block.has_chroma { 3 } else { 1 } {
-                    let (shift_x, shift_y) = self.drawing.shifts(plane);
-                    let size = if plane > 0 { block.uv_size } else { block.info.size };
-                    let place = (row >> shift_y, column >> shift_x);
-                    self.known.mark(plane, place, (size.width4(), size.height4()));
-                }
             }
             let mut palettes = None;
             if block.info.palette_sizes() != [0; 2] {
@@ -145,7 +148,7 @@ impl<'a, T: Sample> Painter<'a, T> {
             for transform in take(&mut transforms, usize::from(block.transforms)) {
                 let (plane, size) = (usize::from(transform.plane), transform.size);
                 let place = (usize::from(transform.row), usize::from(transform.column));
-                if !block.info.has(flag::INTER) {
+                if !is_inter {
                     self.predict_transform(block, plane, place, size, palettes.as_ref());
                     self.known.mark(plane, place, (size.width4(), size.height4()));
                 }
@@ -158,6 +161,17 @@ impl<'a, T: Sample> Painter<'a, T> {
             }
         }
         self.finish_superblock(size);
+    }
+
+    /// Allows predicting others from all planes of a block.
+    fn mark_known(&mut self, block: &PlannedBlock) {
+        let (row, column) = block.place();
+        for plane in 0..if block.has_chroma { 3 } else { 1 } {
+            let (shift_x, shift_y) = self.drawing.shifts(plane);
+            let size = if plane > 0 { block.uv_size } else { block.info.size };
+            let place = (row >> shift_y, column >> shift_x);
+            self.known.mark(plane, place, (size.width4(), size.height4()));
+        }
     }
 
     /// Lets the row below use the last line of a superblock.

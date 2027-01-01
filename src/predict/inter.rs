@@ -530,7 +530,11 @@ pub(crate) fn predict<T: Sample, R: Rounding>(
         predict(source, &motion, bit_depth, buffers, rounding, &mut larger, larger_width);
         let rows = larger.chunks_exact(larger_width).take(height);
         for (output, samples) in output.chunks_mut(stride).zip(rows) {
-            output[..width].copy_from_slice(&samples[..width]);
+            match width {
+                // The compiler does not need to call a function for this.
+                2 => output[..2].copy_from_slice(&samples[..2]),
+                _ => output[..width].copy_from_slice(&samples[..width]),
+            }
         }
         return;
     }

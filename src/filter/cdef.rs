@@ -6,8 +6,8 @@ use crate::grid::Grid;
 use crate::header::{CdefStrength, FrameHeader, FrameSize, SequenceHeader};
 use crate::sample::Sample;
 use crate::simd::{
-    arrange, dispatch, Bytes, Distances, Ints, LinesAround, LinesMut, Offset, Rows, RowsMut, Short,
-    Shorts, Simd, Strip, StripMut, Surroundings,
+    arrange, dispatch, BlockLines, Bytes, Distances, Ints, LinesAround, LinesMut, Offset, Rows,
+    RowsMut, Short, Shorts, Simd, Strip, StripMut, Surroundings,
 };
 use std::hint::black_box;
 use std::ops::{Add, DerefMut, Range, Sub};
@@ -306,11 +306,93 @@ fn find_best_directions<S: Simd, T: Sample>(
 /// the middle, the more similar the samples on each line are.
 #[inline(always)]
 fn compare_directions<S: Simd, T: Sample>(simd: S, samples: Rows<T, 8>, shift: u8) -> [i32; 8] {
-    if !S::IS_PORTABLE {
+    if S::ADDS_UP_LINES {
+        compare_lines(simd, samples, shift)
+    } else if !S::IS_PORTABLE {
         compare_with_vectors(simd, samples, shift)
     } else {
         compare_in_memory(samples, shift)
     }
+}
+
+/// The number of the line that a sample lies on, for each direction.
+const fn line_through(direction: usize, (y, x): (usize, usize)) -> usize {
+    match direction {
+        0 => y + x,
+        1 => y + x / 2,
+        2 => y,
+        3 => 3 + y - x / 2,
+        4 => 7 + y - x,
+        5 => 3 - y / 2 + x,
+        6 => x,
+        _ => y / 2 + x,
+    }
+}
+
+/// The lines for [`compare_lines`], in groups of 16, and the factors for the squares of their sums.
+const LINES: ([BlockLines; 6], [[i32; 16]; 3]) = {
+    /// The direction of each 4 lines in a group, and which pair of them is the first. A pair has the
+    /// same number of samples on both lines, because these have the same distance from the middle.
+    const PARTS: [[(usize, usize); 4]; 6] = [
+        [(1, 0), (3, 0), (5, 0), (7, 0)],
+        [(0, 0), (4, 0), (0, 2), (4, 2)],
+        [(1, 4), (3, 4), (5, 4), (7, 4)],
+        [(1, 2), (3, 2), (5, 2), (7, 2)],
+        [(0, 4), (4, 4), (0, 6), (4, 6)],
+        [(2, 0), (6, 0), (2, 2), (6, 2)],
+    ];
+    let (mut groups, mut factors) = ([const { BlockLines::EMPTY }; 6], [[0; 16]; 3]);
+    let mut i = 0;
+    while i < 6 * 4 * 4 {
+        let (group, part) = (i / 16, i / 4 % 4);
+        let (direction, pair) = PARTS[group][part];
+        let last = match direction {
+            0 | 4 => 14,
+            2 | 6 => 7,
+            _ => 10,
+        };
+        let pair = pair + i % 4 / 2;
+        let line = if i % 2 == 0 { pair } else { last - pair };
+        let mut place = 0;
+        // The line in the middle can be alone.
+        while place < 64 && (i % 2 == 0 || line != pair) {
+            let sample = (place / 8, place % 8);
+            if line_through(direction, sample) == line {
+                let count = groups[group].add(i % 16, sample);
+                factors[group % 3][part * 4 + group / 3 * 2 + i % 4 / 2] = 840 / count;
+            }
+            place += 1;
+        }
+        i += 1;
+    }
+    (groups, factors)
+};
+
+/// Lets one instruction move all samples of 16 lines next to each other, and another one add them
+/// up. `LINES` has their order.
+#[inline(always)]
+fn compare_lines<S: Simd, T: Sample>(simd: S, samples: Rows<T, 8>, shift: u8) -> [i32; 8] {
+    const { assert!(S::LANES == 16 || !S::ADDS_UP_LINES) };
+    let sums = simd.add_up_lines(samples, shift.into(), &LINES.0);
+    let mut squares = [simd.ints(0); 3];
+    for (i, squares) in squares.iter_mut().enumerate() {
+        // Each part with 128 bits has two pairs of lines from both groups.
+        let sums = sums[i].pack(sums[i + 3]);
+        *squares = sums.multiply_pairs(sums) * simd.load_ints(&LINES.1[i]);
+    }
+    let [a, b, c] = squares;
+    let mut costs = [0; 16];
+    a.add_neighbors(b).add_neighbors(c).store(&mut costs);
+    [
+        costs[1] + costs[9],
+        costs[0] + costs[2],
+        costs[3] + costs[11],
+        costs[4] + costs[6],
+        costs[5] + costs[13],
+        costs[8] + costs[10],
+        costs[7] + costs[15],
+        costs[12] + costs[14],
+    ]
 }
 
 #[inline(always)]
