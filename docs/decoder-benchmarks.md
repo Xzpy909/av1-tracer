@@ -10,8 +10,8 @@ All five decoders give exactly the same samples for all of these videos.
 The comparison is older than some changes to av1-tracer, which are described below: those for
 [several threads](#several-threads-since-then), and those for
 [every thread](#every-thread-since-then). With them, it is faster than these tables say, most of all
-on four threads. In the [latest measurement](#reading-the-data), dav1d is 1.5 times as fast on one
-thread, and 1.1 times on four.
+on four threads. In the [latest measurement](#making-the-samples), dav1d is 1.24 times as fast on one
+thread, and 1.07 times on four.
 
 ## Comparison with other decoders
 
@@ -238,6 +238,39 @@ threads it is 1.13 times as fast, instead of 1.50 times.
 
 Reading is still the slowest part on four threads for the videos with 8 bits and no tiles, and for the
 one with a lot of detail. The others with 10 bits now wait for the threads that work on the samples.
+
+### Making the samples
+
+On one thread, most of the time still went into the samples. In January 2027, these steps became
+faster:
+
+- **Prediction from other frames:** The filters work on several rows at once, the second prediction of
+  an average is mixed right away, and the samples for the next block are loaded early.
+- **Transforms:** They use 16-bit numbers where these are enough, skip the steps for coefficients that
+  are not there, and add their results right to the samples.
+- **Edges of blocks:** The search for them works on whole rows of blocks at once, and the filter on 16
+  lines. Each of these has its own strength.
+- **Film grain:** All of it uses vectors now. This step is faster than in dav1d.
+
+These are the times of the same videos on another server with an Intel Xeon and AVX-512, again as the
+median of 3 runs on one thread, and of 5 runs on four. Version 0.3.0 has neither these changes nor
+those to reading:
+
+| Video | 1 thread, 0.3.0 | Now | dav1d | 4 threads, 0.3.0 | Now | dav1d |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Sports, SVT-AV1, 8 bits | 883 ms | 614 ms | 456 ms | 419 ms | 259 ms | 237 ms |
+| Baseball, SVT-AV1, 8 bits | 1910 ms | 1344 ms | 1047 ms | 814 ms | 520 ms | 518 ms |
+| Animated graphics, libaom, 8 bits | 2414 ms | 1677 ms | 1339 ms | 1213 ms | 822 ms | 670 ms |
+| Game, libaom, 8 bits | 1465 ms | 1017 ms | 852 ms | 965 ms | 632 ms | 506 ms |
+| The same with 4 tiles | 1463 ms | 1040 ms | 848 ms | 441 ms | 315 ms | 255 ms |
+| HDR, SVT-AV1, 10 bits | 898 ms | 677 ms | 490 ms | 299 ms | 223 ms | 243 ms |
+| Vlog, film grain, SVT-AV1, 10 bits | 2033 ms | 1257 ms | 1059 ms | 640 ms | 423 ms | 482 ms |
+| A lot of detail, SVT-AV1, 10 bits | 6492 ms | 4389 ms | 3843 ms | 4305 ms | 2778 ms | 2232 ms |
+| Sports, 3840x2160, SVT-AV1, 10 bits | 4223 ms | 2929 ms | 2479 ms | 1250 ms | 876 ms | 1099 ms |
+| The same with 4 tiles | 4170 ms | 2895 ms | 2441 ms | 1112 ms | 802 ms | 703 ms |
+
+On average, videos are 1.44 times as fast as with version 0.3.0 on one thread, and 1.48 times on four.
+dav1d 1.6.0 is 1.24 times as fast on one thread, and 1.07 times on four.
 
 ## Older numbers from a desktop computer
 
