@@ -131,7 +131,7 @@ impl Search<'_> {
             size,
         );
         let samples = &self.original.planes()[0];
-        let rows = samples.tail(row * SIZE, column * SIZE).chunks(samples.stride());
+        let rows = samples.tail(area.row, area.column).chunks(samples.stride());
         let rows = rows.zip(predicted.chunks_exact(size));
         let error: f32 = rows.map(|(a, b)| squared_error(&a[..size], b) as f32).sum();
         // The filters between samples also remove some noise, so the error is smaller there even if

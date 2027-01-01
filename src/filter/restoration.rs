@@ -72,29 +72,31 @@ impl Units {
             .then(|| Units { filters: Grid::from_data(units, columns, filters.to_vec()), ..*self })
     }
 
-    /// Filters a band of the plane. The samples around a stripe are taken from `deblocked`, a
-    /// version of the frame before the directional filter.
+    /// Filters some rows of the plane in place. This needs up to `REACH` more rows on each side if they
+    /// belong to the same stripe. Those of other stripes are taken from `deblocked`, a version of
+    /// the frame before the directional filter.
     pub fn restore<T: Sample>(
         &self,
         deblocked: &Grid<T>,
-        band: &mut GridMut<T>,
+        samples: &mut GridMut<T>,
+        rows: Range<usize>,
         buffers: &mut Buffers,
     ) {
         let mut last = None;
-        for part in self.parts(band.rows()) {
+        for part in self.parts(rows) {
             let Some(filter) = self.filters[part.unit] else { continue };
             // The part to the left has changed if it was filtered, but the buffer still has its
             // samples.
             let is_left =
                 |last: &Part| last.rows == part.rows && last.columns.end == part.columns.start;
             let edge = last.filter(is_left).map(|last| buffers.last_columns(&last));
-            self.load(&part, deblocked, band, buffers);
+            self.load(&part, deblocked, samples, buffers);
             for (line, edge) in buffers.input.chunks_exact_mut(STRIDE).zip(edge.iter().flatten()) {
                 line[..REACH].copy_from_slice(edge);
             }
-            let stride = band.stride();
-            let samples = band.tail_mut(part.rows.start, part.columns.start);
-            buffers.filter(self.area(&part), filter, samples, stride);
+            let stride = samples.stride();
+            let output = samples.tail_mut(part.rows.start, part.columns.start);
+            buffers.filter(self.area(&part), filter, output, stride);
             last = Some(part);
         }
     }
@@ -625,6 +627,52 @@ mod tests {
     fn wiener_matches_formula() {
         for bit_depth in [8, 10, 12] {
             with_all_vectors!(check_wiener(bit_depth));
+        }
+    }
+
+    /// The units next to each other get the samples from before the filter, although all of them are
+    /// in the same memory.
+    #[test]
+    fn units_do_not_affect_others() {
+        let mut random = Random::new(2);
+        let (width, height, size) = (150, 140, 32);
+        for shift_y in [0, 1] {
+            let mut filters = Grid::new(0..4, 0..5, None);
+            for filter in filters.data_mut() {
+                *filter = match random.below(3) {
+                    0 => None,
+                    1 => Some(RestorationFilter::Wiener([[3, -7, 15]; 2])),
+                    _ => Some(RestorationFilter::SelfGuided(random.below(16) as u8, [-32, 31])),
+                };
+            }
+            let units = Units { filters, rows: 4, size, width, height, shift_y, bit_depth: 10 };
+            let mut picture = || {
+                let samples: Vec<u16> =
+                    (0..width * height).map(|_| random.below(1024) as u16).collect();
+                Grid::from_data(0..height, 0..width, samples)
+            };
+            let (deblocked, samples) = (picture(), picture());
+
+            let mut buffers = Buffers::default();
+            let mut expected = samples.clone();
+            for part in units.parts(0..height) {
+                let Some(filter) = units.filters[part.unit] else { continue };
+                units.load(&part, &deblocked, &samples, &mut buffers);
+                let output = expected.tail_mut(part.rows.start, part.columns.start);
+                buffers.filter(units.area(&part), filter, output, width);
+            }
+            // Most of these do not start with a stripe.
+            for count in [height, 40] {
+                for start in (0..height).step_by(count) {
+                    let rows = start..(start + count).min(height);
+                    let mut result = samples.clone();
+                    units.restore(&deblocked, &mut result.view_mut(), rows.clone(), &mut buffers);
+                    for row in 0..height {
+                        let expected = if rows.contains(&row) { &expected } else { &samples };
+                        assert_eq!(result.row(row, 0..width), expected.row(row, 0..width));
+                    }
+                }
+            }
         }
     }
 }

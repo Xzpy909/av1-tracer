@@ -62,6 +62,7 @@ impl<'a, T, const W: usize> Rows<'a, T, W> {
     }
 
     /// The first row of each pair, and the second one. A last row that is alone is left out.
+    #[cfg(any(test, target_arch = "x86_64"))]
     #[inline(always)]
     pub fn pairs(self) -> [Self; 2] {
         // These are some of the same rows, so they are in the array too.

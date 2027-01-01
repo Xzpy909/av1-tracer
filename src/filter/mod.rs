@@ -138,7 +138,7 @@ pub(crate) fn finish_band<T: Sample>(
         }
         if let Some(units) = units {
             let deblocked = wide_deblocked.as_ref().unwrap_or(deblocked);
-            units.restore(deblocked, output, &mut buffers.restoration);
+            units.restore(deblocked, output, rows, &mut buffers.restoration);
         }
         wide_deblocked.into_iter().for_each(|grid| buffers.keep(grid));
     }
