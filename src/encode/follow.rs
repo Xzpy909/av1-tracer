@@ -126,9 +126,17 @@ impl Search<'_> {
             filters: [SHARP; 2],
         };
         let picture = &self.other.picture;
-        let (source, rounding) = (Source::new(picture, 0), ToSamples::new(picture.bit_depth));
+        let (mut source, rounding) = (Source::new(picture, 0), ToSamples::new(picture.bit_depth));
         let predicted = &mut self.predicted[..size * size];
-        predict(&source, &motion, picture.bit_depth, &mut self.buffers, rounding, predicted, size);
+        predict(
+            &mut source,
+            &motion,
+            picture.bit_depth,
+            &mut self.buffers,
+            rounding,
+            predicted,
+            size,
+        );
         let samples = &self.original.planes()[0];
         let rows = samples.tail(row * SIZE, column * SIZE).chunks(samples.stride());
         let rows = rows.zip(predicted.chunks_exact(size));

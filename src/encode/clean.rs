@@ -230,8 +230,8 @@ impl Cleaner<'_> {
             filters: [SHARP; 2],
         };
         let bit_depth = other.picture.bit_depth;
-        let source = Source::new(&other.picture, plane);
-        predict(&source, &motion, bit_depth, buffers, ToSamples::new(bit_depth), output, width);
+        let mut source = Source::new(&other.picture, plane);
+        predict(&mut source, &motion, bit_depth, buffers, ToSamples::new(bit_depth), output, width);
     }
 
     /// Adds the samples of a block from another frame. They count less where they are different.

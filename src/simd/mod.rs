@@ -22,6 +22,8 @@ pub(crate) use rows::{
 use std::ops::{Add, Deref, DerefMut, Mul, Neg, Sub};
 #[cfg(target_arch = "x86_64")]
 pub(crate) use twice::Twice;
+#[cfg(all(test, target_arch = "x86_64"))]
+pub(crate) use x86::with_each_level;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use x86::{Level, Xmm, Ymm, Zmm};
 
@@ -45,6 +47,8 @@ pub fn vector_instructions() -> Option<&'static str> {
 pub(crate) trait Simd: Copy {
     /// The number of 32-bit numbers in a vector.
     const LANES: usize;
+    /// Whether numbers that do not fit into a byte become 0 or 255 if they are stored as bytes.
+    const LIMITS_BYTES: bool;
     /// Whether [`Shorts::arrange`] is fast.
     const CAN_ARRANGE: bool;
     type Floats: Floats<Ints = Self::Ints>;
@@ -88,12 +92,17 @@ pub(crate) trait Simd: Copy {
     /// the others are zero.
     fn load_shorts<T: Short, const N: usize>(self, values: &[T]) -> Self::Shorts;
     /// Multiplies `N` bytes next to each other with factors, and adds up the products. The first result
-    /// is for the first byte and those after it, the second one starts a byte later, and so on. `N`
-    /// is 4, 6 or 8. The factors have 8 bits and are in pairs, whose second one is in the upper bits.
-    /// No sum may need more than 16 bits, not even with only some of the products.
-    fn sum_bytes<T: Short, const N: usize>(
+    /// is for the first byte of a row and those after it, the second one starts a byte later, and so
+    /// on. Each row has `W` results, and the vector has as many rows as there is room for, or one.
+    /// `y` is the first of them.
+    ///
+    /// `W` is at least 4, and `C` is `W + 4` or, if `W` is larger, `W + 8`. `N` is 4, 6 or 8, but only
+    /// 4 if `W` is. The factors have 8 bits and are in pairs, whose second one is in the upper bits. No
+    /// sum may need more than 16 bits, not even with only some of the products.
+    fn sum_bytes<T: Short, const W: usize, const C: usize, const N: usize>(
         self,
-        bytes: &[T],
+        rows: Rows<T, C>,
+        y: usize,
         factors: &[Self::Shorts; 4],
     ) -> Self::Shorts;
     /// Repeats a number.
@@ -242,6 +251,8 @@ pub(crate) trait Shorts: Copy + Add<Output = Self> + Sub<Output = Self> {
         y: usize,
     );
     fn clamp(self, lowest: i16, highest: i16) -> Self;
+    /// Adds numbers. If a sum needs more than 16 bits, the result is the closest number that does not.
+    fn add_and_limit(self, other: Self) -> Self;
     /// Divides by a power of two, and rounds down.
     fn shift_right(self, bits: u32) -> Self;
     /// The same for numbers from 0 to 65535.
@@ -265,6 +276,9 @@ pub(crate) trait Shorts: Copy + Add<Output = Self> + Sub<Output = Self> {
     fn replace(self, mask: Self, other: Self) -> Self;
     /// Whether all numbers are zero.
     fn is_zero(self) -> bool;
+    /// Leaves out the first numbers, and adds as many of the first ones of another vector at the end.
+    /// `count` is the number of them divided by 4.
+    fn slide(self, count: usize, next: Self) -> Self;
     /// Takes numbers from both vectors in turns. The first result has the first 4 of each part, and
     /// the second the last 4.
     fn interleave(self, other: Self) -> [Self; 2];
@@ -464,6 +478,32 @@ macro_rules! dispatch {
 }
 pub(crate) use dispatch;
 
+/// Asks the processor to load a block of values that will be needed soon. It does this on the side.
+#[inline(always)]
+#[allow(unsafe_code)]
+pub(crate) fn load_early<T>(values: &[T], stride: usize, rows: usize, columns: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+        let start = values.as_ptr().cast::<i8>();
+        let (stride, size) = (stride * size_of::<T>(), columns * size_of::<T>());
+        // SAFETY: This works with every address.
+        let load = |place: usize| unsafe { _mm_prefetch::<_MM_HINT_T0>(start.wrapping_add(place)) };
+        // The processor loads 64 bytes at once.
+        for y in 0..rows {
+            load(y * stride);
+            load(y * stride + size - 1);
+        }
+        for x in (64..size - 1).step_by(64) {
+            for y in 0..rows {
+                load(y * stride + x);
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (values, stride, rows, columns);
+}
+
 /// Calls a function with everything that this processor has, and with the portable vectors.
 #[cfg(test)]
 macro_rules! with_all_vectors {
@@ -493,3 +533,8 @@ macro_rules! with_all_vectors {
 }
 #[cfg(test)]
 pub(crate) use with_all_vectors;
+
+#[cfg(all(test, not(target_arch = "x86_64")))]
+pub(crate) fn with_each_level(mut test: impl FnMut()) {
+    test();
+}

@@ -1,11 +1,12 @@
 //! Predicting blocks and adding what the transforms give.
 
-use super::inter::Predictions;
+use super::inter::{Predictions, Sources};
 use super::Drawing;
 use crate::block::{flag, mode, neighbors, BlockInfo, TxSize};
 use crate::filter::deblock::Edges;
 use crate::grid::Grid;
 use crate::predict::cfl::{luma_end, LumaChanges};
+use crate::predict::inter::Source;
 use crate::predict::intra::{EdgeFilter, IntraMode, IntraPredictor};
 use crate::predict::known::KnownParts;
 use crate::sample::Sample;
@@ -23,6 +24,7 @@ pub(super) struct Painter<'a, T> {
     pub index: usize,
     pub planes: &'a mut [Grid<T>],
     pub predictions: &'a mut Predictions<T>,
+    pub sources: Sources<'a, T>,
     coefficients: &'a mut Coefficients,
     /// What the filter needs to know about the blocks.
     edges: &'a mut Edges,
@@ -63,6 +65,10 @@ impl<'a, T: Sample> Painter<'a, T> {
             index,
             planes,
             predictions,
+            sources: std::array::from_fn(|i| {
+                let picture = drawing.references[i].as_deref()?;
+                Some([0, 1, 2].map(|plane| Source::new(picture, plane)))
+            }),
             coefficients,
             edges,
             rows: 0..0,
@@ -86,7 +92,10 @@ impl<'a, T: Sample> Painter<'a, T> {
         let deblock = &self.drawing.filters.deblock;
         let has_edges = deblock.is_used();
         let frame = self.drawing.coded();
-        for block in &plan.blocks {
+        for (i, block) in plan.blocks.iter().enumerate() {
+            if let Some(next) = plan.blocks.get(i + 1).filter(|next| next.info.has(flag::INTER)) {
+                self.load_early(next);
+            }
             if has_edges {
                 let rows = block.row..block.row + block.info.size.height4();
                 let sizes = (&block.info, block.tx_size);

@@ -53,6 +53,14 @@ impl<'a, T, const W: usize> Rows<'a, T, W> {
         Rows { starts: [values.as_ptr()], stride, height, values: PhantomData }
     }
 
+    /// Some columns of the block.
+    #[inline(always)]
+    pub fn columns<const C: usize>(self, start: usize) -> Rows<'a, T, C> {
+        assert!(C <= W && start <= W - C);
+        let Rows { starts: [first], stride, height, .. } = self;
+        Rows { starts: [first.wrapping_add(start)], stride, height, values: PhantomData }
+    }
+
     /// The first row of each pair, and the second one. A last row that is alone is left out.
     #[inline(always)]
     pub fn pairs(self) -> [Self; 2] {
@@ -106,6 +114,21 @@ impl<T, const W: usize, const BLOCKS: usize> RowsMut<'_, T, W, BLOCKS> {
         // SAFETY: `new` checked that all rows are in their array. There cannot be a reference
         // to another row, because that would still borrow `self`.
         unsafe { &mut *find_row!(self, y).cast() }
+    }
+}
+
+#[allow(unsafe_code)]
+impl<T, const W: usize> RowsMut<'_, T, W> {
+    /// Several rows as one, if there is no gap between them.
+    #[inline(always)]
+    pub fn joined<const L: usize>(&mut self, y: usize) -> Option<&mut [T; L]> {
+        if self.stride != W {
+            return None;
+        }
+        assert!(L % W == 0 && y < self.height && L / W <= self.height - y);
+        // SAFETY: `new` checked that all rows are in the array, and there is nothing else between
+        // them. There cannot be a reference to any of them, because that would still borrow `self`.
+        Some(unsafe { &mut *self.starts[0].add(y * W).cast() })
     }
 }
 

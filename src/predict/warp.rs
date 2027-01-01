@@ -1,6 +1,6 @@
 //! Prediction of blocks that are rotated, scaled or sheared.
 
-use super::inter::{first_shift, Rounding, Source};
+use super::inter::{first_shift, Limit, Source};
 use crate::block::Mv;
 use crate::header::WARP_PRECISION;
 use crate::sample::Sample;
@@ -146,9 +146,9 @@ impl Warp {
 
     /// Predicts a block, whose position and size are given in samples of the plane.
     #[allow(clippy::too_many_arguments)]
-    pub fn predict<T: Sample, R: Rounding>(
+    pub fn predict<T: Sample, R: Limit>(
         &self,
-        source: &Source,
+        source: &mut Source<T>,
         (row, column): (usize, usize),
         (width, height): (usize, usize),
         (shift_x, shift_y): (usize, usize),
@@ -171,9 +171,9 @@ impl Warp {
 
     /// Predicts 8x8 samples.
     #[allow(clippy::too_many_arguments)]
-    fn predict_part<T: Sample, R: Rounding>(
+    fn predict_part<T: Sample, R: Limit>(
         &self,
-        source: &Source,
+        source: &mut Source<T>,
         (row, column): (usize, usize),
         (shift_x, shift_y): (usize, usize),
         bit_depth: u8,
@@ -208,7 +208,7 @@ type Shear = [i32; 3];
 dispatch! {
     /// Filters 15x15 samples in both directions, so 8x8 are left. `shift` is the number of bits
     /// that are removed in between.
-    fn shear[T: Sample, R: Rounding](
+    fn shear[T: Sample, R: Limit](
         input: (&[T], usize),
         shears: (Shear, Shear),
         shift: u32,
@@ -219,7 +219,7 @@ dispatch! {
 }
 
 #[inline(always)]
-fn shear_twice<S: Simd, T: Sample, R: Rounding>(
+fn shear_twice<S: Simd, T: Sample, R: Limit>(
     simd: S,
     input: (&[T], usize),
     (across, down): (Shear, Shear),
@@ -252,7 +252,7 @@ fn shear_twice<S: Simd, T: Sample, R: Rounding>(
             let samples = [&columns[x][y..], &columns[x][y + 1..]];
             *sums = multiply(simd, samples, [filters[x][y], filters[x][y + 1]]);
         }
-        rounding.limit(add_up(sums, rounding.steps())).store_rows(&mut output, y);
+        rounding.limit(simd, add_up(sums, rounding.steps())).store_rows(&mut output, y);
     }
 }
 
@@ -335,10 +335,10 @@ mod tests {
         }
         let warp = Warp::new([0, 0, ONE, 0, 0, ONE]).unwrap();
         let picture = picture::<u16>(samples.clone(), 32, 32, 10);
-        let source = Source::new(&picture, 0);
+        let mut source = Source::new(&picture, 0);
         let mut output = [0; 16 * 8];
         warp.predict::<u16, _>(
-            &source,
+            &mut source,
             (8, 8),
             (16, 8),
             (0, 0),
@@ -361,7 +361,7 @@ mod tests {
     }
 
     /// Filters one sample after the other, like the specification.
-    fn slow_shear<R: Rounding>(
+    fn slow_shear<R: Limit>(
         input: &[u16],
         stride: usize,
         (across, down): (Shear, Shear),
@@ -384,14 +384,15 @@ mod tests {
                 let sum: i32 = (0..8).map(|k| filtered(i + k, x) * taps(down, i, x)[k]).sum();
                 *output = R::Sample::from_i16(to_i16((sum + offset) >> last_shift));
             }
-            rounding.limit(Portable::<4>.load_shorts::<_, 8>(output)).store::<_, 8>(output);
+            let simd = Portable::<4>;
+            rounding.limit(simd, simd.load_shorts::<_, 8>(output)).store::<_, 8>(output);
         }
         output
     }
 
     #[test]
     fn matches_formula() {
-        fn check<S: Simd, R: Rounding>(
+        fn check<S: Simd, R: Limit>(
             simd: S,
             input: &[u16],
             shears: (Shear, Shear),

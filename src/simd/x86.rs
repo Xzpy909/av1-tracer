@@ -35,7 +35,22 @@ impl Level {
     #[inline]
     pub fn get() -> Self {
         static LEVEL: OnceLock<Level> = OnceLock::new();
-        *LEVEL.get_or_init(Level::find)
+        let level = *LEVEL.get_or_init(Level::find);
+        #[cfg(test)]
+        let level = level.limit(LIMIT.get());
+        level
+    }
+
+    /// A lower level, if this one is above the limit.
+    #[cfg(test)]
+    fn limit(self, limit: usize) -> Self {
+        match (self, limit) {
+            (_, 0) => Level::Lower,
+            (Level::Avx512(simd), 1) => Level::Sse4(simd.four().eight()),
+            (Level::Avx2(simd), 1) => Level::Sse4(simd.four().eight()),
+            (Level::Avx512(simd), 2) => Level::Avx2(simd.eight()),
+            _ => self,
+        }
     }
 
     fn find() -> Self {
@@ -51,6 +66,20 @@ impl Level {
         } else {
             Level::Avx2(Ymm(()))
         }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(3) };
+}
+
+/// Runs a test with each kind of instructions that the processor has, in functions of `dispatch!`.
+#[cfg(test)]
+pub(crate) fn with_each_level(mut test: impl FnMut()) {
+    for limit in 0..=3 {
+        LIMIT.set(limit);
+        test();
     }
 }
 
@@ -388,11 +417,11 @@ fn same8(part: __m128i) -> __m128i {
 macro_rules! shorts {
     ($($shorts:ident, $ints:ident {
         store: $store:ident, $store_rows:ident, $store_start:ident,
-        limits: $max:ident, $min:ident, $set:ident,
+        limits: $max:ident, $min:ident, $set:ident, $add_and_limit:ident,
         unsigned: $min_unsigned:ident, $reduce:ident,
         others: $shift:ident, $shift_unsigned:ident, $abs:ident, $negate_with:ident,
         masks: $above:ident, $and:ident, $replace:ident, $is_zero:ident,
-        interleave: $low:ident, $high:ident,
+        order: $slide:ident, $low:ident, $high:ident,
         arrange: $shuffle:ident, $repeat:ident,
         multiply: $multiply:ident, $multiply_high:ident, $multiply_low:ident,
     })*) => {$(
@@ -424,6 +453,11 @@ macro_rules! shorts {
             #[inline(always)]
             fn clamp(self, lowest: i16, highest: i16) -> Self {
                 run!($shorts($min($max(self.0, $set(lowest)), $set(highest))))
+            }
+
+            #[inline(always)]
+            fn add_and_limit(self, other: Self) -> Self {
+                run!($shorts($add_and_limit(self.0, other.0)))
             }
 
             #[inline(always)]
@@ -492,6 +526,11 @@ macro_rules! shorts {
             }
 
             #[inline(always)]
+            fn slide(self, count: usize, next: Self) -> Self {
+                $slide(self, count, next)
+            }
+
+            #[inline(always)]
             fn interleave(self, other: Self) -> [Self; 2] {
                 run!([$shorts($low(self.0, other.0)), $shorts($high(self.0, other.0))])
             }
@@ -516,31 +555,31 @@ macro_rules! shorts {
 shorts! {
     Shorts8, Ints4 {
         store: store_shorts8, store_rows8, store_start16,
-        limits: _mm_max_epi16, _mm_min_epi16, _mm_set1_epi16,
+        limits: _mm_max_epi16, _mm_min_epi16, _mm_set1_epi16, _mm_adds_epi16,
         unsigned: _mm_min_epu16, _mm_subs_epu16,
         others: _mm_sra_epi16, _mm_srl_epi16, _mm_abs_epi16, negate_with8,
         masks: is_short_above8, _mm_and_si128, replace_shorts8, is_zero8,
-        interleave: _mm_unpacklo_epi16, _mm_unpackhi_epi16,
+        order: slide8, _mm_unpacklo_epi16, _mm_unpackhi_epi16,
         arrange: _mm_shuffle_epi8, same8,
         multiply: _mm_madd_epi16, _mm_mulhrs_epi16, _mm_mullo_epi16,
     }
     Shorts16, Ints8 {
         store: store_shorts16, store_rows16, store_start32,
-        limits: _mm256_max_epi16, _mm256_min_epi16, _mm256_set1_epi16,
+        limits: _mm256_max_epi16, _mm256_min_epi16, _mm256_set1_epi16, _mm256_adds_epi16,
         unsigned: _mm256_min_epu16, _mm256_subs_epu16,
         others: _mm256_sra_epi16, _mm256_srl_epi16, _mm256_abs_epi16, negate_with16,
         masks: is_short_above16, _mm256_and_si256, replace_shorts16, is_zero16,
-        interleave: _mm256_unpacklo_epi16, _mm256_unpackhi_epi16,
+        order: slide16, _mm256_unpacklo_epi16, _mm256_unpackhi_epi16,
         arrange: _mm256_shuffle_epi8, _mm256_broadcastsi128_si256,
         multiply: _mm256_madd_epi16, _mm256_mulhrs_epi16, _mm256_mullo_epi16,
     }
     Shorts32, Ints16 {
         store: store_shorts32, store_rows32, store_start64,
-        limits: _mm512_max_epi16, _mm512_min_epi16, _mm512_set1_epi16,
+        limits: _mm512_max_epi16, _mm512_min_epi16, _mm512_set1_epi16, _mm512_adds_epi16,
         unsigned: _mm512_min_epu16, _mm512_subs_epu16,
         others: _mm512_sra_epi16, _mm512_srl_epi16, _mm512_abs_epi16, negate_with32,
         masks: is_short_above32, _mm512_and_si512, replace_shorts32, is_zero32,
-        interleave: _mm512_unpacklo_epi16, _mm512_unpackhi_epi16,
+        order: slide32, _mm512_unpacklo_epi16, _mm512_unpackhi_epi16,
         arrange: _mm512_shuffle_epi8, _mm512_broadcast_i32x4,
         multiply: _mm512_madd_epi16, _mm512_mulhrs_epi16, _mm512_mullo_epi16,
     }
@@ -562,6 +601,7 @@ macro_rules! instructions {
     })*) => {$(
         impl Simd for $simd {
             const LANES: usize = $lanes;
+            const LIMITS_BYTES: bool = true;
             const CAN_ARRANGE: bool = true;
             type Floats = $floats;
             type Ints = $ints;
@@ -651,12 +691,13 @@ macro_rules! instructions {
             }
 
             #[inline(always)]
-            fn sum_bytes<T: Short, const N: usize>(
+            fn sum_bytes<T: Short, const W: usize, const C: usize, const N: usize>(
                 self,
-                bytes: &[T],
+                rows: Rows<T, C>,
+                y: usize,
                 factors: &[$shorts; 4],
             ) -> $shorts {
-                $sum_bytes::<T, N>(bytes, factors)
+                $sum_bytes::<T, W, C, N>(rows, y, factors)
             }
 
             #[inline(always)]
@@ -1095,38 +1136,50 @@ fn repeat_bytes32(bytes: u64) -> Shorts32 {
     }
 }
 
-/// The places of all bytes that are multiplied with a pair of `N` factors, for each part with 128
-/// bits. Some parts start later, and their first byte is in another place.
-const fn places<const N: usize, const L: usize>(starts: [usize; 4]) -> [Aligned<[u8; L]>; 4] {
+/// The places of the bytes that are multiplied with each pair of factors. Each part with 128 bits
+/// has those for 8 results. If `W` is 4, they are for two rows, which have 8 bytes each. `step` is
+/// how much later the bytes of the next part start.
+const fn places<const W: usize, const L: usize>(step: usize) -> [Aligned<[u8; L]>; 4] {
     let mut places = [Aligned([0; L]); 4];
     let mut i = 0;
-    while i < N / 2 * L {
+    while i < 4 * L {
         let (pair, x) = (i / L, i % L);
-        places[pair].0[x] = (starts[x / 16] + x % 16 / 2 + x % 2 + 2 * pair) as u8;
+        let (part, result) = (x / 16, x % 16 / 2);
+        let start = if W == 4 { result / 4 * 8 + result % 4 } else { result };
+        places[pair].0[x] = (part * step + start + x % 2 + 2 * pair) as u8;
         i += 1;
     }
     places
 }
 
+/// Loads the bytes for 8 results of [`Simd::sum_bytes`]. `part` is the number of those before.
 #[inline(always)]
-fn sum_bytes8<T: Short, const N: usize>(bytes: &[T], factors: &[Shorts8; 4]) -> Shorts8 {
+fn load_part<T: Short, const W: usize, const C: usize>(
+    rows: Rows<T, C>,
+    y: usize,
+    part: usize,
+) -> __m128i {
     assert!(T::IS_BYTE);
-    // No byte behind the last one is loaded.
-    let (first, last): (&[T; 8], &[T; 8]) = (first(bytes), first(&bytes[N - 1..]));
-    let bytes = run! {
-        let first = _mm_loadl_epi64(first.as_ptr().cast());
-        _mm_unpacklo_epi64(first, _mm_loadl_epi64(last.as_ptr().cast()))
-    };
+    if W == 4 {
+        return load_16_bytes(rows.columns::<8>(0), y + 2 * part);
+    }
+    let (row, column) = (y + 8 * part / W, 8 * part % W);
+    let bytes: &[T; 16] = first(&rows.row(row)[column..]);
+    run!(_mm_loadu_si128(bytes.as_ptr().cast()))
+}
+
+#[inline(always)]
+fn sum_bytes8<T: Short, const W: usize, const C: usize, const N: usize>(
+    rows: Rows<T, C>,
+    y: usize,
+    factors: &[Shorts8; 4],
+) -> Shorts8 {
+    let bytes = load_part::<T, W, C>(rows, y, 0);
+    let places = const { &places::<W, 16>(0) };
     let mut sum = run!(_mm_setzero_si128());
     for i in 0..N / 2 {
-        // Bytes 8 and above are in the second half, which starts with byte `N - 1`.
-        let mut places = [0; 16];
-        for (x, place) in places.iter_mut().enumerate() {
-            let byte = x / 2 + x % 2 + 2 * i;
-            *place = if byte < 8 { byte } else { byte + 9 - N } as u8;
-        }
         run! {
-            let pairs = _mm_shuffle_epi8(bytes, _mm_loadu_si128(places.as_ptr().cast()));
+            let pairs = _mm_shuffle_epi8(bytes, _mm_load_si128(places[i].0.as_ptr().cast()));
             sum = _mm_add_epi16(sum, _mm_maddubs_epi16(pairs, factors[i].0));
         }
     }
@@ -1134,15 +1187,14 @@ fn sum_bytes8<T: Short, const N: usize>(bytes: &[T], factors: &[Shorts8; 4]) -> 
 }
 
 #[inline(always)]
-fn sum_bytes16<T: Short, const N: usize>(bytes: &[T], factors: &[Shorts16; 4]) -> Shorts16 {
-    assert!(T::IS_BYTE);
-    // The second part starts with byte `N - 1`, so that nothing behind the last one is loaded.
-    let (first, last): (&[T; 16], &[T; 16]) = (first(bytes), first(&bytes[N - 1..]));
-    let bytes = run! {
-        let last = _mm_loadu_si128(last.as_ptr().cast());
-        _mm256_set_m128i(last, _mm_loadu_si128(first.as_ptr().cast()))
-    };
-    let places = const { places::<N, 32>([0, 9 - N, 0, 0]) };
+fn sum_bytes16<T: Short, const W: usize, const C: usize, const N: usize>(
+    rows: Rows<T, C>,
+    y: usize,
+    factors: &[Shorts16; 4],
+) -> Shorts16 {
+    let (first, second) = (load_part::<T, W, C>(rows, y, 0), load_part::<T, W, C>(rows, y, 1));
+    let bytes = run!(_mm256_set_m128i(second, first));
+    let places = const { &places::<W, 32>(0) };
     let mut sum = run!(_mm256_setzero_si256());
     for i in 0..N / 2 {
         run! {
@@ -1154,20 +1206,80 @@ fn sum_bytes16<T: Short, const N: usize>(bytes: &[T], factors: &[Shorts16; 4]) -
 }
 
 #[inline(always)]
-fn sum_bytes32<T: Short, const N: usize>(bytes: &[T], factors: &[Shorts32; 4]) -> Shorts32 {
-    assert!(T::IS_BYTE);
-    let bytes = &bytes[..31 + N];
-    // The mask leaves out what is behind these bytes.
-    let bytes = run!(_mm512_maskz_loadu_epi8((1 << (31 + N)) - 1, bytes.as_ptr().cast()));
-    let places = const { places::<N, 64>([0, 8, 16, 24]) };
+fn sum_bytes32<T: Short, const W: usize, const C: usize, const N: usize>(
+    rows: Rows<T, C>,
+    y: usize,
+    factors: &[Shorts32; 4],
+) -> Shorts32 {
     let mut sum = run!(_mm512_setzero_si512());
-    for i in 0..N / 2 {
-        run! {
-            let pairs = _mm512_permutexvar_epi8(_mm512_load_si512(places[i].0.as_ptr().cast()), bytes);
+    if W == 32 {
+        // All parts come from the same row, whose bytes are loaded together. The mask leaves out what
+        // is behind them.
+        assert!(T::IS_BYTE && C < 64);
+        let row = rows.row(y).as_ptr().cast();
+        let bytes = run!(_mm512_maskz_loadu_epi8((1 << C) - 1, row));
+        let places = const { &places::<W, 64>(8) };
+        for i in 0..N / 2 {
+            run! {
+                let places = _mm512_load_si512(places[i].0.as_ptr().cast());
+                let pairs = _mm512_permutexvar_epi8(places, bytes);
+                sum = _mm512_add_epi16(sum, _mm512_maddubs_epi16(pairs, factors[i].0));
+            }
+        }
+        return Shorts32(sum);
+    }
+    let parts = [0, 1, 2, 3].map(|part| load_part::<T, W, C>(rows, y, part));
+    let places = const { &places::<W, 64>(0) };
+    run! {
+        let (first, last) =
+            (_mm256_set_m128i(parts[1], parts[0]), _mm256_set_m128i(parts[3], parts[2]));
+        let bytes = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(first), last);
+        for i in 0..N / 2 {
+            let pairs = _mm512_shuffle_epi8(bytes, _mm512_load_si512(places[i].0.as_ptr().cast()));
             sum = _mm512_add_epi16(sum, _mm512_maddubs_epi16(pairs, factors[i].0));
         }
     }
     Shorts32(sum)
+}
+
+/// Leaves out the first numbers of a vector, see [`Shorts::slide`].
+#[inline(always)]
+fn slide8(values: Shorts8, count: usize, next: Shorts8) -> Shorts8 {
+    match count {
+        0 => values,
+        1 => run!(Shorts8(_mm_alignr_epi8::<8>(next.0, values.0))),
+        2 => next,
+        _ => panic!("a vector has 2 times 4 numbers"),
+    }
+}
+
+#[inline(always)]
+fn slide16(values: Shorts16, count: usize, next: Shorts16) -> Shorts16 {
+    let middle = run!(_mm256_permute2x128_si256::<0x21>(values.0, next.0));
+    match count {
+        0 => values,
+        1 => run!(Shorts16(_mm256_alignr_epi8::<8>(middle, values.0))),
+        2 => Shorts16(middle),
+        3 => run!(Shorts16(_mm256_alignr_epi8::<8>(next.0, middle))),
+        4 => next,
+        _ => panic!("a vector has 4 times 4 numbers"),
+    }
+}
+
+#[inline(always)]
+fn slide32(values: Shorts32, count: usize, next: Shorts32) -> Shorts32 {
+    run!(Shorts32(match count {
+        0 => values.0,
+        1 => _mm512_alignr_epi64::<1>(next.0, values.0),
+        2 => _mm512_alignr_epi64::<2>(next.0, values.0),
+        3 => _mm512_alignr_epi64::<3>(next.0, values.0),
+        4 => _mm512_alignr_epi64::<4>(next.0, values.0),
+        5 => _mm512_alignr_epi64::<5>(next.0, values.0),
+        6 => _mm512_alignr_epi64::<6>(next.0, values.0),
+        7 => _mm512_alignr_epi64::<7>(next.0, values.0),
+        8 => next.0,
+        _ => panic!("a vector has 8 times 4 numbers"),
+    }))
 }
 
 /// Makes a vector from two smaller ones.
@@ -1271,7 +1383,12 @@ fn store_shorts32<T: Short, const N: usize>(values: Shorts32, output: &mut [T; N
     assert!(N == 32);
     let start = output.as_mut_ptr();
     if T::IS_BYTE {
-        return run!(_mm256_storeu_si256(start.cast(), _mm512_cvtepi16_epi8(values.0)));
+        return run! {
+            let bytes = _mm512_packus_epi16(values.0, values.0);
+            let places = _mm512_setr_epi64(0, 2, 4, 6, 0, 0, 0, 0);
+            let bytes = _mm512_castsi512_si256(_mm512_permutexvar_epi64(places, bytes));
+            _mm256_storeu_si256(start.cast(), bytes)
+        };
     }
     run!(_mm512_storeu_si512(start.cast(), values.0))
 }

@@ -175,7 +175,7 @@ impl Predictor<'_> {
         if references[1] == NONE && (mv[0].row | mv[0].col) & 7 == 0 {
             let row = area.row as isize + isize::from(mv[0].row >> 3);
             let column = area.column as isize + isize::from(mv[0].col >> 3);
-            let source = source(self.frame, references[0], 0);
+            let mut source = source(self.frame, references[0], 0);
             return source.fetch((row, height), (column, width), output);
         }
         let mode = mode::NEAREST_MV;
@@ -210,7 +210,7 @@ impl Predictor<'_> {
         let length = area.width * area.height;
         let start = parts.add(key, length);
         let samples = &mut parts.samples[start..][..length];
-        let source = source(self.frame, name, area.plane);
+        let mut source = source(self.frame, name, area.plane);
         let bit_depth = self.frame.sequence.info.bit_depth;
         let warp = self.frame.camera_warp(mode::GLOBAL_MV, name);
         for y in (0..area.height).step_by(8) {
@@ -222,7 +222,7 @@ impl Predictor<'_> {
                 let motion =
                     Motion { shift_x: 1, shift_y: 1, ..motion(self.frame, part, mv, [0; 2]) };
                 let output = &mut samples[y * area.width + x..];
-                predict(&source, &motion, bit_depth, buffers, ToPrediction, output, area.width);
+                predict(&mut source, &motion, bit_depth, buffers, ToPrediction, output, area.width);
             }
         }
         start
@@ -285,7 +285,7 @@ impl Predictor<'_> {
         let size = (area.width, area.height);
         let buffers = &mut self.room.buffers;
         if info.references[1] == NONE {
-            let source = source(self.frame, info.references[0], area.plane);
+            let mut source = source(self.frame, info.references[0], area.plane);
             let rounding = ToSamples::new(bit_depth);
             let warp = warp.or_else(|| self.frame.camera_warp(info.mode, info.references[0]));
             match warp {
@@ -293,12 +293,19 @@ impl Predictor<'_> {
                     let place = (area.row, area.column);
                     let shifts = self.frame.shifts(area.plane);
                     warp.predict::<u16, _>(
-                        &source, place, size, shifts, bit_depth, rounding, output, stride,
+                        &mut source,
+                        place,
+                        size,
+                        shifts,
+                        bit_depth,
+                        rounding,
+                        output,
+                        stride,
                     );
                 }
                 _ => {
                     let motion = motion(self.frame, area, info.mv[0], info.filters());
-                    predict(&source, &motion, bit_depth, buffers, rounding, output, stride);
+                    predict(&mut source, &motion, bit_depth, buffers, rounding, output, stride);
                 }
             }
             return;
@@ -326,7 +333,7 @@ impl Predictor<'_> {
         }
         let length = area.width * area.height;
         let start = parts.add(key, length);
-        let source = source(self.frame, name, area.plane);
+        let mut source = source(self.frame, name, area.plane);
         let motion = motion(self.frame, area, mv, info.filters());
         let bit_depth = self.frame.sequence.info.bit_depth;
         let samples = &mut parts.samples[start..][..length];
@@ -334,7 +341,7 @@ impl Predictor<'_> {
             let (place, size) = ((area.row, area.column), (area.width, area.height));
             let shifts = self.frame.shifts(area.plane);
             warp.predict::<u16, _>(
-                &source,
+                &mut source,
                 place,
                 size,
                 shifts,
@@ -345,7 +352,7 @@ impl Predictor<'_> {
             );
             return start;
         }
-        predict(&source, &motion, bit_depth, buffers, ToPrediction, samples, area.width);
+        predict(&mut source, &motion, bit_depth, buffers, ToPrediction, samples, area.width);
         start
     }
 
@@ -399,11 +406,11 @@ impl Predictor<'_> {
                 }
             };
             let bit_depth = self.frame.sequence.info.bit_depth;
-            let source = source(self.frame, other.references[0], area.plane);
+            let mut source = source(self.frame, other.references[0], area.plane);
             let motion = motion(self.frame, part, other.mv[0], other.filters());
             let Room { buffers, other: samples, .. } = &mut *self.room;
             let rounding = ToSamples::new(bit_depth);
-            predict(&source, &motion, bit_depth, buffers, rounding, samples, part.width);
+            predict(&mut source, &motion, bit_depth, buffers, rounding, samples, part.width);
             let samples = &samples[..part.width * part.height];
             let output = &mut output[(part.row - area.row) * stride + part.column - area.column..];
             let size = (part.width, part.height);
@@ -426,7 +433,7 @@ fn key(name: i8, mv: Mv, filters: [u8; 2], area: Area) -> u128 {
 }
 
 /// A plane of a reference frame.
-fn source<'a>(frame: &FrameContext<'a>, name: i8, plane: usize) -> Source<'a> {
+fn source<'a>(frame: &FrameContext<'a>, name: i8, plane: usize) -> Source<'a, u16> {
     let references = frame.inter.map(|inter| &inter.references[name as usize]);
     let reference = references.and_then(|reference| reference.as_ref());
     let reference = reference.expect("blocks only use frames that exist");

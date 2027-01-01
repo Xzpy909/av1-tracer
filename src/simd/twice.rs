@@ -9,6 +9,7 @@ pub(crate) struct Twice<T>(pub T, pub T);
 
 impl<S: Simd> Simd for Twice<S> {
     const LANES: usize = 2 * S::LANES;
+    const LIMITS_BYTES: bool = S::LIMITS_BYTES;
     const CAN_ARRANGE: bool = S::CAN_ARRANGE;
     type Floats = Twice<S::Floats>;
     type Ints = Twice<S::Ints>;
@@ -90,13 +91,23 @@ impl<S: Simd> Simd for Twice<S> {
     }
 
     #[inline(always)]
-    fn sum_bytes<T: Short, const N: usize>(
+    fn sum_bytes<T: Short, const W: usize, const C: usize, const N: usize>(
         self,
-        bytes: &[T],
+        rows: Rows<T, C>,
+        y: usize,
         factors: &[Self::Shorts; 4],
     ) -> Self::Shorts {
-        let first = self.0.sum_bytes::<T, N>(bytes, &factors.map(|factors| factors.0));
-        Twice(first, self.1.sum_bytes::<T, N>(&bytes[8..], &factors.map(|factors| factors.1)))
+        let (first, second) = (factors.map(|both| both.0), factors.map(|both| both.1));
+        if W == 16 {
+            // Each vector has a half of the row.
+            let halves = [rows.columns::<16>(0), rows.columns::<16>(8)];
+            return Twice(
+                self.0.sum_bytes::<T, 8, 16, N>(halves[0], y, &first),
+                self.1.sum_bytes::<T, 8, 16, N>(halves[1], y, &second),
+            );
+        }
+        let last = self.1.sum_bytes::<T, W, C, N>(rows, y + 8 / W, &second);
+        Twice(self.0.sum_bytes::<T, W, C, N>(rows, y, &first), last)
     }
 
     #[inline(always)]
@@ -393,6 +404,11 @@ impl<T: Shorts> Shorts for Twice<T> {
     }
 
     #[inline(always)]
+    fn add_and_limit(self, other: Self) -> Self {
+        Twice(self.0.add_and_limit(other.0), self.1.add_and_limit(other.1))
+    }
+
+    #[inline(always)]
     fn shift_right(self, bits: u32) -> Self {
         Twice(self.0.shift_right(bits), self.1.shift_right(bits))
     }
@@ -455,6 +471,14 @@ impl<T: Shorts> Shorts for Twice<T> {
     #[inline(always)]
     fn is_zero(self) -> bool {
         self.0.is_zero() && self.1.is_zero()
+    }
+
+    #[inline(always)]
+    fn slide(self, count: usize, next: Self) -> Self {
+        match count {
+            0..=2 => Twice(self.0.slide(count, self.1), self.1.slide(count, next.0)),
+            _ => Twice(self.1.slide(count - 2, next.0), next.0.slide(count - 2, next.1)),
+        }
     }
 
     #[inline(always)]

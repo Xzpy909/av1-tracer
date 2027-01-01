@@ -24,6 +24,7 @@ macro_rules! vector {
 
 impl<const L: usize> Simd for Portable<L> {
     const LANES: usize = L;
+    const LIMITS_BYTES: bool = false;
     const CAN_ARRANGE: bool = false;
     type Floats = Vector<f32, L>;
     type Ints = Vector<i32, L>;
@@ -108,19 +109,20 @@ impl<const L: usize> Simd for Portable<L> {
     }
 
     #[inline(always)]
-    fn sum_bytes<T: Short, const N: usize>(
+    fn sum_bytes<T: Short, const W: usize, const C: usize, const N: usize>(
         self,
-        bytes: &[T],
+        rows: Rows<T, C>,
+        y: usize,
         factors: &[Self::Shorts; 4],
     ) -> Self::Shorts {
         let mut sums = [[0; 2]; L];
         for (i, factors) in factors[..N / 2].iter().enumerate() {
             let [first, second] =
                 factors.0[0][0].to_le_bytes().map(|factor| i16::from(factor as i8));
-            let (one, other) = (&bytes[2 * i..][..2 * L], &bytes[2 * i + 1..][..2 * L]);
-            for (x, sums) in sums.iter_mut().enumerate() {
-                for (j, sum) in sums.iter_mut().enumerate() {
-                    let x = 2 * x + j;
+            for (y, sums) in (y..).zip(sums.as_flattened_mut().chunks_exact_mut(W)) {
+                let bytes = rows.row(y);
+                let (one, other) = (&bytes[2 * i..][..W], &bytes[2 * i + 1..][..W]);
+                for (x, sum) in sums.iter_mut().enumerate() {
                     *sum += one[x].to_i16() * first + other[x].to_i16() * second;
                 }
             }
@@ -704,6 +706,15 @@ impl<const L: usize> Shorts for Vector<[i16; 2], L> {
     }
 
     #[inline(always)]
+    fn add_and_limit(self, other: Self) -> Self {
+        let mut result = self;
+        for (a, b) in result.0.as_flattened_mut().iter_mut().zip(other.0.as_flattened()) {
+            *a = a.saturating_add(*b);
+        }
+        result
+    }
+
+    #[inline(always)]
     fn shift_right(self, bits: u32) -> Self {
         vector!(|i| [self.0[i][0] >> bits, self.0[i][1] >> bits])
     }
@@ -798,6 +809,16 @@ impl<const L: usize> Shorts for Vector<[i16; 2], L> {
             all |= value;
         }
         all == 0
+    }
+
+    #[inline(always)]
+    fn slide(self, count: usize, next: Self) -> Self {
+        let mut result = self;
+        for (i, pair) in result.0.iter_mut().enumerate() {
+            let from = i + 2 * count;
+            *pair = if from < L { self.0[from] } else { next.0[from - L] };
+        }
+        result
     }
 
     #[inline(always)]
@@ -967,6 +988,27 @@ mod tests {
         with_all_vectors!(check_parts([(); 32]));
     }
 
+    #[inline(always)]
+    fn check_slide<S: Simd, const L: usize>(simd: S, _: [(); L]) {
+        if L == 2 * S::LANES {
+            let values: Vec<i16> = (0..2 * L as i16).collect();
+            let (first, next) = (&values[..L], &values[L..]);
+            let (first, next) = (simd.load_shorts::<_, L>(first), simd.load_shorts::<_, L>(next));
+            for count in 0..=L / 4 {
+                let mut result = [0; L];
+                first.slide(count, next).store::<_, L>(&mut result);
+                assert_eq!(result[..], values[4 * count..][..L]);
+            }
+        }
+    }
+
+    #[test]
+    fn vectors_slide() {
+        with_all_vectors!(check_slide([(); 8]));
+        with_all_vectors!(check_slide([(); 16]));
+        with_all_vectors!(check_slide([(); 32]));
+    }
+
     #[test]
     fn numbers_are_arranged() {
         with_all_vectors!(check_arrange([(); 8]));
@@ -1030,28 +1072,49 @@ mod tests {
         simd.ints_from_samples(&shorts[7..]).store_samples(&mut outputs.0);
         assert_eq!(outputs.0[..L / 2], bytes[7..][..L / 2]);
 
-        check_sums_of_bytes::<S, L, 4>(simd, &bytes);
-        check_sums_of_bytes::<S, L, 6>(simd, &bytes);
-        check_sums_of_bytes::<S, L, 8>(simd, &bytes);
+        check_sums_of_bytes::<S, L, 4, 8, 4>(simd, &bytes);
+        check_sums_of_bytes::<S, L, 8, 16, 4>(simd, &bytes);
+        check_sums_of_bytes::<S, L, 8, 16, 6>(simd, &bytes);
+        check_sums_of_bytes::<S, L, 16, 24, 6>(simd, &bytes);
+        check_sums_of_bytes::<S, L, 16, 24, 8>(simd, &bytes);
+        check_sums_of_bytes::<S, L, 32, 40, 6>(simd, &bytes);
+        check_sums_of_bytes::<S, L, 32, 40, 8>(simd, &bytes);
         check_rows_of_bytes::<S, L, 4>(simd, &bytes, &shorts);
         check_rows_of_bytes::<S, L, 8>(simd, &bytes, &shorts);
     }
 
     #[inline(always)]
-    fn check_sums_of_bytes<S: Simd, const L: usize, const N: usize>(simd: S, bytes: &[u8]) {
+    fn check_sums_of_bytes<
+        S: Simd,
+        const L: usize,
+        const W: usize,
+        const C: usize,
+        const N: usize,
+    >(
+        simd: S,
+        bytes: &[u8],
+    ) {
+        // A vector has one row or several.
+        let count = L / W;
+        if count == 0 || (count > 1 && W > 8) {
+            return;
+        }
         let numbers = [-3i8, 7, -20, 64, 50, -12, 9, -1];
         let mut factors = [simd.shorts(0); 4];
         for (factors, numbers) in factors.iter_mut().zip(numbers[..N].chunks_exact(2)) {
             *factors = simd.shorts(i16::from_le_bytes([numbers[0] as u8, numbers[1] as u8]));
         }
-        // There is nothing behind the bytes that are needed.
-        let bytes = &bytes[..L + N - 1];
+        // There is nothing behind the last row.
+        let (stride, height) = (C + 3, count + 1);
+        let rows = Rows::<_, C>::new((&bytes[..(height - 1) * stride + C], stride), height);
         let mut sums = [0i16; L];
-        simd.sum_bytes::<_, N>(bytes, &factors).store::<_, L>(&mut sums);
-        for (bytes, sum) in bytes.windows(N).zip(sums) {
-            let products =
-                bytes.iter().zip(&numbers).map(|(&byte, &n)| i16::from(byte) * i16::from(n));
-            assert_eq!(products.sum::<i16>(), sum);
+        simd.sum_bytes::<_, W, C, N>(rows, 1, &factors).store::<_, L>(&mut sums);
+        for (y, sums) in sums.chunks_exact(W).enumerate() {
+            for (bytes, &sum) in rows.row(y + 1).windows(N).zip(sums) {
+                let products =
+                    bytes.iter().zip(&numbers).map(|(&byte, &n)| i16::from(byte) * i16::from(n));
+                assert_eq!(products.sum::<i16>(), sum);
+            }
         }
     }
 

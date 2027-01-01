@@ -3,12 +3,11 @@
 use super::blocks::Painter;
 use super::Drawing;
 use crate::block::{mode, BlockInfo, BlockSize, TxSize};
-use crate::frame::Picture;
 use crate::header::INTRA_FRAME;
 use crate::predict::blend::{self, Mask};
 use crate::predict::copy::CopySource;
 use crate::predict::inter::{
-    predict, Buffers, Motion, Rounding, Source, ToPrediction, ToSamples, MAX_SIZE,
+    predict, Buffers, Limit, Motion, Rounding, Source, ToAverage, ToPrediction, ToSamples, MAX_SIZE,
 };
 use crate::predict::intra::IntraMode;
 use crate::predict::warp::Warp;
@@ -37,6 +36,9 @@ impl<T: Sample> Default for Predictions<T> {
     }
 }
 
+/// The planes of the reference frames, by the number of the frame.
+pub(super) type Sources<'a, T> = [Option<[Source<'a, T>; 3]>; 8];
+
 /// A rectangle of samples in one plane.
 #[derive(Clone, Copy)]
 struct Area {
@@ -48,6 +50,32 @@ struct Area {
 }
 
 impl<T: Sample> Painter<'_, T> {
+    /// Loads the samples early that a block needs from other frames.
+    pub fn load_early(&mut self, block: &PlannedBlock) {
+        let info = &block.info;
+        let predictions = info.references.into_iter().zip(info.mv);
+        for (reference, mv) in predictions.take(1 + usize::from(info.is_compound())) {
+            let reference = reference.max(0) as usize;
+            let Some(sources) = &mut self.sources[reference] else { continue };
+            let count = if block.has_chroma { 3 } else { 1 };
+            for (plane, source) in sources[..count].iter_mut().enumerate() {
+                let (shift_x, shift_y) = self.drawing.shifts(plane);
+                let size = if plane > 0 { block.uv_size } else { info.size };
+                source.load_early(&Motion {
+                    row: (block.row >> shift_y) * 4,
+                    column: (block.column >> shift_x) * 4,
+                    width: size.width(),
+                    height: size.height(),
+                    mv,
+                    shift_x,
+                    shift_y,
+                    scale: self.drawing.scales[reference],
+                    filters: info.filters(),
+                });
+            }
+        }
+    }
+
     /// Predicts all planes of a block. If it is warped, this takes the next samples.
     pub fn predict_inter<'s>(
         &mut self,
@@ -141,20 +169,28 @@ impl<T: Sample> Painter<'_, T> {
         let shifts = self.drawing.shifts(area.plane);
         let size = (area.width, area.height);
         let predictions = &mut self.predictions;
-        let buffers = &mut predictions.buffers;
         let grid = &mut self.planes[area.plane];
         let stride = grid.stride();
         let output = grid.tail_mut(area.row, area.column);
-        let predictor = Predictor { drawing: self.drawing, block, source, area, shifts, warp };
+        let mut predictor = Predictor {
+            drawing: self.drawing,
+            sources: &mut self.sources,
+            buffers: &mut predictions.buffers,
+            block,
+            source,
+            area,
+            shifts,
+            warp,
+        };
 
         if !source.is_compound() {
             let rounding = ToSamples::new(bit_depth);
             let Some(inter_intra) = block.inter_intra else {
-                predictor.predict(0, buffers, rounding, output, stride);
+                predictor.predict(0, rounding, output, stride);
                 return;
             };
             let other = &mut predictions.other;
-            predictor.predict(0, buffers, rounding, other, area.width);
+            predictor.predict(0, rounding, other, area.width);
             match inter_intra.wedge {
                 Some(index) => {
                     if area.plane == 0 {
@@ -172,11 +208,15 @@ impl<T: Sample> Painter<'_, T> {
             return;
         }
 
-        for (list, part) in predictions.parts.iter_mut().enumerate() {
-            predictor.predict(list, buffers, ToPrediction, part, area.width);
+        let [first, second] = &mut predictions.parts;
+        predictor.predict(0, ToPrediction, first, area.width);
+        if matches!(block.compound, Compound::Average) && predictor.warp(1).is_none() {
+            let rounding = ToAverage::new(first, area.width, bit_depth);
+            predictor.predict_block(1, rounding, output, stride);
+            return;
         }
-        let parts = [&predictions.parts[0], &predictions.parts[1]];
-        let parts = parts.map(|part| &part[..area.width * area.height]);
+        predictor.predict(1, ToPrediction, second, area.width);
+        let parts = [first, second].map(|part| &part[..area.width * area.height]);
         let mask = &mut predictions.mask;
         match block.compound {
             Compound::Average => {
@@ -260,11 +300,19 @@ impl<T: Sample> Painter<'_, T> {
     ) {
         let shifts = self.drawing.shifts(area.plane);
         let predictions = &mut self.predictions;
-        let predictor =
-            Predictor { drawing: self.drawing, block, source: other, area, shifts, warp: None };
+        let mut predictor = Predictor {
+            drawing: self.drawing,
+            sources: &mut self.sources,
+            buffers: &mut predictions.buffers,
+            block,
+            source: other,
+            area,
+            shifts,
+            warp: None,
+        };
         let rounding = ToSamples::new(self.drawing.sequence.info.bit_depth);
         let samples = &mut predictions.other;
-        predictor.predict_block(0, &mut predictions.buffers, rounding, samples, area.width);
+        predictor.predict_block(0, rounding, samples, area.width);
         let samples = &samples[..area.width * area.height];
         let grid = &mut self.planes[area.plane];
         let stride = grid.stride();
@@ -303,6 +351,8 @@ impl<T: Sample> Painter<'_, T> {
 /// Predicts an area from one of the reference frames of a block.
 struct Predictor<'a, 'b, T> {
     drawing: &'a Drawing<T>,
+    sources: &'b mut Sources<'a, T>,
+    buffers: &'b mut Buffers<T>,
     block: &'b PlannedBlock,
     /// The block whose vectors are used.
     source: &'b BlockInfo,
@@ -311,64 +361,62 @@ struct Predictor<'a, 'b, T> {
     warp: Option<&'b Warp>,
 }
 
-impl<'a, T: Sample> Predictor<'a, '_, T> {
-    fn reference(&self, list: usize) -> Option<(usize, &'a Picture)> {
-        let reference = self.source.references[list];
-        let index = usize::try_from(reference).ok()?;
-        Some((index, self.drawing.references[index].as_deref()?))
+impl<'a: 'b, 'b, T: Sample> Predictor<'a, 'b, T> {
+    /// The number of a reference frame.
+    fn reference(&self, list: usize) -> usize {
+        self.source.references[list].max(0) as usize
     }
 
-    fn plane<'r>(&self, picture: &'r Picture) -> Source<'r> {
-        Source::new(picture, self.area.plane)
+    /// How the area is warped.
+    fn warp(&self, list: usize) -> Option<&'b Warp> {
+        let drawing = self.drawing;
+        if self.area.width < 8 || self.area.height < 8 || drawing.header.integer_mv {
+            return None;
+        }
+        let is_global = matches!(self.block.info.mode, mode::GLOBAL_MV | mode::GLOBAL_GLOBAL_MV);
+        let reference = self.reference(list);
+        self.warp.or_else(|| match is_global && !drawing.scales[reference].is_scaled() {
+            true => drawing.global_warps[reference].as_ref(),
+            false => None,
+        })
     }
 
     /// Predicts the area, and warps it if necessary.
-    fn predict<R: Rounding>(
-        &self,
+    fn predict<R: Limit>(
+        &mut self,
         list: usize,
-        buffers: &mut Buffers<T>,
         rounding: R,
         output: &mut [R::Sample],
         stride: usize,
     ) {
-        let Some((index, reference)) = self.reference(list) else { return };
-        let area = self.area;
-        let is_global = matches!(self.block.info.mode, mode::GLOBAL_MV | mode::GLOBAL_GLOBAL_MV);
-        let warp = if area.width < 8 || area.height < 8 || self.drawing.header.integer_mv {
-            None
-        } else if self.warp.is_some() {
-            self.warp
-        } else if is_global && !self.drawing.scales[index].is_scaled() {
-            self.drawing.global_warps[index].as_ref()
-        } else {
-            None
+        let Some(warp) = self.warp(list) else {
+            self.predict_block(list, rounding, output, stride);
+            return;
         };
-        match warp {
-            Some(warp) => warp.predict::<T, R>(
-                &self.plane(reference),
-                (area.row, area.column),
-                (area.width, area.height),
-                self.shifts,
-                self.drawing.sequence.info.bit_depth,
-                rounding,
-                output,
-                stride,
-            ),
-            None => self.predict_block(list, buffers, rounding, output, stride),
-        }
+        let (reference, area) = (self.reference(list), self.area);
+        let Some(sources) = &mut self.sources[reference] else { return };
+        warp.predict::<T, R>(
+            &mut sources[area.plane],
+            (area.row, area.column),
+            (area.width, area.height),
+            self.shifts,
+            self.drawing.sequence.info.bit_depth,
+            rounding,
+            output,
+            stride,
+        );
     }
 
     /// Predicts the area with a motion vector.
     fn predict_block<R: Rounding>(
-        &self,
+        &mut self,
         list: usize,
-        buffers: &mut Buffers<T>,
         rounding: R,
         output: &mut [R::Sample],
         stride: usize,
     ) {
-        let Some((index, reference)) = self.reference(list) else { return };
-        let area = self.area;
+        let (reference, area) = (self.reference(list), self.area);
+        let Some(sources) = &mut self.sources[reference] else { return };
         let motion = Motion {
             row: area.row,
             column: area.column,
@@ -377,11 +425,12 @@ impl<'a, T: Sample> Predictor<'a, '_, T> {
             mv: self.source.mv[list],
             shift_x: self.shifts.0,
             shift_y: self.shifts.1,
-            scale: self.drawing.scales[index],
+            scale: self.drawing.scales[reference],
             filters: self.source.filters(),
         };
         let bit_depth = self.drawing.sequence.info.bit_depth;
-        predict(&self.plane(reference), &motion, bit_depth, buffers, rounding, output, stride);
+        let source = &mut sources[area.plane];
+        predict(source, &motion, bit_depth, self.buffers, rounding, output, stride);
     }
 }
 
