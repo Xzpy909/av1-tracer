@@ -3,6 +3,7 @@
 use super::inter::Predictions;
 use super::Drawing;
 use crate::block::{flag, mode, neighbors, BlockInfo, TxSize};
+use crate::filter::deblock::Edges;
 use crate::grid::Grid;
 use crate::predict::cfl::{luma_end, LumaChanges};
 use crate::predict::intra::{EdgeFilter, IntraMode, IntraPredictor};
@@ -23,6 +24,8 @@ pub(super) struct Painter<'a, T> {
     pub planes: &'a mut [Grid<T>],
     pub predictions: &'a mut Predictions<T>,
     coefficients: &'a mut Coefficients,
+    /// What the filter needs to know about the blocks.
+    edges: &'a mut Edges,
     /// Where the current tile is.
     rows: Range<usize>,
     columns: Range<usize>,
@@ -52,6 +55,7 @@ impl<'a, T: Sample> Painter<'a, T> {
         planes: &'a mut [Grid<T>],
         predictions: &'a mut Predictions<T>,
         coefficients: &'a mut Coefficients,
+        edges: &'a mut Edges,
         is_above_known: bool,
     ) -> Self {
         Painter {
@@ -60,6 +64,7 @@ impl<'a, T: Sample> Painter<'a, T> {
             planes,
             predictions,
             coefficients,
+            edges,
             rows: 0..0,
             columns: 0..0,
             known: KnownParts::new(drawing.shifts(1), &drawing.header.size),
@@ -78,7 +83,15 @@ impl<'a, T: Sample> Painter<'a, T> {
         let mut color_indices = &plan.color_indices[..];
         let mut warp_samples = plan.warp_samples.iter();
         let mut is_first = true;
+        let deblock = &self.drawing.filters.deblock;
+        let has_edges = deblock.is_used();
+        let frame = self.drawing.coded();
         for block in &plan.blocks {
+            if has_edges {
+                let rows = block.row..block.row + block.info.size.height4();
+                let sizes = (&block.info, block.tx_size);
+                deblock.add(self.edges, &frame, sizes, rows, block.column);
+            }
             let superblock = (block.row & !(size - 1), block.column & !(size - 1));
             if is_first || superblock != self.known.superblock {
                 if !is_first {

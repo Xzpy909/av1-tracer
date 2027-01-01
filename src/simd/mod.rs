@@ -81,6 +81,9 @@ pub(crate) trait Simd: Copy {
     fn shorts(self, value: i16) -> Self::Shorts {
         self.short_pairs(value, value)
     }
+    /// Repeats each byte of a number 4 times, from the lowest one on, as many as the vector has room
+    /// for.
+    fn repeat_bytes(self, bytes: u64) -> Self::Shorts;
     /// Loads `N` numbers. If the vector has 128 bits, this can also be 2 or 4 instead of 8, and then
     /// the others are zero.
     fn load_shorts<T: Short, const N: usize>(self, values: &[T]) -> Self::Shorts;
@@ -308,6 +311,9 @@ pub(crate) trait Bytes: Copy + Add<Output = Self> + Sub<Output = Self> {
     fn average(self, other: Self) -> Self;
     /// Negates the numbers where the others are negative. They must be zero where those are.
     fn negate_with(self, other: Self) -> Self;
+    /// Compares each number: sets all bits of those that are the same as the others, and none of the
+    /// rest. The result can be used as a mask.
+    fn is_equal(self, other: Self) -> Self;
     fn and(self, mask: Self) -> Self;
     /// Multiplies the numbers of both vectors with a factor each, and adds the products. The results
     /// are in an order that only [`pack`](Self::pack) knows.

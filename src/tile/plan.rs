@@ -38,7 +38,7 @@ pub(crate) struct PlannedBlock {
     pub has_chroma: bool,
     /// The size of the block in the color planes.
     pub uv_size: BlockSize,
-    /// The size of the luma transforms of an intra block.
+    /// The size of the luma transforms, or of the last one if they are different.
     pub tx_size: TxSize,
     pub lossless: bool,
     /// Changes of the prediction angle for luma and color, in steps of 3 degrees.

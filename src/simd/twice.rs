@@ -78,6 +78,12 @@ impl<S: Simd> Simd for Twice<S> {
     }
 
     #[inline(always)]
+    fn repeat_bytes(self, bytes: u64) -> Self::Shorts {
+        // A vector uses a byte for every 4 numbers with 16 bits.
+        Twice(self.0.repeat_bytes(bytes), self.1.repeat_bytes(bytes >> (4 * S::LANES)))
+    }
+
+    #[inline(always)]
     fn load_shorts<T: Short, const N: usize>(self, values: &[T]) -> Self::Shorts {
         assert!(N == 16);
         Twice(self.0.load_shorts::<T, 8>(values), self.1.load_shorts::<T, 8>(&values[8..]))
@@ -565,6 +571,11 @@ impl<T: Bytes> Bytes for Twice<T> {
     #[inline(always)]
     fn negate_with(self, other: Self) -> Self {
         Twice(self.0.negate_with(other.0), self.1.negate_with(other.1))
+    }
+
+    #[inline(always)]
+    fn is_equal(self, other: Self) -> Self {
+        Twice(self.0.is_equal(other.0), self.1.is_equal(other.1))
     }
 
     #[inline(always)]

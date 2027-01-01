@@ -92,6 +92,12 @@ impl<const L: usize> Simd for Portable<L> {
     }
 
     #[inline(always)]
+    fn repeat_bytes(self, bytes: u64) -> Self::Shorts {
+        let bytes = bytes.to_le_bytes();
+        vector!(|i| [i16::from(bytes[i / 2]); 2])
+    }
+
+    #[inline(always)]
     fn load_shorts<T: Short, const N: usize>(self, values: &[T]) -> Self::Shorts {
         let values: &[T; N] = first(values);
         let mut result = [[0; 2]; L];
@@ -598,6 +604,11 @@ impl<const L: usize> Bytes for Vector<[i8; 4], L> {
     }
 
     #[inline(always)]
+    fn is_equal(self, other: Self) -> Self {
+        bytes_of_both!(self, other, |a, b| -i8::from(a == b))
+    }
+
+    #[inline(always)]
     fn and(self, mask: Self) -> Self {
         bytes_of_both!(self, mask, |a, b| a & b)
     }
@@ -961,6 +972,41 @@ mod tests {
         with_all_vectors!(check_arrange([(); 8]));
         with_all_vectors!(check_arrange([(); 16]));
         with_all_vectors!(check_arrange([(); 32]));
+    }
+
+    #[inline(always)]
+    fn check_repeated<S: Simd, const L: usize>(simd: S, _: [(); L]) {
+        if L == 2 * S::LANES {
+            let bytes = [1, 255, 0, 77, 128, 127, 9, 200];
+            let mut result = [0u16; L];
+            simd.repeat_bytes(u64::from_le_bytes(bytes)).store::<_, L>(&mut result);
+            assert_eq!(result, std::array::from_fn(|i| bytes[i / 4].into()));
+        }
+    }
+
+    #[test]
+    fn bytes_are_repeated() {
+        with_all_vectors!(check_repeated([(); 8]));
+        with_all_vectors!(check_repeated([(); 16]));
+        with_all_vectors!(check_repeated([(); 32]));
+    }
+
+    #[inline(always)]
+    fn check_equal<S: Simd, const L: usize>(simd: S, _: [(); L]) {
+        if L == 4 * S::LANES {
+            let a: [u8; L] = std::array::from_fn(|i| (37 * i) as u8);
+            let b: [u8; L] = std::array::from_fn(|i| a[i] ^ [0, 0, 1, 128, 255][i % 5]);
+            let mut result = [7u8; L];
+            simd.load_bytes(&a).is_equal(simd.load_bytes(&b)).store_start(&mut result);
+            assert_eq!(result, std::array::from_fn(|i| if i % 5 < 2 { 255 } else { 0 }));
+        }
+    }
+
+    #[test]
+    fn equal_bytes_are_found() {
+        with_all_vectors!(check_equal([(); 16]));
+        with_all_vectors!(check_equal([(); 32]));
+        with_all_vectors!(check_equal([(); 64]));
     }
 
     /// Bytes have to give the same as numbers with 16 bits.

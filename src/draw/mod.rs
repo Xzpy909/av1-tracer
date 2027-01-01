@@ -8,6 +8,7 @@ mod blocks;
 mod inter;
 
 use crate::block::{BlockInfo, TxSize};
+use crate::filter::deblock::Edges;
 use crate::filter::{self, CodedFrame, FilterBuffers, FrameFilters};
 use crate::frame::{Picture, BAND_OFFSET};
 use crate::grid::Grid;
@@ -63,6 +64,7 @@ pub(crate) struct Memory<T: Sample> {
     planes: Vec<Grid<T>>,
     predictions: Predictions<T>,
     coefficients: Coefficients,
+    edges: Edges,
     filters: FilterBuffers<T>,
 }
 
@@ -174,7 +176,7 @@ impl<T: Sample> Drawing<T> {
 
     fn draw_row(&self, row: usize, plans: &[Plan], memory: &mut Memory<T>) {
         let _guard = FailureGuard(self, row);
-        let Memory { planes, predictions, coefficients, filters } = memory;
+        let Memory { planes, predictions, coefficients, edges, filters } = memory;
         self.make_room(row, planes);
         let lines = self.lines(row);
         let is_last = row + 1 == self.handovers.len();
@@ -184,23 +186,25 @@ impl<T: Sample> Drawing<T> {
             self.take_tail(row, planes);
         }
 
-        let mut painter = Painter::new(self, row, planes, predictions, coefficients, has_tail);
+        let (deblock, header) = (&self.filters.deblock, &self.header);
+        let rows = lines.start / 4..lines.end / 4;
+        if deblock.is_used() {
+            deblock.start(edges, &self.coded(), rows.clone());
+        }
+        let mut painter =
+            Painter::new(self, row, planes, predictions, coefficients, edges, has_tail);
         for plan in plans {
             painter.draw(plan);
         }
 
-        let step = lines.start / 4;
-        let rows = step..lines.end / 4;
-        let deblock = &self.filters.deblock;
-        let frame = self.coded();
-        deblock.smooth_vertical_edges(&frame, planes, rows.clone());
-        deblock.smooth_horizontal_edges(&frame, planes, step + 1..rows.end);
+        deblock.smooth_vertical_edges(edges, header, planes, rows.clone());
+        deblock.smooth_horizontal_edges(edges, header, planes, rows.start + 1..rows.end);
         if !is_last {
             self.hand_over_tail(row, planes);
         }
         if !has_tail {
             self.take_tail(row, planes);
-            deblock.smooth_horizontal_edges(&frame, planes, step..step + 1);
+            deblock.smooth_horizontal_edges(edges, header, planes, rows.start..rows.start + 1);
         }
         let mut band = self.picture.fill(row);
         filter::finish_band(self, row, planes, &mut band.planes(), filters);

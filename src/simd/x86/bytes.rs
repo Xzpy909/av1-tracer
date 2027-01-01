@@ -21,7 +21,7 @@ macro_rules! bytes {
         memory: $load:ident, $store_rows:ident, $store_start:ident,
         limits: $add:ident, $subtract:ident, $min:ident, $max:ident,
         unsigned: $min_unsigned:ident, $reduce:ident, $average:ident, $shift:ident,
-        signs: $abs:ident, $negate_with:ident,
+        signs: $abs:ident, $negate_with:ident, $is_equal:ident,
         bits: $and:ident, $set:ident, $set_pair:ident,
         pairs: $low:ident, $high:ident, $multiply:ident, $pack:ident,
     })*) => {$(
@@ -113,6 +113,11 @@ macro_rules! bytes {
             }
 
             #[inline(always)]
+            fn is_equal(self, other: Self) -> Self {
+                $is_equal(self, other)
+            }
+
+            #[inline(always)]
             fn and(self, mask: Self) -> Self {
                 run!($bytes($and(self.0, mask.0)))
             }
@@ -135,7 +140,7 @@ bytes! {
         memory: _mm_loadu_si128, store_rows16, store_start16,
         limits: _mm_adds_epi8, _mm_subs_epi8, _mm_min_epi8, _mm_max_epi8,
         unsigned: _mm_min_epu8, _mm_subs_epu8, _mm_avg_epu8, _mm_srl_epi16,
-        signs: _mm_abs_epi8, negate_with16,
+        signs: _mm_abs_epi8, negate_with16, is_equal16,
         bits: _mm_and_si128, _mm_set1_epi8, _mm_set1_epi16,
         pairs: _mm_unpacklo_epi8, _mm_unpackhi_epi8, _mm_maddubs_epi16, _mm_packs_epi16,
     }
@@ -143,7 +148,7 @@ bytes! {
         memory: _mm256_loadu_si256, store_rows32, store_start32,
         limits: _mm256_adds_epi8, _mm256_subs_epi8, _mm256_min_epi8, _mm256_max_epi8,
         unsigned: _mm256_min_epu8, _mm256_subs_epu8, _mm256_avg_epu8, _mm256_srl_epi16,
-        signs: _mm256_abs_epi8, negate_with32,
+        signs: _mm256_abs_epi8, negate_with32, is_equal32,
         bits: _mm256_and_si256, _mm256_set1_epi8, _mm256_set1_epi16,
         pairs: _mm256_unpacklo_epi8, _mm256_unpackhi_epi8, _mm256_maddubs_epi16, _mm256_packs_epi16,
     }
@@ -151,7 +156,7 @@ bytes! {
         memory: _mm512_loadu_si512, store_rows64, store_start64,
         limits: _mm512_adds_epi8, _mm512_subs_epi8, _mm512_min_epi8, _mm512_max_epi8,
         unsigned: _mm512_min_epu8, _mm512_subs_epu8, _mm512_avg_epu8, _mm512_srl_epi16,
-        signs: _mm512_abs_epi8, negate_with64,
+        signs: _mm512_abs_epi8, negate_with64, is_equal64,
         bits: _mm512_and_si512, _mm512_set1_epi8, _mm512_set1_epi16,
         pairs: _mm512_unpacklo_epi8, _mm512_unpackhi_epi8, _mm512_maddubs_epi16, _mm512_packs_epi16,
     }
@@ -316,4 +321,19 @@ fn negate_with64(values: Bytes64, others: Bytes64) -> Bytes64 {
         let mask = _mm512_movepi8_mask(others.0);
         Bytes64(_mm512_mask_sub_epi8(values.0, mask, _mm512_setzero_si512(), values.0))
     }
+}
+
+#[inline(always)]
+fn is_equal16(a: Bytes16, b: Bytes16) -> Bytes16 {
+    run!(Bytes16(_mm_cmpeq_epi8(a.0, b.0)))
+}
+
+#[inline(always)]
+fn is_equal32(a: Bytes32, b: Bytes32) -> Bytes32 {
+    run!(Bytes32(_mm256_cmpeq_epi8(a.0, b.0)))
+}
+
+#[inline(always)]
+fn is_equal64(a: Bytes64, b: Bytes64) -> Bytes64 {
+    run!(Bytes64(_mm512_movm_epi8(_mm512_cmpeq_epi8_mask(a.0, b.0))))
 }

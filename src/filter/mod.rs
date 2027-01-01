@@ -54,7 +54,7 @@ impl FrameFilters {
     ) -> Self {
         let units = |plane| Units::new(sequence, header, plane, restoration);
         FrameFilters {
-            deblock: Deblock::new(header, sequence.planes()),
+            deblock: Deblock::new(sequence, header),
             has_cdef: cdef::is_used(header),
             units: (0..sequence.planes()).map(units).collect(),
         }

@@ -889,6 +889,17 @@ pub(crate) mod tests {
         }
     }
 
+    /// The headers for a video of this size.
+    pub fn headers(
+        (width, height): (usize, usize),
+        layout: ChromaLayout,
+    ) -> (SequenceHeader, FrameHeader) {
+        let size = FrameSize::new(width, height);
+        let sequence = sequence_header(&size, 8, layout, ColorInfo::default());
+        let header = key_frame_header(&sequence, size, 100);
+        (sequence, header)
+    }
+
     /// The levels of a transform, up to 15, by column and row. This has some room behind them.
     pub(super) struct Levels([[u8; 40]; 40]);
 

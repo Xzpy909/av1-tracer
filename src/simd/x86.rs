@@ -555,6 +555,7 @@ macro_rules! instructions {
         quarter: $load_quarter:ident, $from_bytes:ident,
         half: $load_half:ident, $from_signed:ident, $from_unsigned:ident, $to_floats:ident,
         shorts: $load_shorts:ident, $load_rows:ident, $load_parts:ident, $sum_bytes:ident,
+        repeat_bytes: $repeat_bytes:ident,
         rows: $bytes:ident, $repeat_byte:ident, $load_bytes:ident,
         bytes: $block:ty, $load_block:ident, $find_closest:ident,
         differences: $add_up_differences:ident, $add_up_four_differences:ident,
@@ -636,6 +637,11 @@ macro_rules! instructions {
             #[inline(always)]
             fn shorts(self, value: i16) -> $shorts {
                 run!($shorts($set_short(value)))
+            }
+
+            #[inline(always)]
+            fn repeat_bytes(self, bytes: u64) -> $shorts {
+                $repeat_bytes(bytes)
             }
 
             #[inline(always)]
@@ -737,6 +743,7 @@ instructions! {
         quarter: _mm_loadu_si32, _mm_cvtepu8_epi32,
         half: _mm_loadl_epi64, _mm_cvtepi16_epi32, _mm_cvtepu16_epi32, _mm_cvtepi32_ps,
         shorts: load_shorts8, load_rows8, load_parts8, sum_bytes8,
+        repeat_bytes: repeat_bytes8,
         rows: Bytes16, repeat16, load16,
         bytes: [__m128i; 4], load_block16, find_closest16,
         differences: add_up_differences16, add_up_four_differences16,
@@ -749,6 +756,7 @@ instructions! {
         quarter: _mm_loadl_epi64, _mm256_cvtepu8_epi32,
         half: _mm_loadu_si128, _mm256_cvtepi16_epi32, _mm256_cvtepu16_epi32, _mm256_cvtepi32_ps,
         shorts: load_shorts16, load_rows16, load_parts16, sum_bytes16,
+        repeat_bytes: repeat_bytes16,
         rows: Bytes32, repeat32, load32,
         bytes: [__m256i; 4], load_block32, find_closest32,
         differences: add_up_differences32, add_up_four_differences32,
@@ -761,6 +769,7 @@ instructions! {
         quarter: _mm_loadu_si128, _mm512_cvtepu8_epi32,
         half: _mm256_loadu_si256, _mm512_cvtepi16_epi32, _mm512_cvtepu16_epi32, _mm512_cvtepi32_ps,
         shorts: load_shorts32, load_rows32, load_parts32, sum_bytes32,
+        repeat_bytes: repeat_bytes32,
         rows: Bytes64, repeat64, load64,
         bytes: [__m256i; 4], load_block32, find_closest32,
         differences: add_up_differences32, add_up_four_differences32,
@@ -1048,6 +1057,42 @@ fn load_parts16<T: Short>(parts: &[&[T; 8]]) -> Shorts16 {
 #[inline(always)]
 fn load_parts32<T: Short>(parts: &[&[T; 8]]) -> Shorts32 {
     join16(load_parts16(parts), load_parts16(&parts[2..]))
+}
+
+/// The places for repeating each byte 4 times, with a zero behind it. Each part with 128 bits has
+/// all bytes before.
+const REPEATED: Aligned<[u8; 64]> = {
+    let mut places = [0x80; 64];
+    let mut i = 0;
+    while i < 32 {
+        places[2 * i] = (i / 4) as u8;
+        i += 1;
+    }
+    Aligned(places)
+};
+
+#[inline(always)]
+fn repeat_bytes8(bytes: u64) -> Shorts8 {
+    run! {
+        let places = _mm_load_si128(const { &REPEATED }.0.as_ptr().cast());
+        Shorts8(_mm_shuffle_epi8(_mm_cvtsi64_si128(bytes as i64), places))
+    }
+}
+
+#[inline(always)]
+fn repeat_bytes16(bytes: u64) -> Shorts16 {
+    run! {
+        let places = _mm256_load_si256(const { &REPEATED }.0.as_ptr().cast());
+        Shorts16(_mm256_shuffle_epi8(_mm256_set1_epi64x(bytes as i64), places))
+    }
+}
+
+#[inline(always)]
+fn repeat_bytes32(bytes: u64) -> Shorts32 {
+    run! {
+        let places = _mm512_load_si512(const { &REPEATED }.0.as_ptr().cast());
+        Shorts32(_mm512_shuffle_epi8(_mm512_set1_epi64(bytes as i64), places))
+    }
 }
 
 /// The places of all bytes that are multiplied with a pair of `N` factors, for each part with 128

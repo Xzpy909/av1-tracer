@@ -182,7 +182,7 @@ impl TxSize {
     }
 
     /// The sides must be between 4 and 64, and one at most four times the other.
-    pub fn from_log2(width_log2: usize, height_log2: usize) -> Self {
+    pub const fn from_log2(width_log2: usize, height_log2: usize) -> Self {
         const NO: TxSize = T4x4;
         const TABLE: [[TxSize; 5]; 5] = [
             [T4x4, T4x8, T4x16, NO, NO],

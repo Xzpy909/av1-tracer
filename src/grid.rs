@@ -93,6 +93,12 @@ impl<T: Copy, D: Deref<Target = [T]>> Grid<T, D> {
         self.first_row..self.first_row + self.data.len() / self.stride.max(1)
     }
 
+    /// How many rows of the array are above this one, together with the border.
+    #[inline]
+    pub fn rows_above(&self, row: usize) -> usize {
+        row.wrapping_sub(self.first_row)
+    }
+
     /// The distance between a value and the one below it in `tail` and `tail_mut`.
     pub fn stride(&self) -> usize {
         self.stride

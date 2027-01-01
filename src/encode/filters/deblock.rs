@@ -3,7 +3,7 @@
 use super::{Filters, BAND};
 use crate::block::{flag, BlockSize};
 use crate::encode::quality::BIT_PRICE;
-use crate::filter::deblock::Deblock;
+use crate::filter::deblock::{Deblock, Edges};
 use crate::grid::Grid;
 use crate::header::{BlockDeltas, FrameHeader};
 use std::array;
@@ -197,16 +197,20 @@ impl Filters<'_> {
     pub(super) fn smooth_edges(&self, header: &FrameHeader, planes: &mut [Grid<u16>]) {
         let cdef = Grid::default();
         let frame = self.frame(header, &cdef);
-        let deblock = Deblock::new(header, planes.len());
+        let deblock = Deblock::new(self.sequence, header);
         self.change_bands(planes, 0, |i, planes| {
             let rows = i * BAND..(i + 1) * BAND;
-            deblock.smooth_vertical_edges(&frame, planes, rows.clone());
-            deblock.smooth_horizontal_edges(&frame, planes, rows.start + 1..rows.end);
+            let mut edges = Edges::default();
+            deblock.find_edges(&mut edges, &frame, rows.clone());
+            deblock.smooth_vertical_edges(&mut edges, header, planes, rows.clone());
+            deblock.smooth_horizontal_edges(&mut edges, header, planes, rows.start + 1..rows.end);
         });
         // The edges between two of the bands lie in the middle of these.
         self.change_bands(planes, BAND / 2, |i, planes| {
             let row = (i + 1) * BAND;
-            deblock.smooth_horizontal_edges(&frame, planes, row..row + 1);
+            let mut edges = Edges::default();
+            deblock.find_edges(&mut edges, &frame, row..row + 2);
+            deblock.smooth_horizontal_edges(&mut edges, header, planes, row..row + 1);
         });
     }
 
@@ -223,10 +227,13 @@ impl Filters<'_> {
         let around = rows.start.saturating_sub(REACH)..(rows.end + REACH).min(end);
         let mut samples = self.copy_rows(plane, input, &around);
         let cdef = Grid::default();
-        let deblock = Deblock::new(header, self.sequence.planes());
-        let frame = self.frame(header, &cdef);
+        let deblock = Deblock::new(self.sequence, header);
+        let mut edges = Edges::default();
+        deblock.find_edges(&mut edges, &self.frame(header, &cdef), around.clone());
+        deblock.smooth_vertical_in_plane(&mut edges, header, plane, &mut samples, around);
         // The edges below the last row change samples above them too.
-        deblock.smooth_plane(&frame, plane, &mut samples, [around, rows.start..rows.end + 1]);
+        let rows = rows.start..rows.end + 1;
+        deblock.smooth_horizontal_in_plane(&mut edges, header, plane, &mut samples, rows);
         samples
     }
 }

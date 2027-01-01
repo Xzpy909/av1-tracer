@@ -87,6 +87,18 @@ impl<'a, T, const W: usize> RowsMut<'a, T, W> {
     }
 }
 
+impl<'a, T, const W: usize> RowsMut<'a, T, W, 2> {
+    /// Takes two blocks from the same array. The second one starts `distance` rows after the first.
+    #[inline(always)]
+    pub fn pair((values, stride): (&'a mut [T], usize), height: usize, distance: usize) -> Self {
+        let rows = distance.checked_add(height).filter(|_| height <= distance);
+        assert!(rows.is_some_and(|rows| is_large_enough(values.len(), stride, W, rows)));
+        let start = values.as_mut_ptr();
+        let starts = [start, start.wrapping_add(distance * stride)];
+        RowsMut { starts, stride, height, values: PhantomData }
+    }
+}
+
 #[allow(unsafe_code)]
 impl<T, const W: usize, const BLOCKS: usize> RowsMut<'_, T, W, BLOCKS> {
     #[inline(always)]
@@ -392,6 +404,21 @@ mod tests {
         let mut rows = RowsMut::<_, 3>::new((&mut values, 10), 3);
         rows.row(1)[2] = 7;
         assert_eq!(values[10..14], [10, 11, 7, 13]);
+    }
+
+    #[test]
+    fn two_blocks_are_in_one_array() {
+        let mut values: Vec<usize> = (0..52).collect();
+        let mut rows = RowsMut::<_, 2, 2>::pair((&mut values, 10), 2, 3);
+        assert_eq!([0, 1, 2, 3].map(|y| *rows.row(y)), [[0, 1], [10, 11], [30, 31], [40, 41]]);
+        rows.row(3)[1] = 0;
+        assert_eq!(values[41], 0);
+    }
+
+    #[test]
+    #[should_panic]
+    fn both_blocks_must_be_there() {
+        RowsMut::<_, 3, 2>::pair((&mut [0; 42], 10), 2, 3);
     }
 
     #[test]
