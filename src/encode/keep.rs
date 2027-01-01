@@ -1,9 +1,13 @@
 //! Gives a frame back what was more than noise when it was cleaned.
 //!
-//! There is almost no noise in the average of an area. So if cleaning has changed such an average, it
-//! was something else: the light, a color, or something that has moved in another way than it
+//! There is not much noise in the average of an area. So if cleaning has changed such an average a
+//! lot, it was something else: the light, a color, or something that has moved in another way than it
 //! seemed. Small changes do not matter, because they get lost with the steps between levels anyway.
 //! Everything that is larger than these steps would be visible, so it comes back.
+//!
+//! Videos that have been encoded before can have noise in large blotches, which also changes the
+//! averages. But it does so all over the frame, and in each area in another way. So the changes have
+//! to be larger than the usual ones between an area and those around it.
 
 use crate::grid::Grid;
 use crate::simd::{dispatch, Rows, Simd};
@@ -24,6 +28,13 @@ const WIDTH: usize = 32;
 
 /// The number of areas next to each other in these samples.
 const COUNT: usize = WIDTH / CELL;
+
+/// Without steps, half of a difference comes back if its square is so many times as large as the usual
+/// one. In noise, this is three times the standard deviation.
+const ABOVE_NOISE: f32 = 25.0;
+
+/// Noise changes at least so many of the areas. What changes fewer of them is something else.
+const NOISY_PART: f32 = 0.6;
 
 /// Changes a plane that has been cleaned, and gives the samples their usual size. `step` is the size
 /// of the steps between levels, and `largest` is the largest sample.
@@ -61,21 +72,42 @@ fn choose(differences: Grid<f32>, step: f32) -> Grid<f32> {
         sizes.push(halve(&sizes[i - 1]));
     }
     let mut chosen: Option<Grid<f32>> = None;
+    let mut usual = 0.0_f32;
     for (i, mut differences) in sizes.into_iter().enumerate().rev() {
-        // In a transform of this area, the difference would be as large as a step.
-        let limit = step / (CELL << i) as f32;
         let known = match &chosen {
             Some(larger) => double(larger),
             None => Grid::new(differences.rows(), differences.columns(), 0.0),
         };
+        // Large blotches of noise are also there in smaller areas, where they look the same all around.
+        usual = usual.max(usual_square(&differences));
+        // In a transform of this area, the difference would be as large as a step.
+        let limit = (step / (CELL << i) as f32).powi(2) + ABOVE_NOISE * usual;
         for (value, known) in differences.data_mut().iter_mut().zip(known.data()) {
             let rest = *value - known;
-            let square = (rest / limit).powi(2);
+            let square = rest.powi(2) / limit;
             *value = known + rest * (square / (1.0 + square));
         }
         chosen = Some(differences);
     }
     chosen.expect("there are several sizes")
+}
+
+/// The median of the squared differences between each area and those around it. Areas that have not
+/// changed at all do not count, like the black bars of films.
+fn usual_square(values: &Grid<f32>) -> f32 {
+    let around = double(&halve(values));
+    let (rows, columns) = (around.rows(), around.columns());
+    let mut squares = Vec::with_capacity(around.data().len());
+    for row in rows {
+        let pairs = values.row(row, columns.clone()).iter().zip(around.row(row, columns.clone()));
+        let changed = pairs.filter(|(&value, _)| value != 0.0);
+        squares.extend(changed.map(|(value, around)| (value - around).powi(2)));
+    }
+    if squares.len() as f32 <= NOISY_PART * around.data().len() as f32 {
+        return 0.0;
+    }
+    let middle = squares.len() / 2;
+    *squares.select_nth_unstable_by(middle, f32::total_cmp).1
 }
 
 /// The averages of areas that are twice as large.
@@ -213,6 +245,29 @@ mod tests {
         // Without a change, it stays.
         let same = clean(&noisy, |row, column| f32::from(noisy[(row, column)]), 10.0);
         assert!(same.data() == noisy.data());
+    }
+
+    /// Areas with 8x8 samples that are brighter or darker by up to 4, all over the frame.
+    #[test]
+    fn blotches_do_not_come_back() {
+        let mut random = Random::new(2);
+        let blotches: Vec<u16> = (0..16 * 16).map(|_| 96 + random.below(9) as u16).collect();
+        let mut noisy = Grid::new(0..SIDE, 0..SIDE, 0);
+        for row in 0..SIDE {
+            for (column, sample) in noisy.row_mut(row, 0..SIDE).iter_mut().enumerate() {
+                *sample = blotches[row / 8 * 16 + column / 8];
+            }
+        }
+        assert!(largest_error(&noisy, [0, SIDE], 100) == 4);
+        assert!(largest_error(&clean(&noisy, |_, _| 100.0, 10.0), [0, SIDE], 100) <= 1);
+    }
+
+    /// The light can also change all over the frame, but not in each area in another way.
+    #[test]
+    fn light_comes_back() {
+        let original = Grid::new(0..SIDE, 0..SIDE, 100);
+        let darker = |_, column| 98.0 - column as f32 / 64.0;
+        assert!(largest_error(&clean(&original, darker, 10.0), [0, SIDE], 100) <= 1);
     }
 
     /// An area that has become darker, like a thing that was mixed with something else.

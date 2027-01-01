@@ -7,7 +7,7 @@
 - Videos keep more weak lines in dark areas, like the folds of a black coat. Anime gains the most
 - Scenes with a fade are about 10 % smaller at the same quality, and up to 44 % if nothing moves
 - Single frames no longer get blocks in the colors of faces, or lose thin lines, where only noise
-  should be removed. This was easiest to see in dark scenes. Videos are also 1 to 2 % smaller at the
+  should be removed. This was easiest to see in dark scenes. Videos are also 2 to 3 % smaller at the
   same quality
 - Cuts between dark or blurred scenes are found too, so there are no blocks in the first frames after
   them

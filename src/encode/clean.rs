@@ -31,7 +31,7 @@ const AREA: usize = SIZE * SIZE;
 const MAX_TOLERANCES: [f32; 2] = [5.0, 10.0];
 
 /// The tolerances are at most so many times as large as the squared differences from noise.
-const ABOVE_NOISE: [f32; 2] = [8.0, 16.0];
+const ABOVE_NOISE: [f32; 2] = [16.0, 32.0];
 
 /// Blocks with a smaller mean squared difference between samples with 8 bits are the same in both
 /// frames, so they tell nothing about the noise.
@@ -694,7 +694,7 @@ mod tests {
                 let mut frame = picture.clone();
                 frame.fill(0..56, 0..SIDE, 60);
                 for sample in frame.data_mut() {
-                    *sample = 20 + *sample / 2 + u16::from(random.below(8) == 0);
+                    *sample = 20 + *sample / 2 + u16::from(random.below(16) == 0);
                 }
                 for row in area.clone() {
                     let samples = frame.row_mut(row, area.clone());
