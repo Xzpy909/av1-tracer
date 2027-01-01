@@ -18,13 +18,13 @@
 
 mod animation;
 mod boxes;
-mod color;
+pub(crate) mod color;
 mod derived;
 mod encode;
 mod from_rgb;
 mod gain_map;
 pub mod jpeg;
-mod light;
+pub(crate) mod light;
 mod profile;
 mod raster;
 mod write;

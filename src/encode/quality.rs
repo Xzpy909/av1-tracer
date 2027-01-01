@@ -1,5 +1,6 @@
 //! How well the parts of a frame should look, and what bits may cost for that.
 
+use super::color::ColorQuality;
 use super::differences::{weighted_error, weighted_error_with_contrast, Samples};
 use super::effort::Kind;
 use super::estimate::estimate;
@@ -31,6 +32,8 @@ pub(super) struct FrameQuality {
     /// How much the squared error counts in each 8x8 luma samples. A weight of 1 goes with the
     /// steps of the quantizer in the header.
     pub weights: Grid<f32>,
+    /// The same for color, if it is not the same as for luma.
+    pub color: Option<ColorQuality>,
     /// The noise of a key frame that decoders should add again, as far as it gets lost.
     pub noise: Option<Noise>,
     /// The areas of 64x64 luma samples that have weak lines. This is only known for the frames of
@@ -45,7 +48,7 @@ impl FrameQuality {
         let base = nearest_quantizer(step / geometric_average(&weights).sqrt(), bit_depth);
         let factor = (step_size(base, bit_depth) / step).powi(2);
         weights.data_mut().iter_mut().for_each(|weight| *weight *= factor);
-        FrameQuality { base, weights, noise: None, with_lines: None }
+        FrameQuality { base, weights, color: None, noise: None, with_lines: None }
     }
 
     /// Whether there are weak lines in an area of 64x64 luma samples that filters should not remove.
@@ -61,19 +64,48 @@ impl FrameQuality {
         self.weights = weights;
     }
 
-    /// How much errors in some luma samples count on average. The position and the size are in
-    /// units of 4 samples.
+    /// The steps for all planes.
+    pub fn quantization(&self, sequence: &SequenceHeader) -> Quantization {
+        match &self.color {
+            Some(color) => with_color_steps(sequence, self.base, color.steps),
+            None => quantization(sequence, self.base),
+        }
+    }
+
+    /// The weights for a plane.
+    pub fn weights_of(&self, plane: usize) -> &Grid<f32> {
+        match &self.color {
+            Some(color) if plane > 0 => &color.weights[plane - 1],
+            _ => &self.weights,
+        }
+    }
+
+    /// How much errors in a part of a plane count on average. The position and the size are those of
+    /// the same part of luma, in units of 4 samples.
     pub fn average_weight(
         &self,
+        plane: usize,
         (row, column): (usize, usize),
         (width, height): (usize, usize),
     ) -> f32 {
-        let end = (self.weights.rows().end, self.weights.columns().end);
+        let weights = self.weights_of(plane);
+        let end = (weights.rows().end, weights.columns().end);
         let rows = row / 2..(row + height).div_ceil(2).min(end.0);
         let columns = column / 2..(column + width).div_ceil(2).min(end.1);
         let count = rows.len() * columns.len();
-        let weights = rows.flat_map(|row| self.weights.row(row, columns.clone()));
+        let weights = rows.flat_map(|row| weights.row(row, columns.clone()));
         weights.sum::<f32>() / count as f32
+    }
+
+    /// The same for all planes.
+    pub fn average_weights(&self, place: (usize, usize), size: (usize, usize)) -> [f32; 3] {
+        let luma = self.average_weight(0, place, size);
+        match self.color {
+            Some(_) => {
+                [luma, self.average_weight(1, place, size), self.average_weight(2, place, size)]
+            }
+            None => [luma; 3],
+        }
     }
 
     /// The squared error of an area of a plane, where each difference counts as much as its weight
@@ -82,21 +114,23 @@ impl FrameQuality {
     /// does not count.
     pub fn error(
         &self,
+        plane: usize,
         (shift_x, shift_y): (usize, usize),
         (row, column): (usize, usize),
         (width, height): (usize, usize),
         source: Samples,
         samples: Samples,
     ) -> f32 {
+        let weights = self.weights_of(plane);
         let part_size = (WEIGHT_SIZE >> shift_x, WEIGHT_SIZE >> shift_y);
-        let rows = self.weights.rows().end * part_size.1;
-        let columns = self.weights.columns().end * part_size.0;
+        let rows = weights.rows().end * part_size.1;
+        let columns = weights.columns().end * part_size.0;
         if row >= rows || column >= columns {
             return 0.0;
         }
         let size = (width.min(columns - column), height.min(rows - row));
-        let weights = self.weights.tail(row / part_size.1, column / part_size.0);
-        weighted_error(source, samples, size, (weights, self.weights.stride()), part_size)
+        let weights = (weights.tail(row / part_size.1, column / part_size.0), weights.stride());
+        weighted_error(source, samples, size, weights, part_size)
     }
 
     /// The same for an area of luma, where changes of the contrast count too, as the factors say.
@@ -244,14 +278,14 @@ impl Quality {
             weights: [0.0; 3],
             estimate_prices: [0.0; 3],
         };
-        quality.start_block(1.0);
+        quality.start_block([1.0; 3]);
         quality
     }
 
-    /// Finds the segment for a block with a certain weight.
-    pub fn start_block(&mut self, weight: f32) {
-        self.segment = self.limits.iter().filter(|&&limit| weight < limit).count() as u8;
-        self.weights = self.usual_weights.map(|usual| usual * weight);
+    /// Finds the segment for a block with certain weights for all planes.
+    pub fn start_block(&mut self, weights: [f32; 3]) {
+        self.segment = self.limits.iter().filter(|&&limit| weights[0] < limit).count() as u8;
+        self.weights = [0, 1, 2].map(|plane| self.usual_weights[plane] * weights[plane]);
         self.estimate_prices = self.weights.map(|weight| ESTIMATE_PRICE * weight.sqrt());
     }
 
@@ -376,30 +410,37 @@ fn unit(bit_depth: u8) -> f32 {
 
 /// Chooses the steps for color.
 pub(super) fn quantization(sequence: &SequenceHeader, base_index: u8) -> Quantization {
-    with_color_steps(sequence, base_index, color_ratios(sequence))
+    with_color_steps(sequence, base_index, usual_color_steps(sequence))
 }
 
 /// Compares the squares of the usual steps for both color planes with those for luma.
-fn color_ratios(sequence: &SequenceHeader) -> [f32; 2] {
-    match sequence.info.layout {
+pub(super) fn usual_color_steps(sequence: &SequenceHeader) -> [f32; 2] {
+    let ratios = match sequence.info.layout {
         _ if is_rgb(sequence) => RGB_RATIOS,
         // If there are fewer samples than for luma, each of them is seen in a larger area.
         ChromaLayout::Yuv420 => [0.6; 2],
         ChromaLayout::Yuv422 => [0.83; 2],
         _ => [1.15; 2],
+    };
+    finer_for_hdr(sequence, ratios)
+}
+
+/// Changes the squares of the steps for color in HDR. Usual colors are only a part of what BT.2020
+/// has, so there are fewer levels for them.
+fn finer_for_hdr(sequence: &SequenceHeader, [u, v]: [f32; 2]) -> [f32; 2] {
+    let has_fewer_levels = sequence.info.color.is_hdr() && !is_rgb(sequence);
+    if has_fewer_levels {
+        [0.6 * u, 0.45 * v]
+    } else {
+        [u, v]
     }
 }
 
 /// `ratios` compare the squares of the steps for both color planes with those for luma.
 fn with_color_steps(sequence: &SequenceHeader, base_index: u8, ratios: [f32; 2]) -> Quantization {
-    /// What these ratios are multiplied by for HDR. Usual colors are only a part of what BT.2020
-    /// has, so there are fewer levels for them.
-    const HDR: [f32; 2] = [0.6, 0.45];
     let bit_depth = sequence.info.bit_depth;
-    let has_fewer_levels = sequence.info.color.is_hdr() && !is_rgb(sequence);
-    let factors = if has_fewer_levels { HDR } else { [1.0; 2] };
     let [u, v] = [0, 1].map(|i| {
-        let wanted = step_size(base_index, bit_depth) * (factors[i] * ratios[i]).sqrt();
+        let wanted = step_size(base_index, bit_depth) * ratios[i].sqrt();
         let delta = i16::from(nearest_quantizer(wanted, bit_depth)) - i16::from(base_index);
         delta.clamp(-64, 63) as i8
     });
@@ -427,7 +468,7 @@ pub(super) fn image_quantization(
 ) -> Quantization {
     let Some(matrix_change) = matrix_change else {
         // These parts are most often letters and symbols, and their color has hard edges.
-        let ratios = color_ratios(sequence).map(|ratio| 1.07 * ratio);
+        let ratios = usual_color_steps(sequence).map(|ratio| 1.07 * ratio);
         let usual = with_color_steps(sequence, base_index, ratios);
         return Quantization { matrix_levels: Some([13, 15, 15]), ..usual };
     };
@@ -443,6 +484,7 @@ pub(super) fn image_quantization(
         _ => ([2.15, 1.7], 6),
     };
     let matrix_levels = Some([luma, color, color]);
+    let ratios = finer_for_hdr(sequence, ratios);
     Quantization { matrix_levels, ..with_color_steps(sequence, base_index, ratios) }
 }
 
@@ -501,9 +543,9 @@ mod tests {
             assert!((step - 10.0).abs() < 0.5, "{step}");
             assert!((quality.weights[(2, 1)] * 100.0 - step * step).abs() < 0.01);
             assert!(
-                (quality.average_weight((0, 2), (2, 2)) - quality.weights[(0, 1)]).abs() < 1e-6
+                (quality.average_weight(0, (0, 2), (2, 2)) - quality.weights[(0, 1)]).abs() < 1e-6
             );
-            let average = quality.average_weight((0, 0), (16, 16));
+            let average = quality.average_weight(0, (0, 0), (16, 16));
             assert!((average - quality.weights[(0, 1)] * 1.45).abs() < 1e-3);
 
             // Parts that matter more often have smaller steps.
@@ -535,6 +577,34 @@ mod tests {
         }
     }
 
+    /// Color can have other weights and steps than luma. Without them, all weights are the same.
+    #[test]
+    fn color_has_its_own_weights() {
+        let mut quality = frame_quality(10);
+        let sequence =
+            sequence_header(&FrameSize::new(37, 21), 10, ChromaLayout::Yuv420, ColorInfo::HDR);
+        let usual = quality.quantization(&sequence);
+        assert_eq!(usual, quantization(&sequence, quality.base));
+        let (place, size) = ((2, 2), (4, 2));
+        let luma = quality.average_weight(0, place, size);
+        assert_eq!(quality.average_weights(place, size), [luma; 3]);
+
+        let weights = [3.0, 5.0].map(|weight| Grid::new(0..3, 0..5, weight));
+        quality.color = Some(ColorQuality { weights, steps: [0.1, 2.0] });
+        assert_eq!(quality.average_weights(place, size), [luma, 3.0, 5.0]);
+        let (source, samples) = (([1; 64].as_slice(), 8), ([3; 64].as_slice(), 8));
+        let errors =
+            [1, 2].map(|plane| quality.error(plane, (1, 1), (4, 4), (4, 4), source, samples));
+        assert_eq!(errors, [3.0 * 64.0, 5.0 * 64.0]);
+        let Quantization { base_index, ac_delta, .. } = quality.quantization(&sequence);
+        assert_eq!((base_index, ac_delta[0]), (quality.base, 0));
+        for (delta, wanted) in ac_delta[1..].iter().zip([0.1, 2.0]) {
+            let index = base_index.saturating_add_signed(*delta);
+            let ratio = (step_size(index, 10) / step_size(base_index, 10)).powi(2);
+            assert!((ratio / wanted - 1.0).abs() < 0.1, "{ratio} instead of {wanted}");
+        }
+    }
+
     #[test]
     fn errors_are_weighted() {
         let quality = frame_quality(8);
@@ -544,7 +614,7 @@ mod tests {
             for (column, width) in [(0, 40), (0, 4), (4, 4), (8, 16), (0, 48), (0, 37), (40, 8)] {
                 for (row, height) in [(8, 8), (12, 4), (0, 24), (0, 32), (16, 5), (24, 8)] {
                     let place = (row, column);
-                    let error = quality.error(shifts, place, (width, height), source, samples);
+                    let error = quality.error(0, shifts, place, (width, height), source, samples);
                     let mut wanted = 0.0;
                     for (y, x) in (0..height).flat_map(|y| (0..width).map(move |x| (y, x))) {
                         let place = ((row + y) << shifts.1, (column + x) << shifts.0);
@@ -615,7 +685,7 @@ mod tests {
         let step = quality.quantizers()[0].step();
         assert_eq!(quality.segment, 3);
         for (weight, segment) in [(100.0, 0), (1.9, 2), (0.51, 4), (0.26, 5), (0.01, 7)] {
-            quality.start_block(weight);
+            quality.start_block([weight; 3]);
             assert_eq!(quality.segment, segment);
             if (1..7).contains(&segment) {
                 let ratio = quality.quantizers()[0].step() / step * weight.sqrt();
@@ -630,7 +700,7 @@ mod tests {
             assert_eq!(quality.mismatch(segment, 128), 2.0 * coarser[0]);
         }
         // Errors count more if the steps are smaller.
-        quality.start_block(1.0);
+        quality.start_block([1.0; 3]);
         let weights = quality.weights;
         assert!((weights[0] * step * step - 1.0).abs() < 1e-3);
         assert!(weights[1] > 1.3 * weights[0] && weights[1] == weights[2]);

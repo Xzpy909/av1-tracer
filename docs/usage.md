@@ -295,9 +295,9 @@ av1enc --primaries bt2020 --transfer pq --matrix bt2020nc --chroma topleft
 ```
 
 Always set the colors, because `.y4m` files do not have them. The names are those of FFmpeg, and the
-numbers of ITU-T H.273 work too. The encoder needs them as well: with PQ and HLG, bright areas and
-colors get more data than otherwise, and dark areas less. Without the right colors, files are about
-15 % larger for the same quality.
+numbers of ITU-T H.273 work too. The encoder needs them as well: with PQ and HLG, bright areas get
+more data than otherwise, dark areas less, and color as much as people see of it there. Without the
+right colors, films are about 45 % larger for the same quality, and other videos 10 to 15 %.
 
 The metadata counts for `--bitrate`, and it stays with its frame if there are zones or two passes.
 `mkvmerge` 79 or later turns the file into a Matroska file that says that it has Dolby Vision.

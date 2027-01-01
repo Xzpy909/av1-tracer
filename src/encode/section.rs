@@ -5,6 +5,7 @@
 
 use super::bits::write_obu;
 use super::clean::clean;
+use super::color::Eye;
 use super::effort::Cleaning;
 use super::frame::{encode_frame, Original, Sources};
 use super::grain::Noise;
@@ -37,6 +38,8 @@ const MOST_FAR_PAIRS: usize = 3;
 pub(super) struct Section {
     pub settings: EncoderSettings,
     pub sequence: SequenceHeader,
+    /// What people see of the colors, if this is an HDR video.
+    pub eye: Option<Eye>,
     /// The place of the first frame in the video.
     pub first_number: usize,
     /// The last frames before the first one.
@@ -328,7 +331,9 @@ impl Section {
         let importance = importance::weights(&importance[position], level);
         let bit_depth = self.sequence.info.bit_depth;
         let step = self.step * FACTOR;
-        let mut weights = visibility::weights(&self.frames[index], visibility::VIDEO, threads);
+        let original = &self.frames[index];
+        let visible = visibility::weights(original, visibility::VIDEO, threads);
+        let mut weights = visible.clone();
         let factor = if self.first_visible == Some(position) { FIRST_VISIBLE } else { 1.0 };
         for row in weights.rows() {
             for (column, weight) in weights.row_mut(row, weights.columns()).iter_mut().enumerate() {
@@ -339,13 +344,19 @@ impl Section {
         // The other frames mostly show what these have. It would take more data to do the same there,
         // without much of a difference.
         let with_lines = (level <= BASE_LEVEL + 1).then(|| {
-            let lines = find_lines(&self.frames[index].luma.planes[0], threads);
+            let lines = find_lines(&original.luma.planes[0], threads);
             for (weight, line) in weights.data_mut().iter_mut().zip(lines.data()) {
                 *weight *= exp2(LINES * line);
             }
             areas_with_lines(&lines)
         });
-        FrameQuality { with_lines, ..FrameQuality::new(step, weights, bit_depth) }
+        let mut quality =
+            FrameQuality { with_lines, ..FrameQuality::new(step, weights, bit_depth) };
+        quality.color = self.eye.as_ref().map(|eye| {
+            let step = step_size(quality.base, bit_depth);
+            eye.judge(original, &visible, &quality.weights, step, threads)
+        });
+        quality
     }
 
     /// Removes noise from a frame with the help of others from the same scene, if there are some.
@@ -428,6 +439,7 @@ impl Section {
             film_grain: FilmGrain { seed: self.grain_seed(0), ..FilmGrain::default() },
             screen_content: is_screen,
             intrabc: repeats.is_some(),
+            quantization: quality.quantization(sequence),
             ..key_frame_header(sequence, original.picture.size, quality.base)
         };
         let sources = repeats.map_or(Sources::Nowhere, Sources::SameFrame);
@@ -494,6 +506,7 @@ impl Section {
             warped_motion: true,
             film_grain: FilmGrain { seed: self.grain_seed(frame.index), ..grain },
             screen_content: self.is_screen(frame.index, threads),
+            quantization: quality.quantization(sequence),
             ..key_frame_header(sequence, original.picture.size, quality.base)
         };
         // The first frame in the comparison is the one before the group.

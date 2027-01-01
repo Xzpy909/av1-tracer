@@ -33,7 +33,7 @@ impl Conversion {
 }
 
 /// How much red and blue count for luma. Green is the rest.
-pub(super) fn luma_weights(color: &ColorInfo) -> Result<(f64, f64)> {
+pub(crate) fn luma_weights(color: &ColorInfo) -> Result<(f64, f64)> {
     Ok(match color.matrix {
         1 => (0.2126, 0.0722),
         // Without information, BT.601 is the rule for AVIF.

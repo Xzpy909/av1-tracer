@@ -142,8 +142,8 @@ impl Search<'_> {
     pub(super) fn find_signs(&mut self, square: Square) -> Signs {
         let length = square.length4();
         let weight =
-            self.frame.quality.average_weight((square.row, square.column), (length, length));
-        self.quality.start_block(weight);
+            self.frame.quality.average_weight(0, (square.row, square.column), (length, length));
+        self.quality.start_block([weight; 3]);
         let price = self.quality.estimate_prices[0] / (length * length * 16) as f32;
         let [whole, quarters, smaller] =
             [0, 1, 2].map(|splits| logarithm(self.draft.parts(square, splits) * price));
@@ -170,7 +170,7 @@ impl Search<'_> {
         }
         let length = square.length4();
         let weight =
-            self.frame.quality.average_weight((square.row, square.column), (length, length));
+            self.frame.quality.average_weight(0, (square.row, square.column), (length, length));
         let signs = [
             1.0,
             self.quantizer_sign(),

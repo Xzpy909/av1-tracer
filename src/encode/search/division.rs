@@ -218,14 +218,14 @@ impl Search<'_> {
     fn first_signs(&mut self, square: Square) -> Signs {
         let length = square.length4();
         let weight =
-            self.frame.quality.average_weight((square.row, square.column), (length, length));
+            self.frame.quality.average_weight(0, (square.row, square.column), (length, length));
         let quantizer = f32::from(self.frame.header.quantization.base_index) / 64.0 - 2.0;
         let [above, left] = self.edges.sizes_around(square);
         // In samples with 8 bits
         let unit = f32::from(1u16 << (self.frame.sequence.info.bit_depth - 8));
         let (lowest, highest) =
             range(self.contrasts.of_quarters(square).map(|value| value / unit.powi(2)));
-        self.quality.start_block(weight);
+        self.quality.start_block([weight; 3]);
         let price = self.quality.estimate_prices[0] / (16 * length * length) as f32;
         let [whole, quarters] =
             [0, 1].map(|splits| logarithm(self.draft.parts(square, splits) * price));

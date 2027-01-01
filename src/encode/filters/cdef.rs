@@ -163,9 +163,10 @@ impl Filters<'_> {
             let shifts = frame.shifts(plane);
             let height = 8 >> shifts.1;
             let input = (samples.data(), samples.stride());
+            let weights = self.quality.weights_of(plane);
             for block in blocks.iter() {
                 let (row, column) = block.place((0, 0));
-                let weight = self.quality.weights[(row / WEIGHT_SIZE, column / WEIGHT_SIZE)];
+                let weight = weights[(row / WEIGHT_SIZE, column / WEIGHT_SIZE)];
                 let (y, x) = block.place(shifts);
                 let source = (self.source[plane].tail(y, x), self.source[plane].stride());
                 let place = samples.index(y, x);

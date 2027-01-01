@@ -5,6 +5,7 @@ mod camera;
 mod cells;
 mod clean;
 mod coefficients;
+mod color;
 mod copies;
 mod costs;
 mod differences;
@@ -62,6 +63,7 @@ use crate::header::{
 use crate::obu::ObuKind;
 use crate::threads::Threads;
 use bits::write_obu;
+use color::Eye;
 pub(crate) use effort::DEFAULT_SPEED;
 use effort::{Cleaning, FASTEST};
 use fades::{find_turn, Turn};
@@ -433,6 +435,7 @@ impl Encoder {
         }
         let section = Section {
             settings: self.settings.clone(),
+            eye: Eye::new(&sequence),
             sequence,
             first_number: self.next_number,
             earlier: self.earlier.clone(),
@@ -654,7 +657,7 @@ fn lossless_frame(
     progress.set_content(content);
     original.progress = Some(progress.clone());
     let weights = Grid::new(0..rows, 0..columns, 1.0);
-    let quality = FrameQuality { base: 0, weights, noise: None, with_lines: None };
+    let quality = FrameQuality { base: 0, weights, color: None, noise: None, with_lines: None };
     let sources = repeats.map_or(Sources::Nowhere, Sources::SameFrame);
     Ok(encode_frame(&original, sequence, header, sources, &quality, speed, threads).0)
 }
@@ -864,7 +867,9 @@ fn key_frame_header(sequence: &SequenceHeader, size: FrameSize, quantizer: u8) -
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::encode::color::ColorQuality;
     use crate::grid::Grid;
+    use crate::header::{HLG, PQ};
     use crate::tile::coefficients::Class;
     use crate::Decoder;
 
@@ -1044,7 +1049,7 @@ pub(crate) mod tests {
     }
 
     /// Makes a frame. `sample` gives the values of a plane at a position in luma samples.
-    fn draw(
+    pub(super) fn draw(
         (width, height): (usize, usize),
         bit_depth: u8,
         layout: ChromaLayout,
@@ -1479,11 +1484,18 @@ pub(crate) mod tests {
         for level in 0..=15 {
             let layout = ALL_LAYOUTS[usize::from(level) % 4];
             let frame = test_frame(300, 180, 10, layout);
-            let mut weights = Grid::new(0..23, 0..38, 0.0);
-            for weight in weights.data_mut() {
-                *weight = (random.below(200) as f32 / 20.0 - 5.0).exp();
-            }
-            let quality = FrameQuality { base: 101, weights, noise: None, with_lines: None };
+            let mut weights = || {
+                let mut weights = Grid::new(0..23, 0..38, 0.0);
+                for weight in weights.data_mut() {
+                    *weight = (random.below(200) as f32 / 20.0 - 5.0).exp();
+                }
+                weights
+            };
+            let (luma, color) = (weights(), [weights(), weights()]);
+            let color =
+                (level % 3 > 0).then_some(ColorQuality { weights: color, steps: [0.1, 3.0] });
+            let quality =
+                FrameQuality { base: 101, weights: luma, color, noise: None, with_lines: None };
             let change = |header: &mut FrameHeader| {
                 let changes = [-100, -77, -30, -2, 0, 40, 41, 255];
                 let changes = &changes[usize::from(level) % 3..];
@@ -1517,7 +1529,7 @@ pub(crate) mod tests {
                 });
                 let weights = Grid::new(0..19, 0..width.div_ceil(8), 3.0);
                 let with_lines = Some(with_lines);
-                let quality = FrameQuality { base, weights, noise: None, with_lines };
+                let quality = FrameQuality { base, weights, color: None, noise: None, with_lines };
                 let name = format!("{layout:?} with {width} columns and quantizer {base}");
                 let header = check_quality(&frame, &quality, |_| {}, &name);
                 changed += usize::from(header.deltas.loop_filter);
@@ -1665,6 +1677,32 @@ pub(crate) mod tests {
                         EncoderSettings { key_distance: 18, speed, ..settings(quantizer) };
                     check(&frames, settings);
                 }
+            }
+        }
+    }
+
+    /// The same samples, which stand for other colors.
+    fn with_color(frame: &Frame, color: ColorInfo) -> Frame {
+        let samples = frame.planes().map(|plane| plane.rows().flatten().copied().collect());
+        let planes: Vec<Vec<u16>> = samples.collect();
+        let planes: Vec<&[u16]> = planes.iter().map(Vec::as_slice).collect();
+        let (width, height) = (frame.width(), frame.height());
+        Frame::new(width, height, frame.bit_depth(), frame.layout(), color, &planes).unwrap()
+    }
+
+    /// The steps for color and their weights are different in each frame of an HDR video.
+    #[test]
+    fn decoder_gets_the_same_hdr_video() {
+        let mut random = Random::new(1);
+        for (size, count) in [((9, 70), 2), ((130, 70), 18)] {
+            for (bit_depth, layout) in [10, 10, 12].into_iter().zip(&ALL_LAYOUTS[1..]) {
+                let transfer = if random.below(2) == 0 { PQ } else { HLG };
+                let color =
+                    ColorInfo { transfer, full_range: random.below(2) == 0, ..ColorInfo::HDR };
+                let frames = test_video(size, bit_depth, *layout, count);
+                let frames: Vec<_> = frames.iter().map(|frame| with_color(frame, color)).collect();
+                let speed = random.below(11) as u8;
+                check(&frames, EncoderSettings { speed, ..settings(80) });
             }
         }
     }

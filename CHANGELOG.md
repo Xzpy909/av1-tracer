@@ -9,6 +9,9 @@
 - Single frames no longer get blocks in the colors of faces, or lose thin lines, where only noise
   should be removed. This was easiest to see in dark scenes. Videos are also 2 to 3 % smaller at the
   same quality
+- HDR videos from films are about 13 % smaller at the same quality, and up to 30 %, if their colors are
+  set (PQ or HLG). Recorded games and other videos gain about 3 %. With the same quantizer, files are
+  smaller than before and have a slightly lower quality
 - Cuts between dark or blurred scenes are found too, so there are no blocks in the first frames after
   them
 - Videos in which the camera moves fast are smaller at the same quality: some anime scenes by 5 %, a

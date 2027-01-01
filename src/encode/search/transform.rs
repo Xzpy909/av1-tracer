@@ -442,7 +442,7 @@ impl Search<'_> {
         let (shift_x, shift_y) = self.frame.shifts(plane);
         let place = (place.0 << shift_y, place.1 << shift_x);
         let size = (size.width4() << shift_x, size.height4() << shift_y);
-        self.frame.quality.average_weight(place, size) * self.quality.usual_weights[plane]
+        self.frame.quality.average_weight(plane, place, size) * self.quality.usual_weights[plane]
     }
 }
 

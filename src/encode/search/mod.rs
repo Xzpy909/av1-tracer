@@ -624,9 +624,9 @@ impl<'a> Search<'a> {
         let shares_x = size.width4() == 1 && shift_x > 0;
         let shares_y = size.height4() == 1 && shift_y > 0;
         let is_last = !(shares_x && column % 2 == 0) && !(shares_y && row % 2 == 0);
-        let weight =
-            self.frame.quality.average_weight((row, column), (size.width4(), size.height4()));
-        self.quality.start_block(weight);
+        let weights =
+            self.frame.quality.average_weights((row, column), (size.width4(), size.height4()));
+        self.quality.start_block(weights);
         let is_lossless = self.frame.is_exact();
         let mut block = PlannedBlock {
             row,
@@ -711,7 +711,7 @@ impl<'a> Search<'a> {
             let contrasts = self.contrasts.of_parts((row, column), (width, height), &mut small);
             quality.error_with_contrast(place, size, source, samples, contrasts, factors)
         } else {
-            quality.error(self.frame.shifts(plane), place, size, source, samples)
+            quality.error(plane, self.frame.shifts(plane), place, size, source, samples)
         };
         if plane == 0 {
             error *= self.quality.size_weight((width, height));

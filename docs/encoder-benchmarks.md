@@ -202,9 +202,28 @@ at speeds 2 and 9. 4 of the 39 clips need up to 6 % more data than before. 27 of
 to find the right numbers. The 6 other scenes from films are 29, 25 and 35 % smaller, and the 6 other
 recordings 4, 3 and 6 %. All this comes from scores, and nobody has looked at it on an HDR screen yet.
 
+That treats all scenes the same way, but what people see depends on the scene. Red is easy to see in
+gray, hard to see in a strong blue, and even harder in the dark. With what is right for gray walls,
+half of the data of a film scene at night went to its color, most of it to the noise in its red. So
+in videos, the encoder calculates for each 8x8 samples how much one level more in each plane changes
+what the receptors of the eye get. It does this with the same model as SSIMULACRA2. Each place gets
+its own weights for blue and red, and each frame its own steps for them. This is how much smaller the
+files are with this than with the same weights for all scenes:
+
+| | Same SSIMULACRA2 | Same Butteraugli | Same ColorVideoVDP | Same PSNR |
+| --- | ---: | ---: | ---: | ---: |
+| 13 scenes from films, PQ | -13 % | -16 % | -12 % | -13 % |
+| 8 recordings of games and concerts, PQ | -3 % | -1 % | -2 % | -1 % |
+| 4 other videos, HLG | -4 % | -3 % | +2 % | +1 % |
+
+These clips have 33 to 97 frames with 960 to 1920 pixels per row. Most of them are not scaled, so they
+have all of their noise. The scene at night is 21 % smaller, two others 28 and 30 %, and the worst
+clip is 2 % larger. The films were also used to find the right numbers, and the other clips to find
+the limits. Images do not have this yet.
+
 This is how the videos compare with those of other encoders. It is for the 12 clips in PQ that were
-not used to find the right numbers. SVT-AV1 got the colors, and libaom also `--deltaq-mode=5`, which
-is its mode for HDR:
+not used to find the right numbers, and from before each place had its own weights for color. SVT-AV1
+got the colors, and libaom also `--deltaq-mode=5`, which is its mode for HDR:
 
 | Compared with | Our speed | Time | Same SSIMULACRA2 | Same Butteraugli | Same ColorVideoVDP | Same PSNR |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |

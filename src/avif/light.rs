@@ -80,7 +80,7 @@ impl Curve {
 
 /// What a [`ColorInfo`] or an ICC profile says about light.
 #[derive(Clone, Debug)]
-pub(super) struct Light {
+pub(crate) struct Light {
     transfer: Transfer,
     /// The matrix that turns light into the colors of the CIE (XYZ), with the usual white (D65).
     to_xyz: [[f64; 3]; 3],
@@ -105,7 +105,7 @@ impl Light {
     }
 
     /// Uses the numbers of an ICC profile.
-    pub fn from_profile(profile: Profile) -> Self {
+    pub(super) fn from_profile(profile: Profile) -> Self {
         Light { transfer: Transfer::Curves(Arc::new(profile.curves)), to_xyz: profile.to_xyz }
     }
 
@@ -228,7 +228,7 @@ fn luminance([red, green, blue]: [f32; 3]) -> f32 {
 
 /// Changes the primaries of colors.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Matrix([[f32; 3]; 3]);
+pub(crate) struct Matrix([[f32; 3]; 3]);
 
 impl Matrix {
     #[inline]

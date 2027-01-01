@@ -244,7 +244,7 @@ impl Filters<'_> {
         let (place, size) = ((rows.start, columns.start), (columns.len(), rows.len()));
         let [source, samples] = [&self.source[plane], samples]
             .map(|samples| (samples.tail(place.0, place.1), samples.stride()));
-        self.quality.error(self.sequence.shifts(plane), place, size, source, samples)
+        self.quality.error(plane, self.sequence.shifts(plane), place, size, source, samples)
     }
 }
 

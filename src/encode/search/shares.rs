@@ -42,7 +42,7 @@ impl Search<'_> {
             let area = (1 << quarter.log2, 1 << quarter.log2);
             let source = (source.tail(place.0, place.1), source.stride());
             let samples = (samples.tail(place.0, place.1), samples.stride());
-            let error = self.frame.quality.error((0, 0), place, area, source, samples);
+            let error = self.frame.quality.error(0, (0, 0), place, area, source, samples);
             Some([prediction, error])
         });
         find_shares(facts, ERRORS[square.log2 - 4])

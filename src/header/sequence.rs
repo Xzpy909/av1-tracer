@@ -61,7 +61,8 @@ pub struct ColorInfo {
     /// The color primaries, for example 1 for BT.709 and 9 for BT.2020.
     pub primaries: u8,
     /// The transfer characteristics, for example 1 for BT.709, 16 for PQ and 18 for HLG. With the
-    /// last two, the encoder gives bright areas and colors a larger part of the data.
+    /// last two, the encoder gives bright areas a larger part of the data, and colors as much as
+    /// people see of them.
     pub transfer: u8,
     /// The matrix coefficients, for example 1 for BT.709, 9 for BT.2020 and 0 for RGB.
     pub matrix: u8,
