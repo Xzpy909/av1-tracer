@@ -129,6 +129,25 @@ impl TileInfo {
         Self::equal(size, superblock_128, columns_log2, limits.min_rows_log2(columns_log2))
     }
 
+    /// Divides a frame into as many tiles as possible that have at least `area` samples on average, up
+    /// to a power of two. They are about as wide as high.
+    pub fn with_area(size: &FrameSize, superblock_128: bool, area: usize) -> Self {
+        let limits = TileLimits::new(size, superblock_128);
+        let (mut columns_log2, mut rows_log2) = (limits.min_columns_log2, 0);
+        while (size.width * size.height) >> (columns_log2 + rows_log2 + 1) >= area {
+            let is_wide = size.width >> columns_log2 >= size.height >> rows_log2;
+            if is_wide && columns_log2 < limits.max_columns_log2 {
+                columns_log2 += 1;
+            } else if rows_log2 < limits.max_rows_log2 {
+                rows_log2 += 1;
+            } else {
+                break;
+            }
+        }
+        let rows_log2 = rows_log2.max(limits.min_rows_log2(columns_log2));
+        Self::equal(size, superblock_128, columns_log2, rows_log2)
+    }
+
     /// The same for other numbers of tiles, which are given as base 2 logarithms.
     pub fn equal(
         size: &FrameSize,

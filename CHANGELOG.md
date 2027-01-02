@@ -27,6 +27,10 @@
   fast on one thread and 1.4 times on four. Encoding them is 1.7 to 1.9 times as fast
 - Large images with printed dots (screentone) are encoded about twice as fast on four threads, and 1.3
   times on one. The files stay the same
+- Images with 3 megapixels or more get one tile for each 1.5 megapixels, from a quality of 50 on.
+  Several threads can read them at the same time then: a photo with 6 megapixels is decoded 2.3 times
+  as fast on four threads, in other programs too. At the same quality, files are up to 0.1 % larger,
+  and 0.4 % at a quality of 50
 
 ## 0.4.0 "Golden" (2027-01-01)
 

@@ -554,6 +554,7 @@ pub(crate) fn encode_image(
 ) -> Result<(StreamInfo, Vec<u8>), EncodeError> {
     let Picture { size, bit_depth, layout, color, .. } = picture;
     check_color(layout, &color)?;
+    let has_fine_steps = step.is_none_or(|step| step <= step_size(COARSE_QUANTIZER, bit_depth));
     let has_grain = film_grain > 0 && step.is_some();
     let sequence = sequence_header(&size, bit_depth, layout, color);
     let sequence = SequenceHeader {
@@ -614,6 +615,9 @@ pub(crate) fn encode_image(
     header.loop_filter.sharpness = 7;
     header.intrabc = repeats.is_some();
     header.screen_content = repeats.is_some();
+    if has_fine_steps {
+        header.tiles = image_tiles(&sequence, &header);
+    }
     // In former JPEG files, squares with only a few coefficients can also have few colors. But
     // palettes are of no use there.
     if repeats.is_none() && original.jpeg_share.is_none() {
@@ -633,6 +637,23 @@ pub(crate) fn encode_image(
     let (frame, _) = encode_frame(&original, &sequence, header, sources, &quality, speed, threads);
     data.extend(frame);
     Ok((sequence.info, data))
+}
+
+/// Images with larger steps than those of this quantizer have as few tiles as possible. It stands for
+/// a quality of 50.
+const COARSE_QUANTIZER: u8 = 128;
+
+/// How to divide an image into tiles. Several threads can read them at the same time, so there are
+/// more of them in large images than necessary. That takes up to 0.1 % more data, and up to 0.4 % at
+/// a quality of 50.
+fn image_tiles(sequence: &SequenceHeader, header: &FrameHeader) -> TileInfo {
+    /// The smallest number of samples in a tile, on average.
+    const AREA: usize = 1_500_000;
+    if header.intrabc {
+        // A tile cannot repeat parts of others.
+        return header.tiles.clone();
+    }
+    TileInfo::with_area(&header.size, sequence.superblock_128, AREA)
 }
 
 /// Encodes the frame of an image without any loss.
@@ -660,6 +681,7 @@ fn lossless_frame(
     // With more bits, the smallest steps are not a whole number of samples.
     let has_samples = is_drawn && sequence.info.bit_depth == 8;
     let header = lossless_header(sequence, size, has_palettes, repeats.is_some(), has_samples);
+    let header = FrameHeader { tiles: image_tiles(sequence, &header), ..header };
     original.is_drawing = content == ImageContent::Drawing;
     progress.set_content(content);
     original.progress = Some(progress.clone());
@@ -1522,6 +1544,25 @@ pub(crate) mod tests {
             });
             self.0.lock().unwrap().push((band, planes.collect()));
         }
+    }
+
+    #[test]
+    fn large_images_have_more_tiles() {
+        let count = |(width, height), has_repeats| {
+            let size = FrameSize::new(width, height);
+            let sequence = sequence_header(&size, 8, ChromaLayout::Yuv420, ColorInfo::default());
+            let header = key_frame_header(&sequence, size, 50);
+            let header = FrameHeader { intrabc: has_repeats, ..header };
+            let tiles = image_tiles(&sequence, &header);
+            (tiles.columns(), tiles.rows())
+        };
+        assert_eq!(count((1700, 1700), false), (1, 1));
+        assert_eq!(count((2000, 3000), false), (2, 2));
+        assert_eq!(count((6000, 4000), false), (4, 4));
+        assert_eq!(count((8688, 5792), false), (8, 4));
+        assert_eq!(count((800, 12000), false), (1, 4));
+        // Without a good reason, there are only as many as necessary.
+        assert_eq!(count((6000, 4000), true), (2, 2));
     }
 
     /// The threads switch between the tiles. That changes neither the frame nor the error, even if
