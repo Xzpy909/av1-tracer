@@ -168,6 +168,7 @@ impl Frames<'_> {
             icc_profile,
             transforms: track.transforms(options).collect(),
             premultiplied_alpha: alpha.as_ref().is_some_and(|alpha| track.is_multiplied_by(alpha)),
+            threads: options.threads,
         };
         let image = finish(&frame, opacity.as_ref(), settings, options)?;
         Ok(AnimationFrame { image, duration: track.packets[index].duration })

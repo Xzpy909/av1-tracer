@@ -8,8 +8,11 @@
   had the same value for red, green and blue. `Image::channels` tells which it is
 - Breaking: images and frames that are larger than allowed give `DecodeError::TooLarge`, no longer
   `DecodeError::Unsupported`
-- AVIF images are decoded 1.1 to 1.6 times as fast on one thread. Light pages of comics gain the most,
-  and are up to 2.8 times as fast on four threads
+- AVIF images are decoded 1.3 to 1.6 times as fast on one thread. On four threads, light pages of
+  comics are up to 2.9 times as fast. Photos with 24 to 50 megapixels are about 1.5 times as fast
+  there, or 1.7 times if they are rotated, and twice as fast if they are a grid of smaller images.
+  They need 35 to 50 % less memory
+- Videos are decoded up to 1.1 times as fast, and those with a very high bitrate 1.15 times
 - Programs that only read pictures can leave out the feature `video`, and are
   [smaller](docs/usage.md#smaller-programs) then. With that and other changes, this library takes
   about half as much room in them
@@ -18,10 +21,17 @@
   same quality, videos are about 3 % smaller, and noisy ones 5 to 18 %. Encoding them takes about 3 %
   longer, and 7 % at speeds 8 and 9
 - Scenes with a fade are about 3 % smaller at the same quality
+- More of the data of a video goes where many later frames can use it, and to small parts that move, like
+  a mouth. At the same quality, videos are about 1 % smaller, and dark scenes of anime up to 8 %. With
+  the same quantizer, files are about 5 % larger than before, and have a higher quality
 - On ARM processors with 64 bits, such as those in newer Macs, decoding videos is about 1.8 times as
   fast on one thread and 1.4 times on four. Encoding them is 1.7 to 1.9 times as fast
 - Large images with printed dots (screentone) are encoded about twice as fast on four threads, and 1.3
   times on one. The files stay the same
+- Images with 3 megapixels or more get one tile for each 1.5 megapixels, from a quality of 50 on.
+  Several threads can read them at the same time then: a photo with 6 megapixels is decoded 2.3 times
+  as fast on four threads, in other programs too. At the same quality, files are up to 0.1 % larger,
+  and 0.4 % at a quality of 50
 
 ## 0.4.0 "Golden" (2027-01-01)
 

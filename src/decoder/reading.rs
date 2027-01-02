@@ -5,19 +5,19 @@ use crate::cdf::Cdfs;
 use crate::draw::{DrawRows, Drawing};
 use crate::error::{DecodeError, Result};
 use crate::filter::band_offset;
-use crate::frame::{Ending, Picture, Reference};
+use crate::frame::{Ending, FindTaker, Picture, Reference};
 use crate::grid::Grid;
 use crate::header::{FrameHeader, MotionKind, SequenceHeader};
 use crate::motion::{FrameMotion, MotionField, SavingRules};
-use crate::pool::{Queue, Shared};
+use crate::pool::{lock, Queue};
 use crate::predict::inter::Scale;
 use crate::predict::warp::Warp;
 use crate::sample::Sample;
 use crate::tile::{FrameContext, Tile};
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::ops::Range;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// The data of a packet. Other threads need a copy of it.
 pub(super) enum PacketData<'a> {
@@ -62,26 +62,41 @@ pub(super) struct Setup {
     saving_rules: SavingRules,
 }
 
-/// The tiles of a frame that several threads read at the same time.
-struct Reading {
-    setup: Arc<Setup>,
-    rows: Arc<Rows>,
-    data: Arc<[u8]>,
+/// The tiles of a frame, which several threads can read at the same time.
+///
+/// After each row of superblocks, a thread goes on with the tile that is most behind. So all tiles end at
+/// nearly the same time, and each row gets complete soon.
+struct Tiles {
     places: Vec<Place>,
-    /// The index of the next one that no thread has started yet.
-    next: AtomicUsize,
-    results: Shared<Results>,
-    queue: Arc<Queue>,
+    /// How many rows of tiles are read at the same time, so that there are enough for all threads.
+    /// The others have to wait.
+    rows: usize,
+    progress: Mutex<Progress>,
 }
 
 /// What has been read so far, apart from the blocks.
 #[derive(Default)]
-struct Results {
+struct Progress {
+    /// The index of the first tile that no thread has started yet
+    next: usize,
+    /// The others that are not complete, unless a thread is reading them
+    waiting: Vec<(usize, Tile)>,
+    /// How many threads are reading one
+    readers: usize,
     final_cdfs: Option<Box<Cdfs>>,
-    /// How many tiles are done.
-    count: usize,
     /// What is wrong with the first damaged tile, and its index.
     error: Option<(usize, DecodeError)>,
+    /// Whether a thread has panicked.
+    has_failed: bool,
+}
+
+/// What other threads need to help with the tiles of a frame.
+struct Reading {
+    setup: Arc<Setup>,
+    rows: Arc<Rows>,
+    data: Arc<[u8]>,
+    tiles: Tiles,
+    queue: Arc<Queue>,
 }
 
 impl Setup {
@@ -91,6 +106,7 @@ impl Setup {
         header: FrameHeader,
         slots: &[Option<Arc<Reference>>; 8],
         queue: &Arc<Queue>,
+        taker: Option<&FindTaker>,
     ) -> Result<Self> {
         let mut references = [const { None }; 8];
         let mut scales = [Scale::NONE; 8];
@@ -118,14 +134,19 @@ impl Setup {
             }
         }
         let info = &sequence.info;
-        let picture = Picture::new(
+        let mut picture = Picture::new(
             header.size,
             info.bit_depth,
             info.layout,
             info.color,
             (sequence.superblock_size().ilog2(), band_offset(&header)),
             queue,
+            taker,
         );
+        if header.intrabc {
+            // Later blocks copy parts of it.
+            picture.keep(queue);
+        }
         let saving_rules = SavingRules::new(&sequence, &header);
         let frame = Arc::new(Reference {
             motion: Arc::new(FrameMotion::new(&header, Some(queue.clone()))),
@@ -205,20 +226,20 @@ impl Setup {
         if let Some(field) = field.filter(|_| queue.threads() > 1) {
             queue.add_urgent(Box::new(move |_| field.complete()));
         }
-        let final_cdfs = match queue.threads().min(places.len()) {
-            0 | 1 => self.read_tiles(rows, data.bytes(), places, queue)?,
-            threads => {
-                let reading = Reading {
-                    setup: self.clone(),
-                    rows: rows.clone(),
-                    data: data.to_shared(),
-                    places,
-                    next: AtomicUsize::new(0),
-                    results: Shared::default(),
-                    queue: queue.clone(),
-                };
-                Arc::new(reading).run(threads)?
-            }
+        let threads = queue.threads().min(places.len());
+        let tiles = Tiles {
+            rows: threads.div_ceil(header.tiles.columns()),
+            places,
+            progress: Mutex::default(),
+        };
+        let final_cdfs = if threads > 1 {
+            let (setup, rows) = (self.clone(), rows.clone());
+            let data = data.to_shared();
+            Arc::new(Reading { setup, rows, data, tiles, queue: queue.clone() }).run(threads)?
+        } else {
+            let cdfs = self.cdfs();
+            tiles.read(&self.context(&cdfs), data.bytes(), rows, queue);
+            tiles.finish(queue)?
         };
         let mut cdfs = match final_cdfs {
             Some(cdfs) if !header.disable_frame_end_update_cdf => *cdfs,
@@ -232,27 +253,6 @@ impl Setup {
         };
         self.frame.ending.get_or_init(|| Ending { cdfs, segments });
         Ok(())
-    }
-
-    /// Reads tiles one after the other. Gives the probabilities to keep if one of them has these.
-    fn read_tiles(
-        &self,
-        rows: &Rows,
-        data: &[u8],
-        places: Vec<Place>,
-        queue: &Queue,
-    ) -> Result<Option<Box<Cdfs>>> {
-        let cdfs = self.cdfs();
-        let context = self.context(&cdfs);
-        let mut final_cdfs = None;
-        for place in places {
-            let tile = Tile::new(&context, place.rows, place.columns, &data[place.bytes], queue);
-            let cdfs = tile.decode(|plan| rows.add(plan))?;
-            if place.number == self.frame.header.tiles.context_update_tile {
-                final_cdfs = Some(cdfs);
-            }
-        }
-        Ok(final_cdfs)
     }
 
     /// What the tiles need.
@@ -269,66 +269,118 @@ impl Setup {
     }
 }
 
+impl Tiles {
+    /// Reads rows of superblocks as long as there is a tile that no other thread is reading.
+    fn read(&self, context: &FrameContext, data: &[u8], rows: &Rows, queue: &Queue) {
+        while let Some((index, tile)) = self.take(context.header.tiles.columns()) {
+            let place = &self.places[index];
+            let data = &data[place.bytes.clone()];
+            let mut tile = tile.unwrap_or_else(|| {
+                Tile::new(context, place.rows.clone(), place.columns.clone(), data)
+            });
+            let result = tile.read_row(context, data, queue.plan());
+            let result = result.map(|plan| rows.add(plan));
+            let is_ahead = matches!(result, Ok(false));
+            let mut progress = lock(&self.progress);
+            progress.readers -= 1;
+            match result {
+                Ok(_) if tile.progress() < 1.0 => progress.waiting.push((index, tile)),
+                Ok(_) if place.number == context.header.tiles.context_update_tile => {
+                    progress.final_cdfs = Some(tile.into_cdfs());
+                }
+                Err(error) if progress.error.as_ref().is_none_or(|e| index < e.0) => {
+                    progress.error = Some((index, error));
+                }
+                _ => {}
+            }
+            drop(progress);
+            if is_ahead {
+                // The other tiles should catch up first.
+                queue.help_if_busy();
+            }
+        }
+    }
+
+    /// Takes the tile that is most behind, and what is known from its rows before. There is none if
+    /// other threads are reading all that are left.
+    fn take(&self, columns: usize) -> Option<(usize, Option<Tile>)> {
+        let mut progress = lock(&self.progress);
+        let Progress { next, waiting, readers, error, .. } = &mut *progress;
+        if let Some((damaged, _)) = error {
+            // Only an earlier tile can still change the result. All of them have started.
+            waiting.retain(|(index, _)| index < damaged);
+            *next = self.places.len();
+        }
+        // The last rows of tiles are read at the same time. So are the ones before them, and so on.
+        let order = |index: usize, progress: f32| {
+            let rows_behind = (self.places.len() - 1 - index) / columns;
+            (Reverse(rows_behind / self.rows), progress, index)
+        };
+        let started = waiting.iter().enumerate();
+        let started = started.map(|(i, (index, tile))| (order(*index, tile.progress()), Some(i)));
+        let new = (*next < self.places.len()).then(|| (order(*next, 0.0), None));
+        let first = started.chain(new).min_by(|a, b| a.partial_cmp(b).expect("no order is NaN"))?;
+        *readers += 1;
+        Some(match first.1 {
+            Some(i) => {
+                let (index, tile) = waiting.swap_remove(i);
+                (index, Some(tile))
+            }
+            None => {
+                *next += 1;
+                (*next - 1, None)
+            }
+        })
+    }
+
+    /// Waits for all tiles. Gives the probabilities to keep if one of them has these.
+    fn finish(&self, queue: &Queue) -> Result<Option<Box<Cdfs>>> {
+        queue.draw_until(|| lock(&self.progress).is_complete(self.places.len()));
+        let mut progress = lock(&self.progress);
+        assert!(!progress.has_failed, "another thread has panicked");
+        match progress.error.take() {
+            Some((_, error)) => Err(error),
+            None => Ok(progress.final_cdfs.take()),
+        }
+    }
+}
+
+impl Progress {
+    /// Whether nothing can change any longer. `count` is the number of tiles.
+    fn is_complete(&self, count: usize) -> bool {
+        let is_read = self.next == count && self.waiting.is_empty() && self.readers == 0;
+        is_read || self.has_failed
+    }
+}
+
 impl Reading {
-    /// Reads all tiles together with other threads. Gives the probabilities to keep if one of them has
-    /// these.
+    /// Reads all tiles together with other threads.
     fn run(self: Arc<Self>, threads: usize) -> Result<Option<Box<Cdfs>>> {
         for _ in 1..threads {
             let reading = self.clone();
             self.queue.add_urgent(Box::new(move |_| reading.work()));
         }
         self.work();
-        self.results.wait_for(|results| {
-            if results.count < self.places.len() {
-                return None;
-            }
-            Some(match results.error.take() {
-                Some((_, error)) => Err(error),
-                None => Ok(results.final_cdfs.take()),
-            })
-        })
+        self.tiles.finish(&self.queue)
     }
 
-    /// Reads tiles until there are none left to start.
     fn work(&self) {
-        /// Lets the others know if this thread panics, so that they do not wait forever.
+        /// Lets the thread that waits for the tiles look again, also after a panic.
         struct Guard<'a>(&'a Reading);
         impl Drop for Guard<'_> {
             fn drop(&mut self) {
-                if std::thread::panicking() {
-                    self.0.results.fail();
+                let Reading { tiles, queue, .. } = self.0;
+                let mut progress = lock(&tiles.progress);
+                progress.has_failed |= std::thread::panicking();
+                let is_complete = progress.is_complete(tiles.places.len());
+                drop(progress);
+                if is_complete {
+                    queue.wake();
                 }
             }
         }
         let _guard = Guard(self);
         let cdfs = self.setup.cdfs();
-        let context = self.setup.context(&cdfs);
-        loop {
-            let index = self.next.fetch_add(1, Ordering::Relaxed);
-            let Some(place) = self.places.get(index) else { return };
-            // The tiles start in their order, so the error is always that of the first damaged one.
-            let mut is_needed = true;
-            self.results.change(|results| is_needed = results.error.is_none());
-            let result = is_needed.then(|| {
-                let (rows, columns) = (place.rows.clone(), place.columns.clone());
-                let data = &self.data[place.bytes.clone()];
-                let tile = Tile::new(&context, rows, columns, data, &self.queue);
-                tile.decode(|plan| self.rows.add(plan))
-            });
-            self.results.change(|results| {
-                results.count += 1;
-                match result {
-                    Some(Ok(cdfs)) => {
-                        if place.number == context.header.tiles.context_update_tile {
-                            results.final_cdfs = Some(cdfs);
-                        }
-                    }
-                    Some(Err(error)) if results.error.as_ref().is_none_or(|e| index < e.0) => {
-                        results.error = Some((index, error));
-                    }
-                    _ => {}
-                }
-            });
-        }
+        self.tiles.read(&self.setup.context(&cdfs), &self.data, &self.rows, &self.queue);
     }
 }

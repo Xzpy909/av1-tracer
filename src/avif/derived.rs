@@ -180,7 +180,8 @@ impl<'m, 'a> MainImage<'m, 'a> {
             return Err(DecodeError::TooLarge);
         }
         budget.add_pixels(width, height)?;
-        let alpha = self.alpha_item().map(|item| self.decode_item(item, options)).transpose()?;
+        let alpha = self.alpha_item().map(|item| self.decode_item(item, options, None));
+        let alpha = alpha.transpose()?;
         if let Some(alpha) = &alpha {
             budget.add_pixels(alpha.width(), alpha.height())?;
         }
@@ -288,8 +289,9 @@ impl<'m, 'a> MainImage<'m, 'a> {
             icc_profile: icc_profile.or_else(|| first.icc_profile.clone()),
             transforms,
             premultiplied_alpha,
+            threads: options.threads,
         };
-        let raster = canvas.finish(is_gray, has_alpha);
+        let raster = canvas.finish(is_gray && !options.rgba, has_alpha || options.rgba);
         finish_raster(raster, settings, first.bit_depth as u8, wrap)
     }
 

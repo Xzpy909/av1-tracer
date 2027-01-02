@@ -1,6 +1,6 @@
 //! Numbers of several rows or columns that go through a transform side by side.
 
-use crate::simd::{Ints, RowsMut, Short, Shorts, Simd};
+use crate::simd::{Ints, Short, Shorts, Simd};
 
 /// Numbers that a transform can work with. Factors are 4096 times as large as what they stand for.
 /// Sums have up to `range` bits, sign included. Larger ones become the closest number that does not
@@ -82,8 +82,9 @@ pub(super) trait Small: Numbers {
     fn add_absolute(self, other: Self) -> Self;
     /// Whether all numbers are below a limit.
     fn is_below(self, limit: i16) -> bool;
-    /// Turns rows into columns, and stores them.
-    fn store_columns<const L: usize>(rows: &[Self; L], output: RowsMut<i16, L>);
+    /// Turns rows into columns.
+    fn transpose<const L: usize>(rows: &mut [Self; L]);
+    fn store<const L: usize>(self, output: &mut [i16; L]);
     /// Adds the numbers to samples.
     fn add_to<T: Short, const L: usize>(self, samples: &mut [T; L], max: i16);
 }
@@ -197,9 +198,8 @@ impl<S: Simd> Small for Full<S> {
     }
 
     #[inline(always)]
-    fn store_columns<const L: usize>(rows: &[Self; L], mut output: RowsMut<i16, L>) {
+    fn transpose<const L: usize>(rows: &mut [Self; L]) {
         assert!(L == 8 || L == 16);
-        let mut rows = *rows;
         // Taking numbers from two rows in turns, three times, turns 8 rows into columns, in both
         // halves of the vectors.
         for rows in rows.chunks_exact_mut(8) {
@@ -211,17 +211,14 @@ impl<S: Simd> Small for Full<S> {
                 rows.copy_from_slice(&results);
             }
         }
-        if L == 8 {
-            for (i, row) in rows.iter().enumerate() {
-                row.1.store::<_, L>(output.row(i));
-            }
-            return;
+        for i in 8..L {
+            [rows[i - 8].1, rows[i].1] = rows[i - 8].1.join_halves(rows[i].1);
         }
-        for i in 0..8 {
-            let [first, second] = rows[i].1.join_halves(rows[i + 8].1);
-            first.store::<_, L>(output.row(i));
-            second.store::<_, L>(output.row(i + 8));
-        }
+    }
+
+    #[inline(always)]
+    fn store<const L: usize>(self, output: &mut [i16; L]) {
+        self.1.store::<_, L>(output);
     }
 
     #[inline(always)]
@@ -274,9 +271,9 @@ impl<S: Simd> Small for Spread<S> {
     }
 
     #[inline(always)]
-    fn store_columns<const L: usize>(rows: &[Self; L], mut output: RowsMut<i16, L>) {
+    fn transpose<const L: usize>(rows: &mut [Self; L]) {
         assert!(L == 4 || L == 8);
-        let (simd, mut columns) = (rows[0].0, [rows[0].1; 4]);
+        let mut columns = [rows[0].1; 4];
         for (columns, rows) in columns.chunks_exact_mut(2).zip(rows.chunks_exact(4)) {
             // Taking numbers from two rows in turns, twice, turns 4 rows into columns. Each half of a
             // part has one of them then.
@@ -289,9 +286,14 @@ impl<S: Simd> Small for Spread<S> {
             columns = [first, second, third, fourth];
         }
         for (i, columns) in columns[..L / 2].iter().enumerate() {
-            simd.gather(*columns).store::<_, L>(output.row(2 * i));
-            simd.gather(columns.swap_halves()).store::<_, L>(output.row(2 * i + 1));
+            rows[2 * i].1 = *columns;
+            rows[2 * i + 1].1 = columns.swap_halves();
         }
+    }
+
+    #[inline(always)]
+    fn store<const L: usize>(self, output: &mut [i16; L]) {
+        self.0.gather(self.1).store::<_, L>(output);
     }
 
     #[inline(always)]

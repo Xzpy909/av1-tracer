@@ -1,14 +1,17 @@
 //! Turning luma and color differences into red, green and blue.
 
+mod direct;
 mod rows;
 
 use super::raster::Raster;
 use super::{Format, Upsampling};
+use crate::canvas::Canvas;
 use crate::error::{DecodeError, Result};
-use crate::frame::{Frame, Plane};
+use crate::frame::{Frame, Picture, Plane};
 use crate::header::{ChromaLayout, ChromaPosition, ColorInfo};
 use crate::sample::Sample;
 use crate::threads::in_parallel;
+pub(super) use direct::Direct;
 use rows::{Colors, Matrix, BLOCK, WEIGHTS};
 
 /// How to get from the planes to the channels of the image.
@@ -94,6 +97,8 @@ fn neighbors(luma: usize, position: Position, upsampling: Upsampling) -> (isize,
 /// Makes the color samples for a row of luma samples.
 struct Upsampler {
     layout: ChromaLayout,
+    /// The size of the color planes.
+    size: (usize, usize),
     down: Position,
     upsampling: Upsampling,
     /// The weights across, see [`Colors::weights`].
@@ -103,8 +108,10 @@ struct Upsampler {
 }
 
 impl Upsampler {
-    fn new(frame: &Frame, upsampling: Upsampling) -> Self {
-        let (across, down) = match frame.color().chroma_position {
+    fn new(converter: &Converter) -> Self {
+        let &Converter { layout, chroma_size, width, format, .. } = converter;
+        let upsampling = format.upsampling;
+        let (across, down) = match converter.chroma_position {
             // Encoders for images make each color sample from a square of four pixels.
             ChromaPosition::Unknown => (Position::Center, Position::Center),
             ChromaPosition::Vertical => (Position::First, Position::Center),
@@ -115,28 +122,30 @@ impl Upsampler {
             (_, [own, _]) => [0, own],
         };
         let weights = [first, neighbors(1, across, upsampling).1];
-        let length = frame.width().next_multiple_of(BLOCK);
-        let length = if frame.layout() == ChromaLayout::Yuv444 { length } else { length / 2 + 2 };
+        let length = width.next_multiple_of(BLOCK);
+        let length = if layout == ChromaLayout::Yuv444 { length } else { length / 2 + 2 };
         let rows = [vec![0; length], vec![0; length]];
-        Upsampler { layout: frame.layout(), down, upsampling, weights, rows }
+        Upsampler { layout, size: chroma_size, down, upsampling, weights, rows }
     }
 
-    /// Fills the rows from the samples of a frame, which have the type `P` in memory.
-    fn fill<P: Sample>(&mut self, planes: [&Plane; 2], y: usize, matrix: &Matrix) {
-        for (plane, output) in planes.into_iter().zip(&mut self.rows) {
+    /// Fills the rows from the samples of a frame. See [`Converter::fill_rows`] for `row`.
+    fn fill<P: Sample>(&mut self, row: FindRow<P>, y: usize, matrix: &Matrix) {
+        let (width, height) = self.size;
+        for (plane, output) in (1..).zip(&mut self.rows) {
             let (first, weights) = match self.layout {
                 ChromaLayout::Yuv444 => {
-                    rows::center(plane.samples::<P>(y), matrix, output);
+                    rows::center(row(plane, y), matrix, output);
                     continue;
                 }
                 ChromaLayout::Yuv420 => neighbors(y, self.down, self.upsampling),
                 _ => (y as isize, [WEIGHTS, 0]),
             };
-            let second = ((first + 1) as usize).min(plane.height() - 1);
-            let sources = [first.max(0) as usize, second].map(|y| plane.samples::<P>(y));
+            let second = ((first + 1) as usize).min(height - 1);
+            let second = if weights[1] == 0 { first as usize } else { second };
+            let sources = [first.max(0) as usize, second].map(|y| row(plane, y));
             rows::mix_rows(sources, weights, matrix, &mut output[1..]);
             output[0] = output[1];
-            output[plane.width() + 1] = output[plane.width()];
+            output[width + 1] = output[width];
         }
     }
 
@@ -208,88 +217,139 @@ impl<'a> Alpha<'a> {
 const SMALL_IMAGE: usize = 1 << 18;
 
 /// Makes an image with the colors of a frame: one channel for gray, or red, green and blue. The
-/// transparency follows if there is some.
+/// transparency follows if there is some. The format can also ask for all four channels.
 pub(super) fn to_rgb<T: Sample>(
     frame: &Frame,
     alpha: Option<Alpha>,
     color: &ColorInfo,
     format: &Format,
 ) -> Result<Raster<T>> {
-    let conversion = Conversion::new(frame.layout(), color)?;
-    let weights =
-        if let Conversion::Weights(weights) = conversion { weights } else { [[0.0; 2]; 3] };
-    let matrix = Matrix::new(weights, color.full_range, frame.bit_depth(), format.bit_depth);
+    /// So many rows are a piece of work.
+    const ROWS: usize = 64;
+    let converter = Converter::new(&frame.picture, color, format)?;
+    let (width, height) = (converter.width, converter.height);
+    let channels = converter.channels(alpha.is_some());
+    let parts = (0..height).step_by(ROWS).map(|start| start..(start + ROWS).min(height));
+    let samples = Canvas::with_one_plane(width * channels, parts.collect());
+
     let planes: Vec<Plane> = frame.planes().collect();
     let has_bytes = planes.iter().all(Plane::has_bytes);
-    let converter = Converter { frame, planes, conversion, matrix, alpha, format };
-
-    let (width, height, channels) = (frame.width(), frame.height(), converter.channels());
-    let mut samples = vec![T::default(); width * height * channels];
-    let convert = |(first, output): (usize, &mut [T])| {
-        if has_bytes {
-            converter.fill_rows::<u8, T>(first, output);
-        } else {
-            converter.fill_rows::<u16, T>(first, output);
-        }
-    };
     // A few threads are enough, because the memory is not faster.
-    let rows = 64;
     let threads = if width * height < SMALL_IMAGE { 1 } else { format.threads.min(8) };
-    let parts = samples.chunks_mut(rows * width * channels).enumerate();
-    let parts = parts.map(|(i, part)| (i * rows, part)).collect();
-    in_parallel(threads, parts, convert);
-    Ok(Raster { width, height, channels, samples })
+    in_parallel(threads, (0..height.div_ceil(ROWS)).collect(), |i| {
+        let (first, alpha) = (i * ROWS, alpha.as_ref());
+        samples.make(i, |output| {
+            let rows = &mut output.rows(width * channels);
+            match has_bytes {
+                true => converter.fill_rows(first, &|i, y| planes[i].samples::<u8>(y), alpha, rows),
+                false => {
+                    converter.fill_rows(first, &|i, y| planes[i].samples::<u16>(y), alpha, rows)
+                }
+            }
+        });
+    });
+    Ok(Raster { width, height, channels, samples: samples.into_first_plane() })
 }
 
-/// What an image is made from.
-struct Converter<'a> {
-    frame: &'a Frame,
-    planes: Vec<Plane<'a>>,
+/// How to make the pixels of an image from its planes.
+struct Converter {
+    width: usize,
+    height: usize,
+    layout: ChromaLayout,
+    /// The width and height of the color planes, if there are some.
+    chroma_size: (usize, usize),
+    chroma_position: ChromaPosition,
+    /// The number of bits that the samples have before.
+    bit_depth: u8,
     conversion: Conversion,
     matrix: Matrix,
-    alpha: Option<Alpha<'a>>,
-    format: &'a Format,
+    format: Format,
 }
 
-impl Converter<'_> {
-    fn channels(&self) -> usize {
-        let colors = if let Conversion::Gray = self.conversion { 1 } else { 3 };
-        colors + usize::from(self.alpha.is_some())
+/// Gives a row of a plane without the samples beyond the edge. Those of the frame have the type `P` in
+/// memory.
+type FindRow<'a, P> = &'a dyn Fn(usize, usize) -> &'a [P];
+
+impl Converter {
+    fn new(picture: &Picture, color: &ColorInfo, format: &Format) -> Result<Self> {
+        let &Picture { size, layout, bit_depth, color: ColorInfo { chroma_position, .. }, .. } =
+            picture;
+        let conversion = Conversion::new(layout, color)?;
+        let weights =
+            if let Conversion::Weights(weights) = conversion { weights } else { [[0.0; 2]; 3] };
+        let (shift_x, shift_y) = layout.shifts();
+        Ok(Converter {
+            width: size.upscaled_width,
+            height: size.height,
+            layout,
+            chroma_size: size.plane_size(shift_x, shift_y),
+            chroma_position,
+            bit_depth,
+            conversion,
+            matrix: Matrix::new(weights, color.full_range, bit_depth, format.bit_depth),
+            format: *format,
+        })
     }
 
-    /// Fills some rows of the image. `first` is the number of the first one. The samples of the frame
-    /// have the type `P` in memory.
-    fn fill_rows<P: Sample, T: Sample>(&self, first: usize, output: &mut [T]) {
-        let Converter { frame, planes, matrix, format, .. } = self;
-        let (width, height) = (frame.width(), frame.height());
-        // Each channel has a row of its own first.
-        let row = vec![T::default(); width.next_multiple_of(BLOCK)];
-        let mut channels = vec![row; self.channels()];
-        let mut upsampler = Upsampler::new(frame, format.upsampling);
+    /// The number of channels of the image.
+    fn channels(&self, has_alpha: bool) -> usize {
+        match self.format.rgba {
+            true => 4,
+            false => self.color_channels() + usize::from(has_alpha),
+        }
+    }
+
+    /// How many different channels there are without transparency.
+    fn color_channels(&self) -> usize {
+        match self.conversion {
+            Conversion::Gray => 1,
+            _ => 3,
+        }
+    }
+
+    /// Fills some rows of the image. `first` is the number of the first one. `row` gives the rows of the
+    /// planes.
+    fn fill_rows<'o, P: Sample, T: Sample>(
+        &self,
+        first: usize,
+        row: FindRow<P>,
+        alpha: Option<&Alpha>,
+        output: &mut dyn Iterator<Item = &'o mut [T]>,
+    ) {
+        let &Converter { width, height, bit_depth, ref matrix, format, .. } = self;
+        // Each channel has a row of its own first. The one for alpha stays as it is if nothing is
+        // transparent.
+        let count = self.color_channels() + usize::from(alpha.is_some() || format.rgba);
+        let opaque = T::new((1 << format.bit_depth) - 1);
+        let mut channels = vec![vec![opaque; width.next_multiple_of(BLOCK)]; count];
+        let mut upsampler = Upsampler::new(self);
         let mut buffer = Vec::new();
-        for (y, output) in (first..).zip(output.chunks_exact_mut(width * channels.len())) {
-            let row = |plane: usize| planes[plane].samples::<P>(y);
+        for (y, output) in (first..).zip(output) {
             match (&self.conversion, &mut channels[..]) {
                 (Conversion::Planes, [red, green, blue, ..]) => {
                     for (plane, output) in [green, blue, red].into_iter().enumerate() {
-                        rows::scale(row(plane), matrix, output);
+                        rows::scale(row(plane, y), matrix, output);
                     }
                 }
                 (Conversion::Weights(_), [red, green, blue, ..]) => {
-                    upsampler.fill::<P>([&planes[1], &planes[2]], y, matrix);
-                    let luma = whole_blocks(row(0), &mut buffer);
+                    upsampler.fill(row, y, matrix);
+                    let luma = whole_blocks(row(0, y), &mut buffer);
                     upsampler.convert(luma, matrix, [red, green, blue]);
                 }
                 (Conversion::LosslessYCgCo, [red, green, blue, ..]) => {
-                    let depths = (frame.bit_depth(), format.bit_depth);
-                    lossless_ycgco([0, 1, 2].map(row), depths, [red, green, blue]);
+                    let depths = (bit_depth, format.bit_depth);
+                    let planes = [0, 1, 2].map(|plane| row(plane, y));
+                    lossless_ycgco(planes, depths, [red, green, blue]);
                 }
-                (_, channels) => rows::scale(row(0), matrix, &mut channels[0]),
+                (_, channels) => rows::scale(row(0, y), matrix, &mut channels[0]),
             }
-            if let (Some(alpha), Some(channel)) = (&self.alpha, channels.last_mut()) {
+            if let (Some(alpha), Some(channel)) = (alpha, channels.last_mut()) {
                 alpha.fill(y, height, format.bit_depth, &mut channel[..width]);
             }
             match &channels[..] {
+                [gray, alpha] if format.rgba => {
+                    rows::join([gray, gray, gray, alpha], output.as_chunks_mut().0);
+                }
                 [a, b] => rows::join([a, b], output.as_chunks_mut().0),
                 [a, b, c] => rows::join([a, b, c], output.as_chunks_mut().0),
                 [a, b, c, d] => rows::join([a, b, c, d], output.as_chunks_mut().0),
@@ -339,7 +399,8 @@ mod tests {
     use crate::header::FrameSize;
     use std::sync::Arc;
 
-    const FORMAT: Format = Format { bit_depth: 8, upsampling: Upsampling::Bilinear, threads: 2 };
+    const FORMAT: Format =
+        Format { bit_depth: 8, rgba: false, upsampling: Upsampling::Bilinear, threads: 2 };
 
     fn color(matrix: u8, full_range: bool) -> ColorInfo {
         let chroma_position = ChromaPosition::Unknown;
@@ -515,7 +576,7 @@ mod tests {
                 .collect();
             let shorts = frame(layout, bit_depth, color, &planes);
             let upsampling = [Upsampling::Bilinear, Upsampling::Nearest][random.below(2)];
-            let format = Format { bit_depth: output_depth, upsampling, threads: 1 };
+            let format = Format { bit_depth: output_depth, rgba: false, upsampling, threads: 1 };
             let expected = simple(&shorts, &color, &format);
             let mut frames = vec![shorts];
             if bit_depth == 8 {
@@ -558,14 +619,23 @@ mod tests {
         assert_eq!(output, [0, 0, 1023, 1023]);
 
         // It is the last channel, for gray and for colors.
-        let to_rgb = |frame: &Frame| {
-            let alpha = Some(Alpha::new(&small).unwrap());
-            to_rgb::<u8>(frame, alpha, &frame.color(), &FORMAT).unwrap()
+        let to_rgb = |frame: &Frame, has_alpha: bool, rgba| {
+            let alpha = has_alpha.then(|| Alpha::new(&small).unwrap());
+            let format = Format { rgba, ..FORMAT };
+            let raster = to_rgb::<u8>(frame, alpha, &frame.color(), &format).unwrap();
+            (raster.channels, raster.samples)
         };
-        let raster = to_rgb(&gray(color(1, true), &[7, 9]));
-        assert_eq!((raster.channels, raster.samples), (2, vec![7, 0, 9, 255]));
-        let planes = [[1, 4], [2, 5], [3, 6]].map(|samples| vec![samples.to_vec()]);
-        let raster = to_rgb(&frame(ChromaLayout::Yuv444, 8, color(0, true), &planes));
-        assert_eq!((raster.channels, raster.samples), (4, vec![3, 1, 2, 0, 6, 4, 5, 255]));
+        let frames = [[1, 4], [2, 5], [3, 6]].map(|samples| vec![samples.to_vec()]);
+        let (gray, colors) = (
+            gray(color(1, true), &[7, 9]),
+            frame(ChromaLayout::Yuv444, 8, color(0, true), &frames),
+        );
+        assert_eq!(to_rgb(&gray, true, false), (2, vec![7, 0, 9, 255]));
+        assert_eq!(to_rgb(&gray, true, true), (4, vec![7, 7, 7, 0, 9, 9, 9, 255]));
+        assert_eq!(to_rgb(&gray, false, true), (4, vec![7, 7, 7, 255, 9, 9, 9, 255]));
+        for rgba in [false, true] {
+            assert_eq!(to_rgb(&colors, true, rgba), (4, vec![3, 1, 2, 0, 6, 4, 5, 255]));
+        }
+        assert_eq!(to_rgb(&colors, false, true), (4, vec![3, 1, 2, 255, 6, 4, 5, 255]));
     }
 }

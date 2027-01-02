@@ -9,6 +9,7 @@ pub(crate) mod candidates;
 pub(crate) mod coefficients;
 mod copies;
 mod inter_modes;
+mod levels;
 pub(crate) mod modes;
 pub(crate) mod neighbors;
 pub(crate) mod palette;
@@ -22,14 +23,13 @@ use crate::error::{DecodeError, Result};
 use crate::grid::Grid;
 use crate::header::{FrameHeader, SequenceHeader};
 use crate::motion::{MotionField, SavingRules};
-use crate::pool::Queue;
 use crate::predict::inter::Scale;
 use crate::symbol::SymbolDecoder;
 use crate::transform::TxType;
 pub(crate) use candidates::WarpSamples;
 use candidates::{Located, Surroundings};
-use coefficients::{AllLevelRows, Levels};
 pub(crate) use inter_modes::{Compound, InterIntra, MotionMode};
+use levels::{AllLevelRows, Levels};
 use neighbors::Neighbors;
 use palette::Palettes;
 pub(crate) use plan::{
@@ -37,6 +37,7 @@ pub(crate) use plan::{
 };
 pub(crate) use restoration::{RestorationFilter, RestorationUnit};
 use scaling::Factors;
+use std::mem::take;
 use std::ops::Range;
 
 /// What all tiles of a frame have in common.
@@ -61,6 +62,7 @@ const BLOCKS_AWAY: usize = 5;
 
 /// What the blocks along an edge leave behind for the next ones. There is one entry for every 4
 /// samples of a plane.
+#[derive(Default)]
 struct Edge {
     /// For each plane, what the transforms leave behind, see `coefficients::edge_value`.
     coefficients: [Vec<u8>; 3],
@@ -118,8 +120,38 @@ fn set_few(values: &mut [u8], start: usize, count: usize, value: u8) {
     *all = (u64::from_le_bytes(*all) & !changed | new & changed).to_le_bytes();
 }
 
-/// The state while reading a tile.
-pub(crate) struct Tile<'a> {
+/// A tile that is being read. After each row of superblocks, another thread can go on with it.
+pub(crate) struct Tile {
+    rows: Range<usize>,
+    columns: Range<usize>,
+    /// Where the next row starts.
+    next: usize,
+    /// How many blocks, transforms and coefficients the last one had.
+    counts: [usize; 3],
+    /// Without the data.
+    symbols: SymbolDecoder<'static>,
+    cdfs: Box<Cdfs>,
+    /// The probabilities of levels, which are not up to date in `cdfs`.
+    level_rows: Box<AllLevelRows>,
+    /// The block at each place of the current row of superblocks, and of some rows above.
+    blocks: Grid<BlockInfo>,
+    above: Edge,
+    left: Edge,
+    /// How many rows of the current superblocks have been decoded, for each column.
+    decoded_rows: Vec<u8>,
+    quantizer_index: u8,
+    delta_lf: [i8; 4],
+    /// The filters of the last restoration units in each plane.
+    restoration: [restoration::Previous; 3],
+    /// The transform types in the current superblock.
+    tx_types: Grid<TxType>,
+    palettes: Box<Palettes>,
+    levels: Box<Levels>,
+    factors: Box<Factors>,
+}
+
+/// The state while reading a row of superblocks in a tile, most of which is in [`Tile`].
+struct Reader<'a> {
     frame: &'a FrameContext<'a>,
     rows: Range<usize>,
     columns: Range<usize>,
@@ -132,32 +164,23 @@ pub(crate) struct Tile<'a> {
     has_cdef: bool,
 
     symbols: SymbolDecoder<'a>,
-    cdfs: Box<Cdfs>,
-    /// The probabilities of levels, which are not up to date in `cdfs`.
-    level_rows: Box<AllLevelRows>,
-    /// Where to get memory.
-    queue: &'a Queue,
-    /// What is needed to make the samples of the current row of superblocks.
+    cdfs: &'a mut Cdfs,
+    level_rows: &'a mut AllLevelRows,
+    /// What is needed to make the samples of the row.
     plan: Plan,
-    /// The block at each place of it, and of some rows above.
     blocks: Grid<BlockInfo>,
     above: Edge,
     left: Edge,
-    /// How many rows of the current superblocks have been decoded, for each column.
     decoded_rows: Vec<u8>,
-
     /// Whether the next block may change the quantizer and the loop filter.
     read_deltas: bool,
     quantizer_index: u8,
     delta_lf: [i8; 4],
-    /// The filters of the last restoration units in each plane.
-    restoration: [restoration::Previous; 3],
-    /// The transform types in the current superblock.
+    restoration: &'a mut [restoration::Previous; 3],
     tx_types: Grid<TxType>,
-
-    palettes: Box<Palettes>,
-    levels: Box<Levels>,
-    factors: Box<Factors>,
+    palettes: &'a mut Palettes,
+    levels: &'a mut Levels,
+    factors: &'a mut Factors,
 }
 
 /// The block that is being read.
@@ -203,28 +226,22 @@ impl Block {
     }
 }
 
-impl<'a> Tile<'a> {
+impl Tile {
     /// Prepares to read a tile from its bytes.
     pub fn new(
-        frame: &'a FrameContext<'a>,
+        frame: &FrameContext,
         rows: Range<usize>,
         columns: Range<usize>,
-        data: &'a [u8],
-        queue: &'a Queue,
+        data: &[u8],
     ) -> Self {
         let (shift_x, shift_y) = frame.sequence.info.layout.shifts();
         let cdfs = Box::new(frame.cdfs.clone());
         Tile {
-            frame,
-            shift_x,
-            shift_y,
-            planes: frame.sequence.planes(),
-            has_cdef: frame.sequence.cdef && !frame.header.coded_lossless && !frame.header.intrabc,
-            symbols: SymbolDecoder::new(data, !frame.header.disable_cdf_update),
+            next: rows.start,
+            counts: [0; 3],
+            symbols: SymbolDecoder::new(data, !frame.header.disable_cdf_update).with_data(&[]),
             level_rows: Box::new(AllLevelRows::new(&cdfs.coeffs)),
             cdfs,
-            queue,
-            plan: Plan::default(),
             // Blocks may reach behind the edge of the frame.
             blocks: Grid::new(
                 0..BLOCKS_AWAY + frame.sequence.superblock_size() / 4,
@@ -234,7 +251,6 @@ impl<'a> Tile<'a> {
             above: Edge::new(columns.len().next_multiple_of(32), columns.start, shift_x),
             left: Edge::new(32, rows.start, shift_y),
             decoded_rows: vec![0; columns.len().next_multiple_of(32)],
-            read_deltas: false,
             quantizer_index: frame.header.quantization.base_index,
             delta_lf: [0; 4],
             restoration: Default::default(),
@@ -247,30 +263,66 @@ impl<'a> Tile<'a> {
         }
     }
 
-    /// Reads the whole tile, and passes on each row of superblocks as soon as it is complete. Returns
-    /// the probabilities at the end.
-    pub fn decode(mut self, mut finish_row: impl FnMut(Plan)) -> Result<Box<Cdfs>> {
-        let log2 = self.frame.sequence.superblock_size().ilog2() as usize;
-        let size = 1 << (log2 - 2);
-        let has_motion = self.frame.header.frame_type.has_references();
-        let mut counts = [0; 3];
-        for row in self.rows.clone().step_by(size) {
-            self.plan = self.queue.plan();
-            let place = (self.rows.clone(), self.columns.clone());
-            self.plan.start((row, size), place, has_motion, counts);
-            self.move_blocks(row);
-            self.left.restart(row, self.shift_y);
-            self.decoded_rows.fill(0);
-            for column in self.columns.clone().step_by(size) {
-                self.read_deltas = self.frame.header.deltas.quantizer;
-                self.read_restoration_units(row, column, size);
-                self.decode_partition(row, column, log2)?;
-            }
-            counts = self.plan.counts();
-            finish_row(std::mem::take(&mut self.plan));
+    /// The part of the rows that was read, from 0 to 1.
+    pub fn progress(&self) -> f32 {
+        (self.next - self.rows.start) as f32 / self.rows.len() as f32
+    }
+
+    /// Reads the next row of superblocks. Its parts go to `plan`, which is empty. There must be one,
+    /// which is so as long as the progress is below 1.
+    pub fn read_row(&mut self, frame: &FrameContext, data: &[u8], mut plan: Plan) -> Result<Plan> {
+        let (shift_x, shift_y) = frame.sequence.info.layout.shifts();
+        let log2 = frame.sequence.superblock_size().ilog2() as usize;
+        let (row, size) = (self.next, 1 << (log2 - 2));
+        let has_motion = frame.header.frame_type.has_references();
+        plan.start((row, size), (self.rows.clone(), self.columns.clone()), has_motion, self.counts);
+        self.left.restart(row, shift_y);
+        self.decoded_rows.fill(0);
+        self.move_blocks(row);
+        let mut reader = Reader {
+            frame,
+            rows: self.rows.clone(),
+            columns: self.columns.clone(),
+            shift_x,
+            shift_y,
+            planes: frame.sequence.planes(),
+            has_cdef: frame.sequence.cdef && !frame.header.coded_lossless && !frame.header.intrabc,
+            symbols: self.symbols.with_data(data),
+            cdfs: &mut self.cdfs,
+            level_rows: &mut self.level_rows,
+            plan,
+            blocks: take(&mut self.blocks),
+            above: take(&mut self.above),
+            left: take(&mut self.left),
+            decoded_rows: take(&mut self.decoded_rows),
+            read_deltas: false,
+            quantizer_index: self.quantizer_index,
+            delta_lf: self.delta_lf,
+            restoration: &mut self.restoration,
+            tx_types: take(&mut self.tx_types),
+            palettes: &mut self.palettes,
+            levels: &mut self.levels,
+            factors: &mut self.factors,
+        };
+        for column in self.columns.clone().step_by(size) {
+            reader.read_deltas = frame.header.deltas.quantizer;
+            reader.read_restoration_units(row, column, size);
+            reader.decode_partition(row, column, log2)?;
         }
+        let Reader { symbols, plan, blocks, above, left, decoded_rows, tx_types, .. } = reader;
+        (self.quantizer_index, self.delta_lf) = (reader.quantizer_index, reader.delta_lf);
+        (self.blocks, self.above, self.left) = (blocks, above, left);
+        (self.decoded_rows, self.tx_types) = (decoded_rows, tx_types);
+        self.symbols = symbols.with_data(&[]);
+        self.counts = plan.counts();
+        self.next = (row + size).min(self.rows.end);
+        Ok(plan)
+    }
+
+    /// The probabilities after the last row.
+    pub fn into_cdfs(mut self) -> Box<Cdfs> {
         self.level_rows.store(&mut self.cdfs.coeffs);
-        Ok(self.cdfs)
+        self.cdfs
     }
 
     /// Uses the array of blocks for the superblocks that start at a row. Keeps some rows above.
@@ -280,7 +332,9 @@ impl<'a> Tile<'a> {
         blocks.copy_within(blocks.len() - count.., 0);
         self.blocks.move_to(row, BLOCKS_AWAY);
     }
+}
 
+impl Reader<'_> {
     /// How much smaller a plane is than luma, as powers of two.
     fn shifts(&self, plane: usize) -> (usize, usize) {
         if plane > 0 {
@@ -447,7 +501,7 @@ impl<'a> Tile<'a> {
         let end = row % (self.frame.sequence.superblock_size() / 4) + height;
         set_few(&mut self.decoded_rows, column - self.columns.start, width, end as u8);
         self.plan.add_block(&block);
-        self.plan.add_palettes(&block, &self.palettes);
+        self.plan.add_palettes(&block, self.palettes);
         if block.motion_mode == MotionMode::Overlapped {
             self.add_overlaps(&block);
         }

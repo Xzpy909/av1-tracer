@@ -6,6 +6,7 @@
 use super::bits::write_obu;
 use super::clean::{clean, Cleaning};
 use super::color::Eye;
+use super::detail::{Dependent, Detailed};
 use super::effort::cleaning_reach;
 use super::fades::Turn;
 use super::frame::{encode_frame, Original, Sources};
@@ -26,6 +27,7 @@ use super::visibility;
 use super::{key_frame_header, order_hint, EncodedFrame, EncoderSettings, Packet, Progress};
 use crate::frame::{Frame, Reference};
 use crate::grain::with_grain;
+use crate::grid::Grid;
 use crate::header::{skip_mode_references, FilmGrain, FrameHeader, FrameType, SequenceHeader};
 use crate::obu::ObuKind;
 use crate::threads::{Job, Threads};
@@ -53,6 +55,8 @@ pub(super) struct Section {
     pub comparison: Arc<OnceLock<Comparison>>,
     /// How much the parts of the frames matter for others.
     pub importance: OnceLock<Vec<Importance>>,
+    /// How the scene goes on after the group. This stays empty if it does not.
+    pub later: OnceLock<Later>,
     /// The number of sections before this one.
     pub index: usize,
     pub progress: Progress,
@@ -251,7 +255,10 @@ impl Section {
         threads.start(self.rank(0), is_ready, move |threads| {
             let comparison = section.comparison.get_or_init(|| section.compare(first, threads));
             let later = section.look_further(first, threads);
-            let is_new = section.importance.set(comparison.importance(later.as_ref())).is_ok();
+            let importance = comparison.importance(later.as_ref());
+            // The frames wait only for the importance.
+            let is_new = later.is_none_or(|later| section.later.set(later).is_ok());
+            let is_new = is_new && section.importance.set(importance).is_ok();
             debug_assert!(is_new);
         })
     }
@@ -332,22 +339,40 @@ impl Section {
         /// How much more they count in the first visible frame of a fade. The next ones need its
         /// detail, but the comparison mostly sees that they are brighter.
         const FIRST_VISIBLE: f32 = 4.0;
-        let importance = self.importance.get().expect("frames wait for this");
-        let importance = importance::weights(&importance[position], level);
         let bit_depth = self.sequence.info.bit_depth;
         let step = self.step * FACTOR;
         let original = &self.frames[index];
         let visible = visibility::weights(original, visibility::VIDEO, threads);
-        let mut weights = visible.clone();
         let factor = if self.turn.first_visible == Some(position) { FIRST_VISIBLE } else { 1.0 };
-        for row in weights.rows() {
-            for (column, weight) in weights.row_mut(row, weights.columns()).iter_mut().enumerate() {
-                let (row, column) = (row * WEIGHT_SIZE, column * WEIGHT_SIZE);
-                *weight *= factor * importance[(row / importance::SIZE, column / importance::SIZE)];
+        let weigh = |importance: Grid<f32>| {
+            let mut weights = visible.clone();
+            for row in weights.rows() {
+                let weights = weights.row_mut(row, visible.columns());
+                for (column, weight) in weights.iter_mut().enumerate() {
+                    let place = [row, column].map(|i| i * WEIGHT_SIZE / importance::SIZE);
+                    *weight *= factor * importance[(place[0], place[1])];
+                }
             }
-        }
+            weights
+        };
+        let importance = &self.importance.get().expect("frames wait for this")[position];
+        let mut weights = weigh(if level > BASE_LEVEL {
+            let comparison = self.comparison.get().expect("the importance comes from this");
+            importance::middle_weights(importance, &comparison.new_parts(position), level)
+        } else {
+            importance::weights(importance, level)
+        });
         let usual_step = step / geometric_average(&weights).sqrt();
         let cleaned = self.clean(index, position, level, usual_step, threads);
+        let dependents = self.dependents(index, position, level);
+        if !dependents.is_empty() {
+            let frame = cleaned.as_ref().unwrap_or(original);
+            let step = step * f32::from(1u16 << (bit_depth - 8));
+            let count = self.scene_length.saturating_sub(index + 1);
+            let detailed = Detailed { frame, weights: &weights, step };
+            let counts = detailed.count_dependents(dependents, count, threads);
+            weights = weigh(importance::main_weights(importance, &counts, level));
+        }
         // The other frames mostly show what these have. It would take more data to do the same there,
         // without much of a difference.
         let with_lines = (level <= BASE_LEVEL + 1).then(|| {
@@ -366,6 +391,25 @@ impl Section {
             eye.judge(original, &visible, &quality.weights, step, threads)
         });
         (quality, cleaned)
+    }
+
+    /// The frames that need the detail of the first or the last frame of a group, as far as they have
+    /// been compared with it. There are none for other frames.
+    fn dependents(&self, index: usize, position: usize, level: usize) -> Vec<Dependent<'_>> {
+        if level > BASE_LEVEL {
+            return Vec::new();
+        }
+        let comparison = self.comparison.get().expect("frames wait for this");
+        let in_group = comparison.dependents(position).into_iter();
+        let in_group =
+            in_group.map(|(other, offsets)| (other as isize - position as isize, offsets));
+        let later = self.later.get().filter(|_| level == BASE_LEVEL);
+        let later = later.map(|later| later.dependents()).unwrap_or_default().into_iter();
+        let later = later.map(|(distance, offsets)| (distance as isize, offsets));
+        let frame = |distance| &*self.frames[index.saturating_add_signed(distance)];
+        let all = in_group.chain(later);
+        all.map(|(distance, offsets)| Dependent { frame: frame(distance), distance, offsets })
+            .collect()
     }
 
     /// Removes noise from a frame with the help of others from the same scene, if there are some.

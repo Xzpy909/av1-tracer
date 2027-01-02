@@ -8,7 +8,7 @@ use crate::filter::deblock::Edges;
 use crate::grid::Grid;
 use crate::predict::cfl::{luma_end, LumaChanges};
 use crate::predict::inter::Source;
-use crate::predict::intra::{EdgeFilter, IntraMode, IntraPredictor};
+use crate::predict::intra::{predict_directly, EdgeFilter, IntraMode, IntraPredictor};
 use crate::predict::known::KnownParts;
 use crate::sample::Sample;
 use crate::tile::{palette_areas, Plan, PlannedBlock, PlannedTransform};
@@ -24,7 +24,7 @@ pub(super) struct Painter<'a, T> {
     /// The number of the row.
     pub index: usize,
     pub planes: &'a mut [Grid<T>],
-    pub predictions: &'a mut Predictions<T>,
+    pub predictions: &'a mut Option<Box<Predictions<T>>>,
     pub sources: Sources<'a, T>,
     coefficients: &'a mut Coefficients,
     /// What the filters need to know about the blocks.
@@ -36,6 +36,8 @@ pub(super) struct Painter<'a, T> {
     known: KnownParts,
     /// How much of the line above the row is there.
     known_above: usize,
+    /// The samples around the last transform.
+    predictor: IntraPredictor,
     /// What a color plane gets from luma, which is the same for both of them.
     luma_changes: LumaChanges,
 }
@@ -59,7 +61,7 @@ impl<'a, T: Sample> Painter<'a, T> {
         drawing: &'a Drawing<T>,
         index: usize,
         planes: &'a mut [Grid<T>],
-        predictions: &'a mut Predictions<T>,
+        predictions: &'a mut Option<Box<Predictions<T>>>,
         coefficients: &'a mut Coefficients,
         (edges, region): (&'a mut Edges, &'a mut Region),
     ) -> Self {
@@ -79,6 +81,7 @@ impl<'a, T: Sample> Painter<'a, T> {
             columns: 0..0,
             known: KnownParts::new(drawing.shifts(1), &drawing.header.size),
             known_above: 0,
+            predictor: IntraPredictor::new(2, 2, 8),
             luma_changes: LumaChanges::default(),
         }
     }
@@ -154,14 +157,16 @@ impl<'a, T: Sample> Painter<'a, T> {
             for transform in take(&mut transforms, usize::from(block.transforms)) {
                 let (plane, size) = (usize::from(transform.plane), transform.size);
                 let place = (usize::from(transform.row), usize::from(transform.column));
+                // The transform reads several of these at once, which has to wait for writing them. So
+                // something else comes between.
+                for coefficient in take(&mut coefficients, usize::from(transform.count)) {
+                    self.coefficients.values[coefficient.position()] = coefficient.value();
+                }
                 if !is_inter {
                     self.predict_transform(block, plane, place, size, palettes.as_ref());
                     self.known.mark(plane, place, (size.width4(), size.height4()));
                 }
                 if transform.count > 0 {
-                    for coefficient in take(&mut coefficients, usize::from(transform.count)) {
-                        self.coefficients.values[coefficient.position()] = coefficient.value();
-                    }
                     self.add_transform(block, transform);
                 }
             }
@@ -266,24 +271,30 @@ impl<'a, T: Sample> Painter<'a, T> {
     ) {
         let (shift_x, shift_y) = self.drawing.shifts(plane);
         let bit_depth = self.drawing.sequence.info.bit_depth;
-        let mut predictor = IntraPredictor::new(size.width_log2(), size.height_log2(), bit_depth);
 
         // Samples of other tiles cannot be used.
         let have_above = row > self.rows.start >> shift_y;
         let have_left = column > self.columns.start >> shift_x;
         let (above_count, left_count) =
             self.known.samples_around(plane, (row, column), size, (have_above, have_left));
+        let reach = mode.reach(size.width(), size.height());
 
         let (y, x) = (row * 4, column * 4);
         if row == self.known.superblock.0 >> shift_y && have_above {
             // The line above belongs to another task.
-            let end = ((x + above_count) << shift_x).div_ceil(4);
+            let end = ((x + above_count.min(reach.0.max(4))) << shift_x).div_ceil(4);
             if self.known_above < end {
                 self.known_above =
                     self.drawing.take_line(self.index, self.planes, self.known_above, end);
             }
         }
-        predictor.load_edges(&self.planes[plane], (y, x), above_count, left_count);
+        let counts = (above_count, left_count);
+        if predict_directly(&mut self.planes[plane], (y, x), size, mode, counts, bit_depth) {
+            return;
+        }
+        let predictor = &mut self.predictor;
+        predictor.set_size(size.width_log2(), size.height_log2(), bit_depth);
+        predictor.load_parts(&self.planes[plane], (y, x), counts, reach);
 
         let edge_filter = || {
             let is_smooth = block.has_smooth_neighbors[plane.min(1)];

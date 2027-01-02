@@ -1,7 +1,7 @@
 //! Reading how blocks are predicted from other frames.
 
 use super::candidates::Candidates;
-use super::{Block, Tile};
+use super::{Block, Reader};
 use crate::block::{flag, mode, BlockSize, Mv};
 use crate::error::{DecodeError, Result};
 use crate::header::{
@@ -43,7 +43,7 @@ pub(crate) struct InterIntra {
     pub wedge: Option<u8>,
 }
 
-impl Tile<'_> {
+impl Reader<'_> {
     pub(super) fn read_inter_frame_mode_info(&mut self, block: &mut Block) -> Result<()> {
         let header = self.frame.header;
         let segmentation = &header.segmentation;

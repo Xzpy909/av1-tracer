@@ -151,9 +151,14 @@ fn check(items: &[Item], expected: Image, name: &str) {
     assert_eq!((info.bit_depth, info.has_alpha), (image.bit_depth, has_alpha), "{name}");
     assert_eq!((image.width, image.height), (expected.width, expected.height), "{name}");
     assert_eq!(image.channels, expected.channels, "{name}");
+    let mut options = Options::default();
+    options.rgba = true;
+    let rgba = avif::decode_with(&file, &options).unwrap();
+    assert_eq!((rgba.width, rgba.height, rgba.channels), (image.width, image.height, 4), "{name}");
     for (x, y) in (0..image.height).flat_map(|y| (0..image.width).map(move |x| (x, y))) {
         let (own, expected) = (pixel(&image, x, y), pixel(&expected, x, y));
         assert_eq!(own, expected, "{name}: column {x}, row {y}");
+        assert_eq!(pixel(&rgba, x, y), expected, "{name}: column {x}, row {y} as RGBA");
     }
 }
 
@@ -227,6 +232,44 @@ fn transparent_layers() {
         [red, green, blue, pixel(&mask, x, y)[0]]
     });
     check(&items, expected, "transparent overlay");
+}
+
+/// Usual grids are put together while their tiles are decoded. The last tiles go beyond the image.
+#[test]
+fn plain_grids() {
+    let whole = image(250, 210, 3, |x, y| [x as u8, y as u8, (x ^ y) as u8, 0]);
+    let mask = image(250, 210, 1, |x, y| [(x / 2 + y / 3) as u8; 4]);
+    let tiles = |whole: &Image, channels| {
+        let tile = |i: u32| {
+            let (left, top) = (i % 3 * 90, i / 3 * 80);
+            image(90, 80, channels, |x, y| pixel(whole, (left + x).min(249), (top + y).min(209)))
+        };
+        (0..9).map(tile).collect::<Vec<_>>()
+    };
+    let parts: Vec<u16> = (2..11).collect();
+    let mut items = vec![grid(3, 3, 250, 210, &parts)];
+    items.extend(tiles(&whole, 3).iter().map(av1));
+    check(&items, whole.clone(), "plain grid");
+
+    items.extend((2..).zip(tiles(&mask, 1)).map(|(of, tile)| alpha(&tile, of)));
+    let expected = image(250, 210, 4, |x, y| {
+        let [red, green, blue, _] = pixel(&whole, x, y);
+        [red, green, blue, pixel(&mask, x, y)[0]]
+    });
+    check(&items, expected, "grid with transparency");
+
+    // The same error with any number of threads
+    items[5].data.truncate(40);
+    items[3].data.truncate(20);
+    let file = file(&items);
+    let error = |threads| {
+        let mut options = Options::default();
+        options.threads = threads;
+        avif::decode_with(&file, &options).unwrap_err()
+    };
+    for threads in 2..6 {
+        assert_eq!(error(threads), error(1));
+    }
 }
 
 /// Gray images have no colors, if there are none around them either.

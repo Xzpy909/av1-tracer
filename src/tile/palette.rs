@@ -1,6 +1,6 @@
 //! Palettes: blocks with a few colors, and an index for each sample.
 
-use super::{Block, Tile};
+use super::{Block, Reader};
 use crate::block::{mode, BlockInfo};
 use crate::symbol::SymbolDecoder;
 
@@ -21,7 +21,7 @@ impl Default for Palettes {
     }
 }
 
-impl Tile<'_> {
+impl Reader<'_> {
     /// Reads whether a block has palettes, and their colors.
     pub(super) fn read_palettes(&mut self, block: &mut Block) {
         let size = block.info.size;

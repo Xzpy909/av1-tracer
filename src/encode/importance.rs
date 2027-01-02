@@ -58,6 +58,8 @@ pub(super) struct Later {
     next: Grid<Change>,
     /// How it differs from the frame before the group.
     across: Grid<Change>,
+    /// The number of frames of the next group.
+    known: usize,
     /// How many frames the next group has, and how many follow after that. A full group is 1.
     parts: [f32; 2],
     /// How the frames of the next group depend on each other. Without this, they are expected to do
@@ -194,6 +196,27 @@ impl Comparison {
         })
     }
 
+    /// The frames that are predicted from the one with this index, and where their blocks are in
+    /// it. The frame before the group has the index 0.
+    pub fn dependents(&self, index: usize) -> Vec<(usize, Guesses)> {
+        let find = |(position, blocks): &(Position, Grid<Dependence>)| {
+            let list = position.others.iter().position(|&other| other == Some(index))?;
+            let offsets = blocks.data().iter().map(|block| block.offsets[list]).collect();
+            Some((position.index, Grid::from_data(blocks.rows(), blocks.columns(), offsets)))
+        };
+        self.frames.iter().filter_map(find).collect()
+    }
+
+    /// How much of each block in the frame with this index is new. This is 0 if the block looks the
+    /// same as in one of the two frames that it is predicted from, and 1 if it is very different.
+    pub fn new_parts(&self, index: usize) -> Grid<f32> {
+        let mut frames = self.frames.iter();
+        let (_, blocks) = frames.find(|(position, _)| position.index == index).expect("is known");
+        let new = |block: &Dependence| 1.0 - share(block.errors[0].min(block.errors[1]));
+        let new = blocks.data().iter().map(new).collect();
+        Grid::from_data(blocks.rows(), blocks.columns(), new)
+    }
+
     /// How things move from other frames to the one with this index. Each of them comes with its
     /// own index. The frame before the group has the index 0.
     pub fn motion(&self, index: usize) -> Vec<(usize, Guesses)> {
@@ -247,7 +270,18 @@ impl Later {
         let compare = |other: &Original| compare_with(end, other, step);
         let mut changes = threads.in_parallel(vec![last, before], compare).into_iter();
         let (next, across) = (changes.next()?, changes.next()?);
-        Some(Later { next, across, parts: [part(known), part(count - known)], group })
+        Some(Later { next, across, known, parts: [part(known), part(count - known)], group })
+    }
+
+    /// The frames that will be predicted from the last one of the group, as far as they have been
+    /// compared with it. Each one comes with the number of frames until then, and with the places of
+    /// its blocks in the last one.
+    pub fn dependents(&self) -> Vec<(usize, Guesses)> {
+        if let Some(group) = &self.group {
+            return group.dependents(0);
+        }
+        let offsets = self.next.data().iter().map(|change| change.offset).collect();
+        vec![(self.known, Grid::from_data(self.next.rows(), self.next.columns(), offsets))]
     }
 
     /// Changes the importance of the last frame of a group, so that it is not only for the group.
@@ -440,14 +474,71 @@ pub(super) fn weights(importance: &Importance, level: usize) -> Grid<f32> {
     /// for the importance of a block itself, and the same for the average of the frame, because
     /// differences inside of a frame bring less than those between frames.
     const POWER: f32 = 0.4;
-    // Many more groups can depend on the last frame of a group than only the next one.
-    let share = if level == BASE_LEVEL { 1.0 } else { 0.87 };
-    let average = geometric_average(importance);
-    let mut output = importance.clone();
-    for value in output.data_mut() {
-        *value = (share * exp2(POWER * log2(*value * average))).max(1.0);
+    raise(importance.clone(), level, [POWER; 2])
+}
+
+/// The same for the first and the last frame of a group, if it is known how many other frames can
+/// use the fine detail of each block.
+///
+/// The importance only says which part of the other frames comes from this one. That is too much for
+/// noise and for things that change slowly, and too little where nothing moves. But it does not miss
+/// anything, so both are taken together.
+pub(super) fn main_weights(importance: &Importance, counts: &Grid<f32>, level: usize) -> Grid<f32> {
+    const POWERS: [f32; 2] = [0.55, 0.25];
+    /// On average, the weights are at least this part of those without the counts. People see these
+    /// frames too, and they should not be worse than others.
+    const LEAST: f32 = 0.9;
+    let mut both = importance.clone();
+    for (value, count) in both.data_mut().iter_mut().zip(counts.data()) {
+        *value = (*value * (1.0 + count)).sqrt();
+    }
+    let mut output = raise(both, level, POWERS);
+    let least = LEAST * geometric_average(&weights(importance, level));
+    let factor = (least / geometric_average(&output)).max(1.0);
+    output.data_mut().iter_mut().for_each(|weight| *weight *= factor);
+    output
+}
+
+/// The same for the other frames of a group. `new` tells how much of each block is new.
+///
+/// If nearly everything stays as it is, people look at the small part that does not, like a mouth
+/// that moves. More data for this part costs little, and the whole frame looks better.
+pub(super) fn middle_weights(importance: &Importance, new: &Grid<f32>, level: usize) -> Grid<f32> {
+    /// Nothing else depends on most of these frames, but errors in them are visible too. So they count
+    /// this much more.
+    const MORE: f32 = 0.15;
+    /// With so much noise, half of that is left. More data would only keep more of the noise, and the
+    /// frames that others depend on have less of it anyway.
+    const NOISE: f32 = 0.03;
+    /// If less of the frame is new than this, the new part counts more.
+    const USUAL: f32 = 0.3;
+    /// It never counts more than so many times as much.
+    const MOST: f32 = 3.0;
+    let mut sorted = new.data().to_vec();
+    // Most parts have nothing new but noise.
+    let quarter = sorted.len() / 4;
+    let noise = *sorted.select_nth_unstable_by(quarter, f32::total_cmp).1 / NOISE;
+    let is_last = level > BASE_LEVEL + 1;
+    let all = 1.0 + if is_last { MORE / (1.0 + noise * noise) } else { 0.0 };
+    let part = new.data().iter().sum::<f32>() / new.data().len() as f32;
+    let more = (USUAL / (part + 0.002)).sqrt().sqrt().clamp(1.0, MOST) - 1.0;
+    let mut output = weights(importance, level);
+    for (weight, new) in output.data_mut().iter_mut().zip(new.data()) {
+        *weight *= all * (1.0 + more * new);
     }
     output
+}
+
+/// Turns the importance of blocks into weights. The powers are those for a block and for the
+/// average of the frame.
+fn raise(mut importance: Importance, level: usize, [own, all]: [f32; 2]) -> Grid<f32> {
+    // Many more groups can depend on the last frame of a group than only the next one.
+    let share = if level == BASE_LEVEL { 1.0 } else { 0.87 };
+    let factor = share * exp2(all * log2(geometric_average(&importance)));
+    for value in importance.data_mut() {
+        *value = (factor * exp2(own * log2(*value))).max(1.0);
+    }
+    importance
 }
 
 #[cfg(test)]
@@ -548,6 +639,42 @@ mod tests {
             let [noisy, new] = [2, 9].map(|column| importance[index][(5, column)]);
             assert!(new > least && noisy < 1.5 && noisy < 0.7 * new, "{index}: {noisy} and {new}");
         }
+    }
+
+    /// A part of the picture is different in each frame, and the rest stays the same, or only has
+    /// other noise.
+    #[test]
+    fn small_new_parts_matter() {
+        let mut random = Random::new(1);
+        let picture = rectangles(192, &mut random);
+        let mut weights = |size: usize, noise: usize| {
+            let mut frame = |_| {
+                let mut picture = picture.clone();
+                for row in 0..192 {
+                    for (column, sample) in picture.row_mut(row, 0..192).iter_mut().enumerate() {
+                        let is_new = [row, column].iter().all(|i| (64..64 + size).contains(i));
+                        let other = random.below(if is_new { 256 } else { noise + 1 }) as u16;
+                        *sample = if is_new { other } else { *sample + other };
+                    }
+                }
+                part(&picture, 0, 0, 192)
+            };
+            let frames: Vec<Original> = (0..=GROUP_SIZE).map(&mut frame).collect();
+            let frames: Vec<&Original> = frames.iter().collect();
+            let comparison = Comparison::new(&frames, &[], 10.0, &Threads::new(2));
+            let (new, importance) = (comparison.new_parts(3), &comparison.importance(None)[3]);
+            let weights = middle_weights(importance, &new, 4);
+            [(5, 5), (1, 1)].map(|place| (new[place], weights[place]))
+        };
+        let [new, old] = weights(32, 0);
+        assert!(new.0 > 0.9 && old.0 < 0.01, "{new:?} and {old:?}");
+        assert!(new.1 > 1.6 * old.1 && old.1 > 1.1, "{new:?} and {old:?}");
+        // If much is new, it gets no more than the rest.
+        let [new, old] = weights(128, 0);
+        assert!(new.1 < 1.01 * old.1 && old.1 > 1.1, "{new:?} and {old:?}");
+        // Noise gets hardly more.
+        let [new, old] = weights(32, 1);
+        assert!(new.1 > 1.2 * old.1 && old.0 > 0.04 && old.1 < 1.08, "{new:?} and {old:?}");
     }
 
     #[test]

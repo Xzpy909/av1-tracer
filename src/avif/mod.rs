@@ -23,6 +23,7 @@ mod derived;
 mod encode;
 mod from_rgb;
 mod gain_map;
+mod grid;
 pub mod jpeg;
 pub(crate) mod light;
 mod profile;
@@ -31,21 +32,19 @@ mod write;
 
 use crate::decoder::{default_threads, Decoder};
 use crate::error::{DecodeError, Result};
-use crate::frame::{Frame, Picture};
-use crate::header::{ChromaLayout, ColorInfo, FrameSize};
+use crate::frame::{AnyTaker, FindTaker, Frame, Picture};
+use crate::header::{ChromaLayout, ColorInfo};
 use crate::obu::{read_obu, ObuKind};
+use crate::pool::Pool;
 use crate::sample::Sample;
 use crate::threads::in_parallel;
 use boxes::{Colors, Item, Kind, Meta, Property, Reader, Transform};
-use color::Alpha;
+use color::{Alpha, Direct};
 use derived::Budget;
 use gain_map::Facts;
-use raster::Raster;
-use std::borrow::Cow;
-use std::sync::Arc;
-
-/// A plane of an image.
-type Samples = crate::grid::Grid<u16>;
+use grid::Grid;
+use raster::{Raster, View};
+use std::sync::{Arc, OnceLock};
 
 pub use crate::encode::{ImageContent, ImageFormat, ImageProgress};
 pub use animation::{Animation, AnimationFrame, Frames};
@@ -65,6 +64,10 @@ pub struct Options {
     pub eight_bit: bool,
     /// Rotate, flip and crop the image as the file says. On by default.
     pub apply_transforms: bool,
+    /// Give all images four channels: red, green, blue and alpha. Graphics cards need it like this, so
+    /// programs that show images do not have to convert them. Without transparency, alpha is the
+    /// largest value. Off by default. Gain maps keep their number of channels.
+    pub rgba: bool,
     /// How to enlarge the color planes, which are often smaller than the image.
     pub upsampling: Upsampling,
     /// Largest number of threads to use, by default one per CPU core. Use 1 if the program already
@@ -78,6 +81,7 @@ impl Default for Options {
             max_pixels: 1 << 28,
             eight_bit: false,
             apply_transforms: true,
+            rgba: false,
             upsampling: Upsampling::default(),
             threads: default_threads(),
         }
@@ -112,7 +116,7 @@ pub struct Image {
     /// The height in pixels.
     pub height: u32,
     /// 1 for gray, or 3 for red, green and blue. If there is transparency (alpha), it comes last, so
-    /// this is 2 or 4 then.
+    /// this is 2 or 4 then. With [`Options::rgba`], it is always 4.
     pub channels: u32,
     /// The number of bits per sample.
     pub bit_depth: u32,
@@ -198,7 +202,8 @@ pub fn decode_gain_map_with(
     meta.check_properties(tone_map)?;
     let Facts { channels, base_headroom, alternate_headroom, has_base_primaries } =
         Facts::parse(&meta.data(tone_map)?)?;
-    let image = MainImage::from_item(&meta, map)?.decode(options)?;
+    let options = Options { rgba: false, ..options.clone() };
+    let image = MainImage::from_item(&meta, map)?.decode(&options)?;
     let alternate = MainImage::from_item(&meta, tone_map)?;
     let (color, icc_profile) = alternate.colors()?;
     let bit_depth = meta.properties(tone_map).find_map(|property| match property {
@@ -437,11 +442,17 @@ impl<'m, 'a> MainImage<'m, 'a> {
             return self.compose(options, depth, budget);
         }
         let alpha = self.alpha();
+        let (color, icc_profile) = self.colors()?;
+        let transforms: Vec<_> = self.transforms().filter(|_| options.apply_transforms).collect();
+        // Without transparency, the pixels can be made while the frame is drawn.
+        let direct = Arc::new(OnceLock::new());
+        let taker = alpha.is_none();
+        let taker = taker.then(|| find_direct(color, &transforms, options, direct.clone()));
         // The color planes and the alpha plane are independent.
-        let parts = [Some(Layers::Item(self.item)), alpha];
-        let decode = |part| match part {
-            Layers::Item(item) => self.decode_item(item, options),
-            Layers::Tiles(tiles) => self.decode_grid(self.item, &tiles, options),
+        let parts = [Some((Layers::Item(self.item), taker)), alpha.map(|alpha| (alpha, None))];
+        let decode = |(part, taker)| match part {
+            Layers::Item(item) => self.decode_item(item, options, taker),
+            Layers::Tiles(tiles) => self.decode_grid(self.item, &tiles, options, None),
         };
         let parts = parts.into_iter().flatten().collect();
         let mut frames = in_parallel(options.threads, parts, decode).into_iter();
@@ -450,11 +461,13 @@ impl<'m, 'a> MainImage<'m, 'a> {
         for frame in [Some(&frame), alpha.as_ref()].into_iter().flatten() {
             budget.add_pixels(frame.width(), frame.height())?;
         }
-        let (color, icc_profile) = self.colors()?;
         let color = color.unwrap_or(frame.color());
-        let transforms: Vec<_> = self.transforms().filter(|_| options.apply_transforms).collect();
         let premultiplied_alpha = self.is_premultiplied();
-        let settings = Settings { color, icc_profile, transforms, premultiplied_alpha };
+        let threads = options.threads;
+        let settings = Settings { color, icc_profile, transforms, premultiplied_alpha, threads };
+        if let Some(direct) = direct.get() {
+            return direct.finish(&frame, settings);
+        }
         finish(&frame, alpha.as_ref(), settings, options)
     }
 
@@ -466,100 +479,28 @@ impl<'m, 'a> MainImage<'m, 'a> {
         })
     }
 
-    /// Decodes an image that is stored as AV1, or as a grid of such images.
-    fn decode_item(&self, item: &Item, options: &Options) -> Result<Frame> {
+    /// Decodes an image that is stored as AV1, or as a grid of such images. `taker` may take the
+    /// samples of the frame.
+    fn decode_item(
+        &self,
+        item: &Item,
+        options: &Options,
+        taker: Option<Box<FindTaker>>,
+    ) -> Result<Frame> {
         match &item.kind {
             b"av01" => {
                 let data = self.meta.data(item)?;
-                decode_av1(self.meta, item, &data, options.max_pixels, options.threads)
+                let pool = Arc::new(Pool::new(threads_for(self.meta, item, options)));
+                decode_av1(self.meta, item, &data, options.max_pixels, &pool, taker)
             }
             b"grid" => {
                 let tiles = self.meta.references(b"dimg", item.id).iter();
                 let tiles = tiles.map(|&id| self.meta.item(id)).collect::<Result<Vec<_>>>()?;
-                self.decode_grid(item, &tiles, options)
+                self.decode_grid(item, &tiles, options, taker)
             }
             _ => Err(DecodeError::Unsupported("this kind of image")),
         }
     }
-
-    /// Decodes tiles, and puts them together as `grid` says.
-    fn decode_grid(&self, grid: &Item, tiles: &[&Item], options: &Options) -> Result<Frame> {
-        self.meta.check_properties(grid)?;
-        let data = self.meta.data(grid)?;
-        let grid = Grid::parse(&data)?;
-        if tiles.len() != grid.rows * grid.columns {
-            return Err(DecodeError::Invalid("the image has a wrong number of tiles"));
-        }
-        if grid.width.saturating_mul(grid.height) > options.max_pixels {
-            return Err(DecodeError::TooLarge);
-        }
-        if tiles.iter().any(|tile| &tile.kind != b"av01") {
-            return Err(DecodeError::Unsupported("tiles that are not AV1 images"));
-        }
-        // Tiles for the colors do not come here then, but those for the transparency do.
-        let mut properties = tiles.iter().flat_map(|tile| self.meta.properties(tile));
-        if properties.any(|property| matches!(property, Property::Transform(_))) {
-            return Err(DecodeError::Unsupported("tiles that are turned"));
-        }
-        let mut whole = None;
-        let mut first: Option<Frame> = None;
-        let mut data = tiles.iter().zip(self.meta.tile_data(tiles)?).enumerate();
-        // Reading a tile takes one thread, so it is best to decode some at the same time. Not all
-        // of them, because this keeps their samples in memory.
-        let count = options.threads.clamp(1, 16).min(tiles.len());
-        let threads = options.threads.div_ceil(count);
-        loop {
-            let group: Vec<_> = data.by_ref().take(count).collect();
-            if group.is_empty() {
-                break;
-            }
-            let decode = |(i, (tile, data)): (usize, (&&Item, Cow<[u8]>))| {
-                (i, decode_av1(self.meta, tile, &data, options.max_pixels, threads))
-            };
-            for (i, tile) in in_parallel(count, group, decode) {
-                let tile = tile?;
-                let first = first.get_or_insert_with(|| tile.clone());
-                let format = |frame: &Frame| {
-                    (frame.width(), frame.height(), frame.bit_depth(), frame.layout())
-                };
-                if format(&tile) != format(first) {
-                    return Err(DecodeError::Invalid("the tiles of the image do not fit together"));
-                }
-                grid.check_tile(first)?;
-                let size = FrameSize::new(grid.width, grid.height);
-                let whole = whole.get_or_insert_with(|| empty_planes(size, first.layout()));
-                let (row, column) = (i / grid.columns, i % grid.columns);
-                let mut buffer = Vec::new();
-                for (plane, output) in tile.planes().zip(whole) {
-                    let (top, left) = (row * plane.height(), column * plane.width());
-                    let width = plane.width().min(output.columns().end - left);
-                    let rows = plane.height().min(output.rows().end - top);
-                    for y in 0..rows {
-                        let samples = plane.read_row(y, &mut buffer);
-                        output
-                            .row_mut(top + y, left..left + width)
-                            .copy_from_slice(&samples[..width]);
-                    }
-                }
-            }
-        }
-        let (Some(planes), Some(first)) = (whole, first) else {
-            return Err(DecodeError::Invalid("the image has no tiles"));
-        };
-        let size = FrameSize::new(grid.width, grid.height);
-        let (depth, layout, color) = (first.bit_depth(), first.layout(), first.color());
-        Ok(Frame { picture: Arc::new(Picture::from_planes(size, depth, layout, color, planes)) })
-    }
-}
-
-/// Makes room for the samples of an image.
-fn empty_planes(size: FrameSize, layout: ChromaLayout) -> Vec<Samples> {
-    let planes = (0..layout.planes()).map(|plane| {
-        let (shift_x, shift_y) = if plane > 0 { layout.shifts() } else { (0, 0) };
-        let (width, height) = size.plane_size(shift_x, shift_y);
-        Samples::new(0..height, 0..width, 0)
-    });
-    planes.collect()
 }
 
 /// The images for the transparency.
@@ -569,63 +510,31 @@ enum Layers<'m, 'a> {
     Tiles(Vec<&'m Item<'a>>),
 }
 
-/// How tiles are put together.
-struct Grid {
-    rows: usize,
-    columns: usize,
-    /// The size of the whole image. The last tiles may go beyond it.
-    width: usize,
-    height: usize,
+/// How many threads can help with an image.
+fn threads_for(meta: &Meta, item: &Item, options: &Options) -> usize {
+    /// Starting another thread for fewer pixels takes longer than decoding them.
+    const PIXELS_PER_THREAD: u64 = 30_000;
+    let count = meta.properties(item).find_map(|property| match *property {
+        Property::Size(width, height) => Some(u64::from(width) * u64::from(height)),
+        _ => None,
+    });
+    let most = count.map_or(usize::MAX, |count| 1 + (count / PIXELS_PER_THREAD) as usize);
+    options.threads.min(most)
 }
 
-impl Grid {
-    fn parse(data: &[u8]) -> Result<Self> {
-        let mut r = Reader::new(data);
-        if r.u8()? != 0 {
-            return Err(DecodeError::Unsupported("the version of the grid"));
-        }
-        let size = if r.u8()? & 1 == 1 { 4 } else { 2 };
-        let (rows, columns) = (usize::from(r.u8()?) + 1, usize::from(r.u8()?) + 1);
-        let (width, height) = (r.number(size)? as usize, r.number(size)? as usize);
-        if width == 0 || height == 0 {
-            return Err(DecodeError::Invalid("the grid has no size"));
-        }
-        Ok(Grid { rows, columns, width, height })
-    }
-
-    /// Tiles have to cover the image, and no tile may be completely outside of it. Two tiles cannot
-    /// share a color sample.
-    fn check_tile(&self, tile: &Frame) -> Result<()> {
-        let (shift_x, shift_y) = match tile.layout() {
-            ChromaLayout::Monochrome => (0, 0),
-            layout => layout.shifts(),
-        };
-        let fits = |count: usize, tile: usize, whole: usize, shift: usize| {
-            let covers = tile * count >= whole && tile * (count - 1) < whole;
-            covers && (count == 1 || tile >> shift << shift == tile)
-        };
-        if fits(self.columns, tile.width(), self.width, shift_x)
-            && fits(self.rows, tile.height(), self.height, shift_y)
-        {
-            Ok(())
-        } else {
-            Err(DecodeError::Invalid("the tiles do not fit the size of the image"))
-        }
-    }
-}
-
-/// Decodes the data of an image that is stored as AV1.
+/// Decodes the data of an image that is stored as AV1, with the threads and the memory of a pool.
+/// `taker` may take the samples of the frame.
 fn decode_av1(
     meta: &Meta,
     item: &Item,
     data: &[u8],
     max_pixels: usize,
-    threads: usize,
+    pool: &Arc<Pool>,
+    taker: Option<Box<FindTaker>>,
 ) -> Result<Frame> {
     meta.check_properties(item)?;
-    let mut decoder = Decoder::new();
+    let mut decoder = Decoder::with_pool(pool.clone());
     decoder.set_max_samples(max_pixels);
-    decoder.set_threads(threads);
     let (mut operating_point, mut layer, mut headers) = (0, None, &[][..]);
     for property in meta.properties(item) {
         match *property {
@@ -639,6 +548,7 @@ fn decode_av1(
     if !has_sequence_header(data) {
         decoder.decode(headers)?;
     }
+    decoder.set_taker(taker);
     decoder.decode(data)?.pop().ok_or(DecodeError::Invalid("the image has no visible frame"))
 }
 
@@ -662,6 +572,64 @@ struct Settings<'a> {
     icc_profile: Option<Vec<u8>>,
     transforms: Vec<&'a Transform>,
     premultiplied_alpha: bool,
+    threads: usize,
+}
+
+/// An image that is made while its frame is drawn.
+enum DirectImage {
+    Bytes(Arc<Direct<u8>>),
+    Shorts(Arc<Direct<u16>>, u8),
+}
+
+/// Prepares to make the pixels of an image while its frame is drawn. They come to `output` if this is
+/// possible for the frame.
+fn find_direct(
+    color: Option<ColorInfo>,
+    transforms: &[&Transform],
+    options: &Options,
+    output: Arc<OnceLock<DirectImage>>,
+) -> Box<FindTaker> {
+    let options = options.clone();
+    let transforms: Vec<_> = transforms.iter().map(|&&transform| transform).collect();
+    Box::new(move |picture| {
+        let color = color.unwrap_or(picture.color);
+        let format = Format::new(picture.layout, picture.bit_depth, &color, &options);
+        let size = (picture.size.upscaled_width, picture.size.height);
+        let view = View::new(size, &transforms).ok()?;
+        fn taker<T: Sample>(direct: &Arc<Direct<T>>, picture: &Picture) -> AnyTaker {
+            match picture.bit_depth {
+                8 => AnyTaker::Bytes(direct.clone()),
+                _ => AnyTaker::Shorts(direct.clone()),
+            }
+        }
+        let (image, taker) = if format.bit_depth == 8 {
+            let direct = Arc::new(Direct::new(picture, &color, &format, view).ok()?);
+            let taker = taker(&direct, picture);
+            (DirectImage::Bytes(direct), taker)
+        } else {
+            let direct = Arc::new(Direct::new(picture, &color, &format, view).ok()?);
+            let taker = taker(&direct, picture);
+            (DirectImage::Shorts(direct, format.bit_depth), taker)
+        };
+        output.set(image).ok().map(|()| taker)
+    })
+}
+
+impl DirectImage {
+    /// Waits until the image is there. It is turned and cropped already.
+    fn finish(&self, frame: &Frame, mut settings: Settings) -> Result<Image> {
+        check_transforms(&std::mem::take(&mut settings.transforms))?;
+        match self {
+            DirectImage::Bytes(direct) => {
+                frame.picture.wait_until(|| direct.is_finished());
+                finish_raster(direct.take_raster(), settings, 8, Pixels::U8)
+            }
+            DirectImage::Shorts(direct, bit_depth) => {
+                frame.picture.wait_until(|| direct.is_finished());
+                finish_raster(direct.take_raster(), settings, *bit_depth, Pixels::U16)
+            }
+        }
+    }
 }
 
 /// Makes an image from the decoded planes.
@@ -671,10 +639,8 @@ fn finish(
     settings: Settings,
     options: &Options,
 ) -> Result<Image> {
-    let depth = color::rgb_depth(frame.layout(), frame.bit_depth(), &settings.color);
-    let bit_depth = if options.eight_bit { 8 } else { depth };
-    let format = Format { bit_depth, upsampling: options.upsampling, threads: options.threads };
-    if bit_depth == 8 {
+    let format = Format::new(frame.layout(), frame.bit_depth(), &settings.color, options);
+    if format.bit_depth == 8 {
         finish_with(frame, alpha, settings, format, Pixels::U8)
     } else {
         finish_with(frame, alpha, settings, format, Pixels::U16)
@@ -684,8 +650,20 @@ fn finish(
 #[derive(Clone, Copy, Debug)]
 struct Format {
     bit_depth: u8,
+    /// See [`Options::rgba`].
+    rgba: bool,
     upsampling: Upsampling,
     threads: usize,
+}
+
+impl Format {
+    /// The one for planes of this kind.
+    fn new(layout: ChromaLayout, bit_depth: u8, color: &ColorInfo, options: &Options) -> Self {
+        let depth = color::rgb_depth(layout, bit_depth, color);
+        let bit_depth = if options.eight_bit { 8 } else { depth };
+        let &Options { rgba, upsampling, threads, .. } = options;
+        Format { bit_depth, rgba, upsampling, threads }
+    }
 }
 
 fn finish_with<T: Sample>(
@@ -712,15 +690,13 @@ fn check_transforms(transforms: &[&Transform]) -> Result<()> {
 
 /// Turns and crops the finished pixels.
 fn finish_raster<T: Sample>(
-    mut raster: Raster<T>,
+    raster: Raster<T>,
     settings: Settings,
     bit_depth: u8,
     wrap: fn(Vec<T>) -> Pixels,
 ) -> Result<Image> {
-    let Settings { color, icc_profile, transforms, premultiplied_alpha } = settings;
-    for transform in transforms {
-        raster = raster.apply(transform)?;
-    }
+    let Settings { color, icc_profile, transforms, premultiplied_alpha, threads } = settings;
+    let raster = raster.apply(&transforms, threads)?;
     Ok(Image {
         width: raster.width as u32,
         height: raster.height as u32,

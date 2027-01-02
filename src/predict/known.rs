@@ -16,18 +16,20 @@ pub(crate) struct KnownParts {
     frame_end: (usize, usize),
     /// For each plane, how many rows of each column are known. They start with the one above the
     /// superblock. A part always comes after the ones above it, so there are no gaps. `FIRST` is
-    /// the first column of the superblock.
-    counts: [[u8; FIRST + 32 + 8]; 3],
+    /// the first column of the superblock. A number has the counts of 8 columns, and the first one
+    /// takes its lowest bits.
+    counts: [[u64; COLUMNS / 8]; 3],
 }
 
 /// There is one column to the left of the superblock. With some more, groups of 8 columns start at
 /// a multiple of 8.
 const FIRST: usize = 8;
+const COLUMNS: usize = FIRST + 32 + 8;
 
 impl KnownParts {
     pub fn new(shifts: (usize, usize), size: &FrameSize) -> Self {
         let frame_end = (size.mi_rows, size.mi_cols);
-        KnownParts { superblock: (0, 0), shifts, frame_end, counts: [[0; FIRST + 32 + 8]; 3] }
+        KnownParts { superblock: (0, 0), shifts, frame_end, counts: [[0; COLUMNS / 8]; 3] }
     }
 
     /// Goes on with another superblock. The parts above and to the left of it are known if they
@@ -39,11 +41,12 @@ impl KnownParts {
             let (shift_x, shift_y) = self.plane_shifts(plane);
             let height = (tile_end.0 - superblock.0) >> shift_y;
             let width = (tile_end.1 - superblock.1) >> shift_x;
-            let (left, others) = self.counts[plane].split_at_mut(FIRST);
-            left[FIRST - 1] = 1 + height.min(size >> shift_y) as u8;
-            let (inside, outside) = others.split_at_mut(width.min(others.len()));
-            inside.fill(1);
-            outside.fill(0);
+            let mut counts = [0u8; COLUMNS];
+            counts[FIRST - 1] = 1 + height.min(size >> shift_y) as u8;
+            counts[FIRST..].iter_mut().take(width).for_each(|count| *count = 1);
+            for (group, counts) in self.counts[plane].iter_mut().zip(counts.as_chunks().0) {
+                *group = u64::from_le_bytes(*counts);
+            }
         }
     }
 
@@ -69,29 +72,29 @@ impl KnownParts {
 
     /// Allows predicting others from an area. Its width is a power of two, and it lies at a multiple
     /// of that.
+    #[inline(always)]
     pub fn mark(&mut self, plane: usize, place: (usize, usize), (width, height): (usize, usize)) {
-        let (y, x) = self.place_inside(plane, place);
-        let end = (1 + y + height) as u8;
-        for (counts, inside) in groups(&mut self.counts[plane], x, width) {
-            // This is zero everywhere else.
-            let new = (u64::from_le_bytes([end; 8]) & inside).to_le_bytes();
-            for i in 0..8 {
-                counts[i] = counts[i].max(new[i]);
-            }
-        }
+        let (y, _) = self.place_inside(plane, place);
+        self.set_count(plane, place, width, 1 + y + height);
     }
 
     /// Takes back `mark`.
     pub fn unmark(&mut self, plane: usize, place: (usize, usize), (width, _): (usize, usize)) {
-        let (y, x) = self.place_inside(plane, place);
-        let start = (1 + y) as u8;
-        for (counts, inside) in groups(&mut self.counts[plane], x, width) {
-            // This is as large as possible everywhere else.
-            let new = (u64::from_le_bytes([start; 8]) | !inside).to_le_bytes();
-            for i in 0..8 {
-                counts[i] = counts[i].min(new[i]);
-            }
+        let (y, _) = self.place_inside(plane, place);
+        self.set_count(plane, place, width, 1 + y);
+    }
+
+    #[inline(always)]
+    fn set_count(&mut self, plane: usize, place: (usize, usize), width: usize, count: usize) {
+        let first = FIRST + self.place_inside(plane, place).1;
+        let new = count as u64 * u64::from_ne_bytes([1; 8]);
+        if width >= 8 {
+            self.counts[plane][first / 8..][..width / 8].fill(new);
+            return;
         }
+        let inside = (u64::MAX >> (64 - 8 * width)) << (first % 8 * 8);
+        let counts = &mut self.counts[plane][first / 8];
+        *counts = *counts & !inside | new & inside;
     }
 
     /// Counts the samples that can be used above and to the left of an area. They start at its
@@ -105,7 +108,8 @@ impl KnownParts {
         (have_above, have_left): (bool, bool),
     ) -> (usize, usize) {
         let (y, x) = self.place_inside(plane, (row, column));
-        let known = |column: usize| usize::from(self.counts[plane][column]);
+        let known =
+            |column: usize| (self.counts[plane][column / 8] >> (column % 8 * 8)) as u8 as usize;
         let have_above_right = known(FIRST + x + size.width4()) > y;
         let have_below_left = known(FIRST + x - 1) > y + size.height4() + 1;
         let count = |is_there: bool, is_longer: bool, length: usize, rest: usize| {
@@ -117,18 +121,6 @@ impl KnownParts {
             count(have_left, have_below_left, size.height(), end_y - row * 4),
         )
     }
-}
-
-/// Groups of 8 columns that contain others, and numbers with all bits set for those.
-#[inline(always)]
-fn groups(
-    counts: &mut [u8],
-    column: usize,
-    width: usize,
-) -> impl Iterator<Item = (&mut [u8; 8], u64)> {
-    let inside = (u64::MAX >> (64 - 8 * width.min(8))) << (column % 8 * 8);
-    let (groups, _) = counts[FIRST + column / 8 * 8..].as_chunks_mut();
-    groups.iter_mut().take(width.div_ceil(8)).map(move |group| (group, inside))
 }
 
 #[cfg(test)]
