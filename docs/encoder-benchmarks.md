@@ -192,10 +192,11 @@ SSIMULACRA2 and Butteraugli stay the same, and so does how visible the edges of 
 The frames of a fade are close to the average of its first and last one, but only if no other frames
 are in the same group. So groups end where a fade starts or ends. If nothing moves in it, a fade is
 one group of up to 32 frames instead of 16. Many fades are faster at one end, so the next frame to
-encode is the one in the middle by brightness, not by time. What happens after a fade has nothing to
-do with the fade itself. So the encoder compares the next 16 frames too, to find out how much they
-need its last frame. At speed 5, 19 scenes with fades are 17 % smaller than with 0.3.0 at the same
-SSIMULACRA2, and 3 % smaller than with 0.4.0.
+encode is the one in the middle by brightness, not by time. If two are equally good, it is the darker
+one, where errors are easier to see. What happens after a fade has nothing to do with the fade itself.
+So the encoder compares the next 16 frames too, to find out how much they need its last frame. At
+speed 5, 19 scenes with fades are 17 % smaller than with 0.3.0 at the same SSIMULACRA2, and 3 %
+smaller than with 0.4.0.
 
 ## Noise
 
@@ -208,19 +209,21 @@ average of many frames has much less noise:
 - The encoder follows each block of 64x64 samples from one frame to the next, and its parts if they
   move in other ways.
 - A frame without noise would look different from the ones around it, which still have theirs. So each
-  part of it keeps more of the noise if fewer other frames depend on it.
+  part of it keeps more of the noise if fewer other frames depend on it. At lower qualities, weak
+  noise gets lost in all frames anyway, so more of it goes before.
 
 These frames are shown too, so nothing but noise may get lost. The encoder measures how much noise
-there is in each plane, and only mixes what does not differ much more. Then it looks at the averages
-of areas with 4x4 to 32x32 samples. There is not much noise in these. So if one has changed by more
-than what gets lost anyway, and by more than is usual in the whole frame, it was a color, a line or
-something that has moved, and it comes back.
+there is in each plane, and only mixes what does not differ much more. Edges can differ a bit more,
+because no motion is exactly right. Then it looks at the averages of areas with 4x4 to 32x32 samples.
+There is not much noise in these. So if one has changed by more than what gets lost anyway, and by
+more than is usual in the whole frame, it was a color, a line or something that has moved, and it
+comes back.
 
 At speed 2, 51 anime scenes would be at least 11 % larger at the same quality without this. Until
 0.4.0, only 3 frames on each side helped, and only for the first frame of a scene and the last one of
-each group. At speed 5, 79 scenes are 2.4 % smaller since then at the same SSIMULACRA2, and 3.2 %
-smaller at the same score of the weakest tenth of the frames. Noisy ones save 5 to 17 %, and two games
-with almost no noise get 1 to 2 % larger.
+each group. At speed 5, 79 scenes are 2.7 % smaller since then at the same SSIMULACRA2, and 3.5 %
+smaller at the same score of the weakest tenth of the frames. Noisy ones save 5 to 18 %, and a few
+with almost no noise get 1 to 3 % larger.
 
 ## HDR
 

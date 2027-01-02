@@ -396,11 +396,11 @@ impl Section {
         let after = self.frames[index + 1..].iter().take_while(|other| !other.starts_scene);
         let after = after.take(if reach_for_new.is_some() { usize::MAX } else { reach });
         let others = [before, after.map(|other| &**other).collect()];
-        // The noise of a part matters for all frames that depend on it. But without it, this frame
-        // would look different from those around it, which still have theirs.
-        let mut shares = self.importance.get().expect("frames wait for this")[position].clone();
-        shares.data_mut().iter_mut().for_each(|share| *share = 1.0 - 1.0 / *share);
-        clean(original, Cleaning { others, reach, reach_for_new, shares, step }, threads)
+        let importance = &self.importance.get().expect("frames wait for this")[position];
+        let mut dependents = importance.clone();
+        // The frame itself does not count.
+        dependents.data_mut().iter_mut().for_each(|count| *count -= 1.0);
+        clean(original, Cleaning { others, reach, reach_for_new, dependents, step }, threads)
     }
 
     /// Whether a frame should use the tools for screen recordings. This looks at the frame as it was
