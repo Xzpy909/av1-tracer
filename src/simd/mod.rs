@@ -8,26 +8,38 @@
 //! All unsafe code for this is in here. It is right because there are no values of the types for
 //! instructions that the processor does not have.
 
+#[cfg(target_arch = "aarch64")]
+mod neon;
 mod parts;
+#[cfg(any(test, not(target_arch = "aarch64")))]
 mod portable;
 mod rows;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod twice;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 
+#[cfg(target_arch = "aarch64")]
+pub(crate) use neon::Neon;
 pub(crate) use parts::Parts;
+#[cfg(any(test, not(target_arch = "aarch64")))]
 pub(crate) use portable::Portable;
 pub(crate) use rows::{
     Distances, Lines, LinesAround, LinesMut, Offset, Rows, RowsMut, Strip, StripMut, Surroundings,
 };
 use std::ops::{Add, Deref, DerefMut, Mul, Neg, Sub};
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) use twice::Twice;
 #[cfg(all(test, target_arch = "x86_64"))]
 pub(crate) use x86::with_each_level;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use x86::{Level, Xmm, Ymm, Zmm};
+
+/// The instructions that every processor of this kind has.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const COMMON: Twice<Neon> = Twice(Neon, Neon);
+#[cfg(not(target_arch = "aarch64"))]
+pub(crate) const COMMON: Portable<8> = Portable;
 
 /// Whether there are vectors whose instructions were not chosen by the compiler.
 #[inline(always)]
@@ -35,7 +47,7 @@ pub(crate) fn has_vectors() -> bool {
     #[cfg(target_arch = "x86_64")]
     return !matches!(Level::get(), Level::Lower);
     #[cfg(not(target_arch = "x86_64"))]
-    false
+    cfg!(target_arch = "aarch64")
 }
 
 /// The name of the vector instructions that the decoder and the encoder use on this processor, for
@@ -48,7 +60,9 @@ pub fn vector_instructions() -> Option<&'static str> {
         Level::Sse4(_) => Some("SSE4.1"),
         Level::Lower => None,
     };
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    return Some("NEON");
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     None
 }
 
@@ -65,6 +79,8 @@ pub(crate) trait Simd: Copy {
     const IS_PORTABLE: bool;
     /// Whether there is [`look_up`](Self::look_up).
     const CAN_LOOK_UP: bool = false;
+    /// Whether the processor has no vectors of this size, and two smaller ones are used instead.
+    const IS_TWICE: bool = false;
     type Floats: Floats<Ints = Self::Ints>;
     type Ints: Ints<Shorts = Self::Shorts, Mask = Self::Mask>;
     type Shorts: Shorts<Ints = Self::Ints>;
@@ -119,6 +135,43 @@ pub(crate) trait Simd: Copy {
         y: usize,
         factors: &[Self::Shorts; 4],
     ) -> Self::Shorts;
+    /// Multiplies the numbers of several pairs of vectors with two factors each, and adds the products
+    /// to a number. The sums are divided by a power of two and rounded down. Those that need more than
+    /// 16 bits become the closest number that does not.
+    ///
+    /// The pairs come from [`Shorts::pair`], and the factors from [`short_pairs`](Self::short_pairs).
+    /// There are up to 4 of each.
+    #[inline(always)]
+    fn mix(
+        self,
+        pairs: &[[Self::Shorts; 2]],
+        factors: &[Self::Shorts],
+        (offset, shift): (i32, u32),
+    ) -> Self::Shorts {
+        let (mut first, mut second) = (self.ints(offset), self.ints(offset));
+        for (&[a, b], &factors) in pairs.iter().zip(factors) {
+            first = first + a.multiply_pairs(factors);
+            second = second + b.multiply_pairs(factors);
+        }
+        first.shift_right(shift).pack(second.shift_right(shift))
+    }
+    /// The same for only the first 4 numbers of each part with 128 bits, but for two lists of factors.
+    /// The results for the first one are in the first half of each part.
+    #[inline(always)]
+    fn mix_halves(
+        self,
+        pairs: &[[Self::Shorts; 2]],
+        factors: [&[Self::Shorts]; 2],
+        (offset, shift): (i32, u32),
+    ) -> Self::Shorts {
+        let mut sums = [self.ints(offset); 2];
+        for (sum, factors) in sums.iter_mut().zip(factors) {
+            for (&[first, _], &factors) in pairs.iter().zip(factors) {
+                *sum = *sum + first.multiply_pairs(factors);
+            }
+        }
+        sums[0].shift_right(shift).pack(sums[1].shift_right(shift))
+    }
     /// Repeats a number.
     fn bytes(self, value: u8) -> Self::Bytes;
     /// Loads as many bytes as the vector has room for.
@@ -313,6 +366,12 @@ pub(crate) trait Shorts: Copy + Add<Output = Self> + Sub<Output = Self> {
     /// Takes numbers from both vectors in turns. The first result has the first 4 of each part, and
     /// the second the last 4.
     fn interleave(self, other: Self) -> [Self; 2];
+    /// Puts numbers together that are multiplied with two factors, see [`Simd::mix`]. The processor
+    /// decides about their order.
+    #[inline(always)]
+    fn pair(self, other: Self) -> [Self; 2] {
+        self.interleave(other)
+    }
     /// Exchanges the first 4 numbers of each part with 128 bits and the last 4.
     fn swap_halves(self) -> Self;
     /// Exchanges the two numbers of each pair.
@@ -491,7 +550,7 @@ macro_rules! dispatch {
             }
             #[inline(never)]
             fn with_others $(<$($generics)*>)? ($($argument: $type),*) $(-> $result)? {
-                $work($crate::simd::Portable::<8>, $($argument),*)
+                $work($crate::simd::COMMON, $($argument),*)
             }
 
             with_others($($argument),*)
@@ -532,6 +591,11 @@ macro_rules! with_all_vectors {
     ($function:ident($($argument:expr),*)) => {
         $function($crate::simd::Portable::<4>, $($argument),*);
         $function($crate::simd::Portable::<8>, $($argument),*);
+        #[cfg(target_arch = "aarch64")]
+        {
+            $function($crate::simd::Neon, $($argument),*);
+            $function($crate::simd::COMMON, $($argument),*);
+        }
         #[cfg(target_arch = "x86_64")]
         match $crate::simd::Level::get() {
             $crate::simd::Level::Avx512(simd) => {

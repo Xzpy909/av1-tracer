@@ -3,7 +3,7 @@
 use super::inter::{first_shift, to_i16, BIAS, MAX_SIZE};
 use crate::block::{mode, BlockSize};
 use crate::sample::Sample;
-use crate::simd::{dispatch, Ints, Rows, RowsMut, Shorts, Simd};
+use crate::simd::{dispatch, Rows, RowsMut, Shorts, Simd};
 
 /// Weights for the samples of a block, from 0 to 64, in rows of `MAX_SIZE`.
 pub(crate) type Mask = [u8; MAX_SIZE * MAX_SIZE];
@@ -237,7 +237,7 @@ fn mix_rows<S: Simd, T: Sample, const W: usize>(
 ) {
     let max = (1 << bit_depth) - 1;
     let shift = prediction_shift(bit_depth) + 4;
-    let offset = simd.ints(16 * BIAS + (1 << shift >> 1));
+    let offset = 16 * BIAS + (1 << shift >> 1);
     let weights = simd.short_pairs(weights[0] as i16, weights[1] as i16);
     let height = predictions[0].len() / width;
     for x in (0..width).step_by(W) {
@@ -246,10 +246,9 @@ fn mix_rows<S: Simd, T: Sample, const W: usize>(
         let mut output = RowsMut::<_, W>::new((&mut output[x..], stride), height);
         for y in 0..height {
             let first = simd.load_shorts::<_, W>(first.row(y));
-            let [low, high] = first.interleave(simd.load_shorts::<_, W>(second.row(y)));
-            let low = (low.multiply_pairs(weights) + offset).shift_right(shift);
-            let high = (high.multiply_pairs(weights) + offset).shift_right(shift);
-            low.pack(high).clamp(0, max).store::<_, W>(output.row(y));
+            let pair = first.pair(simd.load_shorts::<_, W>(second.row(y)));
+            let sums = simd.mix(&[pair], &[weights], (offset, shift));
+            sums.clamp(0, max).store::<_, W>(output.row(y));
         }
     }
 }

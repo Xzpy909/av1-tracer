@@ -1,0 +1,121 @@
+#!/bin/bash
+# Times av1dec from several commits and dav1d, and shows where the time goes.
+set -e
+# Names of programs, each with a commit
+versions="old=origin/main new=HEAD"
+rounds=5
+profiled="new dav1d"
+mkdir -p work/clips work/bin
+cd work
+
+download() { # CLASS_RESOLUTION-ID BYTES
+  local class=${1%%_*} size=${1#*_}
+  [ -s "$1.mkv" ] || curl -sS --fail --max-time 300 -r "0-$2" -o "$1.mkv" \
+    "https://storage.googleapis.com/ugc-dataset/original_videos/$class/${size%%-*}/$1.mkv"
+}
+
+encode() { # NAME SOURCE BYTES FRAMES PIXELS OPTIONS...
+  local output=clips/$1.ivf source=$2 bytes=$3 frames=$4 pixels=$5
+  shift 5
+  if [ ! -s "$output" ]; then
+    download "$source" "$bytes"
+    ffmpeg -nostdin -v error -y -i "$source.mkv" -frames:v "$frames" -pix_fmt "$pixels" "$@" -an \
+      -f ivf "$output" 2> /dev/null || rm -f "$output"
+  fi
+  ls -l "$output" | awk '{ print $5, $9 }'
+}
+
+case $1 in
+prepare)
+  sudo apt-get update -qq
+  sudo apt-get install -y -qq ffmpeg meson ninja-build > /dev/null
+  sudo apt-get install -y -qq linux-tools-common "linux-tools-$(uname -r)" > /dev/null || true
+  lscpu
+  aom="-c:v libaom-av1 -cpu-used 6 -b:v 0 -row-mt 1 -threads 4"
+  svt="-c:v libsvtav1 -preset 6"
+  encode sport8 Sports_1080P-19d8 390000000 120 yuv420p $svt -crf 35
+  encode ball8 Sports_1080P-6571 390000000 120 yuv420p $svt -crf 32
+  encode anim8 Animation_1080P-05f8 390000000 120 yuv420p $aom -crf 30
+  encode game8 Gaming_1080P-12d4 390000000 120 yuv420p $aom -crf 32
+  encode hdr10 HDR_1080P-206d 760000000 120 yuv420p10le $svt -crf 35
+  encode talk10g Vlog_1080P-6686 390000000 120 yuv420p10le $svt -crf 32 -svtav1-params film-grain=10
+  encode detail10 Vlog_1080P-010b 390000000 60 yuv420p10le $svt -crf 30
+  rm -f ./*.mkv
+  ;;
+build)
+  git clone -q --depth 1 --branch 1.6.0 https://code.videolan.org/videolan/dav1d.git dav1d
+  meson setup dav1d/build dav1d --buildtype release -Ddefault_library=static -Denable_tests=false \
+    > /dev/null
+  ninja -C dav1d/build > /dev/null
+  cp dav1d/build/tools/dav1d bin/dav1d
+  for version in $versions; do
+    name=${version%%=*}
+    git worktree add -f "tree-$name" "${version#*=}" > /dev/null
+    (
+      cd "tree-$name"
+      CARGO_TARGET_DIR=$PWD/target cargo build --release --example av1dec 2>&1 | tail -1
+      cp target/release/examples/av1dec "../bin/$name"
+    ) &
+  done
+  wait
+  ls -l bin
+  ;;
+time)
+  names="dav1d"
+  for version in $versions; do names="$names ${version%%=*}"; done
+  # The samples have to be right.
+  for clip in clips/*.ivf; do
+    expected=$(bin/dav1d -q -i "$clip" --muxer yuv -o - | md5sum)
+    for version in $versions; do
+      name=${version%%=*}
+      [ "$(bin/"$name" --threads 4 "$clip" - | md5sum)" = "$expected" ] || echo "$name: $clip is wrong"
+    done
+  done
+  python3 - "$rounds" $names <<'P'
+import glob, math, os, random, statistics, subprocess, sys, time
+rounds, names = int(sys.argv[1]), sys.argv[2:]
+clips = sorted(glob.glob('clips/*.ivf'))
+def run(name, clip, threads):
+    command = [f'bin/{name.split("@")[0]}', '--threads', threads]
+    if name.startswith('dav1d'):
+        command += ['-q', '-i', clip, '--muxer', 'null', '-o', '/dev/null']
+        if '@' in name: command += ['--cpumask', name.split('@')[1]]
+    else:
+        command += [clip]
+    start = time.perf_counter()
+    subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return (time.perf_counter() - start) * 1000
+names = [names[0], 'dav1d@neon'] + names[1:]
+for threads in ['1', '4']:
+    times = {}
+    for _ in range(rounds):
+        jobs = [(name, clip) for name in names for clip in clips]
+        random.shuffle(jobs)
+        for name, clip in jobs:
+            times.setdefault((name, clip), []).append(run(name, clip, threads))
+    print(f'== {threads} threads, ms: median, lowest')
+    print('clip'.ljust(10), *[name.rjust(16) for name in names])
+    for clip in clips:
+        row = [times[name, clip] for name in names]
+        print(os.path.basename(clip)[:-4].ljust(10),
+              *[f'{statistics.median(t):8.0f}{min(t):8.0f}' for t in row])
+    for what in [statistics.median, min]:
+        means = [math.exp(statistics.mean(math.log(what(times[n, c])) for c in clips)) for n in names]
+        print('mean'.ljust(10), *[f'{mean:8.0f} x{means[0] / mean:6.3f}' for mean in means])
+P
+  ;;
+profile)
+  sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 || true
+  for clip in ball8 anim8 hdr10; do
+    for name in $profiled; do
+      options="--threads 1 clips/$clip.ivf"
+      [ "$name" = dav1d ] && options="--threads 1 -q -i clips/$clip.ivf --muxer null -o /dev/null"
+      echo "== $clip $name"
+      perf record -q -F 2500 -o perf.data bin/$name $options > /dev/null 2>&1 ||
+        perf record -q -e cpu-clock -F 2500 -o perf.data bin/$name $options > /dev/null 2>&1 || true
+      perf report -i perf.data --stdio --sort symbol --percent-limit 0.3 2> /dev/null |
+        grep -v '^$' | cut -c1-150 || true
+    done
+  done
+  ;;
+esac

@@ -945,7 +945,7 @@ fn transpose<T: Copy + Default, const L: usize>(rows: &mut [Vector<T, L>]) {
     *rows = columns;
 }
 
-#[cfg(all(test, target_arch = "x86_64"))]
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod tests {
     use super::*;
     use crate::encode::tests::Random;

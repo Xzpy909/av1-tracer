@@ -203,14 +203,9 @@ impl Preparation {
     fn double<S: Simd>(&self, simd: S, edge: &Edge, corner: u16, line: &mut Line) {
         for x in (0..self.length).step_by(8) {
             let [a, b, c, d] = around::<_, 8, 4>(simd, edge, x, corner, self.length);
-            let (outer, inner) = (a.interleave(d), b.interleave(c));
-            let mut sums = [simd.ints(0); 2];
-            for i in 0..2 {
-                let sum = inner[i].multiply_pairs(simd.shorts(9));
-                let sum = sum - outer[i].multiply_pairs(simd.shorts(1));
-                sums[i] = sum.offset(8).shift_right(4);
-            }
-            let between = sums[0].pack(sums[1]).clamp(0, self.max as i16);
+            let factors = [simd.shorts(9), simd.shorts(-1)];
+            let between = simd.mix(&[b.pair(c), a.pair(d)], &factors, (8, 4));
+            let between = between.clamp(0, self.max as i16);
             let [first, second] = between.interleave(c);
             first.store::<_, 8>(&mut line[START + 2 * x - 1..]);
             second.store::<_, 8>(&mut line[START + 2 * x + 7..]);

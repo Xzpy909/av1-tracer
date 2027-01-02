@@ -11,6 +11,7 @@ impl<S: Simd> Simd for Twice<S> {
     const LANES: usize = 2 * S::LANES;
     const LIMITS_BYTES: bool = S::LIMITS_BYTES;
     const IS_PORTABLE: bool = S::IS_PORTABLE;
+    const IS_TWICE: bool = true;
     type Floats = Twice<S::Floats>;
     type Ints = Twice<S::Ints>;
     type Shorts = Twice<S::Shorts>;
@@ -111,6 +112,36 @@ impl<S: Simd> Simd for Twice<S> {
     }
 
     #[inline(always)]
+    fn mix(
+        self,
+        pairs: &[[Self::Shorts; 2]],
+        factors: &[Self::Shorts],
+        steps: (i32, u32),
+    ) -> Self::Shorts {
+        let count = pairs.len();
+        let (pairs, factors) = (split_pairs(self, pairs), split(self, factors));
+        let first = self.0.mix(&pairs[0][..count], &factors[0][..count], steps);
+        Twice(first, self.1.mix(&pairs[1][..count], &factors[1][..count], steps))
+    }
+
+    #[inline(always)]
+    fn mix_halves(
+        self,
+        pairs: &[[Self::Shorts; 2]],
+        [first, second]: [&[Self::Shorts]; 2],
+        steps: (i32, u32),
+    ) -> Self::Shorts {
+        let count = pairs.len();
+        let (pairs, first, second) =
+            (split_pairs(self, pairs), split(self, first), split(self, second));
+        let factors = [0, 1].map(|half| [&first[half][..count], &second[half][..count]]);
+        Twice(
+            self.0.mix_halves(&pairs[0][..count], factors[0], steps),
+            self.1.mix_halves(&pairs[1][..count], factors[1], steps),
+        )
+    }
+
+    #[inline(always)]
     fn bytes(self, value: u8) -> Self::Bytes {
         Twice(self.0.bytes(value), self.1.bytes(value))
     }
@@ -198,6 +229,29 @@ impl<S: Simd> Simd for Twice<S> {
     ) -> [u32; 4] {
         self.0.add_up_four_differences(block, others, height)
     }
+}
+
+/// The first and the second halves of up to 4 vectors.
+#[inline(always)]
+fn split<S: Simd>(simd: Twice<S>, vectors: &[Twice<S::Shorts>]) -> [[S::Shorts; 4]; 2] {
+    let mut halves = [[simd.0.shorts(0); 4]; 2];
+    for (i, vector) in vectors.iter().enumerate() {
+        (halves[0][i], halves[1][i]) = (vector.0, vector.1);
+    }
+    halves
+}
+
+/// The same for pairs of vectors.
+#[inline(always)]
+fn split_pairs<S: Simd>(
+    simd: Twice<S>,
+    pairs: &[[Twice<S::Shorts>; 2]],
+) -> [[[S::Shorts; 2]; 4]; 2] {
+    let mut halves = [[[simd.0.shorts(0); 2]; 4]; 2];
+    for (i, [a, b]) in pairs.iter().enumerate() {
+        (halves[0][i], halves[1][i]) = ([a.0, b.0], [a.1, b.1]);
+    }
+    halves
 }
 
 impl<T: Add<Output = T>> Add for Twice<T> {
@@ -510,6 +564,12 @@ impl<T: Shorts> Shorts for Twice<T> {
     #[inline(always)]
     fn interleave(self, other: Self) -> [Self; 2] {
         let ([a, b], [c, d]) = (self.0.interleave(other.0), self.1.interleave(other.1));
+        [Twice(a, c), Twice(b, d)]
+    }
+
+    #[inline(always)]
+    fn pair(self, other: Self) -> [Self; 2] {
+        let ([a, b], [c, d]) = (self.0.pair(other.0), self.1.pair(other.1));
         [Twice(a, c), Twice(b, d)]
     }
 

@@ -1,0 +1,28 @@
+# Only for a short while, and only on this branch: times the decoder on an ARM computer.
+name: Speed on ARM
+
+on:
+  push:
+    branches: [claude/project-thread-ffisat]
+    paths: [.github/arm-speed.sh]
+
+permissions:
+  contents: read
+
+jobs:
+  speed:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/cache@v4
+        with:
+          path: work/clips
+          key: clips-1
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: .github/arm-speed.sh prepare
+      - run: .github/arm-speed.sh build
+      - run: .github/arm-speed.sh time
+      - run: .github/arm-speed.sh profile

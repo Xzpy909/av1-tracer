@@ -4,7 +4,7 @@
 use crate::grid::{Grid, GridMut};
 use crate::header::{FrameHeader, SequenceHeader};
 use crate::sample::Sample;
-use crate::simd::{dispatch, Ints, Short, Shorts, Simd};
+use crate::simd::{dispatch, Short, Shorts, Simd};
 use crate::tile::RestorationFilter;
 use std::ops::{Deref, Range};
 
@@ -337,14 +337,9 @@ fn filter_line<S: Simd, T: Short, O: Short, const N: usize>(
             samples[i] = simd.load_shorts::<_, N>(&parts[i][start..start + N]);
         }
         let [s0, s1, s2, s3, s4, s5, s6] = samples;
-        let first = (s0 + s6).interleave(s1 + s5);
-        let last = (s2 + s4).interleave(s3);
-        let mut halves = [simd.ints(0); 2];
-        for i in 0..2 {
-            let sum = first[i].multiply_pairs(outer) + last[i].multiply_pairs(inner);
-            halves[i] = sum.offset(offset + (1 << shift >> 1)).shift_right(shift);
-        }
-        let results = halves[0].pack(halves[1]).clamp(limits.0, limits.1);
+        let pairs = [(s0 + s6).pair(s1 + s5), (s2 + s4).pair(s3)];
+        let results = simd.mix(&pairs, &[outer, inner], (offset + (1 << shift >> 1), shift));
+        let results = results.clamp(limits.0, limits.1);
         let output = &mut output[start..];
         if output.len() >= N {
             results.store::<_, N>(output);
