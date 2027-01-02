@@ -24,6 +24,7 @@ mod encode;
 mod from_rgb;
 mod gain_map;
 mod grid;
+mod image_decoder;
 pub mod jpeg;
 pub(crate) mod light;
 mod profile;
@@ -35,7 +36,7 @@ use crate::error::{DecodeError, Result};
 use crate::frame::{AnyTaker, FindTaker, Frame, Picture};
 use crate::header::{ChromaLayout, ColorInfo};
 use crate::obu::{read_obu, ObuKind};
-use crate::pool::Pool;
+use crate::pool::{Pool, SampleBuffers};
 use crate::sample::Sample;
 use crate::threads::in_parallel;
 use boxes::{Colors, Item, Kind, Meta, Property, Reader, Transform};
@@ -43,6 +44,7 @@ use color::{Alpha, Direct};
 use derived::Budget;
 use gain_map::Facts;
 use grid::Grid;
+use image_decoder::Kept;
 use raster::{Raster, View};
 use std::sync::{Arc, OnceLock};
 
@@ -50,8 +52,9 @@ pub use crate::encode::{ImageContent, ImageFormat, ImageProgress};
 pub use animation::{Animation, AnimationFrame, Frames};
 pub use encode::{encode, encode_with_progress, EncodeOptions};
 pub use gain_map::{GainMap, GainMapChannel, GainMapOptions};
+pub use image_decoder::ImageDecoder;
 
-/// Settings for [`decode_with`].
+/// Settings for [`decode_with`] and for an [`ImageDecoder`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Options {
@@ -176,8 +179,12 @@ pub fn decode(file: &[u8]) -> Result<Image, DecodeError> {
 
 /// Decodes the main image of a file with other settings.
 pub fn decode_with(file: &[u8], options: &Options) -> Result<Image, DecodeError> {
+    decode_main(file, options, &Kept::default())
+}
+
+fn decode_main(file: &[u8], options: &Options, kept: &Kept) -> Result<Image> {
     if let Some(meta) = find_meta(file)? {
-        return MainImage::find(&meta)?.decode(options);
+        return MainImage::find(&meta)?.decode(options, kept);
     }
     let animation = Animation::open_with(file, options)?;
     let first = animation.frames().next();
@@ -203,7 +210,7 @@ pub fn decode_gain_map_with(
     let Facts { channels, base_headroom, alternate_headroom, has_base_primaries } =
         Facts::parse(&meta.data(tone_map)?)?;
     let options = Options { rgba: false, ..options.clone() };
-    let image = MainImage::from_item(&meta, map)?.decode(&options)?;
+    let image = MainImage::from_item(&meta, map)?.decode(&options, &Kept::default())?;
     let alternate = MainImage::from_item(&meta, tone_map)?;
     let (color, icc_profile) = alternate.colors()?;
     let bit_depth = meta.properties(tone_map).find_map(|property| match property {
@@ -432,14 +439,20 @@ impl<'m, 'a> MainImage<'m, 'a> {
         })
     }
 
-    fn decode(&self, options: &Options) -> Result<Image> {
-        self.decode_part(options, 0, &mut Budget::new(self.meta, options))
+    fn decode(&self, options: &Options, kept: &Kept) -> Result<Image> {
+        self.decode_part(options, kept, 0, &mut Budget::new(self.meta, options))
     }
 
     /// Decodes the image. `depth` tells how many others it is a part of.
-    fn decode_part(&self, options: &Options, depth: usize, budget: &mut Budget) -> Result<Image> {
+    fn decode_part(
+        &self,
+        options: &Options,
+        kept: &Kept,
+        depth: usize,
+        budget: &mut Budget,
+    ) -> Result<Image> {
         if self.is_composed() {
-            return self.compose(options, depth, budget);
+            return self.compose(options, kept, depth, budget);
         }
         let alpha = self.alpha();
         let (color, icc_profile) = self.colors()?;
@@ -447,12 +460,13 @@ impl<'m, 'a> MainImage<'m, 'a> {
         // Without transparency, the pixels can be made while the frame is drawn.
         let direct = Arc::new(OnceLock::new());
         let taker = alpha.is_none();
-        let taker = taker.then(|| find_direct(color, &transforms, options, direct.clone()));
+        let taker = taker
+            .then(|| find_direct(color, &transforms, options, kept.memory.clone(), direct.clone()));
         // The color planes and the alpha plane are independent.
         let parts = [Some((Layers::Item(self.item), taker)), alpha.map(|alpha| (alpha, None))];
         let decode = |(part, taker)| match part {
-            Layers::Item(item) => self.decode_item(item, options, taker),
-            Layers::Tiles(tiles) => self.decode_grid(self.item, &tiles, options, None),
+            Layers::Item(item) => self.decode_item(item, options, kept, taker),
+            Layers::Tiles(tiles) => self.decode_grid(self.item, &tiles, options, kept, None),
         };
         let parts = parts.into_iter().flatten().collect();
         let mut frames = in_parallel(options.threads, parts, decode).into_iter();
@@ -468,7 +482,7 @@ impl<'m, 'a> MainImage<'m, 'a> {
         if let Some(direct) = direct.get() {
             return direct.finish(&frame, settings);
         }
-        finish(&frame, alpha.as_ref(), settings, options)
+        finish(&frame, alpha.as_ref(), settings, options, &kept.memory)
     }
 
     /// Whether the colors are already multiplied by the alpha image that belongs to them.
@@ -485,18 +499,25 @@ impl<'m, 'a> MainImage<'m, 'a> {
         &self,
         item: &Item,
         options: &Options,
+        kept: &Kept,
         taker: Option<Box<FindTaker>>,
     ) -> Result<Frame> {
         match &item.kind {
             b"av01" => {
                 let data = self.meta.data(item)?;
-                let pool = Arc::new(Pool::new(threads_for(self.meta, item, options)));
-                decode_av1(self.meta, item, &data, options.max_pixels, &pool, taker)
+                let threads = match kept.is_on {
+                    // They are there already, or later images need them.
+                    true => options.threads,
+                    false => threads_for(self.meta, item, options),
+                };
+                kept.with_pool(threads, |pool| {
+                    decode_av1(self.meta, item, &data, options.max_pixels, pool, taker)
+                })
             }
             b"grid" => {
                 let tiles = self.meta.references(b"dimg", item.id).iter();
                 let tiles = tiles.map(|&id| self.meta.item(id)).collect::<Result<Vec<_>>>()?;
-                self.decode_grid(item, &tiles, options, taker)
+                self.decode_grid(item, &tiles, options, kept, taker)
             }
             _ => Err(DecodeError::Unsupported("this kind of image")),
         }
@@ -510,7 +531,7 @@ enum Layers<'m, 'a> {
     Tiles(Vec<&'m Item<'a>>),
 }
 
-/// How many threads can help with an image.
+/// How many threads are worth starting for an image.
 fn threads_for(meta: &Meta, item: &Item, options: &Options) -> usize {
     /// Starting another thread for fewer pixels takes longer than decoding them.
     const PIXELS_PER_THREAD: u64 = 30_000;
@@ -582,11 +603,12 @@ enum DirectImage {
 }
 
 /// Prepares to make the pixels of an image while its frame is drawn. They come to `output` if this is
-/// possible for the frame.
+/// possible for the frame, and can use `memory`.
 fn find_direct(
     color: Option<ColorInfo>,
     transforms: &[&Transform],
     options: &Options,
+    memory: Arc<SampleBuffers>,
     output: Arc<OnceLock<DirectImage>>,
 ) -> Box<FindTaker> {
     let options = options.clone();
@@ -603,11 +625,13 @@ fn find_direct(
             }
         }
         let (image, taker) = if format.bit_depth == 8 {
-            let direct = Arc::new(Direct::new(picture, &color, &format, view).ok()?);
+            let memory = |count| memory.take(count);
+            let direct = Direct::new(picture, &color, &format, view, memory).ok().map(Arc::new)?;
             let taker = taker(&direct, picture);
             (DirectImage::Bytes(direct), taker)
         } else {
-            let direct = Arc::new(Direct::new(picture, &color, &format, view).ok()?);
+            let memory = |count| memory.take(count);
+            let direct = Direct::new(picture, &color, &format, view, memory).ok().map(Arc::new)?;
             let taker = taker(&direct, picture);
             (DirectImage::Shorts(direct, format.bit_depth), taker)
         };
@@ -638,12 +662,13 @@ fn finish(
     alpha: Option<&Frame>,
     settings: Settings,
     options: &Options,
+    memory: &SampleBuffers,
 ) -> Result<Image> {
     let format = Format::new(frame.layout(), frame.bit_depth(), &settings.color, options);
     if format.bit_depth == 8 {
-        finish_with(frame, alpha, settings, format, Pixels::U8)
+        finish_with(frame, alpha, settings, format, memory, Pixels::U8)
     } else {
-        finish_with(frame, alpha, settings, format, Pixels::U16)
+        finish_with(frame, alpha, settings, format, memory, Pixels::U16)
     }
 }
 
@@ -671,11 +696,13 @@ fn finish_with<T: Sample>(
     alpha: Option<&Frame>,
     settings: Settings,
     format: Format,
+    memory: &SampleBuffers,
     wrap: fn(Vec<T>) -> Pixels,
 ) -> Result<Image> {
     check_transforms(&settings.transforms)?;
     let alpha = alpha.map(Alpha::new).transpose()?;
-    let raster: Raster<T> = color::to_rgb(frame, alpha, &settings.color, &format)?;
+    let raster: Raster<T> =
+        color::to_rgb(frame, alpha, &settings.color, &format, |count| memory.take(count))?;
     finish_raster(raster, settings, format.bit_depth, wrap)
 }
 
