@@ -22,14 +22,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: cp .github/pages/{pages,photo}.rs examples/ && cargo build --release --example pages --example photo
-      - name: Keep the threads and the memory of a decoder, as a trial
-        run: |
-          cp target/release/examples/{pages,photo}.exe .
-          sed -i 's/let pool = Arc::new(Pool::new(threads_for(self.meta, item, options)));/static POOL: OnceLock<Arc<Pool>> = OnceLock::new();\n let pool = POOL.get_or_init(|| Arc::new(Pool::new(threads_for(self.meta, item, options)))).clone();/' src/avif/mod.rs
-          git diff --stat src
-          cargo build --release --example pages
-          cp target/release/examples/pages.exe keep.exe
+      - run: |
+          cp .github/pages/{keep,photo}.rs examples/
+          cargo build --release --example keep --example photo
+          cp target/release/examples/{keep,photo}.exe .
       - name: Install dav1d
         env:
           MSYSTEM: UCRT64
@@ -44,17 +40,13 @@ jobs:
           cp .github/pages/*.avif .
           python -I .github/pages/avif2ivf.py light-420.avif full-420.avif
           ls -la *.avif *.ivf
-      - name: Photos
+      - name: Times
         run: |
           for turn in 1 2; do for threads in 1 4 8; do
-            ./pages.exe 5 $threads p24.avif p50.avif
-            ./keep.exe 5 $threads p50.avif
-            ./pagec.exe 11 $threads p24.ivf p50.ivf
-          done; done
-      - name: Pages
-        run: |
-          for turn in 1 2; do for threads in 1 4 8 16; do
-            ./pages.exe 21 $threads light-420.avif full-420.avif
-            ./keep.exe 21 $threads light-420.avif full-420.avif
-            ./pagec.exe 41 $threads light-420.ivf full-420.ivf
+            ./keep.exe 7 $threads p24.avif
+            ./keep.exe 7 $threads p50.avif
+            ./pagec.exe 9 $threads p24.ivf p50.ivf
+            ./keep.exe 31 $threads light-420.avif
+            ./keep.exe 31 $threads full-420.avif
+            ./pagec.exe 31 $threads light-420.ivf full-420.ivf
           done; done
