@@ -164,6 +164,28 @@ of screens are 5 to 13 % smaller, except for one of a spreadsheet, which is 6 % 
 threads, the encoder needs 0.4 GB more memory for 1080p than before and 0.9 GB more for 4K. More frames
 have to be in work at the same time, because each of them has only half as many rows of blocks.
 
+## Sharing the data
+
+The frames of a group are predicted from its last frame and from the one before the group. If these two
+are better, many others are. The encoder estimates for each part of them how many frames that is:
+
+- It follows blocks of 16x16 samples from frame to frame, up to the end of the next group, and checks
+  how much of them stays the same.
+- Smaller steps between the levels mostly add detail that is a bit finer. So the encoder takes the
+  detail that is just too small for the steps it would use, and looks for the same in the other frames.
+  Lines and textures are still there, but noise is different each time. So where nothing moves, the
+  first frame of a scene gets more data than others, and where there is only noise, it does not.
+
+In the other frames, something small is often all that is new, like a mouth that moves. This part gets
+smaller steps then. It costs little, and that is where people look. These frames also get a bit more
+data than so few others need, because people see them too. This is not done where there is much noise,
+or most of it would only keep more of the noise.
+
+At speed 5, 79 clips are 0.8 % smaller with this at the same SSIMULACRA2. 18 anime scenes in 1080p are
+2.2 % smaller at speeds 2 and 5. It is as much at the same score of the weakest tenth of the frames, and
+a bit more at the same Butteraugli. Dark scenes where not much moves gain the most, up to 8 %. It takes
+about 1 % more time at speeds 5 and 8, and 2 % at speed 10.
+
 ## Anime
 
 In anime, many frames show the same drawing as the one before, and much of the rest stands still for

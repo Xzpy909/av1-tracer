@@ -8,6 +8,7 @@ mod coefficients;
 mod color;
 mod copies;
 mod costs;
+mod detail;
 mod differences;
 mod edges;
 mod effort;
@@ -446,6 +447,7 @@ impl Encoder {
             turn,
             comparison: Arc::default(),
             importance: OnceLock::new(),
+            later: OnceLock::new(),
             index: self.sections,
             progress: self.progress.clone(),
             step,

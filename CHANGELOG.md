@@ -18,6 +18,9 @@
   same quality, videos are about 3 % smaller, and noisy ones 5 to 18 %. Encoding them takes about 3 %
   longer, and 7 % at speeds 8 and 9
 - Scenes with a fade are about 3 % smaller at the same quality
+- More of the data of a video goes where many later frames can use it, and to small parts that move, like
+  a mouth. At the same quality, videos are about 1 % smaller, and dark scenes of anime up to 8 %. With
+  the same quantizer, files are about 5 % larger than before, and have a higher quality
 - On ARM processors with 64 bits, such as those in newer Macs, decoding videos is about 1.8 times as
   fast on one thread and 1.4 times on four. Encoding them is 1.7 to 1.9 times as fast
 - Large images with printed dots (screentone) are encoded about twice as fast on four threads, and 1.3
