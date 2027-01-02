@@ -14,6 +14,16 @@ exclude = [".github", "assets", "docs", "CLAUDE.md"]
 # Each version has a new one, also if only the last number changes. The programs show it.
 codename = "Golden"
 
+[features]
+default = ["video"]
+# Decoding frames that are predicted from others. Programs that only read pictures are smaller without
+# it, see docs/usage.md. It makes no difference for encoding.
+video = []
+
+[[example]]
+name = "av1dec"
+required-features = ["video"]
+
 [[example]]
 name = "av1enc"
 # It has tests for the options and the text that it shows.

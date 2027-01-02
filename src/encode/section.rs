@@ -4,9 +4,10 @@
 //! threads can work on several sections at the same time, and wait only for what they really need.
 
 use super::bits::write_obu;
-use super::clean::clean;
+use super::clean::{clean, Cleaning};
 use super::color::Eye;
-use super::effort::Cleaning;
+use super::effort::cleaning_reach;
+use super::fades::Turn;
 use super::frame::{encode_frame, Original, Sources};
 use super::grain::Noise;
 use super::group::{self, PlannedFrame, References, Slots, Step, BASE_LEVEL};
@@ -16,7 +17,9 @@ use super::importance::{self, Comparison, Importance, Later};
 use super::lines::{areas_with_lines, find_lines};
 use super::logarithm::exp2;
 use super::palette::has_sharp_shapes;
-use super::quality::{nearest_quantizer, segmentation, step_size, FrameQuality, WEIGHT_SIZE};
+use super::quality::{
+    geometric_average, nearest_quantizer, segmentation, step_size, FrameQuality, WEIGHT_SIZE,
+};
 use super::repeats::Repeats;
 use super::same::{looks_same, similarity};
 use super::visibility;
@@ -27,12 +30,6 @@ use crate::header::{skip_mode_references, FilmGrain, FrameHeader, FrameType, Seq
 use crate::obu::ObuKind;
 use crate::threads::{Job, Threads};
 use std::sync::{Arc, OnceLock};
-
-/// Frames that are further away help to remove noise too. This is the distance between them.
-const FAR_STEP: usize = 5;
-
-/// So many of them help on each side of a frame, unless that is a key frame.
-const MOST_FAR_PAIRS: usize = 3;
 
 /// Some frames of a video that are encoded together, and what is known about them.
 pub(super) struct Section {
@@ -50,8 +47,8 @@ pub(super) struct Section {
     pub scene_length: usize,
     /// The number of frames in the group, or in that after the key frame.
     pub group_length: usize,
-    /// The place in the group of the first visible frame of a fade. 0 stands for the frame before.
-    pub first_visible: Option<usize>,
+    /// What these frames have to do with a fade.
+    pub turn: Turn,
     /// How the frames of the group depend on each other, or those of the group after a key frame.
     pub comparison: Arc<OnceLock<Comparison>>,
     /// How much the parts of the frames matter for others.
@@ -95,8 +92,8 @@ enum Part {
 
 /// What the section of a key frame finds out about the group that follows.
 pub(super) struct Compared {
-    /// The number of frames in the group.
-    count: usize,
+    /// The order of its frames. This can change when more frames are known.
+    steps: Vec<Step>,
     comparison: Arc<OnceLock<Comparison>>,
 }
 
@@ -119,7 +116,7 @@ pub(super) struct Work {
 impl Section {
     /// Starts to encode the first frame as a key frame. The next section may need the second result.
     pub fn start_key_frame(self, slots: &mut Slots, threads: &Threads) -> (Work, Compared) {
-        let compared = Compared { count: self.group_length, comparison: self.comparison.clone() };
+        let compared = Compared { steps: self.steps(), comparison: self.comparison.clone() };
         let section = Arc::new(self);
         let importance = section.start_importance(1, false, threads);
         let planned = PlannedFrame::new(section.first_number, 0);
@@ -146,8 +143,8 @@ impl Section {
         slots: &mut Slots,
         threads: &Threads,
     ) -> Work {
-        let count = self.group_length;
-        let known = known.filter(|known| known.count == count);
+        let (count, steps) = (self.group_length, self.steps());
+        let known = known.filter(|known| known.steps == steps);
         let is_started = known.is_some();
         if let Some(Compared { comparison, .. }) = known {
             self.comparison = comparison;
@@ -156,7 +153,7 @@ impl Section {
         let importance = section.start_importance(0, is_started, threads);
         // Decoders show a key frame only once.
         let follows_key = slots.find(section.first_number - 1).0.is_key();
-        let steps = group::without_repeats(group::steps(count), |place, other| {
+        let steps = group::without_repeats(steps, |place, other| {
             !(other == 0 && follows_key) && section.looks_same(place, other)
         });
         let mut parts = Vec::new();
@@ -202,6 +199,11 @@ impl Section {
         let (first, step) = (section.first_number, section.step);
         let (start, metadata) = (Vec::new(), section.metadata(count));
         Work { first, count, is_key: false, step, start, metadata, importance, parts }
+    }
+
+    /// The steps for all frames of the group.
+    fn steps(&self) -> Vec<Step> {
+        group::steps(self.group_length, &self.turn.shares)
     }
 
     /// The metadata of the first frames.
@@ -300,25 +302,28 @@ impl Section {
         let group = self.frames.iter().skip(first).take(self.group_length);
         let frames: Vec<&Original> =
             std::iter::once(self.frame_before(first)).chain(group.map(|frame| &**frame)).collect();
-        Comparison::new(&frames, self.step, threads)
+        Comparison::new(&frames, &self.turn.shares, self.step, threads)
     }
 
     /// Finds out how the scene goes on after a group.
     fn look_further(&self, first: usize, threads: &Threads) -> Option<Later> {
         let end = first + self.group_length;
         let around = [first, end].map(|index| self.frame_before(index));
-        Later::new(around, &self.frames[end..], self.scene_length - end, self.step, threads)
+        let (next, count) = (&self.frames[end..], self.scene_length - end);
+        // After a fade, or a part of one, other things happen.
+        let is_different = !self.turn.shares.is_empty();
+        Later::new(around, next, count, is_different, self.step, threads)
     }
 
-    /// Chooses how well the parts of a frame should look. `position` is that in the group, and the
-    /// frame before the group has the position 0.
-    fn choose_quality(
+    /// Removes noise from a frame if that helps, and chooses how well its parts should look.
+    /// `position` is that in the group, and the frame before the group has the position 0.
+    fn prepare(
         &self,
         index: usize,
         position: usize,
         level: usize,
         threads: &Threads,
-    ) -> FrameQuality {
+    ) -> (FrameQuality, Option<Original>) {
         /// The size of the steps for parts that no other frames depend on, compared with those of
         /// the setting.
         const FACTOR: f32 = 1.12;
@@ -334,17 +339,21 @@ impl Section {
         let original = &self.frames[index];
         let visible = visibility::weights(original, visibility::VIDEO, threads);
         let mut weights = visible.clone();
-        let factor = if self.first_visible == Some(position) { FIRST_VISIBLE } else { 1.0 };
+        let factor = if self.turn.first_visible == Some(position) { FIRST_VISIBLE } else { 1.0 };
         for row in weights.rows() {
             for (column, weight) in weights.row_mut(row, weights.columns()).iter_mut().enumerate() {
                 let (row, column) = (row * WEIGHT_SIZE, column * WEIGHT_SIZE);
                 *weight *= factor * importance[(row / importance::SIZE, column / importance::SIZE)];
             }
         }
+        let usual_step = step / geometric_average(&weights).sqrt();
+        let cleaned = self.clean(index, position, level, usual_step, threads);
         // The other frames mostly show what these have. It would take more data to do the same there,
         // without much of a difference.
         let with_lines = (level <= BASE_LEVEL + 1).then(|| {
-            let lines = find_lines(&original.luma.planes[0], threads);
+            // Without noise, the weakest lines are easier to find.
+            let luma = &cleaned.as_ref().unwrap_or(original).luma.planes[0];
+            let lines = find_lines(luma, threads);
             for (weight, line) in weights.data_mut().iter_mut().zip(lines.data()) {
                 *weight *= exp2(LINES * line);
             }
@@ -356,43 +365,42 @@ impl Section {
             let step = step_size(quality.base, bit_depth);
             eye.judge(original, &visible, &quality.weights, step, threads)
         });
-        quality
+        (quality, cleaned)
     }
 
     /// Removes noise from a frame with the help of others from the same scene, if there are some.
-    fn clean(&self, index: usize, level: usize, base: u8, threads: &Threads) -> Option<Original> {
+    /// `step` is the usual size of the steps between its levels, in samples with 8 bits.
+    fn clean(
+        &self,
+        index: usize,
+        position: usize,
+        level: usize,
+        step: f32,
+        threads: &Threads,
+    ) -> Option<Original> {
+        let reach = cleaning_reach(self.settings.speed, level);
+        if reach == 0 {
+            return None;
+        }
         let original = &self.frames[index];
-        let Cleaning { reach, rings } = Cleaning::new(self.settings.speed);
         let mut before: Vec<&Original> = Vec::new();
         let mut is_first = original.starts_scene;
-        for other in self.earlier.iter().chain(&self.frames[..index]).rev() {
+        for other in self.earlier.iter().chain(&self.frames[..index]).rev().take(reach) {
             if is_first {
                 break;
             }
             is_first = other.starts_scene;
             before.push(other);
         }
+        let reach_for_new = (level <= BASE_LEVEL).then(|| cleaning_reach(self.settings.speed, 0));
         let after = self.frames[index + 1..].iter().take_while(|other| !other.starts_scene);
-        let after: Vec<&Original> = after.map(|other| &**other).collect();
-        let close: Vec<&Original> = [&before, &after]
-            .into_iter()
-            .flat_map(|frames| frames.iter().take(reach))
-            .copied()
-            .collect();
-        if close.is_empty() {
-            return None;
-        }
-        let [before, after] = [before, after]
-            .map(|frames| frames.into_iter().skip(reach).skip(FAR_STEP - 1).step_by(FAR_STEP));
-        let far = match level {
-            // Most frames of the scene depend on this one, so it should be their average.
-            0 => (Vec::new(), after.collect()),
-            // Slow changes only cancel each other out if there are as many frames on both sides.
-            _ => before.zip(after).take(MOST_FAR_PAIRS).unzip(),
-        };
-        let far: [Vec<&Original>; 2] = [far.0, far.1];
-        let step = step_size(base, original.picture.bit_depth);
-        Some(clean(original, &close, &far, step, rings, threads))
+        let after = after.take(if reach_for_new.is_some() { usize::MAX } else { reach });
+        let others = [before, after.map(|other| &**other).collect()];
+        // The noise of a part matters for all frames that depend on it. But without it, this frame
+        // would look different from those around it, which still have theirs.
+        let mut shares = self.importance.get().expect("frames wait for this")[position].clone();
+        shares.data_mut().iter_mut().for_each(|share| *share = 1.0 - 1.0 / *share);
+        clean(original, Cleaning { others, reach, reach_for_new, shares, step }, threads)
     }
 
     /// Whether a frame should use the tools for screen recordings. This looks at the frame as it was
@@ -422,9 +430,8 @@ impl Section {
     /// Encodes the first frame without any others.
     fn encode_key_frame(&self, planned: &PlannedFrame, threads: &Threads) -> Encoded {
         let sequence = &self.sequence;
-        let mut quality = self.choose_quality(0, 0, 0, threads);
+        let (mut quality, cleaned) = self.prepare(0, 0, 0, threads);
         quality.noise = self.find_noise(threads);
-        let cleaned = self.clean(0, 0, quality.base, threads);
         let original = cleaned.as_ref().unwrap_or(&self.frames[0]);
         let is_screen = self.is_screen(0, threads);
         let superblock = self.sequence.superblock_size();
@@ -464,13 +471,8 @@ impl Section {
         let references = frame.references.map(|planned| {
             planned.map(|planned| planned.stored().expect("frames wait for others").clone())
         });
-        let quality = self.choose_quality(frame.index, frame.index + 1, frame.level, threads);
+        let (quality, cleaned) = self.prepare(frame.index, frame.index + 1, frame.level, threads);
         let sequence = &self.sequence;
-        // Not many others depend on frames of higher levels.
-        let is_cleaned = frame.level <= BASE_LEVEL;
-        let cleaned = is_cleaned
-            .then(|| self.clean(frame.index, frame.level, quality.base, threads))
-            .flatten();
         let original = cleaned.as_ref().unwrap_or(&self.frames[frame.index]);
         let order_hint = order_hint(sequence, self.first_number + frame.index);
         let order_hints = references

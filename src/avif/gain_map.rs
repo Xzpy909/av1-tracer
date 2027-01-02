@@ -5,11 +5,11 @@ use super::boxes::Reader;
 use super::encode::check_image;
 use super::light::{Light, Matrix};
 use super::profile::{find_color, Profile};
-use super::raster::Sample;
 use super::{Image, Pixels};
 use crate::decoder::default_threads;
 use crate::error::{DecodeError, EncodeError, Result};
 use crate::header::ColorInfo;
+use crate::sample::Sample;
 use crate::threads::{in_parallel, Threads};
 use std::ops::Range;
 use std::sync::Arc;
@@ -690,7 +690,7 @@ impl Application<'_> {
         let has_alpha = own_channels % 2 == 0;
         let channels = if has_alpha { 4 } else { 3 };
         let mut output = vec![T::default(); width * height * channels];
-        let finish = |sample: f32| T::from_u16((sample * self.max + 0.5) as u16);
+        let finish = |sample: f32| T::new((sample * self.max + 0.5) as i32);
         let base_max = ((1u32 << base.bit_depth) - 1) as f32;
         Threads::new(threads).fill_rows(&mut output, width * channels, ROWS, |y, line| {
             let map = self.map_row(y);

@@ -40,6 +40,12 @@ impl FrameType {
     pub fn is_intra(self) -> bool {
         matches!(self, FrameType::Key | FrameType::IntraOnly)
     }
+
+    /// Whether the decoder predicts blocks of the frame from others. Without the feature `video`, it
+    /// refuses such frames at their start, so the compiler leaves out everything that only they need.
+    pub fn has_references(self) -> bool {
+        cfg!(feature = "video") && !self.is_intra()
+    }
 }
 
 /// The largest transform that blocks use.

@@ -68,8 +68,6 @@ pub(crate) struct PlannedBlock {
     pub filter_intra: Option<u8>,
     /// How strongly the color planes follow luma.
     pub cfl_alpha: [i8; 2],
-    /// Whether the block is copied from an earlier part of the same frame.
-    pub use_intrabc: bool,
     pub inter_intra: Option<InterIntra>,
     pub motion_mode: MotionMode,
     pub compound: Compound,
@@ -127,7 +125,7 @@ pub(crate) struct PlannedTransform {
 
 /// A coefficient that is not zero, with its position in the transform: the column times the coded
 /// height, plus the row. The position takes the lower 10 bits.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct Coefficient(i32);
 
 impl Coefficient {
@@ -207,7 +205,6 @@ impl Plan {
             has_smooth_neighbors: block.has_smooth_neighbors,
             filter_intra: block.filter_intra,
             cfl_alpha: block.cfl_alpha,
-            use_intrabc: block.use_intrabc,
             inter_intra: block.inter_intra,
             motion_mode: block.motion_mode,
             compound: block.compound,

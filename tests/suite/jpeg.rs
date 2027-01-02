@@ -168,7 +168,7 @@ fn files_without_a_map() {
     assert!(matches!(jpeg::decode(file), Err(DecodeError::Invalid(_))));
     let mut options = Options::default();
     options.max_pixels = 75 * 53 - 1;
-    assert!(matches!(jpeg::decode_with(ISO, &options), Err(DecodeError::Unsupported(_))));
+    assert!(matches!(jpeg::decode_with(ISO, &options), Err(DecodeError::TooLarge)));
 }
 
 #[test]

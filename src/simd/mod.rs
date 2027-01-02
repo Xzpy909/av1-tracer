@@ -344,7 +344,7 @@ pub(crate) trait Shorts: Copy + Add<Output = Self> + Sub<Output = Self> {
     /// Stores all numbers.
     fn store_line<T: Short>(self, output: &mut [T]);
     /// Stores as many of the first numbers as there is room for. This is a multiple of 4. The
-    /// numbers in memory have 16 bits.
+    /// numbers in memory have 16 bits, only portable vectors can also store bytes.
     fn store_start<T: Short>(self, output: &mut [T]);
     /// Stores several rows, see [`Simd::load_rows`].
     fn store_rows<T: Short, const W: usize, const B: usize>(
@@ -486,11 +486,13 @@ pub(crate) trait Bytes: Copy + Add<Output = Self> + Sub<Output = Self> {
     fn interleave(self, other: Self) -> [Self; 2];
     /// Turns 8 rows into columns, in both halves of each part with 128 bits.
     fn transpose(rows: [Self; 8]) -> [Self; 8];
-    /// Turns numbers from 0 to 255 into numbers with 16 bits. The results are in an order that only
-    /// [`narrow`](Self::narrow) knows.
+    /// Turns numbers from 0 to 255 into numbers with 16 bits. The first vector gets the first 8 numbers
+    /// of each part with 128 bits, and the second vector gets the others.
     fn widen(self) -> [Self::Shorts; 2];
     /// Turns such numbers into bytes again. They still have to be from 0 to 255.
     fn narrow(values: [Self::Shorts; 2]) -> Self;
+    /// The same for all numbers. Those that are too small or too large become 0 or 255.
+    fn narrow_and_clamp(values: [Self::Shorts; 2]) -> Self;
     /// Multiplies the numbers of both vectors with a factor each, and adds the products. The results
     /// are in an order that only [`pack`](Self::pack) knows.
     fn mix(self, other: Self, factors: [u8; 2]) -> [Self::Shorts; 2];

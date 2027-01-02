@@ -192,6 +192,12 @@ macro_rules! bytes {
             }
 
             #[inline(always)]
+            fn narrow_and_clamp(values: [$shorts; 2]) -> Self {
+                // This is what the instruction does anyway.
+                Self::narrow(values)
+            }
+
+            #[inline(always)]
             fn mix(self, other: Self, factors: [u8; 2]) -> [$shorts; 2] {
                 run! {
                     let factors = $set_pair(i16::from_le_bytes(factors));

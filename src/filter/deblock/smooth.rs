@@ -99,9 +99,9 @@ fn rows_with_vectors<S: Simd, T: Sample>(
             }
             if rows == 4 {
                 let samples = (&mut *samples, stride);
-                if T::IS_BYTE {
+                if T::IS_BYTE && !S::IS_PORTABLE {
                     smooth_lines::<_, T, 16>(InBytes(simd.four()), samples, place, edges, settings);
-                } else if S::Eight::IS_TWICE {
+                } else if S::IS_PORTABLE || S::Eight::IS_TWICE {
                     for i in 0..2 {
                         let edges = edges >> (16 * i) & 0xffff;
                         if edges & LEVELS != 0 {
@@ -235,7 +235,8 @@ fn columns_with_vectors<S: Simd, T: Sample>(
     while let Some((x, eight)) = find_edges(edges, next) {
         next = x + 8;
         let [first, last] = [eight & LEVELS & 0xffff_ffff, (eight & LEVELS) >> 32];
-        if T::IS_BYTE && !S::Eight::IS_TWICE && first != 0 && last != 0 && x + 8 <= whole {
+        let has_long = T::IS_BYTE && !S::IS_PORTABLE && !S::Eight::IS_TWICE;
+        if has_long && first != 0 && last != 0 && x + 8 <= whole {
             let samples = (&mut samples[4 * x..], stride);
             smooth_edge::<_, T, 32>(InBytes(simd.eight()), samples, above, eight, settings);
             continue;
@@ -246,9 +247,9 @@ fn columns_with_vectors<S: Simd, T: Sample>(
                 continue;
             }
             let samples = (&mut samples[4 * x..], stride);
-            if T::IS_BYTE {
+            if T::IS_BYTE && !S::IS_PORTABLE {
                 smooth_edge::<_, T, 16>(InBytes(simd.four()), samples, above, edges, settings);
-            } else if S::Eight::IS_TWICE {
+            } else if S::IS_PORTABLE || S::Eight::IS_TWICE {
                 for i in 0..2 {
                     let edges = edges >> (16 * i) & 0xffff;
                     if edges & LEVELS != 0 {

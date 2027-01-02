@@ -20,6 +20,23 @@ use restoration::Units;
 use std::ops::Range;
 use std::sync::Mutex;
 
+/// The bands of a frame with filters are shifted up by so many luma rows. The filters for the last
+/// rows of a superblock need the ones below it.
+const BAND_OFFSET: usize = 8;
+
+/// How many luma rows the bands of a frame lie above the superblocks.
+pub(crate) fn band_offset(header: &FrameHeader) -> usize {
+    let has_filters = header.size.uses_superres()
+        || deblock::is_used(header)
+        || cdef::is_used(header)
+        || header.restoration.iter().any(|plane| plane.kind != RestorationKind::None);
+    if has_filters {
+        BAND_OFFSET
+    } else {
+        0
+    }
+}
+
 /// What the filters need to know about a frame.
 pub(crate) struct FrameFilters {
     pub deblock: Deblock,

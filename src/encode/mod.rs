@@ -42,7 +42,6 @@ mod same;
 mod scenes;
 mod search;
 mod section;
-mod shifts;
 mod squares;
 mod symbol;
 mod tile;
@@ -65,7 +64,7 @@ use crate::threads::Threads;
 use bits::write_obu;
 use color::Eye;
 pub(crate) use effort::DEFAULT_SPEED;
-use effort::{Cleaning, FASTEST};
+use effort::{cleaning_reach, FASTEST};
 use fades::{find_turn, Turn};
 pub(crate) use frame::filled_size;
 use frame::{encode_frame, Original, Sources};
@@ -224,8 +223,9 @@ pub struct Encoder {
     next_number: usize,
     /// The number of the next key frame.
     next_key: usize,
-    /// The number of the first frame after the last fade that was found.
-    fade_end: usize,
+    /// The shares of a fade that has started already, for the last frame before those that wait and
+    /// for each of these until the fade ends, see `Turn`.
+    fade: Vec<f32>,
     /// The frames that others can refer to.
     slots: Slots,
     /// Whether all frames are there.
@@ -262,7 +262,7 @@ impl Encoder {
             earlier: Vec::new(),
             next_number: 0,
             next_key: 0,
-            fade_end: 0,
+            fade: Vec::new(),
             slots: Slots::default(),
             is_complete: false,
             threads,
@@ -360,7 +360,7 @@ impl Encoder {
 
     /// So many frames wait before the next one is encoded.
     fn most_waiting(&self) -> usize {
-        let usual = GROUP_SIZE + LOOK_AHEAD + Cleaning::new(self.settings.speed).reach;
+        let usual = GROUP_SIZE + LOOK_AHEAD + clean::MORE_FRAMES;
         if self.waiting.len() <= usual {
             return usual;
         }
@@ -425,8 +425,8 @@ impl Encoder {
         if count == 0 {
             self.next_key = self.next_number + self.settings.key_distance.max(1);
         }
-        if turn.rest > 0 {
-            self.fade_end = self.next_number + turn.rest;
+        if !turn.is_open {
+            self.fade = turn.shares.clone();
         }
         // A key frame knows what follows.
         let (group_length, turn) = if count == 0 { self.next_group(1) } else { (count, turn) };
@@ -443,7 +443,7 @@ impl Encoder {
             frames: self.waiting.iter().cloned().collect(),
             scene_length,
             group_length,
-            first_visible: turn.first_visible,
+            turn,
             comparison: Arc::default(),
             importance: OnceLock::new(),
             index: self.sections,
@@ -461,8 +461,9 @@ impl Encoder {
         };
         self.sections += 1;
         self.next_number += work.count;
+        self.fade.drain(..work.count.min(self.fade.len()));
         self.earlier.extend(self.waiting.drain(..work.count));
-        let reach = Cleaning::new(self.settings.speed).reach;
+        let reach = cleaning_reach(self.settings.speed, 1);
         self.earlier.drain(..self.earlier.len().saturating_sub(reach));
         self.in_work.push_back(work);
         Ok(())
@@ -484,10 +485,13 @@ impl Encoder {
         let until_key = self.count_until_key(first).min(self.waiting.len()) - first;
         let edge = zones::count_until_edge(&self.settings.zones, self.next_number + first);
         let before = first.checked_sub(1).map_or(self.earlier.last(), |i| self.waiting.get(i));
-        let rest = self.fade_end.saturating_sub(self.next_number + first);
+        let shares = self.fade.get(first..).unwrap_or_default();
         let turn = match before {
             // This fade has started before the group.
-            _ if rest > 0 => Turn { count: Some(rest.min(GROUP_SIZE)), ..Turn::default() },
+            _ if shares.len() > 1 => {
+                let count = Some((shares.len() - 1).min(GROUP_SIZE));
+                Turn { count, shares: shares.to_vec(), ..Turn::default() }
+            }
             Some(before) => {
                 let frames = self.waiting.iter().skip(first).take(until_key);
                 find_turn(&before.luma, frames.map(|frame| &*frame.luma))
@@ -1632,13 +1636,13 @@ pub(crate) mod tests {
         }
     }
 
-    /// A long fade between two pictures that stay as they are
+    /// A long fade between two pictures that stay as they are. It can be faster at the start.
     #[test]
     fn long_fades_are_one_group() {
         let mut random = Random::new(1);
         let pictures = [0; 2].map(|_| rectangles(128, &mut random));
-        let frame = |i: usize| {
-            let share = (i.saturating_sub(3) as f32 / 30.0).min(1.0);
+        let frame = |i: usize, power: f32| {
+            let share = (i.saturating_sub(3) as f32 / 30.0).min(1.0).powf(power);
             let samples = pictures[0].data().iter().zip(pictures[1].data());
             let mixed = samples
                 .map(|(&a, &b)| (f32::from(a) * (1.0 - share) + f32::from(b) * share + 0.5) as u16);
@@ -1646,8 +1650,8 @@ pub(crate) mod tests {
             let (layout, colors) = (ChromaLayout::Yuv420, ColorInfo::default());
             Frame::new(128, 128, 8, layout, colors, &[&luma, &color, &color]).unwrap()
         };
-        let frames: Vec<Frame> = (0..60).map(frame).collect();
-        for threads in [1, 3] {
+        for (threads, power) in [(1, 1.0), (3, 1.0), (3, 0.8)] {
+            let frames: Vec<Frame> = (0..60).map(|i| frame(i, power)).collect();
             let packets = check(&frames, EncoderSettings { speed: 8, threads, ..settings(100) });
             // The last frame of a group is in the packet of the first one.
             let has_last = |packet: &Packet| {

@@ -258,23 +258,15 @@ impl Rule {
     }
 }
 
-/// How the noise of a frame is removed with the help of those around it.
-#[derive(Clone, Copy)]
-pub(super) struct Cleaning {
-    /// So many frames before and after it help.
-    pub reach: usize,
-    /// How far from the best vector to look for a better one, step by step, in units of 1/8 sample.
-    pub rings: &'static [i16],
-}
-
-impl Cleaning {
-    pub fn new(speed: u8) -> Self {
-        match speed {
-            0..8 => Cleaning { reach: 3, rings: &[4, 1] },
-            8 => Cleaning { reach: 2, rings: &[2] },
-            _ => Cleaning { reach: 1, rings: &[2] },
-        }
-    }
+/// How many frames before and after one help to remove its noise, if there is enough of it. `level` is
+/// that of the frame in its group.
+pub(super) fn cleaning_reach(speed: u8, level: usize) -> usize {
+    let reaches = match speed {
+        0..8 => [16, 8, 1, 1],
+        8..10 => [16, 8, 1, 0],
+        _ => [9, 5, 0, 0],
+    };
+    reaches.get(level).copied().unwrap_or_default()
 }
 
 /// The base 2 logarithm of a positive number. It is close enough for decisions, and the same on all

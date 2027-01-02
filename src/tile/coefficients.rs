@@ -1,12 +1,12 @@
 //! Reading transform coefficients.
 
 use super::plan::Coefficient;
+use super::scaling::{Factors, Scaling};
 use super::{set_few, Block, Tile};
 use crate::block::{flag, mode, BlockSize, TxSize};
 use crate::cdf::CoeffCdfs;
 use crate::simd::{dispatch, Simd};
 use crate::symbol::{Four, SymbolDecoder};
-use crate::tables::qmatrix;
 use crate::transform::TxType;
 
 /// How the coefficients of a block depend on each other.
@@ -211,7 +211,7 @@ fn places_for(size: TxSize) -> &'static [u16] {
 
 /// Columns are this far apart in [`Levels`]. This is more than needed, but a power of two makes it
 /// easy to tell the column and the row of a position.
-const STRIDE: usize = 64;
+pub(super) const STRIDE: usize = 64;
 
 /// Room for the levels of 32x32 coefficients, with a border so that neighbors can be looked up
 /// without checks.
@@ -220,11 +220,15 @@ pub(super) struct Levels {
     levels: [u16; 36 * STRIDE],
     /// The positions of those that are not zero, beginning with the last one.
     found: [u16; 1024],
+    /// The same levels with their signs, see [`Scaling::pack`], but beginning with the first one.
+    signed: [u32; 1024],
+    /// The factors for their steps.
+    factors: [u8; 1024],
 }
 
 impl Default for Levels {
     fn default() -> Self {
-        Levels { levels: [0; 36 * STRIDE], found: [0; 1024] }
+        Levels { levels: [0; 36 * STRIDE], found: [0; 1024], signed: [0; 1024], factors: [0; 1024] }
     }
 }
 
@@ -323,6 +327,17 @@ dispatch! {
         places: &[u16],
         size: (usize, usize),
     ) = read_levels_with;
+
+    /// Reads the signs of all levels that are not zero, but only those of the first `count` that were
+    /// found, and the rest of very large levels. Adds the coefficients to `output`, and returns the
+    /// sum of the levels.
+    fn read_signs(
+        symbols: &mut SymbolDecoder,
+        levels: &mut Levels,
+        count: usize,
+        scaling: &Scaling,
+        output: &mut Vec<Coefficient>,
+    ) -> u32 = read_signs_with;
 }
 
 #[inline(always)]
@@ -356,6 +371,56 @@ fn read_levels_with<S: Simd>(
             }),
         ),
     }
+}
+
+#[inline(always)]
+fn read_signs_with<S: Simd>(
+    _: S,
+    symbols: &mut SymbolDecoder,
+    levels: &mut Levels,
+    count: usize,
+    scaling: &Scaling,
+    output: &mut Vec<Coefficient>,
+) -> u32 {
+    // The compiler keeps this copy in registers.
+    let mut reader = symbols.clone();
+    let Levels { levels, found, signed, factors } = levels;
+    let mut total = 0;
+    let places = found[..count].iter().rev();
+    for ((signed, factor), &place) in signed.iter_mut().zip(&mut *factors).zip(places) {
+        let place = usize::from(place) % 2048;
+        let level = u32::from(levels[place] & 15);
+        levels[place] = 0;
+        let is_negative = reader.bit();
+        let level = if level < 15 { level } else { read_large_level(&mut reader) };
+        total += level;
+        *signed = Scaling::pack(level, is_negative, place);
+        *factor = scaling.factors[place];
+    }
+    *symbols = reader;
+    let length = output.len() + count;
+    // Whole vectors are faster than a copy of the right length. What is too much is removed after it.
+    for i in 0..count.div_ceil(8) {
+        // Copies let the compiler use vectors.
+        let (signed, factors) = (signed.as_chunks::<8>().0[i], factors.as_chunks::<8>().0[i]);
+        let mut group = [Coefficient::default(); 8];
+        for i in 0..8 {
+            group[i] = scaling.coefficient(signed[i], scaling.steps[1], factors[i]);
+        }
+        output.extend_from_slice(&group);
+    }
+    output.truncate(length);
+    total
+}
+
+/// Reads the rest of a level that is at least 15.
+#[inline(always)]
+fn read_large_level(symbols: &mut SymbolDecoder) -> u32 {
+    // Another function gets a copy, so that the original can stay in registers.
+    let mut copy = symbols.clone();
+    let level = copy.golomb().wrapping_add(15) & 0xFFFFF;
+    *symbols = copy;
+    level
 }
 
 impl LevelReader<'_, '_> {
@@ -552,47 +617,34 @@ impl Tile<'_> {
         };
 
         // Signs and very large levels follow in the opposite order.
-        let steps = block.steps[plane];
-        let matrix = match block.matrix_levels[plane] {
+        let factors = match block.matrix_levels[plane] {
             level if level < 15 && (kind as u8) < TxType::Identity as u8 => {
-                Some(QuantizerMatrix::new(level, is_chroma, width_log2, height_log2))
+                self.factors.get(plane, level, size)
             }
-            _ => None,
+            _ => Factors::NONE,
         };
-        let step_shift = match size.width_log2() + size.height_log2() {
-            0..=8 => 0,
-            9 | 10 => 1,
-            _ => 2,
-        };
-        let limit = 1i32 << (7 + self.frame.sequence.info.bit_depth);
+        let bit_depth = self.frame.sequence.info.bit_depth;
+        let scaling = Scaling::new(size, bit_depth, block.steps[plane], factors);
         let mut total = 0;
         let mut first = 0;
-        let Levels { levels, found: list } = &mut *self.levels;
-        self.plan.coefficients.extend(list[..found].iter().rev().map(|&place| {
-            let place = usize::from(place) % 2048;
-            let mut level = u32::from(levels[place] & 15);
-            levels[place] = 0;
-            let is_negative = if place == 0 {
-                let context = sign_context(above, left);
-                let is_negative = symbols.flag(&mut coeffs.dc_sign[is_chroma][context]);
-                first = if is_negative { -1 } else { 1 };
-                is_negative
-            } else {
-                symbols.bit()
-            };
-            if level == 15 {
-                level = level.wrapping_add(symbols.golomb()) & 0xFFFFF;
+        let mut count_after = found;
+        if self.levels.found[found - 1] == 0 {
+            count_after -= 1;
+            let context = sign_context(above, left);
+            let is_negative = symbols.flag(&mut coeffs.dc_sign[is_chroma][context]);
+            first = if is_negative { -1 } else { 1 };
+            total = u32::from(std::mem::take(&mut self.levels.levels[0]) & 15);
+            if total == 15 {
+                total = read_large_level(&mut symbols);
             }
-            total += level;
-            let mut step = steps[usize::from(place > 0)];
-            let (x, y) = (place / STRIDE, place % STRIDE);
-            if let Some(matrix) = &matrix {
-                step = (step * matrix.get(x, y) + 16) >> 5;
-            }
-            let value = ((level.wrapping_mul(step) & 0xFFFFFF) >> step_shift) as i32;
-            let value = if is_negative { -value } else { value };
-            Coefficient::new((x << height_log2) + y, value.clamp(-limit, limit - 1))
-        }));
+            let signed = Scaling::pack(total, is_negative, 0);
+            let coefficient = scaling.coefficient(signed, scaling.steps[0], scaling.factors[0]);
+            self.plan.coefficients.push(coefficient);
+        }
+        if count_after > 0 {
+            let output = &mut self.plan.coefficients;
+            total += read_signs(&mut symbols, &mut self.levels, count_after, &scaling, output);
+        }
         self.symbols = symbols;
         self.set_coefficient_contexts(plane, (row, column), size, edge_value(total, first));
         Some(Coded { kind, columns, rows, count: found })
@@ -754,57 +806,94 @@ pub(crate) fn contexts(
     (zero_context(area, plane, size, above, left), sign_context(above, left))
 }
 
-/// Factors for the steps of each coefficient, in units of 1/32.
-pub(crate) struct QuantizerMatrix {
-    level: usize,
-    plane: usize,
-    /// A position in the block is shifted by the first number, and the second is added. The
-    /// result is the position in the stored matrix.
-    x: (usize, usize),
-    y: (usize, usize),
-    shape: std::cmp::Ordering,
-}
-
-impl QuantizerMatrix {
-    /// The matrix for a block whose sides are at most 32. It has every second, fourth or eighth
-    /// value of the stored matrix with the same shape.
-    pub fn new(level: u8, plane: usize, width_log2: usize, height_log2: usize) -> Self {
-        let shape = width_log2.cmp(&height_log2);
-        let (full_width, full_height) = match shape {
-            std::cmp::Ordering::Less => (4, 5),
-            std::cmp::Ordering::Equal => (5, 5),
-            std::cmp::Ordering::Greater => (5, 4),
-        };
-        let position = |shift: usize| (shift, ((1 << shift) >> 1usize).max(1) - 1);
-        QuantizerMatrix {
-            level: usize::from(level),
-            plane,
-            x: position(full_width - width_log2),
-            y: position(full_height - height_log2),
-            shape,
-        }
-    }
-
-    #[inline]
-    pub fn get(&self, x: usize, y: usize) -> u32 {
-        let x = (x << self.x.0) + self.x.1;
-        let y = (y << self.y.0) + self.y.1;
-        let factor = match self.shape {
-            std::cmp::Ordering::Less => qmatrix::WIDE[self.level][self.plane][x * 32 + y],
-            std::cmp::Ordering::Equal => {
-                let (small, large) = (x.min(y), x.max(y));
-                qmatrix::SQUARE[self.level][self.plane][large * (large + 1) / 2 + small]
-            }
-            std::cmp::Ordering::Greater => qmatrix::WIDE[self.level][self.plane][y * 32 + x],
-        };
-        u32::from(factor)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::encode::tests::Random;
+    use crate::simd::with_each_level;
+    use crate::tile::scaling::QuantizerMatrix;
+
+    /// Coefficients are the same as those in the specification, which looks at one after the other.
+    #[test]
+    fn levels_become_coefficients() {
+        let mut random = Random::new(2);
+        let sizes = [TxSize::T4x4, TxSize::T16x8, TxSize::T8x32, TxSize::T32x32, TxSize::T64x16];
+        let mut factors = Factors::default();
+        for i in 0..400 {
+            let size = sizes[i % sizes.len()];
+            let (width, height) = (size.width().min(32), size.height().min(32));
+            // With many bits that are set, very large levels get very long.
+            let limit = [256, 256, 3][i % 3];
+            let data: Vec<u8> = (0..2000).map(|_| random.below(limit) as u8).collect();
+            let bit_depth = [8, 10, 12][i / 2 % 3];
+            let steps = [0; 2].map(|_| 4 + random.below(21383) as u32);
+            let plane = random.below(3);
+            let level = [3, 9, 14][plane];
+            let matrix = (i % 4 > 0).then(|| {
+                let log2 = |length: usize| length.ilog2() as usize;
+                QuantizerMatrix::new(level, plane.min(1), log2(width), log2(height))
+            });
+            let factors = match matrix {
+                Some(_) => factors.get(plane, level, size),
+                None => Factors::NONE,
+            };
+            let scaling = Scaling::new(size, bit_depth, steps, factors);
+            // Each position can be there only once.
+            let mut places: Vec<(usize, usize)> =
+                (1..width * height).map(|i| (i / height, i % height)).collect();
+            let count = 1 + random.below(places.len().min(1 << (i % 11)));
+            for i in 0..count {
+                let other = i + random.below(places.len() - i);
+                places.swap(i, other);
+            }
+            let found: Vec<_> =
+                places[..count].iter().map(|&place| (place, 1 + random.below(15) as u32)).collect();
+
+            let mut symbols = SymbolDecoder::new(&data, false);
+            let mut expected_total = 0;
+            let expected: Vec<(usize, i32)> = found
+                .iter()
+                .rev()
+                .map(|&((x, y), mut level)| {
+                    let is_negative = symbols.bit();
+                    if level == 15 {
+                        level = (u64::from(level) + u64::from(symbols.golomb())) as u32 % (1 << 20);
+                    }
+                    expected_total += level;
+                    let factor = matrix.as_ref().map_or(32, |matrix| matrix.get(x, y));
+                    let step = (u64::from(steps[1]) * u64::from(factor) + 16) / 32;
+                    let product = (u64::from(level) * step % (1 << 24)) as i32;
+                    let value = match size.width() * size.height() {
+                        ..257 => product,
+                        257..1025 => product / 2,
+                        _ => product / 4,
+                    };
+                    let value = if is_negative { -value } else { value };
+                    let limit = 1 << (7 + bit_depth);
+                    (x * height + y, value.clamp(-limit, limit - 1))
+                })
+                .collect();
+
+            with_each_level(|| {
+                let mut levels = Box::<Levels>::default();
+                for (i, &((x, y), level)) in found.iter().enumerate() {
+                    levels.levels[x * STRIDE + y] = (level.min(3) << 8 | level) as u16;
+                    levels.found[i] = (x * STRIDE + y) as u16;
+                }
+                let mut reader = SymbolDecoder::new(&data, false);
+                let mut output = vec![];
+                let total = read_signs(&mut reader, &mut levels, count, &scaling, &mut output);
+                let result: Vec<(usize, i32)> = output
+                    .iter()
+                    .map(|coefficient| (coefficient.position(), coefficient.value()))
+                    .collect();
+                assert_eq!(result, expected, "{size:?} with {bit_depth} bits");
+                assert_eq!(total, expected_total);
+                assert_eq!(reader.bits(20), symbols.clone().bits(20), "what follows");
+                assert!(levels.levels.iter().all(|&level| level == 0), "ready for the next one");
+            });
+        }
+    }
 
     /// The contexts are the same as those in the specification, which keeps the sum of the levels
     /// and the sign of the first one for each place.

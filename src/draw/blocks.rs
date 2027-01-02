@@ -36,6 +36,8 @@ pub(super) struct Painter<'a, T> {
     known: KnownParts,
     /// How much of the line above the row is there.
     known_above: usize,
+    /// What a color plane gets from luma, which is the same for both of them.
+    luma_changes: LumaChanges,
 }
 
 /// The palettes of a block: the colors of each plane, and the color of each sample.
@@ -60,7 +62,6 @@ impl<'a, T: Sample> Painter<'a, T> {
         predictions: &'a mut Predictions<T>,
         coefficients: &'a mut Coefficients,
         (edges, region): (&'a mut Edges, &'a mut Region),
-        is_above_known: bool,
     ) -> Self {
         Painter {
             drawing,
@@ -77,7 +78,8 @@ impl<'a, T: Sample> Painter<'a, T> {
             rows: 0..0,
             columns: 0..0,
             known: KnownParts::new(drawing.shifts(1), &drawing.header.size),
-            known_above: if is_above_known { usize::MAX } else { 0 },
+            known_above: 0,
+            luma_changes: LumaChanges::default(),
         }
     }
 
@@ -99,10 +101,12 @@ impl<'a, T: Sample> Painter<'a, T> {
         let mut unmarked = 0;
         let (deblock, header) = (&self.drawing.filters.deblock, &self.drawing.header);
         let mut changes = [0; 4];
+        let has_references = header.frame_type.has_references();
         self.region.add_choices(&plan.cdef);
         for (i, block) in plan.blocks.iter().enumerate() {
-            if let Some(next) = plan.blocks.get(i + 1).filter(|next| next.info.has(flag::INTER)) {
-                self.load_early(next);
+            if has_references {
+                let next = plan.blocks.get(i + 1).filter(|next| next.info.has(flag::INTER));
+                next.into_iter().for_each(|next| self.load_early(next));
             }
             let (row, column) = block.place();
             let superblock = (row & !(size - 1), column & !(size - 1));
@@ -135,9 +139,11 @@ impl<'a, T: Sample> Painter<'a, T> {
                 plan.blocks[unmarked..i].iter().for_each(|block| self.mark_known(block));
                 unmarked = if is_inter { i } else { i + 1 };
             }
-            if is_inter {
+            if is_inter && has_references {
                 let overlaps = take(&mut overlaps, usize::from(block.overlaps));
                 self.predict_inter(&plan.blocks[..=i], overlaps, &mut warp_samples);
+            } else if is_inter {
+                self.copy_block(block);
             }
             let mut palettes = None;
             if block.info.palette_sizes() != [0; 2] {
@@ -298,16 +304,18 @@ impl<'a, T: Sample> Painter<'a, T> {
         size: TxSize,
     ) {
         let (luma, color) = self.planes.split_at_mut(1);
-        let frame_size = &self.drawing.header.size;
-        let luma_size = if block.lossless { TxSize::T4x4 } else { block.tx_size };
-        let end = luma_end(block.place(), block.info.size, luma_size, frame_size);
-        let shifts = self.drawing.shifts(plane);
-        let mut changes = LumaChanges::default();
-        changes.update(&luma[0], (row, column), size, shifts, end);
+        // Such a block is small enough to have one area in each plane.
+        if plane == 1 {
+            let frame_size = &self.drawing.header.size;
+            let luma_size = if block.lossless { TxSize::T4x4 } else { block.tx_size };
+            let end = luma_end(block.place(), block.info.size, luma_size, frame_size);
+            let shifts = self.drawing.shifts(plane);
+            self.luma_changes.update(&luma[0], (row, column), size, shifts, end);
+        }
         let color = &mut color[plane - 1];
         let stride = color.stride();
         let output = color.tail_mut(row * 4, column * 4);
         let alpha = block.cfl_alpha[plane - 1];
-        changes.add(alpha, output, stride, self.drawing.sequence.info.bit_depth);
+        self.luma_changes.add(alpha, output, stride, self.drawing.sequence.info.bit_depth);
     }
 }

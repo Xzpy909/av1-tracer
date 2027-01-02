@@ -41,6 +41,7 @@ fn to_annex_b(mut packet: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "video"), ignore = "needs the feature `video`")]
 fn obu_and_annex_b_files() {
     let data = video("inter.ivf");
     let expected = checksum(&decode(data).unwrap());

@@ -54,6 +54,7 @@ fn cut_off_packets() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "video"), ignore = "needs the feature `video`")]
 fn missing_key_frame() {
     let packets = packets(video("inter.ivf"));
     // The later packets do not have the sequence header.
@@ -96,7 +97,7 @@ fn large_frames_can_be_refused() {
     let mut decoder = Decoder::new();
     decoder.set_max_samples(1000);
     let result = decoder.decode(&packets(video("intra.ivf"))[0]);
-    assert!(matches!(result, Err(DecodeError::Unsupported(_))));
+    assert!(matches!(result, Err(DecodeError::TooLarge)));
 }
 
 /// Tiles are read at the same time, but the error is always that of the first damaged one.

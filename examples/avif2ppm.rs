@@ -1,4 +1,5 @@
-//! Decodes an AVIF image and writes it as a PPM file, or as a PAM file if it has transparency.
+//! Decodes an AVIF image and writes it as a PPM file, or as a PGM file if it is gray. If it has
+//! transparency, it becomes a PAM file.
 //!
 //! Usage: `avif2ppm [--8-bits] [--headroom NUMBER] [--animation] INPUT OUTPUT`. With `--8-bits`,
 //! images with more bits per sample are converted to 8 bits. With `--animation`, all frames are
@@ -52,14 +53,18 @@ fn main() -> Result<(), Box<dyn Error>> {
 fn to_file(image: &Image) -> Vec<u8> {
     let (width, height) = (image.width, image.height);
     let max = (1 << image.bit_depth) - 1;
-    let mut file = if image.channels == 4 {
+    let with_alpha = |channels: u32, kind: &str| {
         format!(
-            "P7\nWIDTH {width}\nHEIGHT {height}\nDEPTH 4\nMAXVAL {max}\nTUPLTYPE RGB_ALPHA\nENDHDR\n"
+            "P7\nWIDTH {width}\nHEIGHT {height}\nDEPTH {channels}\nMAXVAL {max}\nTUPLTYPE {kind}\nENDHDR\n"
         )
-    } else {
-        format!("P6\n{width} {height}\n{max}\n")
-    }
-    .into_bytes();
+    };
+    let header = match image.channels {
+        1 => format!("P5\n{width} {height}\n{max}\n"),
+        2 => with_alpha(2, "GRAYSCALE_ALPHA"),
+        3 => format!("P6\n{width} {height}\n{max}\n"),
+        channels => with_alpha(channels, "RGB_ALPHA"),
+    };
+    let mut file = header.into_bytes();
     match &image.pixels {
         Pixels::U8(samples) => file.extend(samples),
         Pixels::U16(samples) => file.extend(samples.iter().flat_map(|sample| sample.to_be_bytes())),

@@ -2,7 +2,7 @@
 # Times av1dec from several commits and dav1d, and shows where the time goes.
 set -e
 # Names of programs, each with a commit
-versions="main=155b3a3 before=4f85ce8 new=HEAD"
+versions="before=ccd604b new=HEAD"
 rounds=4
 profiled="new dav1d"
 mkdir -p work/clips work/bin
@@ -53,11 +53,11 @@ build)
     git worktree add -f "tree-$name" "${version#*=}" > /dev/null
     (
       cd "tree-$name"
-      CARGO_TARGET_DIR=$PWD/target cargo build --release --example av1dec --example av1enc \
-        --example ppm2avif 2>&1 | tail -1
+      cp ../../.github/pages/pages.rs examples/
+      CARGO_TARGET_DIR=$PWD/target cargo build --release --example av1dec --example pages \
+        2>&1 | tail -1
       cp target/release/examples/av1dec "../bin/$name"
-      cp target/release/examples/av1enc "../bin/$name-enc"
-      cp target/release/examples/ppm2avif "../bin/$name-ppm"
+      cp target/release/examples/pages "../bin/$name-pages"
     ) &
   done
   wait
@@ -106,6 +106,16 @@ for threads in ['1', '4']:
         means = [math.exp(statistics.mean(math.log(what(times[n, c])) for c in clips)) for n in names]
         print('mean'.ljust(10), *[f'{mean:8.0f} x{means[0] / mean:6.3f}' for mean in means])
 P
+  ;;
+pages)
+  for threads in 1 4; do
+    for round in 1 2; do
+      for version in $versions; do
+        echo "${version%%=*}"
+        "bin/${version%%=*}-pages" 15 $threads ../.github/pages/light-*.avif
+      done
+    done
+  done
   ;;
 encode)
   bin/dav1d -q -i clips/sport8.ivf --muxer yuv4mpeg2 -o in.y4m -l 12

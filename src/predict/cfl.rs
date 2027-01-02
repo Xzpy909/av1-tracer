@@ -55,9 +55,10 @@ impl LumaChanges {
         };
         let (rows, columns) =
             (count(row, end.0, shift_y, height), count(column, end.1, shift_x, width));
-        if (shift_x, shift_y) == (0, 0) && (rows, columns) == (height, width) {
-            let samples = (luma.tail(row * 4, column * 4), luma.stride());
-            find_changes(samples, (width, height), &mut self.values[..width * height]);
+        if (rows, columns) == (height, width) && shift_x == shift_y {
+            let first = luma.tail((row * 4) << shift_y, (column * 4) << shift_x);
+            let (samples, output) = ((first, luma.stride()), &mut self.values[..width * height]);
+            find_changes(samples, shift_x > 0, (width, height), output);
             return;
         }
         let mut sum = 0;
@@ -110,10 +111,10 @@ impl LumaChanges {
 }
 
 dispatch! {
-    /// Finds out by how much samples differ from their average, in units of 1/8. This is for planes
-    /// of the same size.
+    /// Finds out by how much samples differ from their average, in units of 1/8. The planes have the
+    /// same size, or `is_half` is set for color planes with half the width and height of luma.
     fn find_changes[T: Sample](
-        samples: (&[T], usize), size: (usize, usize), output: &mut [i16],
+        samples: (&[T], usize), is_half: bool, size: (usize, usize), output: &mut [i16],
     ) = find_in_any_width;
 
     /// Adds `alpha` / 64 times the values to samples. The number after them is their width.
@@ -126,26 +127,31 @@ dispatch! {
 fn find_in_any_width<S: Simd, T: Sample>(
     simd: S,
     samples: (&[T], usize),
+    is_half: bool,
     (width, height): (usize, usize),
     output: &mut [i16],
 ) {
     let (eight, size) = (simd.eight(), (width, height));
-    let sum = match width {
-        4 => load_columns::<_, T, 4>(eight, samples, size, output),
-        8 => load_columns::<_, T, 8>(eight, samples, size, output),
-        32.. if S::LANES == 16 => load_columns::<_, T, 32>(simd, samples, size, output),
-        _ => load_columns::<_, T, 16>(eight, samples, size, output),
+    let sum = match (is_half, width) {
+        (true, 4) => load_squares::<_, 4>(samples, output),
+        (true, 8) => load_squares::<_, 8>(samples, output),
+        // Luma has at most 32 columns.
+        (true, _) => load_squares::<_, 16>(samples, output),
+        (false, 4) => load_columns::<_, T, 4>(eight, samples, size, output),
+        (false, 8) => load_columns::<_, T, 8>(eight, samples, size, output),
+        (false, 32..) if S::LANES == 16 => load_columns::<_, T, 32>(simd, samples, size, output),
+        (false, _) => load_columns::<_, T, 16>(eight, samples, size, output),
     };
     let count = (width * height) as i32;
-    let average = eight.shorts(((8 * sum + count / 2) / count) as i16);
+    let average = eight.shorts(((sum + count / 2) / count) as i16);
     // The smallest areas have 16 samples.
     for values in output.chunks_exact_mut(16) {
         (eight.load_shorts::<_, 16>(values) - average).store::<_, 16>(values);
     }
 }
 
-/// Puts samples into the output in units of 1/8, for `W` columns at a time. Returns their sum in
-/// whole units.
+/// Puts samples into the output in units of 1/8, for `W` columns at a time. Returns the sum of all
+/// of them.
 #[inline(always)]
 fn load_columns<S: Simd, T: Sample, const W: usize>(
     simd: S,
@@ -171,7 +177,30 @@ fn load_columns<S: Simd, T: Sample, const W: usize>(
             }
         }
     }
-    sum.sum()
+    8 * sum.sum()
+}
+
+/// The same for the average of two samples in two rows each. The output has `W` columns.
+#[inline(always)]
+fn load_squares<T: Sample, const W: usize>(
+    (samples, stride): (&[T], usize),
+    output: &mut [i16],
+) -> i32 {
+    let mut sum = 0;
+    for (y, output) in output.as_chunks_mut::<W>().0.iter_mut().enumerate() {
+        let row = |y: usize| samples[y * stride..].as_chunks::<2>().0.first_chunk::<W>();
+        let (Some(upper), Some(lower)) = (row(2 * y), row(2 * y + 1)) else {
+            unreachable!("luma has twice as many rows and columns");
+        };
+        for x in 0..W {
+            let ([a, b], [c, d]) = (upper[x], lower[x]);
+            output[x] = (a.to_i16() + b.to_i16() + c.to_i16() + d.to_i16()) << 1;
+        }
+        for value in output {
+            sum += i32::from(*value);
+        }
+    }
+    sum
 }
 
 #[inline(always)]
@@ -240,20 +269,30 @@ mod tests {
     #[test]
     fn vectors_give_the_same_samples() {
         let mut random = Random::new(1);
-        for bit_depth in [8, 10, 12] {
-            for size in [(4, 4), (4, 16), (8, 4), (16, 8), (32, 32)] {
+        for (bit_depth, is_half) in [(8, false), (10, false), (12, false), (8, true), (12, true)] {
+            for size in [(4, 4), (4, 16), (8, 4), (16, 8), (16, 16), (32, 32)] {
+                if is_half && size.0 == 32 {
+                    continue;
+                }
                 let count = size.0 * size.1;
-                let mut samples = || -> Vec<u16> {
+                let mut samples = |count: usize| -> Vec<u16> {
                     // Some of them have the lowest and the highest possible values.
                     let max = (1 << bit_depth) - 1;
                     let sample = |value: usize| value.saturating_sub(100).min(max) as u16;
                     (0..count).map(|_| sample(random.below(max + 200))).collect()
                 };
-                let (luma, color) = (samples(), samples());
-                let sum: i32 = luma.iter().map(|&sample| 8 * i32::from(sample)).sum();
-                let average = (sum + count as i32 / 2) / count as i32;
-                let changes: Vec<i32> =
-                    luma.iter().map(|&sample| 8 * i32::from(sample) - average).collect();
+                let (luma, color) = (samples(count << (2 * usize::from(is_half))), samples(count));
+                let value = |i: usize| match is_half {
+                    false => 8 * i32::from(luma[i]),
+                    true => {
+                        let first = i / size.0 * size.0 * 4 + i % size.0 * 2;
+                        let places = [first, first + 1, first + 2 * size.0, first + 2 * size.0 + 1];
+                        places.map(|place| 2 * i32::from(luma[place])).iter().sum()
+                    }
+                };
+                let average =
+                    ((0..count).map(value).sum::<i32>() + count as i32 / 2) / count as i32;
+                let changes: Vec<i32> = (0..count).map(|i| value(i) - average).collect();
                 for alpha in [-16, -7, 1, 16] {
                     let change = |(&sample, &change): (&u16, &i32)| {
                         let product = change * i32::from(alpha);
@@ -262,7 +301,7 @@ mod tests {
                     };
                     let expected: Vec<u16> = color.iter().zip(&changes).map(change).collect();
                     let color = (&color[..], alpha, bit_depth);
-                    with_all_vectors!(check(&luma, size, color, &expected));
+                    with_all_vectors!(check((&luma, is_half), size, color, &expected));
                 }
             }
         }
@@ -270,13 +309,14 @@ mod tests {
 
     fn check<S: Simd>(
         simd: S,
-        luma: &[u16],
+        (luma, is_half): (&[u16], bool),
         size: (usize, usize),
         (color, alpha, bit_depth): (&[u16], i8, u8),
         expected: &[u16],
     ) {
-        let mut values = vec![0; luma.len()];
-        find_in_any_width(simd, (luma, size.0), size, &mut values);
+        let mut values = vec![0; color.len()];
+        let stride = size.0 << usize::from(is_half);
+        find_in_any_width(simd, (luma, stride), is_half, size, &mut values);
         let mut output = color.to_vec();
         add_any_width(simd, (&values, size.0), alpha, &mut output, size.0, bit_depth);
         assert_eq!(output, expected, "{size:?} with {alpha} and {bit_depth} bits");

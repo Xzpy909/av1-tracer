@@ -32,10 +32,30 @@ fn rows_of_any_height<S: Simd, const N: usize>(
     numbers: Range<usize>,
     output: &mut [i32],
 ) {
-    match input.height.min(N) {
-        4 => rows::<_, N>(simd.four(), pass, input, numbers, output),
-        8 => rows::<_, N>(simd.eight(), pass, input, numbers, output),
-        _ => rows::<_, N>(simd, pass, input, numbers, output),
+    if uses_four::<S, N>(input.height) {
+        rows::<_, N>(simd.four(), pass, input, numbers, output);
+    } else {
+        rows::<_, N>(simd.eight(), pass, input, numbers, output);
+    }
+}
+
+/// Whether vectors have only 4 numbers for a block with `N` numbers in one direction, and as many as
+/// given here in the other one. Larger vectors than those with 8 would save little time for the few
+/// blocks that need this, and the program would be larger.
+#[inline(always)]
+fn uses_four<S: Simd, const N: usize>(other: usize) -> bool {
+    let has_eight = !S::IS_PORTABLE && !S::Eight::IS_TWICE;
+    !has_eight || N == 4 || (N <= 16 && other == 4)
+}
+
+/// Only the first half of 64 numbers can be other than zero. This can also be so in smaller blocks, but
+/// then it is not worth more code.
+#[inline(always)]
+fn part<const N: usize>() -> usize {
+    if N == 64 {
+        2
+    } else {
+        1
     }
 }
 
@@ -58,9 +78,9 @@ fn rows<S: Simd, const N: usize>(
                 *value = Large(round(value.0 * 2896, 12));
             }
         }
-        pass.kernel.apply::<_, N>(1, &mut values, zero, pass.range);
+        pass.kernel.apply::<_, N>(part::<N>(), &mut values, zero, pass.range);
         for (i, values) in values.chunks_exact(S::LANES).enumerate() {
-            let mut columns = [zero.0; 16];
+            let mut columns = [zero.0; 8];
             let columns = &mut columns[..S::LANES];
             for (column, value) in columns.iter_mut().zip(values) {
                 *column = limit(round(value.0, pass.shift), pass.result_range);
@@ -81,10 +101,10 @@ fn columns_of_any_width<S: Simd, const N: usize>(
     input: &[i32],
     output: &mut Output,
 ) {
-    match output.width {
-        4 => columns::<_, N>(simd.four(), pass, input, output),
-        8 => columns::<_, N>(simd.eight(), pass, input, output),
-        _ => columns::<_, N>(simd, pass, input, output),
+    if uses_four::<S, N>(output.width) {
+        columns::<_, N>(simd.four(), pass, input, output);
+    } else {
+        columns::<_, N>(simd.eight(), pass, input, output);
     }
 }
 
@@ -99,7 +119,7 @@ fn columns<S: Simd, const N: usize>(simd: S, pass: &Pass, input: &[i32], output:
         for (value, row) in values.iter_mut().zip(rows) {
             *value = Large(simd.load_ints(&row[x..]));
         }
-        pass.kernel.apply::<_, N>(1, &mut values, zero, pass.range);
+        pass.kernel.apply::<_, N>(part::<N>(), &mut values, zero, pass.range);
         for (y, value) in values.iter().enumerate() {
             add_row::<S>(round(value.0, pass.shift), output, y * output.stride + x);
         }
@@ -121,7 +141,7 @@ fn add_row<S: Simd>(values: S::Ints, output: &mut Output, start: usize) {
 
 #[inline(always)]
 fn add_to_samples<S: Simd, T: Sample>(values: S::Ints, samples: &mut [T], max: i16) {
-    let mut differences = [0; 16];
+    let mut differences = [0; 8];
     values.store_shorts(&mut differences);
     for (sample, &difference) in samples[..S::LANES].iter_mut().zip(&differences) {
         *sample = T::from_i16(sample.to_i16().saturating_add(difference).clamp(0, max));

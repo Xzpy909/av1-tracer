@@ -4,6 +4,7 @@ use super::rows::Rows;
 use crate::cdf::Cdfs;
 use crate::draw::{DrawRows, Drawing};
 use crate::error::{DecodeError, Result};
+use crate::filter::band_offset;
 use crate::frame::{Ending, Picture, Reference};
 use crate::grid::Grid;
 use crate::header::{FrameHeader, MotionKind, SequenceHeader};
@@ -95,7 +96,7 @@ impl Setup {
         let mut scales = [Scale::NONE; 8];
         let mut global_warps = [None; 8];
         let mut motion_field = None;
-        if !header.frame_type.is_intra() {
+        if header.frame_type.has_references() {
             for (i, &slot) in header.ref_slots.iter().enumerate() {
                 let frame = i + 1;
                 let reference = slots[usize::from(slot)].as_ref();
@@ -122,7 +123,7 @@ impl Setup {
             info.bit_depth,
             info.layout,
             info.color,
-            sequence.superblock_size().ilog2(),
+            (sequence.superblock_size().ilog2(), band_offset(&header)),
             queue,
         );
         let saving_rules = SavingRules::new(&sequence, &header);

@@ -2,18 +2,22 @@
 
 use super::{Block, Tile};
 use crate::block::{mode, BlockInfo};
+use crate::symbol::SymbolDecoder;
+
+/// The number of samples in the largest blocks with palettes
+const AREA: usize = 64 * 64;
 
 /// The palettes of a block, and the index of each sample.
 pub(super) struct Palettes {
     /// Up to eight colors for each plane.
     pub colors: [[u16; 8]; 3],
     /// Indices for luma and for both color planes, in rows of 64.
-    pub indices: [[u8; 64 * 64]; 2],
+    pub indices: [[u8; AREA]; 2],
 }
 
 impl Default for Palettes {
     fn default() -> Self {
-        Palettes { colors: [[0; 8]; 3], indices: [[0; 64 * 64]; 2] }
+        Palettes { colors: [[0; 8]; 3], indices: [[0; AREA]; 2] }
     }
 }
 
@@ -158,46 +162,147 @@ impl Tile<'_> {
                     *visible += 2;
                 }
             }
-            self.read_indices(plane, colors, area[0], area[1]);
+            let map = &mut self.palettes.indices[plane];
+            let modes = &mut self.cdfs.modes;
+            let cdfs = match plane {
+                0 => &mut modes.palette_y_color[colors - 2],
+                _ => &mut modes.palette_uv_color[colors - 2],
+            };
+            let read = match colors {
+                2 => read_indices::<2>,
+                3 => read_indices::<3>,
+                4 => read_indices::<4>,
+                5 => read_indices::<5>,
+                6 => read_indices::<6>,
+                7 => read_indices::<7>,
+                _ => read_indices::<8>,
+            };
+            read(&mut self.symbols, cdfs, area.map(|(_, visible)| visible), map);
+            repeat_last(map, area);
         }
     }
+}
 
-    /// Reads the indices of a plane by diagonals, each from the upper right to the lower left.
-    /// Sizes are given with the part of them that is inside the frame.
-    fn read_indices(
-        &mut self,
-        plane: usize,
-        colors: usize,
-        (width, visible_width): (usize, usize),
-        (height, visible_height): (usize, usize),
-    ) {
-        let map = &mut self.palettes.indices[plane];
-        let modes = &mut self.cdfs.modes;
-        let cdfs = match plane {
-            0 => &mut modes.palette_y_color[colors - 2],
-            _ => &mut modes.palette_uv_color[colors - 2],
-        };
-        map[0] = self.symbols.below(colors as u32) as u8;
-        for diagonal in 1..visible_width + visible_height - 1 {
-            let first = diagonal.min(visible_width - 1);
-            let last = (diagonal + 1).saturating_sub(visible_height);
-            for x in (last..=first).rev() {
-                let y = diagonal - x;
-                let near = NearColors::new(&map[..], 64, x, y);
-                let place = self.symbols.symbol_of(colors, &mut cdfs[near.context]);
-                map[y * 64 + x] = near.color_at(place);
-            }
+/// Reads the color of each sample in an area, by diagonals from the upper right to the lower left.
+/// There are `N` colors, and a row in `cdfs` for each context.
+fn read_indices<const N: usize>(
+    symbols: &mut SymbolDecoder,
+    cdfs: &mut [[u16; 9]; 5],
+    [width, height]: [usize; 2],
+    map: &mut [u8; AREA],
+) {
+    // The compiler keeps a copy in registers.
+    let mut reader = symbols.clone();
+    map[0] = reader.below(N as u32) as u8;
+    for diagonal in 1..width + height - 1 {
+        let rows = (diagonal + 1).saturating_sub(width)..(diagonal + 1).min(height);
+        // The samples in the first row and in the first column have only one other around them.
+        if rows.start == 0 {
+            let order = order_after(map[diagonal - 1]);
+            map[diagonal] = read_color::<N>(&mut reader, cdfs, order);
         }
-        // Samples behind the edge of the frame repeat the last ones.
+        let (first, end) = (rows.start.max(1), rows.end.min(diagonal));
+        // The sample to the left is the one above the next sample.
+        let mut above = usize::from(map[(first * 63 + diagonal - 64) % AREA]);
+        for row in first..end {
+            let place = row * 63 + diagonal;
+            let left = usize::from(map[(place - 1) % AREA]);
+            let corner = usize::from(map[(place - 65) % AREA]);
+            let order = ORDERS[(left | above << 3 | corner << 6) % ORDERS.len()];
+            above = left;
+            map[place % AREA] = if order >> 24 == 4 && reader.is_first::<N>(&mut cdfs[4]) {
+                left as u8
+            } else {
+                read_color::<N>(&mut reader, cdfs, order)
+            };
+        }
+        if rows.end > diagonal {
+            let order = order_after(map[(diagonal - 1) * 64]);
+            map[diagonal * 64] = read_color::<N>(&mut reader, cdfs, order);
+        }
+    }
+    *symbols = reader;
+}
+
+/// Reads the color of a sample, which is stored as its place in a list of all colors.
+#[inline(always)]
+fn read_color<const N: usize>(
+    symbols: &mut SymbolDecoder,
+    cdfs: &mut [[u16; 9]; 5],
+    order: u32,
+) -> u8 {
+    let place = symbols.of_some::<N>(&mut cdfs[(order >> 24) as usize]);
+    (order >> (3 * place)) as u8 % 8
+}
+
+/// Samples behind the edge of the frame repeat the last ones. The area has a width and a height, each
+/// with the part that is inside the frame.
+fn repeat_last(map: &mut [u8; AREA], area: [(usize, usize); 2]) {
+    let [(width, visible_width), (height, visible_height)] = area;
+    if visible_width < width {
         for row in map.chunks_exact_mut(64).take(visible_height) {
             let last = row[visible_width - 1];
             row[visible_width..width].fill(last);
         }
-        for y in visible_height..height {
-            let last = (visible_height - 1) * 64;
-            map.copy_within(last..last + width, y * 64);
-        }
     }
+    for y in visible_height..height {
+        let last = (visible_height - 1) * 64;
+        map.copy_within(last..last + width, y * 64);
+    }
+}
+
+/// The lists of all colors for each combination of the samples to the left, above, and between them,
+/// see [`order_of`]. The index has 3 bits for each of these samples.
+static ORDERS: [u32; 512] = {
+    let mut orders = [0; 512];
+    let mut i = 0;
+    while i < 512 {
+        orders[i] = order_of(i as u32 % 8, i as u32 / 8 % 8, i as u32 / 64);
+        i += 1;
+    }
+    orders
+};
+
+/// The list for a sample that has only one other around it, which has this color
+#[inline(always)]
+fn order_after(color: u8) -> u32 {
+    // It is the same as if all of them have this color, but the context is 0.
+    ORDERS[usize::from(color % 8) * (1 + 8 + 64)] % (1 << 24)
+}
+
+/// A list of all colors by their numbers, with 3 bits for each one. It starts with those of the samples
+/// around, as in [`NearColors`], and the others follow in the order of their numbers. The bits after
+/// the list have the context.
+const fn order_of(left: u32, above: u32, corner: u32) -> u32 {
+    let (near, count, context) = if left == above {
+        if corner == left {
+            ([left, left, left], 1, 4)
+        } else {
+            ([left, corner, corner], 2, 3)
+        }
+    } else if corner == left {
+        ([left, above, above], 2, 2)
+    } else if corner == above {
+        ([above, left, left], 2, 2)
+    } else if left < above {
+        ([left, above, corner], 3, 1)
+    } else {
+        ([above, left, corner], 3, 1)
+    };
+    let (mut order, mut place) = (0, 0);
+    while place < count {
+        order |= near[place] << (3 * place);
+        place += 1;
+    }
+    let mut color = 0;
+    while color < 8 {
+        if color != near[0] && color != near[1] && color != near[2] {
+            order |= color << (3 * place);
+            place += 1;
+        }
+        color += 1;
+    }
+    order | context << 24
 }
 
 /// Puts the colors of two blocks together, in ascending order. The second result is the number of
@@ -268,19 +373,6 @@ impl NearColors {
         // Every larger number that comes first moves it back.
         usize::from(color) + near.iter().filter(|&&near| near > color).count()
     }
-
-    /// The color at a place in the list.
-    #[inline(always)]
-    pub fn color_at(&self, place: usize) -> u8 {
-        let mut near = self.colors;
-        let near = &mut near[..self.count];
-        if place < near.len() {
-            return near[place];
-        }
-        near.sort_unstable();
-        let first = (place - near.len()) as u8;
-        near.iter().fold(first, |color, &near| color + u8::from(near <= color))
-    }
 }
 
 /// How many bits are needed for numbers below `value`.
@@ -331,7 +423,12 @@ mod tests {
                 let (order, context) = sort_colors(&map, x, y);
                 let near = NearColors::new(&map, 2, x, y);
                 assert_eq!(near.context, context, "{map:?} {x} {y}");
-                assert_eq!([0, 1, 2, 3, 4, 5, 6, 7].map(|i| near.color_at(i)), order);
+                let list = match (x, y) {
+                    (1, 1) => ORDERS[usize::from(map[2] | map[1] << 3) | usize::from(map[0]) << 6],
+                    _ => order_after(map[x + 2 * y - 1 - usize::from(y > 0)]),
+                };
+                assert_eq!([0, 1, 2, 3, 4, 5, 6, 7].map(|i| (list >> (3 * i)) as u8 % 8), order);
+                assert_eq!((list >> 24) as usize, context);
                 for (place, color) in order.into_iter().enumerate() {
                     assert_eq!(near.place_of(color), place, "{map:?} {x} {y} {color}");
                 }

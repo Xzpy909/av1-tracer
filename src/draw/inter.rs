@@ -49,27 +49,32 @@ impl<T: Sample> Drawing<T> {
 }
 
 impl<T: Sample> Painter<'_, T> {
+    /// The part of a plane that belongs to a block.
+    fn area(&self, block: &PlannedBlock, plane: usize) -> Area {
+        let (row, column) = block.place();
+        let (shift_x, shift_y) = self.drawing.shifts(plane);
+        let size = if plane > 0 { block.uv_size } else { block.info.size };
+        Area {
+            plane,
+            row: (row >> shift_y) * 4,
+            column: (column >> shift_x) * 4,
+            width: size.width(),
+            height: size.height(),
+            shift_x,
+            shift_y,
+        }
+    }
+
     /// Loads the samples early that a block needs from other frames.
     pub fn load_early(&mut self, block: &PlannedBlock) {
-        let (info, place) = (&block.info, block.place());
+        let info = &block.info;
         let predictions = info.references.into_iter().zip(info.mv);
         for (reference, mv) in predictions.take(1 + usize::from(info.is_compound())) {
             let reference = reference.max(0) as usize;
-            let Some(sources) = &mut self.sources[reference] else { continue };
-            let count = if block.has_chroma { 3 } else { 1 };
-            for (plane, source) in sources[..count].iter_mut().enumerate() {
-                let (shift_x, shift_y) = self.drawing.shifts(plane);
-                let size = if plane > 0 { block.uv_size } else { info.size };
-                let area = Area {
-                    plane,
-                    row: (place.0 >> shift_y) * 4,
-                    column: (place.1 >> shift_x) * 4,
-                    width: size.width(),
-                    height: size.height(),
-                    shift_x,
-                    shift_y,
-                };
-                source.load_early(&area, self.drawing.visible_rows(&area), mv);
+            for plane in 0..if block.has_chroma { 3 } else { 1 } {
+                let area = self.area(block, plane);
+                let Some(sources) = &self.sources[reference] else { continue };
+                sources[plane].load_early(&area, self.drawing.visible_rows(&area), mv);
             }
         }
     }
@@ -93,21 +98,9 @@ impl<T: Sample> Painter<'_, T> {
             _ => None,
         };
         for plane in 0..if block.has_chroma { 3 } else { 1 } {
-            let (shift_x, shift_y) = self.drawing.shifts(plane);
+            let area = self.area(block, plane);
+            let (shift_x, shift_y) = (area.shift_x, area.shift_y);
             let plane_size = if plane > 0 { block.uv_size } else { size };
-            let area = Area {
-                plane,
-                row: (row >> shift_y) * 4,
-                column: (column >> shift_x) * 4,
-                width: plane_size.width(),
-                height: plane_size.height(),
-                shift_x,
-                shift_y,
-            };
-            if block.use_intrabc {
-                self.copy_block(block, &area);
-                continue;
-            }
             if let Some(inter_intra) = block.inter_intra {
                 let position = (area.row / 4, area.column / 4);
                 let size = TxSize::from_log2(plane_size.width_log2(), plane_size.height_log2());
@@ -265,12 +258,18 @@ impl<T: Sample> Painter<'_, T> {
         }
     }
 
-    /// Copies a block from an earlier part of the frame.
-    fn copy_block(&mut self, block: &PlannedBlock, area: &Area) {
+    /// Copies all planes of a block from an earlier part of the frame.
+    pub fn copy_block(&mut self, block: &PlannedBlock) {
+        for plane in 0..if block.has_chroma { 3 } else { 1 } {
+            self.copy_area(block, &self.area(block, plane));
+        }
+    }
+
+    fn copy_area(&mut self, block: &PlannedBlock, area: &Area) {
         let shifts = (area.shift_x, area.shift_y);
         let (place, size) = ((area.row, area.column), (area.width, area.height));
         let source = CopySource::new(place, size, block.info.mv[0], shifts);
-        let first_line = self.drawing.first_line(self.index, shifts.1);
+        let first_line = self.drawing.lines(self.index).start >> shifts.1;
         let picture = &self.drawing.picture;
         let grid = &mut self.planes[area.plane];
         let copy = &mut self.predictions.other;

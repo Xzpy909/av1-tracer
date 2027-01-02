@@ -35,7 +35,8 @@ use av1_tracer::avif::{self, Animation, Pixels};
 let image = avif::decode(&file)?;
 match image.pixels {
     Pixels::U8(samples) => {
-        // `image.channels` samples for each pixel: red, green, blue, and alpha if there is some
+        // `image.channels` samples for each pixel. 1 is gray, 2 are gray and alpha, 3 are red,
+        // green and blue, and 4 are these and alpha.
     }
     Pixels::U16(samples) => {
         // The same for images with 10 or 12 bits, see `image.bit_depth`
@@ -51,6 +52,9 @@ for frame in Animation::open(&file)?.frames() {
 `avif::read_info` gives the size and format without decoding, and `avif::read_exif` and
 `avif::read_xmp` give the metadata. The colors stay as they are in the file. `image.color` and
 `image.icc_profile` tell what they mean.
+
+`avif::decode_with` takes `Options`. `max_pixels` is the largest size to accept. Larger images give
+`DecodeError::TooLarge`, so that programs can tell them from files that are damaged or not supported.
 
 ## Encoding
 
@@ -361,6 +365,37 @@ Windows takes back a large block of memory as soon as nobody uses it, and the en
 them again for the next frame. `av1enc` keeps them with the allocator in `examples/shared/memory.rs`,
 which you can copy into your own program. At speed 9, this saves 6 % of the time if Linux is made to
 handle memory like Windows. It was not measured on Windows itself.
+
+## Smaller programs
+
+Programs that only read pictures can leave out the code that predicts frames from others:
+
+```toml
+[dependencies]
+av1-tracer = { git = "https://github.com/Xzpy909/av1-tracer", default-features = false }
+```
+
+Without the feature `video`, the library still reads AVIF images and key frames, and it encodes as
+before. Frames that need others give `DecodeError::Unsupported`. They are in videos and animations,
+and in the few AVIF images that have several layers.
+
+On x86-64, most of the code is there four times: for AVX-512, AVX2, SSE4.1, and for processors with
+none of them. If your program only has to run on newer processors, tell the compiler, and it leaves out
+what is for older ones. This is a setting in `.cargo/config.toml` of your project:
+
+```toml
+[build]
+rustflags = ["-C", "target-cpu=x86-64-v2"]
+```
+
+This is how much room the library takes in a program that only calls `avif::decode`:
+
+| Settings | Processors | Size |
+| --- | --- | ---: |
+| The usual ones | All with 64 bits | 4.4 MB |
+| Without `video` | All with 64 bits | 3.3 MB |
+| Without `video`, `x86-64-v2` | With SSE4.1, from about 2011 on | 2.7 MB |
+| Without `video`, `x86-64-v3` | With AVX2, most from 2015 on | 2.1 MB |
 
 ## Examples
 

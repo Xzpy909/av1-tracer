@@ -9,6 +9,7 @@
 //! averages. But it does so all over the frame, and in each area in another way. So the changes have
 //! to be larger than the usual ones between an area and those around it.
 
+use super::importance::SIZE;
 use crate::grid::Grid;
 use crate::simd::{dispatch, Rows, Simd};
 use crate::threads::Threads;
@@ -36,13 +37,16 @@ const ABOVE_NOISE: f32 = 25.0;
 /// Noise changes at least so many of the areas. What changes fewer of them is something else.
 const NOISY_PART: f32 = 0.6;
 
-/// Changes a plane that has been cleaned, and gives the samples their usual size. `step` is the size
-/// of the steps between levels, and `largest` is the largest sample.
-pub(super) fn keep_differences(
+/// Changes a plane that has been cleaned, and gives the samples their usual size. `shares` tells how
+/// much of the noise should go in each 16x16 luma samples, and the plane is smaller than luma by
+/// `shifts`. `cleaned_part` is the part of its blocks that have been cleaned. `step` is the size of
+/// the steps between levels, and `largest` is the largest sample.
+pub(super) fn finish(
     original: &Grid<u16>,
     cleaned: &mut Grid<u16>,
-    step: f32,
-    largest: u16,
+    (shares, shifts): (&Grid<f32>, (usize, usize)),
+    cleaned_part: f32,
+    (step, largest): (f32, u16),
     threads: &Threads,
 ) {
     let stride = original.stride();
@@ -52,21 +56,53 @@ pub(super) fn keep_differences(
         let [original, cleaned] = [original, &*cleaned].map(|plane| plane.tail(row * CELL, 0));
         compare(original, cleaned, stride, differences);
     });
-    let changes = choose(differences, step);
+    let changes = choose(differences, step, cleaned_part);
+    let shares = enlarge(shares, (rows, columns), shifts);
     threads.fill_rows(cleaned.data_mut(), stride, 32, |y, samples| {
         // The closest rows of areas, and how much the second one counts
         let (row, place) = (y / CELL, y % CELL);
         let next = if place < CELL / 2 { row.saturating_sub(1) } else { (row + 1).min(rows - 1) };
         let rows = [row, next].map(|row| changes.row(row, 0..columns));
-        change(rows, SHARES[place], f32::from(largest), samples);
+        let (original, shares) = (original.row(y, 0..stride), shares.row(row, 0..columns));
+        change(original, rows, SHARES[place], shares, f32::from(largest), samples);
     });
+}
+
+/// Gives each of the smallest areas in a plane its share. Between the middles of two blocks, the
+/// shares change slowly.
+fn enlarge(
+    shares: &Grid<f32>,
+    (rows, columns): (usize, usize),
+    (shift_x, shift_y): (usize, usize),
+) -> Grid<f32> {
+    let places = |count: usize, shift: usize, blocks: usize| -> Vec<(usize, usize, f32)> {
+        let place = |i: usize| {
+            let place = ((i as f32 + 0.5) * (CELL << shift) as f32 / SIZE as f32 - 0.5).max(0.0);
+            let first = (place as usize).min(blocks - 1);
+            (first, (first + 1).min(blocks - 1), place - first as f32)
+        };
+        (0..count).map(place).collect()
+    };
+    let places =
+        [places(rows, shift_y, shares.rows().end), places(columns, shift_x, shares.columns().end)];
+    let mut output = Grid::new(0..rows, 0..columns, 0.0);
+    for (row, &(above, below, down)) in places[0].iter().enumerate() {
+        let mix = |a: f32, b: f32, part: f32| a + part.min(1.0) * (b - a);
+        let column = |i: usize| mix(shares[(above, i)], shares[(below, i)], down);
+        for (share, &(left, right, across)) in
+            output.row_mut(row, 0..columns).iter_mut().zip(&places[1])
+        {
+            *share = mix(column(left), column(right), across);
+        }
+    }
+    output
 }
 
 /// How much the area next to it counts for each sample of an area.
 const SHARES: [f32; CELL] = [0.375, 0.125, 0.125, 0.375];
 
 /// Decides what comes back in each of the smallest areas, from the average differences there.
-fn choose(differences: Grid<f32>, step: f32) -> Grid<f32> {
+fn choose(differences: Grid<f32>, step: f32, cleaned_part: f32) -> Grid<f32> {
     let mut sizes = vec![differences];
     for i in 1..SIZES {
         sizes.push(halve(&sizes[i - 1]));
@@ -79,12 +115,12 @@ fn choose(differences: Grid<f32>, step: f32) -> Grid<f32> {
             None => Grid::new(differences.rows(), differences.columns(), 0.0),
         };
         // Large blotches of noise are also there in smaller areas, where they look the same all around.
-        usual = usual.max(usual_square(&differences));
+        usual = usual.max(usual_square(&differences, cleaned_part));
         // In a transform of this area, the difference would be as large as a step.
         let limit = (step / (CELL << i) as f32).powi(2) + ABOVE_NOISE * usual;
         for (value, known) in differences.data_mut().iter_mut().zip(known.data()) {
             let rest = *value - known;
-            let square = rest.powi(2) / limit;
+            let square = (rest.powi(2) / limit).powi(2);
             *value = known + rest * (square / (1.0 + square));
         }
         chosen = Some(differences);
@@ -94,7 +130,7 @@ fn choose(differences: Grid<f32>, step: f32) -> Grid<f32> {
 
 /// The median of the squared differences between each area and those around it. Areas that have not
 /// changed at all do not count, like the black bars of films.
-fn usual_square(values: &Grid<f32>) -> f32 {
+fn usual_square(values: &Grid<f32>, cleaned_part: f32) -> f32 {
     let around = double(&halve(values));
     let (rows, columns) = (around.rows(), around.columns());
     let mut squares = Vec::with_capacity(around.data().len());
@@ -103,7 +139,7 @@ fn usual_square(values: &Grid<f32>) -> f32 {
         let changed = pairs.filter(|(&value, _)| value != 0.0);
         squares.extend(changed.map(|(value, around)| (value - around).powi(2)));
     }
-    if squares.len() as f32 <= NOISY_PART * around.data().len() as f32 {
+    if squares.len() as f32 <= NOISY_PART * cleaned_part * around.data().len() as f32 {
         return 0.0;
     }
     let middle = squares.len() / 2;
@@ -149,9 +185,17 @@ dispatch! {
     /// Finds out how much larger the original samples are on average, for a row of areas.
     fn compare(original: &[u16], cleaned: &[u16], stride: usize, output: &mut [f32]) = compare_with;
 
-    /// Adds values to a row of cleaned samples, and rounds them. The values are for areas, from the
-    /// row where the samples are and from the one next to it, which counts by `share`.
-    fn change(values: [&[f32]; 2], share: f32, largest: f32, samples: &mut [u16]) = change_with;
+    /// Adds values to a row of cleaned samples, mixes them with the original ones, and rounds them.
+    /// The values are for areas, from the row where the samples are and from the one next to it,
+    /// which counts by `share`. `shares` tells for each area how much the cleaned samples count.
+    fn change(
+        original: &[u16],
+        values: [&[f32]; 2],
+        share: f32,
+        shares: &[f32],
+        largest: f32,
+        samples: &mut [u16],
+    ) = change_with;
 }
 
 #[inline(always)]
@@ -182,28 +226,34 @@ fn compare_with(
 #[inline(always)]
 fn change_with(
     _: impl Simd,
+    original: &[u16],
     [own, next]: [&[f32]; 2],
     share: f32,
+    shares: &[f32],
     largest: f32,
     samples: &mut [u16],
 ) {
     let last = own.len() - 1;
-    for (i, samples) in samples.chunks_exact_mut(WIDTH).enumerate() {
+    let samples = samples.chunks_exact_mut(WIDTH).zip(original.chunks_exact(WIDTH));
+    for (i, (samples, original)) in samples.enumerate() {
         // The areas next to these are also needed.
         let mut values = [0.0; COUNT + 2];
         for (j, value) in values.iter_mut().enumerate() {
             let column = (i * COUNT + j).saturating_sub(1).min(last);
             *value = own[column] + share * (next[column] - own[column]);
         }
-        let mut changes = [0.0; WIDTH];
+        let (mut changes, mut parts) = ([0.0; WIDTH], [0.0; WIDTH]);
         for j in 0..COUNT {
             for x in 0..CELL {
                 let next = values[if x < CELL / 2 { j } else { j + 2 }];
                 changes[j * CELL + x] = values[j + 1] + SHARES[x] * (next - values[j + 1]);
+                parts[j * CELL + x] = shares[i * COUNT + j];
             }
         }
         for x in 0..WIDTH {
+            let original = f32::from(original[x]);
             let value = f32::from(samples[x]) / f32::from(PRECISION) + changes[x];
+            let value = original + parts[x] * (value - original);
             samples[x] = (value.clamp(0.0, largest) + 0.5) as u16;
         }
     }
@@ -224,7 +274,9 @@ mod tests {
                 *sample = (f32::from(PRECISION) * cleaned(row, column) + 0.5) as u16;
             }
         }
-        keep_differences(original, &mut plane, step, 255, &Threads::new(2));
+        let shares = Grid::new(0..SIDE / SIZE, 0..SIDE / SIZE, 1.0);
+        let (shares, threads) = ((&shares, (0, 0)), &Threads::new(2));
+        finish(original, &mut plane, shares, 1.0, (step, 255), threads);
         plane
     }
 

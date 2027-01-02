@@ -34,12 +34,13 @@ use crate::error::{DecodeError, Result};
 use crate::frame::{Frame, Picture};
 use crate::header::{ChromaLayout, ColorInfo, FrameSize};
 use crate::obu::{read_obu, ObuKind};
+use crate::sample::Sample;
 use crate::threads::in_parallel;
 use boxes::{Colors, Item, Kind, Meta, Property, Reader, Transform};
 use color::Alpha;
 use derived::Budget;
 use gain_map::Facts;
-use raster::{Raster, Sample};
+use raster::Raster;
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -55,7 +56,8 @@ pub use gain_map::{GainMap, GainMapChannel, GainMapOptions};
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Options {
-    /// The largest number of pixels to accept, by default 2^28 (268 megapixels).
+    /// The largest number of pixels to accept, by default 2^28 (268 megapixels). Larger images give
+    /// [`DecodeError::TooLarge`].
     ///
     /// The size is in the header, so a tiny damaged file can ask for a lot of memory.
     pub max_pixels: usize,
@@ -109,8 +111,8 @@ pub struct Image {
     pub width: u32,
     /// The height in pixels.
     pub height: u32,
-    /// 3 for red, green and blue, or 4 if there is transparency (alpha) too. To encode an image, it
-    /// can also be 1 for gray, or 2 for gray and alpha.
+    /// 1 for gray, or 3 for red, green and blue. If there is transparency (alpha), it comes last, so
+    /// this is 2 or 4 then.
     pub channels: u32,
     /// The number of bits per sample.
     pub bit_depth: u32,
@@ -489,7 +491,7 @@ impl<'m, 'a> MainImage<'m, 'a> {
             return Err(DecodeError::Invalid("the image has a wrong number of tiles"));
         }
         if grid.width.saturating_mul(grid.height) > options.max_pixels {
-            return Err(DecodeError::Unsupported("the image is larger than allowed"));
+            return Err(DecodeError::TooLarge);
         }
         if tiles.iter().any(|tile| &tile.kind != b"av01") {
             return Err(DecodeError::Unsupported("tiles that are not AV1 images"));
@@ -679,6 +681,7 @@ fn finish(
     }
 }
 
+#[derive(Clone, Copy, Debug)]
 struct Format {
     bit_depth: u8,
     upsampling: Upsampling,

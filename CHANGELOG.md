@@ -4,6 +4,25 @@
 
 ## Unreleased
 
+- Breaking: gray AVIF images have one channel after decoding, or two with transparency. Before, they
+  had the same value for red, green and blue. `Image::channels` tells which it is
+- Breaking: images and frames that are larger than allowed give `DecodeError::TooLarge`, no longer
+  `DecodeError::Unsupported`
+- AVIF images are decoded 1.1 to 1.6 times as fast on one thread. Light pages of comics gain the most,
+  and are up to 2.8 times as fast on four threads
+- Programs that only read pictures can leave out the feature `video`, and are
+  [smaller](docs/usage.md#smaller-programs) then. With that and other changes, this library takes
+  about half as much room in them
+- Videos lose more of the noise that would cost data again in the next frames. Frames that others depend
+  on are mixed with up to 16 frames before and after them, and with more where nothing moves. At the
+  same quality, videos are about 2 % smaller, and noisy ones 5 to 17 %. Encoding them takes about 3 %
+  longer, and 7 % at speeds 8 and 9
+- Scenes with a fade are about 3 % smaller at the same quality
+- On ARM processors with 64 bits, such as those in newer Macs, decoding videos is about 1.8 times as
+  fast on one thread and 1.4 times on four. Encoding them is 1.7 to 1.9 times as fast
+- Large images with printed dots (screentone) are encoded about twice as fast on four threads, and 1.3
+  times on one. The files stay the same
+
 ## 0.4.0 "Golden" (2027-01-01)
 
 - Videos keep more weak lines in dark areas, like the folds of a black coat. Anime gains the most

@@ -14,6 +14,7 @@ pub(crate) mod neighbors;
 pub(crate) mod palette;
 mod plan;
 pub(crate) mod restoration;
+pub(crate) mod scaling;
 
 use crate::block::{flag, mode, neighbors, BlockInfo, BlockSize, TxSize};
 use crate::cdf::Cdfs;
@@ -35,6 +36,7 @@ pub(crate) use plan::{
     palette_areas, Overlap, Plan, PlannedBlock, PlannedTransform, TransformPart,
 };
 pub(crate) use restoration::{RestorationFilter, RestorationUnit};
+use scaling::Factors;
 use std::ops::Range;
 
 /// What all tiles of a frame have in common.
@@ -155,6 +157,7 @@ pub(crate) struct Tile<'a> {
 
     palettes: Box<Palettes>,
     levels: Box<Levels>,
+    factors: Box<Factors>,
 }
 
 /// The block that is being read.
@@ -238,6 +241,7 @@ impl<'a> Tile<'a> {
             tx_types: Grid::new(0..32, 0..32, TxType::DctDct),
             palettes: Default::default(),
             levels: Default::default(),
+            factors: Default::default(),
             rows,
             columns,
         }
@@ -248,7 +252,7 @@ impl<'a> Tile<'a> {
     pub fn decode(mut self, mut finish_row: impl FnMut(Plan)) -> Result<Box<Cdfs>> {
         let log2 = self.frame.sequence.superblock_size().ilog2() as usize;
         let size = 1 << (log2 - 2);
-        let has_motion = !self.frame.header.frame_type.is_intra();
+        let has_motion = self.frame.header.frame_type.has_references();
         let mut counts = [0; 3];
         for row in self.rows.clone().step_by(size) {
             self.plan = self.queue.plan();
@@ -433,7 +437,7 @@ impl<'a> Tile<'a> {
         let rows = row..(row + height).min(frame_size.mi_rows);
         let columns = column..(column + width).min(frame_size.mi_cols);
         self.keep_block(rows.clone(), columns.clone(), block.info);
-        if !self.frame.header.frame_type.is_intra() {
+        if self.frame.header.frame_type.has_references() {
             // Of very small blocks, only the last one of four counts.
             let rows = rows.start / 2..rows.end / 2;
             let columns = columns.start / 2..columns.end / 2;

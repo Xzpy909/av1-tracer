@@ -5,6 +5,11 @@
   </picture>
 </p>
 
+<p align="center">
+  <a href="https://github.com/Xzpy909/av1-tracer/releases/latest"><img src="assets/buttons/download.svg" alt="Download" height="44"></a>
+  <a href="https://xzpy909.github.io/av1-tracer/"><img src="assets/buttons/website.svg" alt="Visit website" height="44"></a>
+</p>
+
 # av1-tracer
 
 An AV1 video and AVIF image decoder and encoder in pure Rust, with no dependencies. Unsafe code is

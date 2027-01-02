@@ -96,6 +96,7 @@ fn error(a: &Frame, b: &Frame) -> f64 {
 }
 
 #[test]
+#[cfg_attr(not(feature = "video"), ignore = "needs the feature `video`")]
 fn videos_stay_similar() {
     for name in FORMATS {
         for (quantizer, limit) in [(1, 0.7), (50, 7.0), (150, 40.0)] {
@@ -118,6 +119,7 @@ fn videos_stay_similar() {
 
 /// Frames that are predicted from others need less data than those that are not.
 #[test]
+#[cfg_attr(not(feature = "video"), ignore = "needs the feature `video`")]
 fn prediction_between_frames() {
     let frames = decode(video("inter.ivf")).unwrap();
     let size = |key_distance: usize| {
@@ -131,6 +133,7 @@ fn prediction_between_frames() {
 
 /// Higher speeds need more data, although they also lose a bit more.
 #[test]
+#[cfg_attr(not(feature = "video"), ignore = "needs the feature `video`")]
 fn speeds() {
     let frames = &decode(video("inter.ivf")).unwrap();
     let results: Vec<(usize, f64)> = [0, 2, 4, 7, 9]
@@ -149,6 +152,7 @@ fn speeds() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "video"), ignore = "needs the feature `video`")]
 fn any_number_of_threads() {
     let frames = &decode(video("inter.ivf")).unwrap();
     let encode = |threads| {
@@ -189,6 +193,7 @@ fn analyze(frames: &[Frame], settings: &EncoderSettings, bits_per_second: u64) -
 
 /// The size gets close to the bitrate, and does not depend on the number of threads.
 #[test]
+#[cfg_attr(not(feature = "video"), ignore = "needs the feature `video`")]
 fn two_passes_reach_a_bitrate() {
     let frames = scenes();
     let mut settings = EncoderSettings::default();
@@ -229,6 +234,7 @@ fn two_passes_reach_a_bitrate() {
 
 /// Zones start and end exactly at their frames, and do not change the others much.
 #[test]
+#[cfg_attr(not(feature = "video"), ignore = "needs the feature `video`")]
 fn zones_change_the_quality() {
     let frames = scenes();
     let sizes = |zones: &[(usize, usize, ZoneQuality)]| {
@@ -291,6 +297,7 @@ fn hdr10_plus(frames: usize) -> Hdr10Plus {
 /// Metadata is right before the frame that it belongs to, although frames are encoded in another
 /// order. It changes nothing about the frames.
 #[test]
+#[cfg_attr(not(feature = "video"), ignore = "needs the feature `video`")]
 fn metadata_follows_the_frames() {
     let frames = scenes();
     let mut settings = settings(110);
@@ -351,6 +358,7 @@ fn metadata_follows_the_frames() {
 
 /// Threads may still be busy when nobody needs the results any more.
 #[test]
+#[cfg_attr(not(feature = "video"), ignore = "needs the feature `video`")]
 fn encoder_can_stop_early() {
     let frame = &decode(video("inter.ivf")).unwrap()[0];
     let mut settings = EncoderSettings::default();
@@ -424,6 +432,7 @@ fn wrong_input() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "video"), ignore = "needs the feature `video`")]
 fn packets_tell_what_they_contain() {
     let frames = decode(video("inter.ivf")).unwrap();
     // With all 8 of them, those at the start, in the middle and at the end of the group would be the

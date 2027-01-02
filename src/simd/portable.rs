@@ -702,16 +702,27 @@ impl<const L: usize> Bytes for Vector<[i8; 4], L> {
 
     #[inline(always)]
     fn widen(self) -> [Self::Shorts; 2] {
-        let widen = |byte: i8| i16::from(byte as u8);
-        [
-            cut(vector!(|i| [widen(self.0[i][0]), widen(self.0[i][1])])),
-            cut(vector!(|i| [widen(self.0[i][2]), widen(self.0[i][3])])),
-        ]
+        // Two groups of 4 bytes are a half of a part with 128 bits.
+        [0, 2].map(|half| {
+            cut(vector!(|i| {
+                let group = self.0[i / 4 * 4 + half + i % 4 / 2];
+                let j = i % 2 * 2;
+                [i16::from(group[j] as u8), i16::from(group[j + 1] as u8)]
+            }))
+        })
     }
 
     #[inline(always)]
     fn narrow([first, second]: [Self::Shorts; 2]) -> Self {
-        bytes!(|i, j| if j < 2 { first.0[i][j % 2] } else { second.0[i][j % 2] } as i8)
+        bytes!(|i, j| {
+            let values = if i % 4 < 2 { &first } else { &second };
+            values.0[i / 4 * 4 + i % 2 * 2 + j / 2][j % 2] as i8
+        })
+    }
+
+    #[inline(always)]
+    fn narrow_and_clamp(values: [Self::Shorts; 2]) -> Self {
+        Self::narrow(values.map(|values| values.clamp(0, 255)))
     }
 
     #[inline(always)]
@@ -783,7 +794,7 @@ impl<const L: usize> Shorts for Vector<[i16; 2], L> {
 
     #[inline(always)]
     fn store_start<T: Short>(self, output: &mut [T]) {
-        assert!(!T::IS_BYTE && output.len() <= 2 * L);
+        assert!(output.len() <= 2 * L);
         for (output, &number) in output.iter_mut().zip(self.0.as_flattened()) {
             *output = T::from_i16(number);
         }
@@ -1186,9 +1197,21 @@ mod tests {
         };
         let ([a, b, ..], [first, second, ..]) = (rows, vectors);
         assert_eq!(bytes(S::Bytes::narrow(first.widen())), a);
+        for (half, numbers) in first.widen().into_iter().enumerate() {
+            let mut result = [0i16; L];
+            numbers.store_line(&mut result[..L / 2]);
+            let source = |i: usize| i16::from(a[i / 8 * 16 + half * 8 + i % 8]);
+            assert_eq!(result, std::array::from_fn(|i| if i < L / 2 { source(i) } else { 0 }));
+        }
         let sums = first.widen();
         let other = second.widen();
-        let sums = [sums[0] + other[0], sums[1] + other[1]].map(|sum| sum.shift_right_unsigned(1));
+        let differences = [sums[0] - other[0], sums[1] - other[1]];
+        let expected = std::array::from_fn(|i| a[i].saturating_sub(b[i]));
+        assert_eq!(bytes(S::Bytes::narrow_and_clamp(differences)), expected);
+        let sums = [sums[0] + other[0], sums[1] + other[1]];
+        let expected = std::array::from_fn(|i| a[i].saturating_add(b[i]));
+        assert_eq!(bytes(S::Bytes::narrow_and_clamp(sums)), expected);
+        let sums = sums.map(|sum| sum.shift_right_unsigned(1));
         let expected = std::array::from_fn(|i| ((u16::from(a[i]) + u16::from(b[i])) / 2) as u8);
         assert_eq!(bytes(S::Bytes::narrow(sums)), expected);
         for bits in 1..8 {

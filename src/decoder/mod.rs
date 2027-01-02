@@ -141,8 +141,8 @@ impl Decoder {
         self.pool = Arc::new(Pool::new(threads));
     }
 
-    /// Frames with more luma samples than this give an error, and so do packets whose frames have
-    /// more than eight times as many together. The default is 16384 * 16384.
+    /// Frames with more luma samples than this give [`DecodeError::TooLarge`], and so do packets whose
+    /// frames have more than eight times as many together. The default is 16384 * 16384.
     ///
     /// A few bytes are enough to ask for a very large frame, so this keeps damaged files from
     /// using up the memory.
@@ -369,10 +369,15 @@ impl Decoder {
             ParsedHeader::New(header) => *header,
             ParsedHeader::ShowExisting(slot) => return self.show_again(slot, obu.spatial_id),
         };
+        if !header.frame_type.is_intra() && !header.frame_type.has_references() {
+            const REASON: &str =
+                "frames that need others, in a program without the feature `video`";
+            return Err(DecodeError::Unsupported(REASON));
+        }
         // A key frame that is shown later replaces all others at that time.
         self.at_risk = if header.frame_type == FrameType::Key { ALL_SLOTS } else { refresh };
         if header.size.upscaled_width.saturating_mul(header.size.height) > self.max_samples {
-            return Err(DecodeError::Unsupported("the frame is larger than allowed"));
+            return Err(DecodeError::TooLarge);
         }
         let setup = Setup::new(sequence, header, &self.state.references, self.pool.queue())?;
         self.current = Some(Current { setup, spatial_id: obu.spatial_id, places: Vec::new() });
@@ -410,7 +415,7 @@ impl Decoder {
         let (picture, grain) = (reference.picture.clone(), reference.header.film_grain);
         self.shown_samples += samples(&picture);
         if self.shown_samples / 8 > self.max_samples.max(4096) {
-            return Err(DecodeError::Unsupported("so many frames in one packet"));
+            return Err(DecodeError::TooLarge);
         }
         self.shown.push(Shown { picture, grain });
         Ok(())

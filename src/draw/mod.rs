@@ -3,6 +3,8 @@
 //! Each row of superblocks is a task of its own, so several threads can work on a frame. A row
 //! needs very little from the one above: the last line for predicting intra blocks, and the last
 //! few lines for the filters. The rows below can still be missing, because nothing depends on them.
+//!
+//! If blocks can be copied from everywhere above, the rows of a tile are drawn one after the other.
 
 mod blocks;
 mod inter;
@@ -10,10 +12,10 @@ mod inter;
 use crate::filter::cdef::{Region, RegionEnd};
 use crate::filter::deblock::Edges;
 use crate::filter::{self, FilterBuffers, FrameFilters};
-use crate::frame::{Picture, BAND_OFFSET};
+use crate::frame::Picture;
 use crate::grid::Grid;
 use crate::header::{FrameHeader, SequenceHeader};
-use crate::pool::{Queue, Shared};
+use crate::pool::{lock, Queue, Shared};
 use crate::predict::inter::Scale;
 use crate::predict::warp::Warp;
 use crate::sample::Sample;
@@ -21,8 +23,9 @@ use crate::tile::Plan;
 use crate::transform::Coefficients;
 use blocks::Painter;
 use inter::Predictions;
+use std::collections::BTreeMap;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// How many lines above a row of superblocks the filters need, in addition to those that they
 /// change.
@@ -42,6 +45,8 @@ pub(crate) struct Drawing<T> {
     pub filters: FrameFilters,
     /// What each row of superblocks leaves behind for the next one.
     handovers: Vec<Shared<Handover<T>>>,
+    /// The rows of each row of tiles, if they have to be drawn in their order.
+    chains: Vec<Mutex<Chain>>,
     pub picture: Arc<Picture>,
     queue: Arc<Queue>,
 }
@@ -85,6 +90,17 @@ struct Tail<T> {
     region: RegionEnd,
 }
 
+/// Rows of superblocks that need everything above them. Waking up another thread for each one takes
+/// longer than drawing it, so a thread goes on with the next row as long as there is one.
+struct Chain {
+    /// What has been read for the rows that wait.
+    plans: BTreeMap<usize, Vec<Plan>>,
+    /// The number of the next row.
+    next: usize,
+    /// Whether a thread draws one.
+    is_busy: bool,
+}
+
 /// Lets the others know if a thread panics, so that they do not wait forever.
 struct FailureGuard<'a, T>(&'a Drawing<T>, usize);
 
@@ -108,9 +124,9 @@ impl<T: Sample> DrawRows for Drawing<T> {
     fn add_row(self: Arc<Self>, row: usize, plans: Vec<Plan>) {
         self.filters.add_units(plans.iter().flat_map(|plan| &plan.restoration));
         let queue = self.queue.clone();
-        queue.add(Box::new(move |scratch| {
-            self.draw_row(row, &plans, T::memory(scratch));
-            self.queue.keep_plans(plans, self.handovers.len());
+        queue.add(Box::new(move |scratch| match self.header.intrabc {
+            true => self.draw_in_order(row, plans, T::memory(scratch)),
+            false => self.draw_row(row, plans, T::memory(scratch)),
         }));
     }
 }
@@ -125,7 +141,14 @@ impl<T: Sample> Drawing<T> {
         picture: Arc<Picture>,
         queue: Arc<Queue>,
     ) -> Self {
+        let starts =
+            &header.tiles.row_starts[..if header.intrabc { header.tiles.rows() } else { 0 }];
+        let chains = starts.iter().map(|start| {
+            let next = start * 4 / sequence.superblock_size();
+            Mutex::new(Chain { plans: BTreeMap::new(), next, is_busy: false })
+        });
         Drawing {
+            chains: chains.collect(),
             filters: FrameFilters::new(&sequence, &header),
             handovers: (0..picture.band_count()).map(|_| Shared::default()).collect(),
             sequence,
@@ -150,13 +173,8 @@ impl<T: Sample> Drawing<T> {
     }
 
     /// How many lines above the row belong to its band, or are needed for the filters.
-    fn lines_above(shift_y: usize) -> usize {
-        (BAND_OFFSET >> shift_y) + CONTEXT
-    }
-
-    /// The first line of a plane that the buffer for a row has.
-    fn first_line(&self, row: usize, shift_y: usize) -> usize {
-        (self.lines(row).start >> shift_y).saturating_sub(Self::lines_above(shift_y))
+    fn lines_above(&self, shift_y: usize) -> usize {
+        (self.picture.band_offset() >> shift_y) + CONTEXT
     }
 
     /// The part of a plane's width that has blocks.
@@ -164,7 +182,28 @@ impl<T: Sample> Drawing<T> {
         (self.header.size.mi_cols * 4) >> self.shifts(plane).0
     }
 
-    fn draw_row(&self, row: usize, plans: &[Plan], memory: &mut Memory<T>) {
+    /// Draws a row as soon as all others above it in its tiles are done. If another thread is at
+    /// work on these, it will also draw this one.
+    fn draw_in_order(&self, row: usize, plans: Vec<Plan>, memory: &mut Memory<T>) {
+        let start = self.lines(row).start / 4;
+        let tile = self.header.tiles.row_starts.partition_point(|&first| first <= start) - 1;
+        let mut chain = lock(&self.chains[tile]);
+        chain.plans.insert(row, plans);
+        if std::mem::replace(&mut chain.is_busy, true) {
+            return;
+        }
+        loop {
+            let next = chain.next;
+            let Some(plans) = chain.plans.remove(&next) else { break };
+            drop(chain);
+            self.draw_row(next, plans, memory);
+            chain = lock(&self.chains[tile]);
+            chain.next += 1;
+        }
+        chain.is_busy = false;
+    }
+
+    fn draw_row(&self, row: usize, plans: Vec<Plan>, memory: &mut Memory<T>) {
         let _guard = FailureGuard(self, row);
         let Memory { planes, predictions, coefficients, edges, region, filters } = memory;
         self.make_room(row, planes);
@@ -173,29 +212,27 @@ impl<T: Sample> Drawing<T> {
         let (deblock, header) = (&self.filters.deblock, &self.header);
         deblock.start(edges, rows.clone(), columns);
         region.start(rows.clone(), columns);
-        // Copied blocks need everything above, and there are no filters in such frames.
-        let has_tail = row == 0 || header.intrabc;
-        if row > 0 && has_tail {
-            self.take_tail(row, planes, edges, region);
-        }
 
         let marks = (&mut *edges, &mut *region);
-        let mut painter =
-            Painter::new(self, row, planes, predictions, coefficients, marks, has_tail);
+        let mut painter = Painter::new(self, row, planes, predictions, coefficients, marks);
         plans.iter().for_each(|plan| painter.draw(plan));
 
         deblock.smooth_vertical_edges(edges, header, planes, rows.clone());
         deblock.smooth_horizontal_edges(edges, header, planes, rows.start + 1..rows.end);
-        if row + 1 < self.handovers.len() {
-            self.hand_over_tail(row, planes, edges, region);
-        }
-        if !has_tail {
-            self.take_tail(row, planes, edges, region);
-            deblock.smooth_horizontal_edges(edges, header, planes, rows.start..rows.start + 1);
+        // Without filters, the bands are the rows of superblocks.
+        if self.picture.band_offset() > 0 {
+            if row + 1 < self.handovers.len() {
+                self.hand_over_tail(row, planes, edges, region);
+            }
+            if row > 0 {
+                self.take_tail(row, planes, edges, region);
+                deblock.smooth_horizontal_edges(edges, header, planes, rows.start..rows.start + 1);
+            }
         }
         let mut band = self.picture.fill(row);
         filter::finish_band(self, region, row, planes, &mut band.planes(), filters);
         self.picture.finish(band);
+        self.queue.keep_plans(plans, self.handovers.len());
     }
 
     /// Prepares the planes for a row.
@@ -205,7 +242,7 @@ impl<T: Sample> Drawing<T> {
         planes.truncate(count);
         for plane in 0..count {
             let (shift_x, shift_y) = self.shifts(plane);
-            let above = Self::lines_above(shift_y);
+            let above = self.lines_above(shift_y);
             let height = above + (size >> shift_y) + CONTEXT;
             // Blocks can reach behind the edge of the frame.
             let width = (self.header.size.mi_cols * 4).next_multiple_of(128) >> shift_x;
@@ -224,7 +261,8 @@ impl<T: Sample> Drawing<T> {
     /// other threads, nobody needs it before it is complete.
     fn hand_over_line(&self, row: usize, planes: &[Grid<T>], end: usize) {
         let (is_last, columns) = (row + 1 == self.handovers.len(), self.header.size.mi_cols);
-        if is_last || end < columns && self.queue.threads() == 1 {
+        let is_alone = self.queue.threads() == 1 || self.header.intrabc;
+        if is_last || end < columns && is_alone {
             return;
         }
         let end = end.min(columns);
@@ -264,7 +302,7 @@ impl<T: Sample> Drawing<T> {
             let shift_y = self.shifts(plane).1;
             let end = self.lines(row).end >> shift_y;
             let width = self.coded_width(plane);
-            let lines = end - Self::lines_above(shift_y)..end;
+            let lines = end - self.lines_above(shift_y)..end;
             let mut tail = Vec::with_capacity(lines.len() * width);
             lines.for_each(|y| tail.extend_from_slice(samples.row(y, 0..width)));
             tail
@@ -289,7 +327,7 @@ impl<T: Sample> Drawing<T> {
         });
         for (plane, (samples, tail)) in planes.iter_mut().zip(&tail.lines).enumerate() {
             let shift_y = self.shifts(plane).1;
-            let start = self.first_line(row, shift_y);
+            let start = (self.lines(row).start >> shift_y) - self.lines_above(shift_y);
             let width = self.coded_width(plane);
             for (y, line) in tail.chunks_exact(width).enumerate() {
                 samples.row_mut(start + y, 0..width).copy_from_slice(line);
