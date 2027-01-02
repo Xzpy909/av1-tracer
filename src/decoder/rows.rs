@@ -64,7 +64,7 @@ impl Rows {
         let plans = &mut state.plans[rows.start / self.size];
         let place = plans.partition_point(|other| other.columns.start < plan.columns.start);
         plans.insert(place, plan);
-        if plans.len() == header.tiles.columns() && !header.frame_type.is_intra() {
+        if plans.len() == header.tiles.columns() && header.frame_type.has_references() {
             // Other threads may already be waiting for the motion.
             let motion: Vec<_> = plans.iter().map(|plan| &plan.motion).collect();
             self.setup.frame.motion.add_rows(&motion, rows.start / 2..rows.end / 2);

@@ -54,6 +54,7 @@ fn cut_off_packets() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "video"), ignore = "needs the feature `video`")]
 fn missing_key_frame() {
     let packets = packets(video("inter.ivf"));
     // The later packets do not have the sequence header.

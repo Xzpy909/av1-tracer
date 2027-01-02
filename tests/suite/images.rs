@@ -108,6 +108,7 @@ fn grid_with_transforms() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "video"), ignore = "needs the feature `video`")]
 fn animation() {
     let animation = Animation::open(ANIMATION).unwrap();
     assert_eq!((animation.width(), animation.height()), (64, 48));

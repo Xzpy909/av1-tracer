@@ -76,10 +76,10 @@ fn decode_segment(coded: u8, predicted: u8, count: u8) -> Option<u8> {
 impl Tile<'_> {
     /// Reads everything about a block except for palettes, transform sizes and coefficients.
     pub(super) fn read_mode_info(&mut self, block: &mut Block) -> Result<()> {
-        if self.frame.header.frame_type.is_intra() {
-            self.read_intra_frame_mode_info(block)
-        } else {
+        if self.frame.header.frame_type.has_references() {
             self.read_inter_frame_mode_info(block)
+        } else {
+            self.read_intra_frame_mode_info(block)
         }
     }
 

@@ -95,7 +95,7 @@ impl Setup {
         let mut scales = [Scale::NONE; 8];
         let mut global_warps = [None; 8];
         let mut motion_field = None;
-        if !header.frame_type.is_intra() {
+        if header.frame_type.has_references() {
             for (i, &slot) in header.ref_slots.iter().enumerate() {
                 let frame = i + 1;
                 let reference = slots[usize::from(slot)].as_ref();

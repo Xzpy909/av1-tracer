@@ -9,6 +9,9 @@ pixel with dav1d. It needs an `ffmpeg` with libdav1d, libaom and SVT-AV1. Both a
 own encoder and the decoders get the same frames. GitHub runs all of them on x86-64 and on ARM,
 because both have vector instructions of their own.
 
+`cargo test --no-default-features --test suite` tests the decoder without the feature `video`. It leaves
+out the tests that need it.
+
 ## Versions
 
 The number and the codename are in `Cargo.toml`. The library and all programs share them. Programs show

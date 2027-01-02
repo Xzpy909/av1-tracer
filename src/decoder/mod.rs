@@ -369,6 +369,11 @@ impl Decoder {
             ParsedHeader::New(header) => *header,
             ParsedHeader::ShowExisting(slot) => return self.show_again(slot, obu.spatial_id),
         };
+        if !header.frame_type.is_intra() && !header.frame_type.has_references() {
+            const REASON: &str =
+                "frames that need others, in a program without the feature `video`";
+            return Err(DecodeError::Unsupported(REASON));
+        }
         // A key frame that is shown later replaces all others at that time.
         self.at_risk = if header.frame_type == FrameType::Key { ALL_SLOTS } else { refresh };
         if header.size.upscaled_width.saturating_mul(header.size.height) > self.max_samples {

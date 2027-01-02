@@ -366,6 +366,19 @@ them again for the next frame. `av1enc` keeps them with the allocator in `exampl
 which you can copy into your own program. At speed 9, this saves 6 % of the time if Linux is made to
 handle memory like Windows. It was not measured on Windows itself.
 
+## Smaller programs
+
+Programs that only read pictures can leave out the code that predicts frames from others:
+
+```toml
+[dependencies]
+av1-tracer = { git = "https://github.com/Xzpy909/av1-tracer", default-features = false }
+```
+
+Without the feature `video`, the library still reads AVIF images and key frames, and it encodes as
+before. Frames that need others give `DecodeError::Unsupported`. They are in videos and animations,
+and in the few AVIF images that have several layers.
+
 ## Examples
 
 The first one writes the frames of a video as raw samples, one plane after the other. The second

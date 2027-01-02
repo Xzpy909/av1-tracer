@@ -32,6 +32,9 @@
 //! packet.
 //!
 //! [`Encoder`] turns frames into packets, and [`IvfWriter`] puts these into a file.
+//!
+//! Programs that only read pictures can leave out the feature `video`, which is there by default. This
+//! makes them smaller, but frames that are predicted from others are not supported then.
 
 pub mod avif;
 mod bits;

@@ -99,10 +99,12 @@ impl<'a, T: Sample> Painter<'a, T> {
         let mut unmarked = 0;
         let (deblock, header) = (&self.drawing.filters.deblock, &self.drawing.header);
         let mut changes = [0; 4];
+        let has_references = header.frame_type.has_references();
         self.region.add_choices(&plan.cdef);
         for (i, block) in plan.blocks.iter().enumerate() {
-            if let Some(next) = plan.blocks.get(i + 1).filter(|next| next.info.has(flag::INTER)) {
-                self.load_early(next);
+            if has_references {
+                let next = plan.blocks.get(i + 1).filter(|next| next.info.has(flag::INTER));
+                next.into_iter().for_each(|next| self.load_early(next));
             }
             let (row, column) = block.place();
             let superblock = (row & !(size - 1), column & !(size - 1));
@@ -135,9 +137,11 @@ impl<'a, T: Sample> Painter<'a, T> {
                 plan.blocks[unmarked..i].iter().for_each(|block| self.mark_known(block));
                 unmarked = if is_inter { i } else { i + 1 };
             }
-            if is_inter {
+            if is_inter && has_references {
                 let overlaps = take(&mut overlaps, usize::from(block.overlaps));
                 self.predict_inter(&plan.blocks[..=i], overlaps, &mut warp_samples);
+            } else if is_inter {
+                self.copy_block(block);
             }
             let mut palettes = None;
             if block.info.palette_sizes() != [0; 2] {

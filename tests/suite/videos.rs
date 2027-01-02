@@ -68,6 +68,7 @@ pub fn checksum(frames: &[Frame]) -> u64 {
 
 /// The threads change nothing about the samples, even if a frame outlives the decoder.
 #[test]
+#[cfg_attr(not(feature = "video"), ignore = "needs the feature `video`")]
 fn any_number_of_threads() {
     for (name, data, expected) in VIDEOS {
         for threads in [1, 2, 7] {
@@ -84,6 +85,7 @@ fn any_number_of_threads() {
 
 /// With a delay, each call gives the frames of an earlier packet.
 #[test]
+#[cfg_attr(not(feature = "video"), ignore = "needs the feature `video`")]
 fn any_delay() {
     for (name, data, expected) in VIDEOS {
         let packets = packets(data);
