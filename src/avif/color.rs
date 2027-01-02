@@ -312,7 +312,7 @@ impl Converter {
 
     /// Fills some rows of the image. `first` is the number of the first one. `row` gives the rows of the
     /// planes.
-    fn fill_rows<'o, P: Sample, T: Sample>(
+    fn fill_rows<P: Sample, T: Sample>(
         &self,
         first: usize,
         row: FindRow<P>,

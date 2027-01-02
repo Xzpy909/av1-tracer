@@ -6,6 +6,27 @@
 #include <time.h>
 #include "dav1d/dav1d.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/resource.h>
+#endif
+
+/* The time that all threads have spent so far in ms, in the system and in total. */
+static void processor(double *times) {
+#ifdef _WIN32
+    FILETIME start, end, system, user;
+    GetProcessTimes(GetCurrentProcess(), &start, &end, &system, &user);
+    times[0] = (((unsigned long long)system.dwHighDateTime << 32) + system.dwLowDateTime) / 1e4;
+    times[1] = times[0] + (((unsigned long long)user.dwHighDateTime << 32) + user.dwLowDateTime) / 1e4;
+#else
+    struct rusage usage;
+    getrusage(RUSAGE_SELF, &usage);
+    times[0] = usage.ru_stime.tv_sec * 1000.0 + usage.ru_stime.tv_usec / 1000.0;
+    times[1] = times[0] + usage.ru_utime.tv_sec * 1000.0 + usage.ru_utime.tv_usec / 1000.0;
+#endif
+}
+
 static double now(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -28,6 +49,8 @@ int main(int count, char **arguments) {
         if (length < 44 + size) return 1;
         double *times = malloc(rounds * sizeof *times);
         unsigned long sum = 0;
+        double before[2], after[2];
+        processor(before);
         for (int round = 0; round < rounds; round++) {
             double start = now();
             Dav1dSettings settings;
@@ -48,9 +71,11 @@ int main(int count, char **arguments) {
             dav1d_close(&context);
             times[round] = now() - start;
         }
+        processor(after);
         qsort(times, rounds, sizeof *times, compare);
         const char *name = strrchr(arguments[i], '/');
-        printf("%-16s %d threads %7.2f %7.2f  (%lu)\n", name ? name + 1 : arguments[i], threads, times[0], times[rounds / 2], sum);
+        printf("%-20s %d threads:  dav1d %7.2f %7.2f (all %6.1f, system %5.1f)  (%lu)\n", name ? name + 1 : arguments[i],
+            threads, times[0], times[rounds / 2], (after[1] - before[1]) / rounds, (after[0] - before[0]) / rounds, sum);
         free(times);
     }
 }

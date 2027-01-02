@@ -35,18 +35,66 @@ jobs:
       - run: powershell -Command "Get-CimInstance Win32_Processor | Select-Object Name,NumberOfCores,NumberOfLogicalProcessors,MaxClockSpeed"
       - name: Make files
         run: |
-          ./photo.exe 6000 4000 80 9 p24
           ./photo.exe 8688 5792 80 9 p50
           cp .github/pages/*.avif .
           python -I .github/pages/avif2ivf.py light-420.avif full-420.avif
           ls -la *.avif *.ivf
       - name: Times
         run: |
-          for turn in 1 2; do for threads in 1 4 8; do
-            ./keep.exe 7 $threads p24.avif
-            ./keep.exe 7 $threads p50.avif
-            ./pagec.exe 9 $threads p24.ivf p50.ivf
-            ./keep.exe 31 $threads light-420.avif
+          for turn in 1 2; do for threads in 1 2 3 4; do
+            ./keep.exe 9 $threads p50.avif
+            ./pagec.exe 9 $threads p50.ivf
             ./keep.exe 31 $threads full-420.avif
-            ./pagec.exe 31 $threads light-420.ivf full-420.ivf
+            ./pagec.exe 31 $threads full-420.ivf
+          done; done
+          echo "only on two logical processors: of the same core, then of different ones"
+          for turn in 1 2; do for mask in 3 5; do
+            echo "mask $mask"
+            cmd //c "start /b /wait /affinity $mask keep.exe 9 2 p50.avif"
+            cmd //c "start /b /wait /affinity $mask pagec.exe 9 2 p50.ivf"
+          done; done
+
+  # The same on Linux, which often gets the same kind of processor.
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_RELEASE_LTO: false
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: |
+          cp .github/pages/{keep,photo}.rs examples/
+          cargo build --release --example keep --example photo
+          cp target/release/examples/{keep,photo} .
+      - name: Build dav1d
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends meson ninja-build nasm > /dev/null
+          for address in https://code.videolan.org/videolan/dav1d.git https://github.com/videolan/dav1d.git; do
+            git clone -q --depth 1 -b 1.6.0 $address ../dav1d && break
+          done
+          meson setup ../dav1d/build ../dav1d --buildtype release --default-library static -Denable_tools=false -Denable_tests=false > /dev/null
+          ninja -C ../dav1d/build > /dev/null
+          gcc -O2 .github/pages/page_c.c -o pagec -I../dav1d/include -I../dav1d/build/include -I../dav1d/build/include/dav1d ../dav1d/build/src/libdav1d.a -lpthread -ldl -lm
+      - run: lscpu
+      - name: Make files
+        run: |
+          ./photo 8688 5792 80 9 p50
+          cp .github/pages/*.avif .
+          python3 -I .github/pages/avif2ivf.py light-420.avif full-420.avif
+          ls -la *.avif *.ivf
+      - name: Times
+        run: |
+          for turn in 1 2; do for threads in 1 2 3 4; do
+            ./keep 9 $threads p50.avif
+            ./pagec 9 $threads p50.ivf
+            ./keep 31 $threads full-420.avif
+            ./pagec 31 $threads full-420.ivf
+          done; done
+          echo "only on two logical processors: of the same core, then of different ones"
+          for turn in 1 2; do for list in 0,1 0,2; do
+            echo "processors $list"
+            taskset -c $list ./keep 9 2 p50.avif
+            taskset -c $list ./pagec 9 2 p50.ivf
           done; done
