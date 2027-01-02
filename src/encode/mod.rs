@@ -1233,7 +1233,14 @@ pub(crate) mod tests {
             encode_frame(&original, &sequence, header, sources, &quality, speed, threads);
         data.extend(encoded);
         let decoded = Decoder::new().decode(&data).unwrap();
-        assert_same(&Frame { picture: expected.picture }, &decoded[0], &name);
+        let expected = Frame { picture: expected.picture };
+        assert_same(&expected, &decoded[0], &name);
+        if tools == Tools::Copies {
+            // Blocks copy from the samples that something else takes.
+            for threads in [1, 3] {
+                check_taker(&data, &expected, threads, &name);
+            }
+        }
         data.len()
     }
 
@@ -1537,13 +1544,40 @@ pub(crate) mod tests {
     struct Collector(Mutex<Vec<(usize, Vec<Grid<u16>>)>>);
 
     impl<T: Sample> Taker<T> for Collector {
-        fn take(&self, band: usize, planes: &[Grid<T>]) {
+        fn take(&self, band: usize, planes: &[Grid<T, &[T]>]) {
             let planes = planes.iter().map(|plane| {
                 let samples = plane.data().iter().map(|sample| sample.to_u16()).collect();
                 Grid::from_data(plane.rows(), plane.columns(), samples)
             });
             self.0.lock().unwrap().push((band, planes.collect()));
         }
+    }
+
+    /// Lets something else take the samples of an image, and compares them with those of a frame.
+    fn check_taker(data: &[u8], expected: &Frame, threads: usize, name: &str) {
+        let collector = Arc::new(Collector::default());
+        let taker = collector.clone();
+        let mut decoder = Decoder::new();
+        decoder.set_threads(threads);
+        decoder.set_taker(Some(Box::new(move |picture| match picture.bit_depth {
+            8 => Some(AnyTaker::Bytes(taker.clone())),
+            _ => Some(AnyTaker::Shorts(taker.clone())),
+        })));
+        let decoded = decoder.decode(data).unwrap().remove(0);
+        let count = decoded.picture.band_count();
+        let all = || collector.0.lock().unwrap();
+        decoded.picture.wait_until(|| all().len() == count);
+        let mut found = vec![0; expected.planes().len()];
+        for (_, planes) in &*all() {
+            for ((plane, samples), found) in expected.planes().zip(planes).zip(&mut found) {
+                for y in samples.rows().start..samples.rows().end.min(plane.height()) {
+                    let row: Vec<u16> = plane.rows().nth(y).unwrap().to_vec();
+                    assert!(samples.row(y, 0..row.len()) == row, "{name}: taken line {y}");
+                    *found += 1;
+                }
+            }
+        }
+        assert!(expected.planes().map(|plane| plane.height()).eq(found), "{name}");
     }
 
     #[test]
@@ -1627,29 +1661,7 @@ pub(crate) mod tests {
                 decoder.set_threads(threads);
                 assert_same(&expected, &decoder.decode(&data).unwrap()[0], &name);
 
-                let collector = Arc::new(Collector::default());
-                let taker = collector.clone();
-                let mut decoder = Decoder::new();
-                decoder.set_threads(threads);
-                decoder.set_taker(Some(Box::new(move |picture| match picture.bit_depth {
-                    8 => Some(AnyTaker::Bytes(taker.clone())),
-                    _ => Some(AnyTaker::Shorts(taker.clone())),
-                })));
-                let decoded = decoder.decode(&data).unwrap().remove(0);
-                let count = decoded.picture.band_count();
-                let all = || collector.0.lock().unwrap();
-                decoded.picture.wait_until(|| all().len() == count);
-                let mut found = vec![0; expected.planes().len()];
-                for (_, planes) in &*all() {
-                    for ((plane, samples), found) in expected.planes().zip(planes).zip(&mut found) {
-                        for y in samples.rows().start..samples.rows().end.min(plane.height()) {
-                            let row: Vec<u16> = plane.rows().nth(y).unwrap().to_vec();
-                            assert!(samples.row(y, 0..row.len()) == row, "{name}: taken line {y}");
-                            *found += 1;
-                        }
-                    }
-                }
-                assert!(expected.planes().map(|plane| plane.height()).eq(found), "{name}");
+                check_taker(&data, &expected, threads, &name);
             }
         }
     }

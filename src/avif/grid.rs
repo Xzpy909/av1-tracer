@@ -290,7 +290,7 @@ impl Assembly {
             output.reuse(whole.band_rows(band, shift_y), columns, T::default());
             self.copy_tiles(whole, plane, rows, &mut output.view_mut());
         }
-        taker.take(band, memory);
+        taker.take(band, &memory.iter().map(Samples::view).collect::<Vec<_>>());
     }
 
     /// Copies the samples of a plane from some rows of tiles.
@@ -397,7 +397,7 @@ mod tests {
     struct Collector(Mutex<Vec<Rows>>);
 
     impl<T: Sample> Taker<T> for Collector {
-        fn take(&self, _: usize, planes: &[Samples<T>]) {
+        fn take(&self, _: usize, planes: &[crate::grid::Grid<T, &[T]>]) {
             let mut rows = self.0.lock().unwrap();
             rows.resize(planes.len(), Vec::new());
             for (rows, plane) in rows.iter_mut().zip(planes) {

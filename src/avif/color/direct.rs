@@ -172,7 +172,7 @@ fn split_at_borders(bands: &[Range<usize>]) -> Vec<Range<usize>> {
 }
 
 impl<P: Sample, T: Sample> Taker<P> for Direct<T> {
-    fn take(&self, band: usize, planes: &[Grid<P>]) {
+    fn take(&self, band: usize, planes: &[Grid<P, &[P]>]) {
         let Converter { width, chroma_size, .. } = self.converter;
         let width = |plane: usize| if plane == 0 { width } else { chroma_size.0 };
         let row = |plane: usize, y: usize| planes[plane].row(y, 0..width(plane));
@@ -259,7 +259,7 @@ mod tests {
                 scope.spawn(move || {
                     for (band, planes) in bands {
                         assert!(!direct.is_finished());
-                        direct.take(*band, planes);
+                        direct.take(*band, &planes.iter().map(Grid::view).collect::<Vec<_>>());
                     }
                 });
             }

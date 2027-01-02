@@ -134,7 +134,7 @@ impl Setup {
             }
         }
         let info = &sequence.info;
-        let picture = Picture::new(
+        let mut picture = Picture::new(
             header.size,
             info.bit_depth,
             info.layout,
@@ -143,6 +143,10 @@ impl Setup {
             queue,
             taker,
         );
+        if header.intrabc {
+            // Later blocks copy parts of it.
+            picture.keep(queue);
+        }
         let saving_rules = SavingRules::new(&sequence, &header);
         let frame = Arc::new(Reference {
             motion: Arc::new(FrameMotion::new(&header, Some(queue.clone()))),
