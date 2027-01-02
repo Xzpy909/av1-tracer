@@ -4,6 +4,7 @@
 
 use crate::grid::{Grid, GridMut};
 use crate::sample::Sample;
+use crate::simd::load_address_early;
 use std::cell::UnsafeCell;
 use std::mem::{ManuallyDrop, MaybeUninit};
 use std::ops::Range;
@@ -27,6 +28,20 @@ impl<T: Sample> SharedSamples<T> {
 
     pub fn len(&self) -> usize {
         self.samples.len()
+    }
+
+    /// Gives the samples to a single owner.
+    ///
+    /// # Safety
+    ///
+    /// All of them have to be there.
+    unsafe fn into_vec(self) -> Vec<T> {
+        let mut samples = ManuallyDrop::new(self.samples);
+        // SAFETY: The types have the same layout, and the caller makes sure that there are samples.
+        // Nobody else has a reference to them, because this function owns them.
+        unsafe {
+            Vec::from_raw_parts(samples.as_mut_ptr().cast(), samples.len(), samples.capacity())
+        }
     }
 }
 
@@ -138,13 +153,9 @@ impl<T: Sample> Canvas<T> {
     /// If some bands are not finished.
     pub fn into_first_plane(self) -> Vec<T> {
         assert!(self.is_complete());
-        let first = self.planes.into_iter().next();
-        let mut samples = ManuallyDrop::new(first.expect("there is a plane").samples.samples);
-        // SAFETY: The types have the same layout. All bands are finished, so they have samples, and
-        // nobody has a reference to them, because this function owns them.
-        unsafe {
-            Vec::from_raw_parts(samples.as_mut_ptr().cast(), samples.len(), samples.capacity())
-        }
+        let first = self.planes.into_iter().next().expect("there is a plane");
+        // SAFETY: All bands are finished, so they have samples.
+        unsafe { first.samples.into_vec() }
     }
 
     /// Whether all bands are finished.
@@ -198,6 +209,14 @@ impl<'a, T: Sample> NewSamples<'a, T> {
         self.0 = rest;
         Some(clear(next))
     }
+
+    /// Rows with so many samples each, as long as there are enough.
+    pub fn rows<'s>(
+        &'s mut self,
+        length: usize,
+    ) -> impl Iterator<Item = &'a mut [T]> + use<'s, 'a, T> {
+        std::iter::from_fn(move || self.next(length))
+    }
 }
 
 /// A band that is being filled.
@@ -227,6 +246,84 @@ impl<T: Sample> Band<'_, T> {
     /// Lets everyone read the band.
     pub fn finish(self) {
         self.canvas.states[self.band].store(FINISHED, Ordering::Release);
+    }
+}
+
+/// New memory for a picture that is divided into stripes, which go from top to bottom. Each one is filled
+/// once, by a single thread.
+pub(crate) struct Stripes<T> {
+    samples: SharedSamples<T>,
+    width: usize,
+    /// The first column of each stripe, and the end of the last one.
+    starts: Vec<usize>,
+    /// The same as for [`Canvas`].
+    states: Vec<AtomicU8>,
+}
+
+// SAFETY: Threads only get at the samples with `make`. The state of a stripe makes sure that there is
+// just one mutable reference to its samples.
+unsafe impl<T: Sample> Sync for Stripes<T> {}
+
+/// How many rows ahead the memory is loaded.
+const AHEAD: usize = 8;
+
+impl<T: Sample> Stripes<T> {
+    /// `stripes` are the columns of each one. They start where those of the stripe before end.
+    pub fn new(height: usize, stripes: Vec<Range<usize>>) -> Self {
+        let mut starts = vec![0];
+        for columns in &stripes {
+            assert!(starts.last() == Some(&columns.start) && columns.start <= columns.end);
+            starts.push(columns.end);
+        }
+        let width = starts[stripes.len()];
+        assert!(width > 0);
+        let states = stripes.iter().map(|_| AtomicU8::new(EMPTY)).collect();
+        Stripes { samples: SharedSamples::new(width * height), width, starts, states }
+    }
+
+    /// Fills and finishes a stripe. `fill` gets the number of each row, and the part of it in the
+    /// stripe.
+    ///
+    /// # Panics
+    ///
+    /// If this is not the first time for this stripe.
+    pub fn make(&self, stripe: usize, mut fill: impl FnMut(usize, &mut [T])) {
+        let state = self.states[stripe].swap(TAKEN, Ordering::Relaxed);
+        assert!(state == EMPTY, "each stripe is filled once");
+        let columns = self.starts[stripe]..self.starts[stripe + 1];
+        let bytes = columns.len() * size_of::<T>();
+        for (y, row) in self.samples.samples.chunks_exact(self.width).enumerate() {
+            let samples = &row[columns.clone()];
+            // The next rows are far away, so the processor does not know where they are.
+            let ahead = samples.as_ptr().wrapping_add(AHEAD * self.width).cast::<u8>();
+            for offset in (0..bytes).step_by(64).chain([bytes.max(1) - 1]) {
+                load_address_early(ahead.wrapping_add(offset));
+            }
+            // SAFETY: Nobody else can have references to the samples of this stripe, because its state
+            // has just changed. Each row is used once.
+            let samples = unsafe {
+                let start = UnsafeCell::raw_get(samples.as_ptr());
+                std::slice::from_raw_parts_mut(start, samples.len())
+            };
+            fill(y, clear(samples));
+        }
+        self.states[stripe].store(FINISHED, Ordering::Release);
+    }
+
+    /// Whether all stripes are finished.
+    pub fn is_complete(&self) -> bool {
+        self.states.iter().all(|state| state.load(Ordering::Acquire) == FINISHED)
+    }
+
+    /// The samples, row after row.
+    ///
+    /// # Panics
+    ///
+    /// If some stripes are not finished.
+    pub fn into_samples(self) -> Vec<T> {
+        assert!(self.is_complete());
+        // SAFETY: All stripes are finished, so they have samples. There are no others.
+        unsafe { self.samples.into_vec() }
     }
 }
 
@@ -308,6 +405,41 @@ mod tests {
         let canvas = Canvas::<u8>::with_one_plane(4, vec![0..2, 2..5]);
         canvas.make(1, |_| {});
         canvas.into_first_plane();
+    }
+
+    #[test]
+    fn stripes_are_next_to_each_other() {
+        let stripes = Stripes::<u8>::new(3, vec![0..2, 2..2, 2..5]);
+        std::thread::scope(|scope| {
+            for i in 0..3 {
+                let stripes = &stripes;
+                scope.spawn(move || {
+                    stripes.make(i, |y, row| {
+                        assert!(row.iter().all(|&sample| sample == 0));
+                        row.fill((10 * i + y) as u8);
+                    });
+                });
+            }
+        });
+        assert!(stripes.is_complete());
+        let rows = [[0, 0, 20, 20, 20], [1, 1, 21, 21, 21], [2, 2, 22, 22, 22]];
+        assert_eq!(stripes.into_samples(), rows.concat());
+    }
+
+    #[test]
+    #[should_panic]
+    fn missing_stripes_are_noticed() {
+        let stripes = Stripes::<u8>::new(3, vec![0..2, 2..5]);
+        stripes.make(1, |_, _| {});
+        stripes.into_samples();
+    }
+
+    #[test]
+    #[should_panic]
+    fn stripes_are_filled_once() {
+        let stripes = Stripes::<u8>::new(3, vec![0..2, 2..5]);
+        stripes.make(1, |_, _| {});
+        stripes.make(1, |_, _| {});
     }
 
     #[test]

@@ -1,7 +1,8 @@
 //! Converting an image while its frame is drawn.
 
-use super::{Converter, Format, Raster};
-use crate::canvas::Canvas;
+use super::{Converter, FindRow, Format, Raster};
+use crate::avif::raster::View;
+use crate::canvas::{Canvas, Stripes};
 use crate::error::Result;
 use crate::frame::{Picture, Taker};
 use crate::grid::Grid;
@@ -15,20 +16,32 @@ use std::sync::{Mutex, PoisonError, RwLock};
 /// in the cache then, and the frame needs no memory for all of them.
 pub(in crate::avif) struct Direct<T> {
     converter: Converter,
+    /// What to show, if this is not the image as it is stored.
+    view: Option<View>,
     /// The first row of each band, and the height of the image.
     starts: Vec<usize>,
-    /// One part for the rows of each band. If rows also need color samples from the band above or
-    /// below, there is another part with the two rows next to each border between bands.
-    pixels: RwLock<Option<Canvas<T>>>,
+    /// The rows of each part. There is one part for each band. If rows also need color samples from the
+    /// band above or below, there is another part with the two rows next to each border between bands.
+    parts: Vec<Range<usize>>,
+    pixels: RwLock<Option<Pixels<T>>>,
     /// For each of these borders, what the band that was finished first has next to it.
     borders: Vec<Mutex<Option<Border>>>,
+    /// Memory for the rows of a part before they are put where the view has them.
+    memory: Mutex<Vec<Vec<T>>>,
+}
+
+/// The pixels of an image, as far as they are there.
+enum Pixels<T> {
+    Rows(Canvas<T>),
+    /// The rows of the image become columns, so the parts are next to each other.
+    Columns(Stripes<T>),
 }
 
 /// A row of each plane.
 type Border = Vec<Vec<u16>>;
 
 impl<T: Sample> Direct<T> {
-    pub fn new(picture: &Picture, color: &ColorInfo, format: &Format) -> Result<Self> {
+    pub fn new(picture: &Picture, color: &ColorInfo, format: &Format, view: View) -> Result<Self> {
         let converter = Converter::new(picture, color, format)?;
         let bands = 0..picture.band_count();
         let starts = bands.map(|band| picture.band_rows(band, 0).start);
@@ -40,29 +53,108 @@ impl<T: Sample> Direct<T> {
             false => bands,
         };
         let borders = starts[1..starts.len() - 1].iter().filter(|_| has_borders);
+        let view = Some(view).filter(|view| !view.is_same(converter.width, converter.height));
+        let channels = converter.channels();
+        let pixels = if let Some(view) = &view {
+            let mut places: Vec<_> = parts.iter().map(|rows| view.place(rows.clone())).collect();
+            if view.is_reversed() {
+                places.reverse();
+            }
+            if view.is_turned() {
+                let columns = places.iter().map(|p| p.start * channels..p.end * channels);
+                Pixels::Columns(Stripes::new(view.height, columns.collect()))
+            } else {
+                Pixels::Rows(Canvas::with_one_plane(view.width * channels, places))
+            }
+        } else {
+            Pixels::Rows(Canvas::with_one_plane(converter.width * channels, parts.clone()))
+        };
         Ok(Direct {
+            view,
             borders: borders.map(|_| Mutex::default()).collect(),
-            pixels: RwLock::new(Some(Canvas::with_one_plane(
-                converter.width * converter.channels(),
-                parts,
-            ))),
+            parts,
+            pixels: RwLock::new(Some(pixels)),
             starts,
             converter,
+            memory: Mutex::default(),
         })
     }
 
     /// Whether all pixels are there.
     pub fn is_finished(&self) -> bool {
         let pixels = self.pixels.read().unwrap_or_else(PoisonError::into_inner);
-        pixels.as_ref().is_some_and(Canvas::is_complete)
+        pixels.as_ref().is_some_and(|pixels| match pixels {
+            Pixels::Rows(canvas) => canvas.is_complete(),
+            Pixels::Columns(stripes) => stripes.is_complete(),
+        })
     }
 
     /// Gives the image, which has to be finished. This is possible once.
     pub fn take_raster(&self) -> Raster<T> {
         let pixels = self.pixels.write().unwrap_or_else(PoisonError::into_inner).take();
-        let samples = pixels.expect("nobody has taken the image yet").into_first_plane();
+        let samples = match pixels.expect("nobody has taken the image yet") {
+            Pixels::Rows(canvas) => canvas.into_first_plane(),
+            Pixels::Columns(stripes) => stripes.into_samples(),
+        };
         let &Converter { width, height, .. } = &self.converter;
+        let (width, height) = self.view.map_or((width, height), |view| (view.width, view.height));
         Raster { width, height, channels: self.converter.channels(), samples }
+    }
+
+    /// Makes the pixels of a part. `row` gives the rows of the planes.
+    fn make<P: Sample>(&self, part: usize, row: FindRow<P>) {
+        let pixels = self.pixels.read().unwrap_or_else(PoisonError::into_inner);
+        let pixels = pixels.as_ref().expect("the image is not finished");
+        let (first, length) = (self.parts[part].start, self.row_length());
+        match (pixels, &self.view) {
+            (Pixels::Rows(canvas), None) => canvas.make(part, |output| {
+                self.converter.fill_rows(first, row, None, &mut output.rows(length));
+            }),
+            (_, Some(view)) => {
+                if self.converter.channels() == 1 {
+                    self.show::<P, 1>(part, row, view, pixels);
+                } else {
+                    self.show::<P, 3>(part, row, view, pixels);
+                }
+            }
+            (Pixels::Columns(_), None) => unreachable!("only a view can turn the image"),
+        }
+    }
+
+    /// The number of samples in a row of the image as it is stored.
+    fn row_length(&self) -> usize {
+        self.converter.width * self.converter.channels()
+    }
+
+    /// The same as [`make`](Self::make), if the pixels have another order in the end.
+    fn show<P: Sample, const N: usize>(
+        &self,
+        part: usize,
+        row: FindRow<P>,
+        view: &View,
+        pixels: &Pixels<T>,
+    ) {
+        let (rows, length) = (self.parts[part].clone(), self.row_length());
+        let place = view.place(rows.clone());
+        let mut memory = lock(&self.memory).pop().unwrap_or_default();
+        if !place.is_empty() {
+            memory.resize(rows.len() * length, T::default());
+            let output = &mut memory.chunks_exact_mut(length);
+            self.converter.fill_rows(rows.start, row, None, output);
+        }
+        let source = (&memory[..], self.converter.width, rows.start);
+        let number = if view.is_reversed() { self.parts.len() - 1 - part } else { part };
+        match pixels {
+            Pixels::Rows(canvas) => canvas.make(number, |output| {
+                for (y, output) in place.zip(output.rows(view.width * N)) {
+                    view.copy::<T, N>((0, y), source, output);
+                }
+            }),
+            Pixels::Columns(stripes) => stripes.make(number, |y, output| {
+                view.copy::<T, N>((place.start, y), source, output);
+            }),
+        }
+        lock(&self.memory).push(memory);
     }
 }
 
@@ -81,21 +173,15 @@ fn split_at_borders(bands: &[Range<usize>]) -> Vec<Range<usize>> {
 
 impl<P: Sample, T: Sample> Taker<P> for Direct<T> {
     fn take(&self, band: usize, planes: &[Grid<P>]) {
-        let converter = &self.converter;
-        let pixels = self.pixels.read().unwrap_or_else(PoisonError::into_inner);
-        let pixels = pixels.as_ref().expect("the image is not finished");
-        let width =
-            |plane: usize| if plane == 0 { converter.width } else { converter.chroma_size.0 };
+        let Converter { width, chroma_size, .. } = self.converter;
+        let width = |plane: usize| if plane == 0 { width } else { chroma_size.0 };
         let row = |plane: usize, y: usize| planes[plane].row(y, 0..width(plane));
-        let rows = self.starts[band]..self.starts[band + 1];
         if self.borders.is_empty() {
-            return pixels.make(band, |output| {
-                converter.fill_rows(rows.start, &row, None, output);
-            });
+            return self.make(band, &row);
         }
-        let first = rows.start + usize::from(band > 0);
-        pixels.make(2 * band, |output| converter.fill_rows(first, &row, None, output));
+        self.make(2 * band, &row);
 
+        let rows = self.starts[band]..self.starts[band + 1];
         let borders = [(band.wrapping_sub(1), rows.start, true), (band, rows.end - 1, false)];
         for (index, y, is_below) in borders {
             let Some(border) = self.borders.get(index) else { continue };
@@ -120,7 +206,7 @@ impl<P: Sample, T: Sample> Taker<P> for Direct<T> {
                 let rows = if is_above { above } else { below };
                 &rows[plane][..]
             };
-            pixels.make(2 * index + 1, |output| converter.fill_rows(first, &row, None, output));
+            self.make(2 * index + 1, &row);
         }
     }
 }
@@ -129,6 +215,8 @@ impl<P: Sample, T: Sample> Taker<P> for Direct<T> {
 mod tests {
     use super::super::to_rgb;
     use super::*;
+    use crate::avif::boxes::Transform;
+    use crate::avif::raster::tests::random_transforms;
     use crate::avif::Upsampling;
     use crate::encode::tests::Random;
     use crate::frame::Frame;
@@ -141,9 +229,12 @@ mod tests {
         picture: &Picture,
         source: &[Grid<u16>],
         format: &Format,
+        transforms: &[Transform],
         random: &mut Random,
     ) -> Raster<T> {
-        let direct = Direct::<T>::new(picture, &picture.color, format).unwrap();
+        let size = (picture.size.upscaled_width, picture.size.height);
+        let view = View::new(size, transforms).unwrap();
+        let direct = Direct::<T>::new(picture, &picture.color, format, view).unwrap();
         let count = picture.band_count();
         let mut bands: Vec<(usize, Vec<Grid<P>>)> = (0..count)
             .map(|band| {
@@ -177,7 +268,7 @@ mod tests {
         direct.take_raster()
     }
 
-    /// The pixels are the same as if the whole frame was there first.
+    /// The pixels are the same as if the whole frame was there first, and was turned and cropped then.
     #[test]
     fn bands_give_the_same_as_whole_frames() {
         let mut random = Random::new(1);
@@ -225,18 +316,25 @@ mod tests {
             let whole = Picture::from_planes(size, bit_depth, layout, color, planes.clone());
             let whole = Frame { picture: Arc::new(whole) };
 
+            let count = random.below(4);
+            let transforms =
+                random_transforms((size.upscaled_width, size.height), count, &mut random);
+            let all: Vec<_> = transforms.iter().collect();
+
             let name = format!("{size:?}, {layout:?}, {bit_depth} bits, {bands:?}, {format:?}");
+            let name = format!("{name}, {transforms:?}");
             if output_depth == 8 {
                 let result = match bit_depth {
-                    8 => convert::<u8, u8>(&picture, &planes, &format, &mut random),
-                    _ => convert::<u16, u8>(&picture, &planes, &format, &mut random),
+                    8 => convert::<u8, u8>(&picture, &planes, &format, &transforms, &mut random),
+                    _ => convert::<u16, u8>(&picture, &planes, &format, &transforms, &mut random),
                 };
                 let expected = to_rgb::<u8>(&whole, None, &color, &format).unwrap();
-                assert!(result == expected, "{name}");
+                assert!(result == expected.apply(&all, 1).unwrap(), "{name}");
             } else {
-                let result = convert::<u16, u16>(&picture, &planes, &format, &mut random);
+                let result =
+                    convert::<u16, u16>(&picture, &planes, &format, &transforms, &mut random);
                 let expected = to_rgb::<u16>(&whole, None, &color, &format).unwrap();
-                assert!(result == expected, "{name}");
+                assert!(result == expected.apply(&all, 1).unwrap(), "{name}");
             }
         }
     }

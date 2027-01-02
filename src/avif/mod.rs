@@ -43,7 +43,7 @@ use color::{Alpha, Direct};
 use derived::Budget;
 use gain_map::Facts;
 use grid::Grid;
-use raster::Raster;
+use raster::{Raster, View};
 use std::sync::{Arc, OnceLock};
 
 pub use crate::encode::{ImageContent, ImageFormat, ImageProgress};
@@ -437,9 +437,11 @@ impl<'m, 'a> MainImage<'m, 'a> {
         }
         let alpha = self.alpha();
         let (color, icc_profile) = self.colors()?;
+        let transforms: Vec<_> = self.transforms().filter(|_| options.apply_transforms).collect();
         // Without transparency, the pixels can be made while the frame is drawn.
         let direct = Arc::new(OnceLock::new());
-        let taker = alpha.is_none().then(|| find_direct(color, options, direct.clone()));
+        let taker = alpha.is_none();
+        let taker = taker.then(|| find_direct(color, &transforms, options, direct.clone()));
         // The color planes and the alpha plane are independent.
         let parts = [Some((Layers::Item(self.item), taker)), alpha.map(|alpha| (alpha, None))];
         let decode = |(part, taker)| match part {
@@ -454,7 +456,6 @@ impl<'m, 'a> MainImage<'m, 'a> {
             budget.add_pixels(frame.width(), frame.height())?;
         }
         let color = color.unwrap_or(frame.color());
-        let transforms: Vec<_> = self.transforms().filter(|_| options.apply_transforms).collect();
         let premultiplied_alpha = self.is_premultiplied();
         let threads = options.threads;
         let settings = Settings { color, icc_profile, transforms, premultiplied_alpha, threads };
@@ -578,13 +579,17 @@ enum DirectImage {
 /// possible for the frame.
 fn find_direct(
     color: Option<ColorInfo>,
+    transforms: &[&Transform],
     options: &Options,
     output: Arc<OnceLock<DirectImage>>,
 ) -> Box<FindTaker> {
     let options = options.clone();
+    let transforms: Vec<_> = transforms.iter().map(|&&transform| transform).collect();
     Box::new(move |picture| {
         let color = color.unwrap_or(picture.color);
         let format = Format::new(picture.layout, picture.bit_depth, &color, &options);
+        let size = (picture.size.upscaled_width, picture.size.height);
+        let view = View::new(size, &transforms).ok()?;
         fn taker<T: Sample>(direct: &Arc<Direct<T>>, picture: &Picture) -> AnyTaker {
             match picture.bit_depth {
                 8 => AnyTaker::Bytes(direct.clone()),
@@ -592,11 +597,11 @@ fn find_direct(
             }
         }
         let (image, taker) = if format.bit_depth == 8 {
-            let direct = Arc::new(Direct::new(picture, &color, &format).ok()?);
+            let direct = Arc::new(Direct::new(picture, &color, &format, view).ok()?);
             let taker = taker(&direct, picture);
             (DirectImage::Bytes(direct), taker)
         } else {
-            let direct = Arc::new(Direct::new(picture, &color, &format).ok()?);
+            let direct = Arc::new(Direct::new(picture, &color, &format, view).ok()?);
             let taker = taker(&direct, picture);
             (DirectImage::Shorts(direct, format.bit_depth), taker)
         };
@@ -605,9 +610,9 @@ fn find_direct(
 }
 
 impl DirectImage {
-    /// Waits until the image is there.
-    fn finish(&self, frame: &Frame, settings: Settings) -> Result<Image> {
-        check_transforms(&settings.transforms)?;
+    /// Waits until the image is there. It is turned and cropped already.
+    fn finish(&self, frame: &Frame, mut settings: Settings) -> Result<Image> {
+        check_transforms(&std::mem::take(&mut settings.transforms))?;
         match self {
             DirectImage::Bytes(direct) => {
                 frame.picture.wait_until(|| direct.is_finished());
