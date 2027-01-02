@@ -37,7 +37,7 @@ pub(crate) use x86::{Level, Xmm, Ymm, Zmm};
 
 /// The instructions that every processor of this kind has.
 #[cfg(target_arch = "aarch64")]
-pub(crate) const COMMON: Twice<Neon> = Twice(Neon, Neon);
+pub(crate) const COMMON: Twice<Neon> = Neon::COMMON;
 #[cfg(not(target_arch = "aarch64"))]
 pub(crate) const COMMON: Portable<8> = Portable;
 
@@ -129,14 +129,15 @@ pub(crate) trait Simd: Copy {
     /// `y` is the first of them.
     ///
     /// `W` is at least 4, and `C` is `W + 4` or, if `W` is larger, `W + 8`. `N` is 4, 6 or 8, but only
-    /// 4 if `W` is. The factors have 8 bits and are in pairs, whose second one is in the upper bits. No
-    /// sum may need more than 16 bits, not even with only some of the products. The sum of all factors
-    /// is 64.
+    /// 4 if `W` is. The factors have 8 bits and are in pairs, whose second one is in the upper bits. The
+    /// sum of all of them is 64. `start` is added to each result. No sum may need more than 16 bits, not
+    /// even with only some of the products.
     fn sum_bytes<T: Short, const W: usize, const C: usize, const N: usize>(
         self,
         rows: Rows<T, C>,
         y: usize,
         factors: &[Self::Shorts; 4],
+        start: i16,
     ) -> Self::Shorts;
     /// The same for 16 bytes and two vectors with 8 numbers.
     #[inline(always)]
@@ -144,11 +145,12 @@ pub(crate) trait Simd: Copy {
         self,
         bytes: &[T; 24],
         factors: &[Self::Shorts; 4],
+        start: i16,
     ) -> [Self::Shorts; 2] {
         let row = Rows::<T, 24>::new((bytes, 24), 1);
         [
-            self.sum_bytes::<T, 8, 16, N>(row.columns(0), 0, factors),
-            self.sum_bytes::<T, 8, 16, N>(row.columns(8), 0, factors),
+            self.sum_bytes::<T, 8, 16, N>(row.columns(0), 0, factors, start),
+            self.sum_bytes::<T, 8, 16, N>(row.columns(8), 0, factors, start),
         ]
     }
     /// Multiplies the numbers of several pairs of vectors with two factors each, and adds the products
@@ -668,8 +670,12 @@ macro_rules! with_all_vectors {
         $function($crate::simd::Portable::<8>, $($argument),*);
         #[cfg(target_arch = "aarch64")]
         {
-            $function($crate::simd::Neon, $($argument),*);
+            $function($crate::simd::COMMON.0, $($argument),*);
             $function($crate::simd::COMMON, $($argument),*);
+            if let Some(simd) = $crate::simd::Neon::with_matrices() {
+                $function(simd.0, $($argument),*);
+                $function(simd, $($argument),*);
+            }
         }
         #[cfg(target_arch = "x86_64")]
         match $crate::simd::Level::get() {

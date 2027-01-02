@@ -586,7 +586,32 @@ pub(crate) fn predict<T: Sample, R: Rounding>(
     let input = source.fetch(rows, columns, buffers);
     let taps = [&SUBPEL_FILTERS[kinds[0]][phases[0]], &SUBPEL_FILTERS[kinds[1]][phases[1]]];
     let shift = first_shift(bit_depth);
-    filter(input, taps, work, shift, rounding, (output, stride), (width, count));
+    let (output, size) = ((output, stride), (width, count));
+    #[cfg(target_arch = "aarch64")]
+    if T::IS_BYTE {
+        if let Some(simd) = crate::simd::Neon::with_matrices() {
+            filter_with_matrices(simd, input, taps, work, shift, rounding, output, size);
+            return;
+        }
+    }
+    filter(input, taps, work, shift, rounding, output, size);
+}
+
+/// The same as [`filter`] for ARM processors that can multiply matrices of bytes.
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn filter_with_matrices<T: Sample, R: Rounding>(
+    simd: impl Simd,
+    input: (&[T], usize),
+    taps: [&[i16; 8]; 2],
+    work: Work,
+    shift: u32,
+    rounding: R,
+    output: (&mut [R::Sample], usize),
+    size: (usize, usize),
+) {
+    filter_any_width(simd, input, taps, work, shift, rounding, output, size);
 }
 
 /// The same for a frame with another size. Each row and each sample can need another filter.
@@ -832,11 +857,12 @@ impl<S: Simd, T: Sample, const W: usize, const C: usize, const N: usize> Input<S
     fn rows(self, simd: S, y: usize) -> S::Shorts {
         let (offset, shift) = self.steps;
         if T::IS_BYTE {
-            let sums = simd.sum_bytes::<T, W, C, N>(self.samples, y, &self.factors);
             // The upper bits are added after the shift, because there would be no room for them
             // before.
             let (before, after) = (offset & ((1 << shift) - 1), offset >> shift);
-            let results = (sums + simd.shorts(before as i16 / 2)).shift_right(shift - 1);
+            let (samples, factors) = (self.samples, &self.factors);
+            let sums = simd.sum_bytes::<T, W, C, N>(samples, y, factors, before as i16 / 2);
+            let results = sums.shift_right(shift - 1);
             return if after == 0 { results } else { results + simd.shorts(after as i16) };
         }
         // The products of neighbors give the sums for every second sample.

@@ -120,8 +120,9 @@ impl<const L: usize> Simd for Portable<L> {
         rows: Rows<T, C>,
         y: usize,
         factors: &[Self::Shorts; 4],
+        start: i16,
     ) -> Self::Shorts {
-        let mut sums = [[0; 2]; L];
+        let mut sums = [[start; 2]; L];
         for (i, factors) in factors[..N / 2].iter().enumerate() {
             let [first, second] =
                 factors.0[0][0].to_le_bytes().map(|factor| i16::from(factor as i8));
@@ -1281,12 +1282,12 @@ mod tests {
         let (stride, height) = (C + 3, count + 1);
         let rows = Rows::<_, C>::new((&bytes[..(height - 1) * stride + C], stride), height);
         let mut sums = [0i16; L];
-        simd.sum_bytes::<_, W, C, N>(rows, 1, &factors).store::<_, L>(&mut sums);
+        simd.sum_bytes::<_, W, C, N>(rows, 1, &factors, 33).store::<_, L>(&mut sums);
         for (y, sums) in sums.chunks_exact(W).enumerate() {
             for (bytes, &sum) in rows.row(y + 1).windows(N).zip(sums) {
                 let products =
                     bytes.iter().zip(&numbers).map(|(&byte, &n)| i16::from(byte) * i16::from(n));
-                assert_eq!(products.sum::<i16>(), sum);
+                assert_eq!(33 + products.sum::<i16>(), sum);
             }
         }
     }

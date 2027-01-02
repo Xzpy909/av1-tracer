@@ -4,15 +4,29 @@
 use super::{
     first, first_mut, Bytes, Floats, Ints, Mask, Rows, RowsMut, Short, Shorts, Simd, Twice,
 };
-use std::arch::{aarch64::*, asm};
+use std::arch::{aarch64::*, asm, is_aarch64_feature_detected};
 use std::ops::{Add, Mul, Neg, Sub};
 
-/// Vectors with 128 bits.
+/// Vectors with 128 bits. Only newer processors can multiply `MATRICES` of bytes.
 #[derive(Clone, Copy)]
-pub(crate) struct Neon;
+pub(crate) struct Neon<const MATRICES: bool = false>(());
 
-// SAFETY for everything below: All processors of this kind have these instructions. Whatever reads
-// from memory or writes to it has a reference to an array with the right size.
+impl Neon {
+    /// What every processor has.
+    pub const COMMON: Twice<Self> = Twice(Neon(()), Neon(()));
+}
+
+impl Neon<true> {
+    /// What only some processors have.
+    #[inline]
+    pub fn with_matrices() -> Option<Twice<Self>> {
+        is_aarch64_feature_detected!("i8mm").then(|| Twice(Neon(()), Neon(())))
+    }
+}
+
+// SAFETY for everything below: All processors of this kind have these instructions, except for those
+// that need a value of the type above, which has checked the processor. Whatever reads from memory or
+// writes to it has a reference to an array with the right size.
 macro_rules! run {
     ($($code:tt)*) => {{
         // SAFETY: see above
@@ -280,6 +294,63 @@ const fn places_in_two_rows() -> [[u8; 8]; 8] {
     places
 }
 
+/// The same factors as [`factors_of_bytes`], up to 6 of them, as a matrix with two rows. The second one
+/// starts with a zero.
+#[inline(always)]
+fn matrix_of_factors(pairs: &[Shorts8; 4]) -> int8x16_t {
+    run! {
+        let (start, end) = (vzip1q_s16(pairs[0].0, pairs[1].0), vzip1q_s16(pairs[2].0, vdupq_n_s16(0)));
+        let rows = vzip1q_s32(vreinterpretq_s32_s16(start), vreinterpretq_s32_s16(end));
+        let places = vcombine_s64(vdup_n_s64(0), vdup_n_s64(8));
+        vreinterpretq_s8_s64(vshlq_s64(vreinterpretq_s64_s32(rows), places))
+    }
+}
+
+/// Multiplies two rows with 8 samples by such a matrix. The results are the sums for two samples in
+/// each row, as numbers with 32 bits. `start` is added to them.
+#[inline(always)]
+fn multiply_matrices(samples: uint8x16_t, factors: int8x16_t, start: i16) -> int32x4_t {
+    let mut sums = run!(vdupq_n_s32(start.into()));
+    run! {
+        asm!(
+            ".arch_extension i8mm",
+            "usmmla {0:v}.4s, {1:v}.16b, {2:v}.16b",
+            inout(vreg) sums,
+            in(vreg) samples,
+            in(vreg) factors,
+            options(pure, nomem, nostack, preserves_flags),
+        )
+    }
+    sums
+}
+
+/// Where the samples for 4 sums are, which start at `first`: 8 for the first two, and 8 for the others.
+const fn places_for_matrix(first: u8) -> [u8; 16] {
+    let mut places = [0; 16];
+    let mut i = 0;
+    while i < 16 {
+        places[i] = first + (i as u8 / 8 * 2) + i as u8 % 8;
+        i += 1;
+    }
+    places
+}
+
+/// Sums for 4 samples and the next 4, or for 4 samples in each of two rows that are `distance` apart.
+#[inline(always)]
+fn sum_with_matrices<const DISTANCE: u8>(
+    samples: uint8x16_t,
+    factors: int8x16_t,
+    start: i16,
+) -> Shorts8 {
+    let places = const { &[places_for_matrix(0), places_for_matrix(DISTANCE)] };
+    run! {
+        let first = multiply_matrices(vqtbl1q_u8(samples, vld1q_u8(places[0].as_ptr())), factors, start);
+        let last = multiply_matrices(vqtbl1q_u8(samples, vld1q_u8(places[1].as_ptr())), factors, start);
+        // The sums fit into 16 bits.
+        Shorts8(vuzp1q_s16(vreinterpretq_s16_s32(first), vreinterpretq_s16_s32(last)))
+    }
+}
+
 /// Leaves out up to 7 of the first bytes, and adds as many from another vector.
 #[inline(always)]
 fn skip(bytes: int8x16_t, next: int8x16_t, count: usize) -> int8x16_t {
@@ -296,7 +367,7 @@ fn skip(bytes: int8x16_t, next: int8x16_t, count: usize) -> int8x16_t {
     })
 }
 
-impl Simd for Neon {
+impl<const MATRICES: bool> Simd for Neon<MATRICES> {
     const LANES: usize = 4;
     const LIMITS_BYTES: bool = true;
     const IS_PORTABLE: bool = false;
@@ -416,10 +487,21 @@ impl Simd for Neon {
         rows: Rows<T, C>,
         y: usize,
         factors: &[Shorts8; 4],
+        start: i16,
     ) -> Shorts8 {
         assert!(T::IS_BYTE);
+        if MATRICES && N < 8 {
+            let factors = matrix_of_factors(factors);
+            if W == 4 {
+                let rows: Rows<T, 8> = rows.columns(0);
+                let samples = join(load(rows.row(y)), load(rows.row(y + 1)));
+                return sum_with_matrices::<8>(samples, factors, start);
+            }
+            let samples: &[T; 16] = first(rows.row(y));
+            return sum_with_matrices::<4>(load(samples), factors, start);
+        }
         let factors = factors_of_bytes::<N>(factors);
-        let mut sum = run!(vdupq_n_s16(ADDED_TO_SUMS));
+        let mut sum = run!(vdupq_n_s16(ADDED_TO_SUMS + start));
         if W == 4 {
             let rows: Rows<T, 8> = rows.columns(0);
             let bytes = signed(join(load(rows.row(y)), load(rows.row(y + 1))));
@@ -444,15 +526,21 @@ impl Simd for Neon {
         self,
         bytes: &[T; 24],
         factors: &[Shorts8; 4],
+        start: i16,
     ) -> [Shorts8; 2] {
         assert!(T::IS_BYTE);
-        let (start, end): (&[T; 16], &[T; 16]) = (first(bytes), first(&bytes[8..]));
-        let (start, end) = (signed(load(start)), signed(load(end)));
-        let end = run!(vextq_s8::<8>(end, end));
+        let (front, back): (&[T; 16], &[T; 16]) = (first(bytes), first(&bytes[8..]));
+        if MATRICES && N < 8 {
+            let factors = matrix_of_factors(factors);
+            return [front, back]
+                .map(|samples| sum_with_matrices::<4>(load(samples), factors, start));
+        }
+        let (front, back) = (signed(load(front)), signed(load(back)));
+        let back = run!(vextq_s8::<8>(back, back));
         let factors = factors_of_bytes::<N>(factors);
-        let mut sums = [run!(vdupq_n_s16(ADDED_TO_SUMS)); 2];
+        let mut sums = [run!(vdupq_n_s16(ADDED_TO_SUMS + start)); 2];
         for i in 0..N {
-            let bytes = skip(start, end, i);
+            let bytes = skip(front, back, i);
             run! {
                 sums[0] = vmlal_s8(sums[0], vget_low_s8(bytes), vget_low_s8(factors[i]));
             }

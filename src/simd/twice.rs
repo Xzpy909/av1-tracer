@@ -103,16 +103,17 @@ impl<S: Simd> Simd for Twice<S> {
         rows: Rows<T, C>,
         y: usize,
         factors: &[Self::Shorts; 4],
+        start: i16,
     ) -> Self::Shorts {
         let (first, second) = (factors.map(|both| both.0), factors.map(|both| both.1));
         if W == 16 {
             // Each vector has a half of the row.
             let row = rows.columns::<24>(0).row(y);
-            let [first, second] = self.0.sum_bytes_twice::<T, N>(row, &first);
+            let [first, second] = self.0.sum_bytes_twice::<T, N>(row, &first, start);
             return Twice(first, second);
         }
-        let last = self.1.sum_bytes::<T, W, C, N>(rows, y + 8 / W, &second);
-        Twice(self.0.sum_bytes::<T, W, C, N>(rows, y, &first), last)
+        let last = self.1.sum_bytes::<T, W, C, N>(rows, y + 8 / W, &second, start);
+        Twice(self.0.sum_bytes::<T, W, C, N>(rows, y, &first, start), last)
     }
 
     #[inline(always)]

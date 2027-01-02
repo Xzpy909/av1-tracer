@@ -744,8 +744,9 @@ macro_rules! instructions {
                 rows: Rows<T, C>,
                 y: usize,
                 factors: &[$shorts; 4],
+                start: i16,
             ) -> $shorts {
-                $sum_bytes::<T, W, C, N>(rows, y, factors)
+                $sum_bytes::<T, W, C, N>(rows, y, factors, self.shorts(start))
             }
 
             #[inline(always)]
@@ -1325,10 +1326,10 @@ fn sum_bytes8<T: Short, const W: usize, const C: usize, const N: usize>(
     rows: Rows<T, C>,
     y: usize,
     factors: &[Shorts8; 4],
+    Shorts8(mut sum): Shorts8,
 ) -> Shorts8 {
     let bytes = load_part::<T, W, C>(rows, y, 0);
     let places = const { &places::<W, 16>(0) };
-    let mut sum = run!(_mm_setzero_si128());
     for i in 0..N / 2 {
         run! {
             let pairs = _mm_shuffle_epi8(bytes, _mm_load_si128(places[i].0.as_ptr().cast()));
@@ -1343,11 +1344,11 @@ fn sum_bytes16<T: Short, const W: usize, const C: usize, const N: usize>(
     rows: Rows<T, C>,
     y: usize,
     factors: &[Shorts16; 4],
+    Shorts16(mut sum): Shorts16,
 ) -> Shorts16 {
     let (first, second) = (load_part::<T, W, C>(rows, y, 0), load_part::<T, W, C>(rows, y, 1));
     let bytes = run!(_mm256_set_m128i(second, first));
     let places = const { &places::<W, 32>(0) };
-    let mut sum = run!(_mm256_setzero_si256());
     for i in 0..N / 2 {
         run! {
             let pairs = _mm256_shuffle_epi8(bytes, _mm256_load_si256(places[i].0.as_ptr().cast()));
@@ -1362,8 +1363,8 @@ fn sum_bytes32<T: Short, const W: usize, const C: usize, const N: usize>(
     rows: Rows<T, C>,
     y: usize,
     factors: &[Shorts32; 4],
+    Shorts32(mut sum): Shorts32,
 ) -> Shorts32 {
-    let mut sum = run!(_mm512_setzero_si512());
     if W == 32 {
         // All parts come from the same row, whose bytes are loaded together. The mask leaves out what
         // is behind them.

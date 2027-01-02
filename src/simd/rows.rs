@@ -455,9 +455,11 @@ mod tests {
         assert_eq!([rows.row(0), rows.row(2)], [&[0, 1, 2], &[20, 21, 22]]);
         let [first, second] = rows.pairs();
         assert_eq!([first.row(0), second.row(0)], [&[0, 1, 2], &[10, 11, 12]]);
+        assert_eq!(first.row(1), &[20, 21, 22]);
         let mut rows = RowsMut::<_, 3>::new((&mut values, 10), 3);
         rows.row(1)[2] = 7;
-        assert_eq!(values[10..14], [10, 11, 7, 13]);
+        rows.every::<2>(0).row(1)[0] = 8;
+        assert_eq!([values[12], values[20]], [7, 8]);
     }
 
     #[test]
@@ -597,6 +599,6 @@ mod tests {
     #[test]
     #[should_panic]
     fn there_is_no_pair_after_the_last_one() {
-        Rows::<_, 3>::new((&[0; 100], 10), 5).pairs()[0].row(2);
+        Rows::<_, 3>::new((&[0; 100], 10), 5).pairs()[1].row(2);
     }
 }

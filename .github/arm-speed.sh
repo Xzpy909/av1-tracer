@@ -2,7 +2,7 @@
 # Times av1dec from several commits and dav1d, and shows where the time goes.
 set -e
 # Names of programs, each with a commit
-versions="main=726bb92 before=08ceb04 new=HEAD"
+versions="main=726bb92 before=7bf426c new=HEAD"
 rounds=4
 profiled="new dav1d"
 mkdir -p work/clips work/bin
