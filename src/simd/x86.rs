@@ -2,7 +2,8 @@
 #![allow(unsafe_code)]
 
 use super::{
-    first, first_mut, Aligned, Floats, Ints, Mask, Rows, RowsMut, Short, Shorts, Simd, Twice,
+    first, first_mut, Aligned, ColumnStrip, Floats, Ints, Mask, Rows, RowsMut, Short, Shorts, Simd,
+    Step, Twice,
 };
 use std::arch::x86_64::*;
 use std::ops::{Add, Mul, Neg, Sub};
@@ -62,7 +63,8 @@ impl Level {
         }
         let has_avx2 = always_has!("avx2" "bmi1" "bmi2" "fma" "lzcnt" "popcnt");
         let has_avx512 = has_avx2
-            && always_has!("avx512f" "avx512bw" "avx512dq" "avx512vl" "avx512vbmi" "avx512vnni");
+            && always_has!("avx512f" "avx512bw" "avx512dq" "avx512vl")
+            && always_has!("avx512vbmi" "avx512vbmi2" "avx512vnni");
         // This changes nothing, but it lets the compiler leave out what is only for older ones.
         match level {
             Level::Avx2(_) | Level::Sse4(_) | Level::Lower if has_avx512 => Level::Avx512(Zmm(())),
@@ -94,7 +96,9 @@ impl Level {
             1
         } else if !has!("avx2" "bmi1" "bmi2" "fma" "lzcnt" "popcnt") {
             2
-        } else if has!("avx512f" "avx512bw" "avx512dq" "avx512vl" "avx512vbmi" "avx512vnni") {
+        } else if has!("avx512f" "avx512bw" "avx512dq" "avx512vl")
+            && has!("avx512vbmi" "avx512vbmi2" "avx512vnni")
+        {
             4
         } else {
             3
@@ -132,7 +136,7 @@ macro_rules! run {
 macro_rules! types {
     ($($name:ident($vector:ident);)*) => {$(
         #[derive(Clone, Copy)]
-        pub(crate) struct $name($vector);
+        pub(crate) struct $name(pub(in crate::simd::x86) $vector);
     )*};
 }
 types! {
@@ -181,6 +185,7 @@ operators! {
 }
 
 mod bytes;
+mod strips;
 use bytes::*;
 
 macro_rules! factors {
@@ -667,7 +672,7 @@ macro_rules! instructions {
         half: $load_half:ident, $from_signed:ident, $from_unsigned:ident, $to_floats:ident,
         shorts: $load_shorts:ident, $load_rows:ident, $load_parts:ident, $sum_bytes:ident,
         narrow: $shorts_from_ints:ident, $spread:ident, $gather:ident,
-        $(special: $look_up:ident,)?
+        $(special: $look_up:ident, $fill_strips:ident, $load_from_strips:ident,)?
         repeat_bytes: $repeat_bytes:ident, $repeat_in_bytes:ident,
         rows: $bytes:ident, $repeat_byte:ident, $join_numbers:ident, $load_bytes:ident,
         bytes: $block:ty, $load_block:ident, $find_closest:ident,
@@ -679,10 +684,25 @@ macro_rules! instructions {
             const IS_PORTABLE: bool = false;
             $(
                 const CAN_LOOK_UP: bool = true;
+                const HAS_STRIPS: bool = true;
 
                 #[inline(always)]
                 fn look_up(self, table: &[u8; 257], places: $shorts) -> $shorts {
                     $look_up(table, places)
+                }
+
+                #[inline(always)]
+                fn fill_strips<T: Short>(
+                    self,
+                    rows: Rows<T, 64>,
+                    strips: &mut [ColumnStrip; 8],
+                ) {
+                    strips::$fill_strips(rows, strips);
+                }
+
+                #[inline(always)]
+                fn load_from_strips(self, strips: [&ColumnStrip; 2], step: &Step) -> $bytes {
+                    strips::$load_from_strips(strips, step)
                 }
             )?
             type Floats = $floats;
@@ -921,7 +941,7 @@ instructions! {
         half: _mm256_loadu_si256, _mm512_cvtepi16_epi32, _mm512_cvtepu16_epi32, _mm512_cvtepi32_ps,
         shorts: load_shorts32, load_rows32, load_parts32, sum_bytes32,
         narrow: shorts32_from_ints, spread32, gather32,
-        special: look_up32,
+        special: look_up32, fill_strips64, load_from_strips64,
         repeat_bytes: repeat_bytes32, repeat_in_bytes64,
         rows: Bytes64, repeat64, join_numbers64, load64,
         bytes: [__m256i; 4], load_block32, find_closest32,

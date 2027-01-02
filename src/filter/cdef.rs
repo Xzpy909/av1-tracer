@@ -2,6 +2,7 @@
 //! following their direction.
 
 mod directions;
+mod whole;
 
 pub(crate) use directions::find_directions;
 
@@ -14,6 +15,7 @@ use crate::simd::{
     Strip, StripMut, Surroundings,
 };
 use std::ops::{Add, DerefMut, Range, Sub};
+use whole::{filter_whole, Strips};
 
 /// How far the filter looks, in samples.
 pub(crate) const REACH: usize = 2;
@@ -509,6 +511,8 @@ fn blocks_of_row<S: Simd, T: Sample, const W: usize, const PLANES: usize>(
     let width = filters.column(last) + W;
     let mut samples = RowOfSamples::<T, W, PLANES>::new(inputs, place, outputs, width);
     let kind = |block: &Block| filters.kind(block);
+    let mut strips = Strips::EMPTY;
+    let has_strips = S::HAS_STRIPS && T::IS_BYTE && W == 8 && PLANES == 1;
     let mut rest = blocks;
     while let Some(first) = rest.first() {
         let count = rest.iter().position(|block| kind(block) != kind(first)).unwrap_or(rest.len());
@@ -528,6 +532,14 @@ fn blocks_of_row<S: Simd, T: Sample, const W: usize, const PLANES: usize>(
                         let (input, output) = ((inputs[plane], place), &mut samples.output);
                         lines_of_any_kind(simd, constraint, input, output, plane, columns, W);
                     }
+                }
+            }
+            kind if has_strips => {
+                for block in blocks {
+                    let column = filters.column(block);
+                    let around = strips.around(simd, inputs[0], place, column);
+                    let output = &mut samples.output.block::<W>(column);
+                    filter_whole(simd, filters, block, kind, around, output);
                 }
             }
             Kind::Along => {
@@ -623,7 +635,7 @@ impl<'a, T: Sample, const W: usize, const PLANES: usize> RowOfSamples<'a, T, W, 
         if S::IS_PORTABLE {
             filter!(InShorts(simd.four()));
         } else if T::IS_BYTE {
-            filter!(InBytes(simd.eight()));
+            filter!(InBytes::<_, false>(simd.eight()));
         } else {
             filter!(InShorts(simd.eight()));
         }
@@ -682,10 +694,12 @@ fn lines_of_any_kind<S: Simd, T: Sample, const PLANES: usize>(
         if S::IS_PORTABLE {
             filter!(InShorts(simd.four()), 8);
         } else if T::IS_BYTE {
-            if rest > 16 {
-                filter!(InBytes(simd.eight()), 32);
+            if rest <= 16 {
+                filter!(InBytes::<_, false>(simd.four()), 16);
+            } else if S::HAS_STRIPS && constraint.has_table() {
+                filter!(InBytes::<_, true>(simd), 64);
             } else {
-                filter!(InBytes(simd.four()), 16);
+                filter!(InBytes::<_, false>(simd.eight()), 32);
             }
         } else if rest > 8 {
             filter!(InShorts(simd.eight()), 16);
@@ -828,11 +842,12 @@ impl<S: Simd> Numbers for InShorts<S> {
 
 /// Computes with 8 bits. The samples are 128 lower in vectors, so they are from -128 to 127. This is
 /// enough because strengths are up to 15 along the lines and up to 4 in the other directions:
-/// larger differences than 127 have no influence, and most sums fit.
+/// larger differences than 127 have no influence, and most sums fit. With `TABLES`, the influence
+/// comes from tables, see [`Constraint::has_table`].
 #[derive(Clone, Copy)]
-struct InBytes<S>(S);
+struct InBytes<S, const TABLES: bool>(S);
 
-impl<S: Simd> Numbers for InBytes<S> {
+impl<S: Simd, const TABLES: bool> Numbers for InBytes<S, TABLES> {
     type Vector = S::Bytes;
     const LENGTH: usize = 4 * S::LANES;
 
@@ -890,6 +905,9 @@ impl<S: Simd> Numbers for InBytes<S> {
     #[inline(always)]
     fn influence(self, constraint: Constraint, samples: S::Bytes, others: S::Bytes) -> S::Bytes {
         let difference = others.subtract_and_limit(samples);
+        if TABLES {
+            return difference.look_up_near(constraint.table());
+        }
         let size = difference.abs();
         let threshold = self.0.bytes(constraint.threshold as u8);
         let limit = threshold.reduce(size.shift_right_unsigned(constraint.shift));
