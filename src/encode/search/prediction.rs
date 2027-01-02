@@ -228,6 +228,12 @@ impl Predictor<'_> {
         let (place, size) = ((area.row, area.column), (area.width, area.height));
         let source = CopySource::new(place, size, mv, (area.shift_x, area.shift_y));
         let finished = &self.frame.copies.expect("blocks can be copied").finished;
+        if !source.is_between() {
+            for (row, line) in source.rows().zip(output.chunks_mut(stride)) {
+                finished.read(area.plane, row, source.columns(), &mut line[..area.width]);
+            }
+            return;
+        }
         let samples = &mut self.room.other;
         for (row, line) in source.rows().zip(samples.chunks_exact_mut(source.columns().len())) {
             finished.read(area.plane, row, source.columns(), line);

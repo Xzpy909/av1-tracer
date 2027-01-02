@@ -5,12 +5,12 @@ use super::copies::end_of_known;
 use super::estimate::estimate;
 use super::frame::Original;
 use super::motion::Offset;
-use super::pyramid::{difference, SmallPlane};
+use super::pyramid::{difference, Samples, SmallPlane};
 use crate::block::mode;
 use crate::grid::Grid;
 use crate::pool::lock;
 use crate::predict::intra::{IntraMode, IntraPredictor};
-use crate::simd::{dispatch, Shorts, Simd};
+use crate::simd::{dispatch, first, Rows, Shorts, Simd};
 use crate::threads::Threads;
 use std::ops::RangeInclusive;
 use std::sync::Mutex;
@@ -156,8 +156,9 @@ impl Repeats {
         let place = |square: (usize, usize)| self.equal[square].or(self.similar[square]);
         let shares = threads.in_parallel(rows.clone().collect(), |row| {
             let share = |column: usize| {
+                let Some(offset) = place((row, column)) else { return 0.0 };
                 let cost = usual_cost(original, (row, column));
-                saved_by_copy(original, (row, column), place((row, column)), cost) / cost.max(1.0)
+                saved_by_copy(original, (row, column), offset, cost) / cost.max(1.0)
             };
             columns.clone().map(share).collect::<Vec<_>>()
         });
@@ -198,9 +199,9 @@ fn share_of_repeats(
     let min_saved = f32::from(MIN_SAVED << (original.picture.bit_depth - 8));
     let mut copied = 0.0;
     for (row, column) in similar.rows().flat_map(|row| similar.columns().map(move |c| (row, c))) {
-        let place = equal[(row, column)].or(similar[(row, column)]);
+        let Some(offset) = equal[(row, column)].or(similar[(row, column)]) else { continue };
         let cost = costs[(row, column)];
-        let saved = saved_by_copy(original, (row * step, column * step), place, cost);
+        let saved = saved_by_copy(original, (row * step, column * step), offset, cost);
         copied += (saved - min_saved).max(0.0);
     }
     copied / costs.data().iter().sum::<f32>().max(1.0)
@@ -250,10 +251,9 @@ fn usual_cost(original: &Original, (row, column): (usize, usize)) -> f32 {
 fn saved_by_copy(
     original: &Original,
     (row, column): (usize, usize),
-    offset: Option<Offset>,
+    (down, right): Offset,
     usual_cost: f32,
 ) -> f32 {
-    let Some((down, right)) = offset else { return 0.0 };
     let luma = &original.planes()[0];
     let (y, x) = (row * SIZE, column * SIZE);
     let place = (y.wrapping_add_signed(down as isize), x.wrapping_add_signed(right as isize));
@@ -277,154 +277,172 @@ fn find_similar(
     let size = SIZE * step;
     let (rows, columns) = (plane.height.div_ceil(size), plane.width.div_ceil(size));
     // The memory of areas is used again, because it takes long to get new one.
-    let used: Mutex<Vec<AreaRoom>> = Mutex::default();
-    let found = threads.in_parallel((0..rows).collect(), |row| {
+    let used: Mutex<Vec<Vec<i16>>> = Mutex::default();
+    // All squares in a row of superblocks have the same area.
+    let found = threads.in_parts(0..rows, (superblock / size).max(1), |rows| {
         let room = lock(&used).pop().unwrap_or_default();
-        let Some(area) = SearchArea::new(plane, superblock, range, row * size, room) else {
-            return vec![None; columns];
+        let Some(area) = SearchArea::new(plane, superblock, range, rows.start * size, room) else {
+            return vec![None; rows.len() * columns];
         };
-        let find = |column: usize| {
-            let square = Square::new(plane, superblock, row * size, column * size);
-            square.look_around(&area, limit((row, column)))
-        };
-        let places = (0..columns).map(find).collect();
-        lock(&used).push(area.room);
+        let mut places = Vec::with_capacity(rows.len() * columns);
+        for (row, column) in rows.flat_map(|row| (0..columns).map(move |column| (row, column))) {
+            let square = Square { plane, superblock, row: row * size, column: column * size };
+            let left = if column > 0 { places[places.len() - 1] } else { None };
+            let above = places.len().checked_sub(columns).and_then(|i| places[i]);
+            places.push(square.look_around(&area, limit((row, column)), [left, above]));
+        }
+        lock(&used).push(area.quarters);
         places
     });
     Grid::from_data(0..rows, 0..columns, found.concat())
 }
 
-/// The samples that can be similar to those of the squares in a row.
-struct SearchArea {
+/// The places that can be similar to the squares in a row of superblocks.
+struct SearchArea<'a> {
+    plane: &'a SmallPlane,
     /// The first rows of the squares to compare.
     rows: RangeInclusive<usize>,
     /// How far away the squares can be to each side.
     reach: usize,
-    room: AreaRoom,
+    /// The sums of the samples in each quarter of a square that starts at a place. There are only
+    /// those that the rows need.
+    quarters: Vec<i16>,
     stride: usize,
 }
 
-/// What an area needs so much memory for.
-#[derive(Default)]
-struct AreaRoom {
-    samples: Vec<i16>,
-    /// The sums of the samples in each quarter of a square that starts at a place.
-    quarters: Vec<i16>,
-}
-
-/// So many places are compared at once.
-const PLACES: usize = 16;
 /// The length of a quarter of a square.
 const HALF: usize = SIZE / 2;
+/// Not more places than this are compared at once.
+const MAX_PLACES_AT_ONCE: usize = 32;
 
-impl SearchArea {
-    /// Everything that is not too far above the squares in a row, if there is anything.
+impl<'a> SearchArea<'a> {
+    /// Everything that is not too far above the row of superblocks with a certain row of samples,
+    /// if there is anything. `quarters` can have any size and content.
     fn new(
-        plane: &SmallPlane,
+        plane: &'a SmallPlane,
         superblock: usize,
         (up, reach): Range,
         row: usize,
-        mut room: AreaRoom,
+        mut quarters: Vec<i16>,
     ) -> Option<Self> {
         let last = (row / superblock * superblock).checked_sub(SIZE)?;
         let rows = last.saturating_sub(up)..=last;
         // Places behind the last one are never used, but they are compared too.
-        let stride = plane.width + SIZE + PLACES;
-        let AreaRoom { samples, quarters } = &mut room;
-        for list in [&mut *samples, quarters] {
-            list.clear();
-            list.resize((last + SIZE - rows.start()) * stride, 0);
+        let stride = plane.width + HALF + MAX_PLACES_AT_ONCE;
+        quarters.resize((rows.clone().count() + HALF) * stride, 0);
+        let mut columns = vec![0; plane.width];
+        for (y, sums) in (*rows.start()..).zip(quarters.chunks_exact_mut(stride)) {
+            let line = |i: usize| &plane.tail((y + i) as isize, 0)[..plane.width];
+            add_up_quarters(std::array::from_fn(line), &mut columns, sums);
         }
-        for (line, row) in samples.chunks_exact_mut(stride).zip(*rows.start()..) {
-            let input = &plane.tail(row as isize, 0)[..plane.width];
-            line.iter_mut().zip(input).for_each(|(output, &input)| *output = input.into());
-        }
-        add_up_quarters(samples, stride, quarters);
-        Some(SearchArea { rows, reach, room, stride })
-    }
-
-    /// The lines of a square, and the sums of its quarters.
-    fn square(&self, row: usize, column: usize) -> ([&[i16]; SIZE], [&[i16]; 4]) {
-        let first = (row - self.rows.start()) * self.stride + column;
-        let quarter = |i: usize| first + i / 2 * HALF * self.stride + i % 2 * HALF;
-        (
-            std::array::from_fn(|i| &self.room.samples[first + i * self.stride..]),
-            std::array::from_fn(|i| &self.room.quarters[quarter(i)..]),
-        )
+        Some(SearchArea { plane, rows, reach, quarters, stride })
     }
 }
 
 dispatch! {
-    /// Adds up the 4x4 samples that start at each place, except for the last rows and columns.
-    fn add_up_quarters(samples: &[i16], stride: usize, sums: &mut [i16]) = add_up_with_vectors;
+    /// Adds up the 4x4 samples that start at each place of a row. It has room for the sums of the
+    /// columns.
+    fn add_up_quarters(
+        lines: [&[u8]; HALF],
+        columns: &mut [i16],
+        sums: &mut [i16],
+    ) = add_up_with_vectors;
 
-    /// Adds up the absolute differences between a square and those that start at each of the
-    /// following places. Where all of them are over the limit, the sums are not complete.
-    fn compare_places(
-        square: &[[i16; SIZE]; SIZE],
-        places: ([&[i16]; SIZE], [&[i16]; 4]),
+    /// Finds the place in some rows and columns of an area that is the most similar to a square.
+    /// The sum of the absolute differences has to be below the limit. If several places are equally
+    /// good, this gives the first one. The sum comes last.
+    fn find_most_similar(
+        square: Samples,
+        area: &SearchArea,
+        places: [std::ops::Range<usize>; 2],
         limit: i16,
-        sums: &mut [[i16; PLACES]],
-    ) = compare_with_vectors;
+    ) -> Option<(usize, usize, i16)> = find_with_vectors;
 }
 
 /// The compiler turns these loops into vector instructions.
 #[inline(always)]
-fn add_up_with_vectors<S: Simd>(_: S, samples: &[i16], stride: usize, sums: &mut [i16]) {
-    let mut columns = vec![0; stride];
-    let lines = samples.windows(HALF * stride).step_by(stride);
-    for (output, lines) in sums.chunks_exact_mut(stride).zip(lines) {
-        let (a, b) = lines.split_at(2 * stride);
-        let ((a, b), (c, d)) = (a.split_at(stride), b.split_at(stride));
-        for ((((sum, a), b), c), d) in columns.iter_mut().zip(a).zip(b).zip(c).zip(d) {
-            *sum = a + b + c + d;
-        }
-        for (output, sums) in output.iter_mut().zip(columns.windows(HALF)) {
-            *output = sums[0] + sums[1] + sums[2] + sums[3];
-        }
+fn add_up_with_vectors<S: Simd>(
+    _: S,
+    [a, b, c, d]: [&[u8]; HALF],
+    columns: &mut [i16],
+    sums: &mut [i16],
+) {
+    for ((((sum, &a), &b), &c), &d) in columns.iter_mut().zip(a).zip(b).zip(c).zip(d) {
+        *sum = i16::from(a) + i16::from(b) + i16::from(c) + i16::from(d);
+    }
+    for (output, sums) in sums.iter_mut().zip(columns.windows(HALF)) {
+        *output = sums[0] + sums[1] + sums[2] + sums[3];
     }
 }
 
 #[inline(always)]
-fn compare_with_vectors<S: Simd>(
+fn find_with_vectors<S: Simd>(
     simd: S,
-    square: &[[i16; SIZE]; SIZE],
-    (lines, quarters): ([&[i16]; SIZE], [&[i16]; 4]),
-    limit: i16,
-    sums: &mut [[i16; PLACES]],
-) {
-    let simd = simd.eight();
-    let limit = simd.shorts(limit);
-    let mut own_quarters = [simd.shorts(0); 4];
-    for (i, sum) in own_quarters.iter_mut().enumerate() {
-        let lines = &square[i / 2 * HALF..][..HALF];
-        let line = |line: &[i16; SIZE]| line[i % 2 * HALF..][..HALF].iter().sum::<i16>();
-        *sum = simd.shorts(lines.iter().map(line).sum());
-    }
-    for (i, sums) in sums.iter_mut().enumerate() {
-        // The differences between the sums are never larger than those between the samples. Most
-        // often, they are enough to see that these are no good places.
-        let mut sum = simd.shorts(0);
-        for (own, others) in own_quarters.iter().zip(quarters) {
-            let other = simd.load_shorts::<_, PLACES>(&others[i * PLACES..]);
-            sum = sum + (other - *own).abs();
-        }
-        if limit.is_above(sum).is_zero() {
-            sum.store::<_, PLACES>(sums);
-            continue;
-        }
-        let mut sum = simd.shorts(0);
-        for (count, line) in [0, 4, 2, 6, 1, 3, 5, 7].into_iter().enumerate() {
-            if count % 2 == 0 && count > 0 && limit.is_above(sum).is_zero() {
-                break;
-            }
-            for (x, &own) in square[line].iter().enumerate() {
-                let other = simd.load_shorts::<_, PLACES>(&lines[line][i * PLACES + x..]);
-                sum = sum + (other - simd.shorts(own)).abs();
+    square: Samples,
+    area: &SearchArea,
+    [rows, columns]: [std::ops::Range<usize>; 2],
+    mut limit: i16,
+) -> Option<(usize, usize, i16)> {
+    /// A price that makes sure that a place is not used.
+    const NEVER: u16 = i16::MAX as u16;
+    let count = 2 * S::LANES;
+    let square = Rows::<_, SIZE>::new(square, SIZE);
+    let block = simd.load_block(square);
+    let mut own = [simd.shorts(0); 4];
+    for (i, quarter) in own.iter_mut().enumerate() {
+        let mut sum = 0;
+        for y in 0..HALF {
+            for x in 0..HALF {
+                sum += i16::from(square.row(i / 2 * HALF + y)[i % 2 * HALF + x]);
             }
         }
-        sum.store::<_, PLACES>(sums);
+        *quarter = simd.shorts(sum);
     }
+    let mut limits = simd.shorts(limit);
+    let mut best = None;
+    for y in rows {
+        let quarters = &area.quarters[(y - area.rows.start()) * area.stride..];
+        let (above, below) = (&quarters[..area.stride], &quarters[HALF * area.stride..]);
+        for first in columns.clone().step_by(count) {
+            // The differences between the sums are never larger than those between the samples. Most
+            // often, they are enough to see that these are no good places.
+            let sum = simd.load_line(&above[first..]).distance(own[0])
+                + simd.load_line(&above[first + HALF..]).distance(own[1])
+                + simd.load_line(&below[first..]).distance(own[2])
+                + simd.load_line(&below[first + HALF..]).distance(own[3]);
+            let is_good = limits.is_above(sum);
+            if is_good.is_zero() {
+                continue;
+            }
+            let mut are_good = [0i16; MAX_PLACES_AT_ONCE];
+            is_good.store_line(&mut are_good);
+            for (i, are_good) in are_good[..count].chunks_exact(8).enumerate() {
+                let x = first + 8 * i;
+                let mut is_any_good = 0;
+                let mut prices = [0; 8];
+                for (i, (is_good, price)) in are_good.iter().zip(&mut prices).enumerate() {
+                    is_any_good |= is_good;
+                    if x + i >= columns.end {
+                        *price = NEVER;
+                    }
+                }
+                if is_any_good == 0 {
+                    continue;
+                }
+                let others = (area.plane.tail(y as isize, x as isize), area.plane.stride);
+                let (sum, i) = simd.find_closest(block, Rows::new(others, SIZE), &prices);
+                if sum < limit as u16 {
+                    limit = sum as i16;
+                    limits = simd.shorts(limit);
+                    best = Some((y, x + i, limit));
+                }
+            }
+            if limit == 0 {
+                return best;
+            }
+        }
+    }
+    best
 }
 
 /// A square of 8x8 samples in an image.
@@ -434,16 +452,9 @@ struct Square<'a> {
     superblock: usize,
     row: usize,
     column: usize,
-    pairs: [[u8; 2 * SIZE]; SIZE / 2],
 }
 
-impl<'a> Square<'a> {
-    fn new(plane: &'a SmallPlane, superblock: usize, row: usize, column: usize) -> Self {
-        let samples = plane.tail(row as isize, column as isize);
-        let pairs = std::array::from_fn(|i| line_pair(&samples[i * plane.stride..], plane.stride));
-        Square { plane, superblock, row, column, pairs }
-    }
-
+impl Square<'_> {
     /// The end of the columns that the square can be copied from, if the first row there is `y`.
     fn end(&self, y: usize) -> usize {
         let place = (self.row / SUPERBLOCK, self.column / SUPERBLOCK);
@@ -455,48 +466,59 @@ impl<'a> Square<'a> {
     }
 
     /// Finds the most similar place that is not far away. The samples there have to differ by less
-    /// than the limit.
-    fn look_around(&self, area: &SearchArea, limit: i16) -> Option<Offset> {
+    /// than the limit. This is faster if some of the guesses are good, but the result is the same.
+    fn look_around(
+        &self,
+        area: &SearchArea,
+        limit: i16,
+        guesses: [Option<Offset>; 2],
+    ) -> Option<Offset> {
         if limit <= 0 {
             return None;
         }
-        let lines = |i: usize| self.plane.tail((self.row + i) as isize, self.column as isize);
-        let square = std::array::from_fn(|i| std::array::from_fn(|x| lines(i)[x].into()));
-        let mut sums = vec![[0; PLACES]; (2 * area.reach + 1).div_ceil(PLACES)];
-        let first = self.column.saturating_sub(area.reach);
-        let mut best = None;
         // A copy is of no use if a line next to the square predicts it just as well.
-        let mut lowest = self.difference_to_lines(&square).min(limit);
-        for y in area.rows.clone() {
-            if lowest == 0 {
-                break;
+        let mut lowest = self.difference_to_lines().min(limit);
+        if lowest == 0 {
+            return None;
+        }
+        let own = self.samples(self.row, self.column);
+        let first = self.column.saturating_sub(area.reach);
+        let end =
+            |y: usize| (self.end(y) + 1).saturating_sub(SIZE).min(self.column + area.reach + 1);
+        for (down, right) in guesses.into_iter().flatten() {
+            let y = self.row.wrapping_add_signed(down as isize);
+            let x = self.column.wrapping_add_signed(right as isize);
+            if area.rows.contains(&y) && (first..end(y)).contains(&x) {
+                let sum = difference(own, self.samples(y, x), (SIZE, SIZE));
+                // Others can be just as good, and the first one of them counts.
+                lowest = lowest.min(sum as i16 + 1);
             }
-            let end = (self.end(y) + 1).saturating_sub(SIZE).min(self.column + area.reach + 1);
-            let count = end.saturating_sub(first);
-            let sums = &mut sums[..count.div_ceil(PLACES)];
-            compare_places(&square, area.square(y, first), lowest, sums);
-            let sums = &sums.as_flattened()[..count];
-            let sum = sums.iter().fold(lowest, |a, &b| a.min(b));
-            if sum < lowest {
-                lowest = sum;
-                let place = sums.iter().position(|&sum| sum == lowest);
-                best = place.map(|x| self.offset(y, first + x));
+        }
+        let mut best = None;
+        let mut y = *area.rows.start();
+        while y <= *area.rows.end() && lowest > 0 {
+            // The columns are the same for all squares that end in the same row of superblocks.
+            let next = ((y + SIZE - 1) / SUPERBLOCK + 1) * SUPERBLOCK - (SIZE - 1);
+            let places = [y..next.min(area.rows.end() + 1), first..end(y)];
+            if let Some((y, x, sum)) = find_most_similar(own, area, places, lowest) {
+                (lowest, best) = (sum, Some(self.offset(y, x)));
             }
+            y = next;
         }
         best
     }
 
     /// The sum of the absolute differences between the samples and the line above the square, or the
     /// one to its left if this is lower.
-    fn difference_to_lines(&self, square: &[[i16; SIZE]; SIZE]) -> i16 {
+    fn difference_to_lines(&self) -> i16 {
         let (row, column) = (self.row as isize, self.column as isize);
         let above = self.plane.tail(row - 1, column);
         let mut sums = [0; 2];
-        for (y, line) in square.iter().enumerate() {
-            let left = self.plane.tail(row + y as isize, column - 1)[0];
+        for y in row..row + SIZE as isize {
+            let (left, line) = self.plane.tail(y, column - 1)[..1 + SIZE].split_at(1);
             for (&sample, &above) in line.iter().zip(above) {
-                sums[0] += (sample - i16::from(above)).abs();
-                sums[1] += (sample - i16::from(left)).abs();
+                sums[0] += sample.abs_diff(above) as i16;
+                sums[1] += sample.abs_diff(left[0]) as i16;
             }
         }
         sums[0].min(sums[1])
@@ -507,35 +529,20 @@ impl<'a> Square<'a> {
         (y as i32 - self.row as i32, x as i32 - self.column as i32)
     }
 
-    /// Adds up the absolute differences to another square. Gives nothing if they are not below the
-    /// limit.
-    #[inline(always)]
-    fn compare(&self, y: usize, x: usize, limit: u32) -> Option<u32> {
-        let stride = self.plane.stride;
-        let samples = &self.plane.tail(y as isize, x as isize)[..(SIZE - 1) * stride + SIZE];
-        let difference = |i: usize| {
-            let (own, other) = (&self.pairs[i], line_pair(&samples[i * stride..], stride));
-            own.iter().zip(other).map(|(own, other)| u32::from(own.abs_diff(other))).sum::<u32>()
-        };
-        // Most often, two lines are enough to see that this is not a good place.
-        let mut sum = difference(0);
-        if sum >= limit {
-            return None;
-        }
-        sum += difference(1) + difference(2) + difference(3);
-        (sum < limit).then_some(sum)
+    /// The samples of the plane from a position on.
+    fn samples(&self, y: usize, x: usize) -> Samples<'_> {
+        (self.plane.tail(y as isize, x as isize), self.plane.stride)
+    }
+
+    /// Whether another square has the same samples.
+    fn is_equal(&self, y: usize, x: usize) -> bool {
+        let line = |y: usize, x: usize| first::<_, SIZE>(self.plane.tail(y as isize, x as isize));
+        (0..SIZE).all(|i| line(self.row + i, self.column) == line(y + i, x))
     }
 }
 
-/// The first line of a square, and the one that is half of the square further down. There are fast
-/// instructions for so many samples.
-#[inline(always)]
-fn line_pair(samples: &[u8], stride: usize) -> [u8; 2 * SIZE] {
-    let mut pair = [0; 2 * SIZE];
-    pair[..SIZE].copy_from_slice(&samples[..SIZE]);
-    pair[SIZE..].copy_from_slice(&samples[SIZE / 2 * stride..][..SIZE]);
-    pair
-}
+/// So many rows of superblocks are searched for candidates at once. More would need more memory.
+const BANDS: usize = 16;
 
 /// Finds a place with exactly the same samples, for one of `step` squares in each direction.
 fn find_equal(plane: &SmallPlane, superblock: usize, step: usize, threads: &Threads) -> Places {
@@ -547,19 +554,20 @@ fn find_equal(plane: &SmallPlane, superblock: usize, step: usize, threads: &Thre
     }
     let rows = (0..=plane.height - SIZE).step_by(size);
     let columns = (0..=plane.width - SIZE).step_by(size);
-    let mut lists = NeededLists::default();
-    for (row, column) in rows.clone().flat_map(|row| columns.clone().map(move |c| (row, c))) {
-        lists.add(hash(plane, row, column));
-    }
-    let bands = (0..plane.height.div_ceil(SUPERBLOCK)).collect();
-    let candidates = threads.in_parallel(bands, |band| find_candidates(plane, band, &lists));
-    let mut known = KnownSquares::new(plane);
-    for (band, candidates) in candidates.iter().enumerate() {
-        known.add(candidates);
-        for row in rows.clone().filter(|row| row / SUPERBLOCK == band) {
-            for column in columns.clone() {
-                found[(row / size, column / size)] =
-                    known.find(&Square::new(plane, superblock, row, column));
+    let places = rows.clone().flat_map(|row| columns.clone().map(move |column| (row, column)));
+    let hashes: Vec<i32> = places.map(|(row, column)| hash(plane, row, column)).collect();
+    let mut known = KnownSquares::new(plane, &hashes);
+    let count = plane.height.div_ceil(SUPERBLOCK);
+    for bands in (0..count).step_by(BANDS).map(|start| start..(start + BANDS).min(count)) {
+        let find = |band: usize| find_candidates(plane, band, &known.needed);
+        let candidates = threads.in_parallel(bands.clone().collect(), find);
+        for (band, candidates) in bands.zip(&candidates) {
+            known.add(candidates);
+            for row in rows.clone().filter(|row| row / SUPERBLOCK == band) {
+                for column in columns.clone() {
+                    found[(row / size, column / size)] =
+                        known.find(&Square { plane, superblock, row, column });
+                }
             }
         }
     }
@@ -568,28 +576,45 @@ fn find_equal(plane: &SmallPlane, superblock: usize, step: usize, threads: &Thre
 
 /// The base 2 logarithm of how many lists of places there are.
 const LISTS_LOG2: u32 = 17;
-/// So many places are compared with a square.
-const MAX_PLACES: usize = 64;
+/// Only so many of the last squares in a list are compared with another one.
+const MAX_PLACES: u32 = 64;
 
-/// The lists of places that someone will look at. All others stay empty.
-struct NeededLists(Vec<u64>);
-
-impl Default for NeededLists {
-    fn default() -> Self {
-        NeededLists(vec![0; (1 << LISTS_LOG2) / u64::BITS as usize])
-    }
+/// The lists of squares that someone will look at. All others stay empty.
+struct NeededLists {
+    /// A bit for each list.
+    bits: Vec<u64>,
+    /// How many needed lists come before those of each number in `bits`.
+    before: Vec<u32>,
+    count: usize,
 }
 
 impl NeededLists {
-    /// Adds the list for squares with a hash.
-    fn add(&mut self, hash: i32) {
-        let list = list_of(hash);
-        self.0[list / u64::BITS as usize] |= 1 << (list % u64::BITS as usize);
+    /// The lists for squares with certain hashes.
+    fn new(hashes: &[i32]) -> Self {
+        let mut bits = vec![0u64; (1 << LISTS_LOG2) / u64::BITS as usize];
+        for &hash in hashes {
+            let (list, _) = list_of(hash);
+            bits[list / u64::BITS as usize] |= 1 << (list % u64::BITS as usize);
+        }
+        let mut before = Vec::with_capacity(bits.len());
+        let mut count = 0;
+        for bits in &bits {
+            before.push(count);
+            count += bits.count_ones();
+        }
+        NeededLists { bits, before, count: count as usize }
     }
 
     #[inline(always)]
     fn has(&self, list: usize) -> bool {
-        self.0[list / u64::BITS as usize] >> (list % u64::BITS as usize) & 1 == 1
+        self.bits[list / u64::BITS as usize] >> (list % u64::BITS as usize) & 1 == 1
+    }
+
+    /// The number of needed lists before this one.
+    #[inline(always)]
+    fn place(&self, list: usize) -> usize {
+        let bits = self.bits[list / u64::BITS as usize] & ((1 << (list % u64::BITS as usize)) - 1);
+        (self.before[list / u64::BITS as usize] + bits.count_ones()) as usize
     }
 }
 
@@ -597,7 +622,7 @@ impl NeededLists {
 struct Candidate {
     row: u16,
     column: u16,
-    list: u32,
+    hash: i32,
 }
 
 /// Looks for the squares that end in a row of superblocks and belong into one of the lists.
@@ -627,10 +652,10 @@ fn find_candidates(plane: &SmallPlane, band: usize, lists: &NeededLists) -> Vec<
             continue;
         }
         for (x, &hash) in hashes.iter().enumerate() {
-            let list = list_of(hash);
+            let (list, _) = list_of(hash);
             // It is easy to predict straight lines from the samples next to them.
             if lists.has(list) && hash != above[x] && (x == 0 || hash != hashes[x - 1]) {
-                candidates.push(Candidate { row: row as u16, column: x as u16, list: list as u32 });
+                candidates.push(Candidate { row: row as u16, column: x as u16, hash });
             }
         }
     }
@@ -640,22 +665,53 @@ fn find_candidates(plane: &SmallPlane, band: usize, lists: &NeededLists) -> Vec<
 /// Squares at different places of a plane, so that equal ones can be found quickly.
 struct KnownSquares<'a> {
     plane: &'a SmallPlane,
-    /// The number of places after the last one of each list was added, or zero.
-    last: Vec<u32>,
-    /// The row and column of each place, and what was in `last` before.
-    places: Vec<([u16; 2], u32)>,
+    needed: NeededLists,
+    lists: Vec<List>,
+    squares: Vec<KnownSquare>,
+}
+
+/// What is known about the squares in one of the needed lists.
+#[derive(Clone, Default)]
+struct List {
+    /// The kinds of squares that someone will look for, with a bit for each kind. All others are
+    /// only counted. In large images these are nearly all, and it would take long to look at them.
+    kinds: u64,
+    count: u32,
+    /// The number of `squares` after the last one was added, or zero.
+    last: u32,
+}
+
+struct KnownSquare {
+    row: u16,
+    column: u16,
+    hash: i32,
+    /// The `count` of its list after this one was added.
+    count: u32,
+    /// The `last` of its list before.
+    before: u32,
 }
 
 impl<'a> KnownSquares<'a> {
-    fn new(plane: &'a SmallPlane) -> Self {
-        KnownSquares { plane, last: vec![0; 1 << LISTS_LOG2], places: Vec::new() }
+    /// Gets ready to find squares with certain hashes.
+    fn new(plane: &'a SmallPlane, hashes: &[i32]) -> Self {
+        let needed = NeededLists::new(hashes);
+        let mut lists = vec![List::default(); needed.count];
+        for (list, kind) in hashes.iter().map(|&hash| list_of(hash)) {
+            lists[needed.place(list)].kinds |= 1 << kind;
+        }
+        KnownSquares { plane, needed, lists, squares: Vec::new() }
     }
 
     fn add(&mut self, candidates: &[Candidate]) {
-        for &Candidate { row, column, list } in candidates {
-            let last = &mut self.last[list as usize];
-            self.places.push(([row, column], *last));
-            *last = self.places.len() as u32;
+        for &Candidate { row, column, hash } in candidates {
+            let (list, kind) = list_of(hash);
+            let list = &mut self.lists[self.needed.place(list)];
+            list.count += 1;
+            if list.kinds >> kind & 1 == 1 {
+                let (count, before) = (list.count, list.last);
+                self.squares.push(KnownSquare { row, column, hash, count, before });
+                list.last = self.squares.len() as u32;
+            }
         }
     }
 
@@ -673,16 +729,20 @@ impl<'a> KnownSquares<'a> {
             let more = SIZE as isize / 2;
             (self.plane.tail(y as isize - more, x as isize - more), self.plane.stride)
         };
+        let list = &self.lists[self.needed.place(list_of(value).0)];
         let mut best = None;
         let mut lowest = u32::MAX;
-        let mut next = self.last[list_of(value)];
-        for _ in 0..MAX_PLACES {
-            let Some(index) = next.checked_sub(1) else { break };
-            let (place, before) = self.places[index as usize];
-            let [y, x] = place.map(usize::from);
-            next = before;
+        let mut next = list.last;
+        while let Some(index) = next.checked_sub(1) {
+            let known = &self.squares[index as usize];
+            if list.count - known.count >= MAX_PLACES || lowest == 0 {
+                break;
+            }
+            next = known.before;
+            let (y, x) = (usize::from(known.row), usize::from(known.column));
             let is_near = row.abs_diff(y).max(column.abs_diff(x)) < MAX_OFFSET;
-            if !is_near || x + SIZE > square.end(y) || square.compare(y, x, 1).is_none() {
+            let is_usable = known.hash == value && is_near && x + SIZE <= square.end(y);
+            if !is_usable || !square.is_equal(y, x) {
                 continue;
             }
             let size = (2 * SIZE, 2 * SIZE);
@@ -707,10 +767,13 @@ fn hash(plane: &SmallPlane, row: usize, column: usize) -> i32 {
     lines.fold(0, |sum, line| add(sum, LINE_FACTOR, line))
 }
 
-/// The list that a square belongs to, by its hash. All samples have an influence on the upper bits
-/// of the product, even the last ones.
-fn list_of(hash: i32) -> usize {
-    (hash.wrapping_mul(LINE_FACTOR) as u32 >> (u32::BITS - LISTS_LOG2)) as usize
+/// The list that a square belongs to, by its hash, and one of 64 kinds of squares in this list. All
+/// samples have an influence on the upper bits of the product, even the last ones.
+#[inline(always)]
+fn list_of(hash: i32) -> (usize, u32) {
+    let product = hash.wrapping_mul(LINE_FACTOR) as u32;
+    let list = product >> (u32::BITS - LISTS_LOG2);
+    (list as usize, product >> (u32::BITS - LISTS_LOG2 - 6) & 63)
 }
 
 dispatch! {
@@ -818,38 +881,72 @@ mod tests {
         }
     }
 
-    /// Sums below the limit are exact, and all others are not below it.
+    /// Dots that get larger to the right, a bit different each time.
+    fn dots(width: usize, height: usize) -> Original {
+        let noise = noise(width * height);
+        image(width, height, |row, column| {
+            let (y, x) = ((row as f32 * 0.9).sin(), (column as f32 * 0.9).sin());
+            let is_dot = y * x + column as f32 / width as f32 > 0.5;
+            usize::from(is_dot) * 200 + noise[row * width + column] / 50
+        })
+    }
+
+    /// This gives the first one of the best places, and only if it is below the limit.
     #[test]
-    fn places_are_compared() {
+    fn best_place_is_found() {
         fn check<S: Simd>(
             simd: S,
-            square: &[[i16; SIZE]; SIZE],
-            places: ([&[i16]; SIZE], [&[i16]; 4]),
+            square: Samples,
+            area: &SearchArea,
+            places: &[std::ops::Range<usize>; 2],
             limit: i16,
         ) {
-            let mut sums = [[0; PLACES]; 3];
-            compare_with_vectors(simd, square, places, limit, &mut sums);
-            for (x, &sum) in sums.as_flattened().iter().enumerate() {
-                let lines = square.iter().zip(places.0).map(|(own, other)| {
-                    let pairs = own.iter().zip(&other[x..]);
-                    pairs.map(|(own, other)| (own - other).abs()).sum::<i16>()
-                });
-                let expected = lines.sum::<i16>();
-                assert_eq!(sum < limit, expected < limit);
-                assert!(sum == expected || sum >= limit, "{sum}, not {expected}");
-            }
+            let [rows, columns] = places.clone();
+            let all = rows.flat_map(|y| columns.clone().map(move |x| (y, x))).map(|(y, x)| {
+                let other = (area.plane.tail(y as isize, x as isize), area.plane.stride);
+                (y, x, difference(square, other, (SIZE, SIZE)) as i16)
+            });
+            let expected = all.filter(|place| place.2 < limit).min_by_key(|place| place.2);
+            assert_eq!(find_with_vectors(simd, square, area, places.clone(), limit), expected);
         }
         let noise = noise(100 * 128);
-        // Some parts of the image have less contrast.
-        let original =
-            image(100, 128, |row, column| 20 + noise[row * 100 + column] / (1 + column / 20));
+        let images = [
+            // Some parts have less contrast.
+            image(100, 128, |row, column| 20 + noise[row * 100 + column] / (1 + column / 20)),
+            // Many places are equally good.
+            image(100, 128, |row, column| (row * 3 + column * 5) % 7 * 30),
+            dots(100, 128),
+        ];
+        for original in &images {
+            let plane = &original.luma.planes[0];
+            let area = SearchArea::new(plane, 64, RANGE, 120, vec![7; 50]).unwrap();
+            for (row, column) in [(64, 0), (64, 30), (81, 5), (120, 92)] {
+                let square = (plane.tail(row, column), plane.stride);
+                for places in [[0..57, 0..93], [0..57, 3..40], [5..20, 60..93], [9..9, 0..5]] {
+                    for limit in [1, 500, 2000, 3500, i16::MAX] {
+                        with_all_vectors!(check(square, &area, &places, limit));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn guesses_do_not_change_the_result() {
+        let original = dots(300, 192);
         let plane = &original.luma.planes[0];
-        let area = SearchArea::new(plane, 64, RANGE, 120, AreaRoom::default()).unwrap();
-        for (row, column) in [(0, 0), (0, 30), (17, 5), (56, 44)] {
-            let line = |i: usize| plane.tail((64 + i) as isize, column as isize);
-            let square = std::array::from_fn(|i| std::array::from_fn(|x| line(i)[x].into()));
-            for limit in [1, 900, 2000, 3500, i16::MAX] {
-                with_all_vectors!(check(&square, area.square(row, column), limit));
+        let area = SearchArea::new(plane, 64, RANGE, 128, Vec::new()).unwrap();
+        let mut random = Random::new(3);
+        for (row, column) in
+            (128..192).step_by(8).flat_map(|y| (0..300).step_by(8).map(move |x| (y, x)))
+        {
+            let square = Square { plane, superblock: 64, row, column };
+            let expected = square.look_around(&area, i16::MAX, [None; 2]);
+            assert!(expected.is_some() || column > 290, "{row}, {column}");
+            // Many of these are too far away, or not even in the image.
+            let mut guess = || Some((-(random.below(200) as i32), random.below(400) as i32 - 200));
+            for guesses in [[expected, None], [guess(), expected], [guess(), guess()]] {
+                assert_eq!(square.look_around(&area, i16::MAX, guesses), expected, "{guesses:?}");
             }
         }
     }
@@ -871,11 +968,11 @@ mod tests {
             let all: Vec<(usize, usize)> = (0..=height - SIZE)
                 .flat_map(|row| (0..=width - SIZE).map(move |column| (row, column)))
                 .collect();
-            let mut lists = NeededLists::default();
-            all.iter().step_by(3).for_each(|&place| lists.add(hash(place)));
+            let hashes: Vec<i32> = all.iter().step_by(3).map(|&place| hash(place)).collect();
+            let lists = NeededLists::new(&hashes);
             let is_candidate = |&&(row, column): &&(usize, usize)| {
                 let own = hash((row, column));
-                lists.has(list_of(own))
+                lists.has(list_of(own).0)
                     && (row == 0 || own != hash((row - 1, column)))
                     && (column == 0 || own != hash((row, column - 1)))
             };
@@ -885,7 +982,7 @@ mod tests {
                 for candidate in find_candidates(plane, band, &lists) {
                     let place = (candidate.row.into(), candidate.column.into());
                     assert_eq!((place.0 + SIZE - 1) / SUPERBLOCK, band);
-                    assert_eq!(candidate.list as usize, list_of(hash(place)));
+                    assert_eq!(candidate.hash, hash(place));
                     found.push(place);
                 }
             }
@@ -910,6 +1007,52 @@ mod tests {
         let places = find_equal(&original.luma.planes[0], 64, 1, &Threads::new(2));
         let offset = |row: usize| places[(row * 8 + 3, 4 * 8 + 3)].map(|offset| offset.0);
         assert_eq!([1, 2, 4, 5].map(offset), [Some(-64), Some(-64), Some(-64), Some(-5 * 64)]);
+    }
+
+    /// Compares with a search that looks at each place, one after the other.
+    #[test]
+    fn equal_places_are_found() {
+        let (width, height) = (200, 300);
+        let noise = noise(width * height);
+        // There are only a few different squares, so each of them is there many times.
+        let original = image(width, height, |row, column| {
+            let kind = noise[row / 11 * width + column / 9] % 3;
+            noise[(kind * 11 + row % 11) * 9 + column % 9] / 40
+        });
+        let plane = &original.luma.planes[0];
+        let hash = |(row, column): (usize, usize)| hash(plane, row, column);
+        let is_line = |(row, column): (usize, usize)| {
+            row > 0 && hash((row, column)) == hash((row - 1, column))
+                || column > 0 && hash((row, column)) == hash((row, column - 1))
+        };
+        let all = |end: usize| {
+            (0..end - SIZE + 1).flat_map(|row| (0..width - SIZE + 1).map(move |c| (row, c)))
+        };
+        let candidates: Vec<_> = all(height).filter(|&place| !is_line(place)).collect();
+        let found = find_equal(plane, 64, 1, &Threads::new(2));
+        let mut count = 0;
+        for (row, column) in found.rows().flat_map(|row| found.columns().map(move |c| (row, c))) {
+            let place = (row * SIZE, column * SIZE);
+            if place.0 + SIZE > height || is_line(place) {
+                assert_eq!(found[(row, column)], None);
+                continue;
+            }
+            let square = Square { plane, superblock: 64, row: place.0, column: place.1 };
+            let end = (place.0 / 64 + 1) * 64;
+            let list = candidates.iter().rev().filter(|other| {
+                other.0 + SIZE <= end && list_of(hash(**other)) == list_of(hash(place))
+            });
+            let surroundings =
+                |(y, x): (usize, usize)| (plane.tail(y as isize - 4, x as isize - 4), plane.stride);
+            let usable =
+                list.take(64).filter(|&&(y, x)| x + SIZE <= square.end(y) && square.is_equal(y, x));
+            let best = usable.min_by_key(|&&other| {
+                difference(surroundings(place), surroundings(other), (16, 16))
+            });
+            count += usize::from(best.is_some());
+            assert_eq!(found[(row, column)], best.map(|&(y, x)| square.offset(y, x)), "{place:?}");
+        }
+        assert!(count > 200, "{count}");
     }
 
     /// Images without repeated parts are better off with filters.

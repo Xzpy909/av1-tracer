@@ -48,12 +48,21 @@ impl CopySource {
         self.column..self.column + self.width + self.half_x
     }
 
+    /// Whether samples have to be calculated, because the place lies between two rows or columns.
+    pub fn is_between(&self) -> bool {
+        self.half_y + self.half_x > 0
+    }
+
     /// Gives the samples of the block. `samples` are those of all rows and columns that are
     /// needed.
     pub fn draw<T: Sample>(&self, samples: &[T], output: &mut [T], stride: usize) {
         let stride_in = self.width + self.half_x;
         for (y, output) in output.chunks_mut(stride).take(self.height).enumerate() {
             let above = &samples[y * stride_in..][..stride_in];
+            if !self.is_between() {
+                output[..self.width].copy_from_slice(above);
+                continue;
+            }
             let below = &samples[(y + self.half_y) * stride_in..][..stride_in];
             for (x, output) in output[..self.width].iter_mut().enumerate() {
                 let right = x + self.half_x;
