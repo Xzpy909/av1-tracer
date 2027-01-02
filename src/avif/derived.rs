@@ -38,7 +38,7 @@ impl Budget {
         // Tiny images take some time too.
         let pixels = width.saturating_mul(height).max(4096);
         let rest = self.pixels.checked_sub(pixels);
-        self.pixels = rest.ok_or(DecodeError::Unsupported("images made of so many pixels"))?;
+        self.pixels = rest.ok_or(DecodeError::TooLarge)?;
         Ok(())
     }
 
@@ -176,7 +176,7 @@ impl<'m, 'a> MainImage<'m, 'a> {
         let (layout, parts) = self.layout(depth)?;
         let (width, height) = layout.size();
         if width.saturating_mul(height) > options.max_pixels {
-            return Err(DecodeError::Unsupported("the image is larger than allowed"));
+            return Err(DecodeError::TooLarge);
         }
         budget.add_pixels(width, height)?;
         let alpha = self.alpha_item().map(|item| self.decode_item(item, options)).transpose()?;

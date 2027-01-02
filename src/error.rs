@@ -10,6 +10,10 @@ pub enum DecodeError {
     Invalid(&'static str),
     /// The data may be fine, but it uses something this crate does not handle. The text says what.
     Unsupported(&'static str),
+    /// The image or the frame is larger than the program allows. The limits are
+    /// [`Options::max_pixels`](crate::avif::Options::max_pixels) and
+    /// [`Decoder::set_max_samples`](crate::Decoder::set_max_samples).
+    TooLarge,
     /// The frame needs an earlier one that is not there. Either that one was damaged, or decoding
     /// started in the middle of a video.
     MissingReference,
@@ -20,6 +24,7 @@ impl fmt::Display for DecodeError {
         match self {
             DecodeError::Invalid(what) => write!(f, "invalid data: {what}"),
             DecodeError::Unsupported(what) => write!(f, "not supported: {what}"),
+            DecodeError::TooLarge => write!(f, "larger than allowed"),
             DecodeError::MissingReference => write!(f, "an earlier frame is missing"),
         }
     }

@@ -55,7 +55,8 @@ pub use gain_map::{GainMap, GainMapChannel, GainMapOptions};
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Options {
-    /// The largest number of pixels to accept, by default 2^28 (268 megapixels).
+    /// The largest number of pixels to accept, by default 2^28 (268 megapixels). Larger images give
+    /// [`DecodeError::TooLarge`].
     ///
     /// The size is in the header, so a tiny damaged file can ask for a lot of memory.
     pub max_pixels: usize,
@@ -489,7 +490,7 @@ impl<'m, 'a> MainImage<'m, 'a> {
             return Err(DecodeError::Invalid("the image has a wrong number of tiles"));
         }
         if grid.width.saturating_mul(grid.height) > options.max_pixels {
-            return Err(DecodeError::Unsupported("the image is larger than allowed"));
+            return Err(DecodeError::TooLarge);
         }
         if tiles.iter().any(|tile| &tile.kind != b"av01") {
             return Err(DecodeError::Unsupported("tiles that are not AV1 images"));

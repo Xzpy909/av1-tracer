@@ -240,7 +240,7 @@ fn file_from_libavif() {
     let mut options = Options::default();
     options.max_pixels = 1000;
     let result = avif::decode_gain_map_with(GAIN_MAP, &options);
-    assert!(matches!(result, Err(DecodeError::Unsupported(_))), "{result:?}");
+    assert!(matches!(result, Err(DecodeError::TooLarge)), "{result:?}");
 }
 
 #[test]

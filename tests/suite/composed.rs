@@ -300,7 +300,11 @@ fn refused_images() {
         let file = file(&items);
         let _ = avif::read_info(&file);
         let result = avif::decode(&file).map(|image| (image.width, image.height));
-        let is_right = matches!(result, Err(DecodeError::Unsupported(_) | DecodeError::Invalid(_)));
+        let is_right = match result {
+            Err(DecodeError::TooLarge) => name == "a large canvas",
+            Err(DecodeError::Unsupported(_) | DecodeError::Invalid(_)) => name != "a large canvas",
+            _ => false,
+        };
         assert!(is_right, "{name}: {result:?}");
     }
 }

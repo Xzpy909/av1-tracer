@@ -52,6 +52,9 @@ for frame in Animation::open(&file)?.frames() {
 `avif::read_xmp` give the metadata. The colors stay as they are in the file. `image.color` and
 `image.icc_profile` tell what they mean.
 
+`avif::decode_with` takes `Options`. `max_pixels` is the largest size to accept. Larger images give
+`DecodeError::TooLarge`, so that programs can tell them from files that are damaged or not supported.
+
 ## Encoding
 
 An image needs its pixels as red, green and blue, with or without alpha, or as gray:

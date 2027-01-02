@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Breaking: images and frames that are larger than allowed give `DecodeError::TooLarge`, no longer
+  `DecodeError::Unsupported`
 - Videos lose more of the noise that would cost data again in the next frames. Frames that others depend
   on are mixed with up to 16 frames before and after them, and with more where nothing moves. At the
   same quality, videos are about 2 % smaller, and noisy ones 5 to 17 %. Encoding them takes about 3 %

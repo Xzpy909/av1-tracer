@@ -145,7 +145,7 @@ fn refused_files() {
     options.max_pixels = 1000;
     for file in [PHOTO, TEN_BITS, GRID, ANIMATION] {
         let result = avif::decode_with(file, &options);
-        assert!(matches!(result, Err(DecodeError::Unsupported(_))), "{result:?}");
+        assert!(matches!(result, Err(DecodeError::TooLarge)), "{result:?}");
     }
 }
 

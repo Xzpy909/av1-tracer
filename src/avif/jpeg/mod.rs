@@ -130,7 +130,7 @@ pub fn read_xmp(file: &[u8]) -> Result<Option<Vec<u8>>, DecodeError> {
 fn decode_image(file: &[u8], headers: &Headers, options: &Options) -> Result<Image> {
     let frame = headers.frame()?;
     if frame.width * frame.height > options.max_pixels {
-        return Err(DecodeError::Unsupported("the image has too many pixels"));
+        return Err(DecodeError::TooLarge);
     }
     let coefficients = Coefficients::read(file, &frame)?;
     let samples = pixels::draw(&coefficients, &frame, headers.has_rgb(&frame), options);
