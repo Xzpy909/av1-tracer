@@ -17,7 +17,9 @@ use super::importance::{self, Comparison, Importance, Later};
 use super::lines::{areas_with_lines, find_lines};
 use super::logarithm::exp2;
 use super::palette::has_sharp_shapes;
-use super::quality::{nearest_quantizer, segmentation, step_size, FrameQuality, WEIGHT_SIZE};
+use super::quality::{
+    geometric_average, nearest_quantizer, segmentation, step_size, FrameQuality, WEIGHT_SIZE,
+};
 use super::repeats::Repeats;
 use super::same::{looks_same, similarity};
 use super::visibility;
@@ -313,15 +315,15 @@ impl Section {
         Later::new(around, next, count, is_different, self.step, threads)
     }
 
-    /// Chooses how well the parts of a frame should look. `position` is that in the group, and the
-    /// frame before the group has the position 0.
-    fn choose_quality(
+    /// Removes noise from a frame if that helps, and chooses how well its parts should look.
+    /// `position` is that in the group, and the frame before the group has the position 0.
+    fn prepare(
         &self,
         index: usize,
         position: usize,
         level: usize,
         threads: &Threads,
-    ) -> FrameQuality {
+    ) -> (FrameQuality, Option<Original>) {
         /// The size of the steps for parts that no other frames depend on, compared with those of
         /// the setting.
         const FACTOR: f32 = 1.12;
@@ -344,10 +346,14 @@ impl Section {
                 *weight *= factor * importance[(row / importance::SIZE, column / importance::SIZE)];
             }
         }
+        let usual_step = step / geometric_average(&weights).sqrt();
+        let cleaned = self.clean(index, position, level, usual_step, threads);
         // The other frames mostly show what these have. It would take more data to do the same there,
         // without much of a difference.
         let with_lines = (level <= BASE_LEVEL + 1).then(|| {
-            let lines = find_lines(&original.luma.planes[0], threads);
+            // Without noise, the weakest lines are easier to find.
+            let luma = &cleaned.as_ref().unwrap_or(original).luma.planes[0];
+            let lines = find_lines(luma, threads);
             for (weight, line) in weights.data_mut().iter_mut().zip(lines.data()) {
                 *weight *= exp2(LINES * line);
             }
@@ -359,17 +365,17 @@ impl Section {
             let step = step_size(quality.base, bit_depth);
             eye.judge(original, &visible, &quality.weights, step, threads)
         });
-        quality
+        (quality, cleaned)
     }
 
     /// Removes noise from a frame with the help of others from the same scene, if there are some.
-    /// `position` is that in the group, like for the quality, and `base` is its quantizer.
+    /// `step` is the usual size of the steps between its levels, in samples with 8 bits.
     fn clean(
         &self,
         index: usize,
         position: usize,
         level: usize,
-        base: u8,
+        step: f32,
         threads: &Threads,
     ) -> Option<Original> {
         let reach = cleaning_reach(self.settings.speed, level);
@@ -394,7 +400,6 @@ impl Section {
         // would look different from those around it, which still have theirs.
         let mut shares = self.importance.get().expect("frames wait for this")[position].clone();
         shares.data_mut().iter_mut().for_each(|share| *share = 1.0 - 1.0 / *share);
-        let step = step_size(base, original.picture.bit_depth);
         clean(original, Cleaning { others, reach, reach_for_new, shares, step }, threads)
     }
 
@@ -425,9 +430,8 @@ impl Section {
     /// Encodes the first frame without any others.
     fn encode_key_frame(&self, planned: &PlannedFrame, threads: &Threads) -> Encoded {
         let sequence = &self.sequence;
-        let mut quality = self.choose_quality(0, 0, 0, threads);
+        let (mut quality, cleaned) = self.prepare(0, 0, 0, threads);
         quality.noise = self.find_noise(threads);
-        let cleaned = self.clean(0, 0, 0, quality.base, threads);
         let original = cleaned.as_ref().unwrap_or(&self.frames[0]);
         let is_screen = self.is_screen(0, threads);
         let superblock = self.sequence.superblock_size();
@@ -467,9 +471,8 @@ impl Section {
         let references = frame.references.map(|planned| {
             planned.map(|planned| planned.stored().expect("frames wait for others").clone())
         });
-        let quality = self.choose_quality(frame.index, frame.index + 1, frame.level, threads);
+        let (quality, cleaned) = self.prepare(frame.index, frame.index + 1, frame.level, threads);
         let sequence = &self.sequence;
-        let cleaned = self.clean(frame.index, frame.index + 1, frame.level, quality.base, threads);
         let original = cleaned.as_ref().unwrap_or(&self.frames[frame.index]);
         let order_hint = order_hint(sequence, self.first_number + frame.index);
         let order_hints = references

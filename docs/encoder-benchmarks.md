@@ -183,11 +183,11 @@ moves gain the least. The size of 16 other videos stays the same on average.
 
 Weak lines, like the folds of a black coat, are hardly stronger than noise, and the filter that
 smooths the edges of blocks takes them for such edges. The encoder looks for them and gives them more
-data. In each area of 128x128 samples, this filter is off, as strong as elsewhere or stronger,
-whatever comes closest to the original. Where lines are, the filter against noise only works along
-them, not across. At speed 2, lines in the dark areas of 22 scenes need 7 % less data for the same
-contrast with this. SSIMULACRA2 and Butteraugli stay the same, and so does how visible the edges of
-blocks are.
+data. It does so after it has removed noise, because the weakest lines are easier to find then. In
+each area of 128x128 samples, this filter is off, as strong as elsewhere or stronger, whatever comes
+closest to the original. Where lines are, the filter against noise only works along them, not across.
+At speed 2, lines in the dark areas of 22 scenes need 7 % less data for the same contrast with this.
+SSIMULACRA2 and Butteraugli stay the same, and so does how visible the edges of blocks are.
 
 The frames of a fade are close to the average of its first and last one, but only if no other frames
 are in the same group. So groups end where a fade starts or ends. If nothing moves in it, a fade is
