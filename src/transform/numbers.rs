@@ -97,18 +97,13 @@ pub(super) struct Full<S: Simd>(S, S::Shorts);
 #[derive(Clone, Copy)]
 pub(super) struct Spread<S: Simd>(S, S::Shorts);
 
-/// Multiplies pairs of numbers with two factors each, adds the products, and divides them.
+/// How sums of products are divided: what is added for rounding, and the number of bits.
+const DIVISION: (i32, u32) = (1 << 11, 12);
+
+/// Repeats two factors in turns.
 #[inline(always)]
-fn mix_pairs<S: Simd, const N: usize>(
-    simd: S,
-    pairs: [S::Shorts; N],
-    factors: [[i32; 2]; N],
-) -> S::Ints {
-    let mut sum = simd.ints(1 << 11);
-    for (pairs, [first, second]) in pairs.into_iter().zip(factors) {
-        sum = sum + pairs.multiply_pairs(simd.short_pairs(first as i16, second as i16));
-    }
-    sum.shift_right(12)
+fn both<S: Simd>(simd: S, factors: [i32; 2]) -> S::Shorts {
+    simd.short_pairs(factors[0] as i16, factors[1] as i16)
 }
 
 /// What is the same for both kinds of vectors.
@@ -171,20 +166,18 @@ impl<S: Simd> Numbers for Full<S> {
 
     #[inline(always)]
     fn mix(self, other: Self, [first, second]: [[i32; 2]; 2]) -> [Self; 2] {
-        let (simd, [low, high]) = (self.0, self.1.interleave(other.1));
-        let a = mix_pairs(simd, [low], [first]).pack(mix_pairs(simd, [high], [first]));
-        let b = mix_pairs(simd, [low], [second]).pack(mix_pairs(simd, [high], [second]));
-        [Full(simd, a), Full(simd, b)]
+        let (simd, pairs) = (self.0, [self.1.pair(other.1)]);
+        let first = simd.mix(&pairs, &[both(simd, first)], DIVISION);
+        [Full(simd, first), Full(simd, simd.mix(&pairs, &[both(simd, second)], DIVISION))]
     }
 
     #[inline(always)]
     fn mix_four([a, b, c, d]: [Self; 4], factors: [[i32; 4]; 4]) -> [Self; 4] {
-        let ([low, high], [other_low, other_high]) = (a.1.interleave(b.1), c.1.interleave(d.1));
+        let (simd, pairs) = (a.0, [a.1.pair(b.1), c.1.pair(d.1)]);
         let mut results = [a; 4];
         for (result, [first, second, third, fourth]) in results.iter_mut().zip(factors) {
-            let factors = [[first, second], [third, fourth]];
-            let low = mix_pairs(a.0, [low, other_low], factors);
-            result.1 = low.pack(mix_pairs(a.0, [high, other_high], factors));
+            let factors = [both(simd, [first, second]), both(simd, [third, fourth])];
+            result.1 = simd.mix(&pairs, &factors, DIVISION);
         }
         results
     }
@@ -205,7 +198,7 @@ impl<S: Simd> Small for Full<S> {
 
     #[inline(always)]
     fn store_columns<const L: usize>(rows: &[Self; L], mut output: RowsMut<i16, L>) {
-        assert!(L == 16);
+        assert!(L == 8 || L == 16);
         let mut rows = *rows;
         // Taking numbers from two rows in turns, three times, turns 8 rows into columns, in both
         // halves of the vectors.
@@ -217,6 +210,12 @@ impl<S: Simd> Small for Full<S> {
                 }
                 rows.copy_from_slice(&results);
             }
+        }
+        if L == 8 {
+            for (i, row) in rows.iter().enumerate() {
+                row.1.store::<_, L>(output.row(i));
+            }
+            return;
         }
         for i in 0..8 {
             let [first, second] = rows[i].1.join_halves(rows[i + 8].1);
@@ -236,21 +235,21 @@ impl<S: Simd> Numbers for Spread<S> {
 
     #[inline(always)]
     fn mix(self, other: Self, [first, second]: [[i32; 2]; 2]) -> [Self; 2] {
-        let (simd, [pairs, _]) = (self.0, self.1.interleave(other.1));
-        let first = mix_pairs(simd, [pairs], [first]);
-        let both = first.pack(mix_pairs(simd, [pairs], [second]));
-        [Spread(simd, both), Spread(simd, both.swap_halves())]
+        let (simd, pairs) = (self.0, [self.1.pair(other.1)]);
+        let factors: [&[S::Shorts]; 2] = [&[both(simd, first)], &[both(simd, second)]];
+        let results = simd.mix_halves(&pairs, factors, DIVISION);
+        [Spread(simd, results), Spread(simd, results.swap_halves())]
     }
 
     #[inline(always)]
     fn mix_four([a, b, c, d]: [Self; 4], factors: [[i32; 4]; 4]) -> [Self; 4] {
-        let simd = a.0;
-        let ([pairs, _], [others, _]) = (a.1.interleave(b.1), c.1.interleave(d.1));
-        let mut sums = [simd.ints(0); 4];
-        for (sum, [first, second, third, fourth]) in sums.iter_mut().zip(factors) {
-            *sum = mix_pairs(simd, [pairs, others], [[first, second], [third, fourth]]);
+        let (simd, pairs) = (a.0, [a.1.pair(b.1), c.1.pair(d.1)]);
+        let mut lists = [[simd.shorts(0); 2]; 4];
+        for (list, [first, second, third, fourth]) in lists.iter_mut().zip(factors) {
+            *list = [both(simd, [first, second]), both(simd, [third, fourth])];
         }
-        let (first, second) = (sums[0].pack(sums[1]), sums[2].pack(sums[3]));
+        let first = simd.mix_halves(&pairs, [&lists[0], &lists[1]], DIVISION);
+        let second = simd.mix_halves(&pairs, [&lists[2], &lists[3]], DIVISION);
         [
             Spread(simd, first),
             Spread(simd, first.swap_halves()),

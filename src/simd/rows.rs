@@ -61,14 +61,21 @@ impl<'a, T, const W: usize> Rows<'a, T, W> {
         Rows { starts: [first.wrapping_add(start)], stride, height, values: PhantomData }
     }
 
-    /// The first row of each pair, and the second one. A last row that is alone is left out.
-    #[cfg(any(test, target_arch = "x86_64"))]
+    /// Every `N`th row, starting with one of the first ones.
+    #[inline(always)]
+    pub fn every<const N: usize>(&self, first: usize) -> Self {
+        assert!(first < N && first <= self.height);
+        // These are some of the same rows, so they are in the array too.
+        let start = self.starts[0].wrapping_add(first * self.stride);
+        let height = (self.height - first).div_ceil(N);
+        Rows { starts: [start], stride: self.stride.wrapping_mul(N), height, values: PhantomData }
+    }
+
+    /// The first row of each pair, and the second one.
+    #[cfg(any(test, target_arch = "x86_64", target_arch = "aarch64"))]
     #[inline(always)]
     pub fn pairs(self) -> [Self; 2] {
-        // These are some of the same rows, so they are in the array too.
-        let starts = [self.starts[0], self.starts[0].wrapping_add(self.stride)];
-        let (stride, height) = (self.stride.wrapping_mul(2), self.height / 2);
-        starts.map(|start| Rows { starts: [start], stride, height, ..self })
+        [self.every::<2>(0), self.every::<2>(1)]
     }
 }
 
@@ -93,6 +100,21 @@ impl<'a, T, const W: usize> RowsMut<'a, T, W> {
     pub fn as_rows(&self) -> Rows<'_, T, W> {
         let RowsMut { starts: [start], stride, height, .. } = *self;
         Rows { starts: [start], stride, height, values: PhantomData }
+    }
+
+    /// Every `N`th row, starting with one of the first ones.
+    #[inline(always)]
+    pub fn every<const N: usize>(&mut self, first: usize) -> RowsMut<'_, T, W> {
+        assert!(first < N && first <= self.height);
+        // These are some of the same rows, so they are in the array too.
+        let start = self.starts[0].wrapping_add(first * self.stride);
+        let height = (self.height - first).div_ceil(N);
+        RowsMut {
+            starts: [start],
+            stride: self.stride.wrapping_mul(N),
+            height,
+            values: PhantomData,
+        }
     }
 }
 
@@ -433,9 +455,11 @@ mod tests {
         assert_eq!([rows.row(0), rows.row(2)], [&[0, 1, 2], &[20, 21, 22]]);
         let [first, second] = rows.pairs();
         assert_eq!([first.row(0), second.row(0)], [&[0, 1, 2], &[10, 11, 12]]);
+        assert_eq!(first.row(1), &[20, 21, 22]);
         let mut rows = RowsMut::<_, 3>::new((&mut values, 10), 3);
         rows.row(1)[2] = 7;
-        assert_eq!(values[10..14], [10, 11, 7, 13]);
+        rows.every::<2>(0).row(1)[0] = 8;
+        assert_eq!([values[12], values[20]], [7, 8]);
     }
 
     #[test]
@@ -575,6 +599,6 @@ mod tests {
     #[test]
     #[should_panic]
     fn there_is_no_pair_after_the_last_one() {
-        Rows::<_, 3>::new((&[0; 100], 10), 5).pairs()[0].row(2);
+        Rows::<_, 3>::new((&[0; 100], 10), 5).pairs()[1].row(2);
     }
 }

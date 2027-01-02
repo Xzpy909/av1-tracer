@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- On ARM processors with 64 bits, such as those in newer Macs, decoding videos is about 1.8 times as
+  fast on one thread and 1.4 times on four. Encoding them is 1.7 to 1.9 times as fast
+
 ## 0.4.0 "Golden" (2027-01-01)
 
 - Videos keep more weak lines in dark areas, like the folds of a black coat. Anime gains the most

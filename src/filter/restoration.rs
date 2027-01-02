@@ -4,7 +4,7 @@
 use crate::grid::{Grid, GridMut};
 use crate::header::{FrameHeader, SequenceHeader};
 use crate::sample::Sample;
-use crate::simd::{dispatch, Ints, Short, Shorts, Simd};
+use crate::simd::{dispatch, Rows, Short, Shorts, Simd};
 use crate::tile::RestorationFilter;
 use std::ops::{Deref, Range};
 
@@ -272,6 +272,7 @@ fn wiener_steps<S: Simd, T: Sample, const N: usize>(
     output: &mut [T],
     stride: usize,
 ) {
+    let bit_depth = if T::IS_BYTE { 8 } else { bit_depth };
     let first_shift = if bit_depth == 12 { 5 } else { 3 };
     // The results of the first filter go from `-offset` to `3 * offset - 1`. With the same distance
     // to zero on both sides, there is room for the sum of two of them in 16 bits.
@@ -289,21 +290,13 @@ fn wiener_steps<S: Simd, T: Sample, const N: usize>(
         limits: (0, ((1 << bit_depth) - 1) as i16),
     };
 
-    let width = columns.next_multiple_of(N);
     let lines = buffers.input.chunks_exact(STRIDE).zip(buffers.filtered.chunks_exact_mut(STRIDE));
     for (input, filtered) in lines.take(rows + 2 * REACH) {
-        let mut parts = [input; 7];
-        for i in 0..7 {
-            parts[i] = &input[i..i + width];
-        }
-        filter_line::<S, _, _, N>(simd, parts, first, &mut filtered[..columns]);
+        filter_line::<S, _, _, N>(simd, (input, 1), first, &mut filtered[..columns]);
     }
     for (y, output) in output.chunks_mut(stride).take(rows).enumerate() {
-        let mut parts = [&buffers.filtered[..]; 7];
-        for i in 0..7 {
-            parts[i] = &buffers.filtered[(y + i) * STRIDE..][..width];
-        }
-        filter_line::<S, _, _, N>(simd, parts, last, &mut output[..columns]);
+        let input = (&buffers.filtered[y * STRIDE..], STRIDE);
+        filter_line::<S, _, _, N>(simd, input, last, &mut output[..columns]);
     }
 }
 
@@ -318,42 +311,36 @@ struct Steps {
     limits: (i16, i16),
 }
 
-/// Filters a line. The parts are those that belong to each factor, and their lengths are multiples
-/// of `N`. The sum of two numbers has to fit into 16 bits.
+/// Filters a line, `N` samples at a time. The input starts with the first one that is needed, and
+/// has the distance between those that are mixed. The sum of two of them has to fit into 16 bits.
 #[inline(always)]
 fn filter_line<S: Simd, T: Short, O: Short, const N: usize>(
     simd: S,
-    parts: [&[T]; 7],
+    (input, distance): (&[T], usize),
     Steps { factors, offset, shift, limits }: Steps,
     output: &mut [O],
 ) {
     let [a, b, c] = factors.map(i16::from);
     let middle = 128 - 2 * (a + b + c);
     let (outer, inner) = (simd.short_pairs(a, b), simd.short_pairs(c, middle));
-    let mut start = 0;
-    while start < output.len() {
+    for (i, output) in output.chunks_mut(N).enumerate() {
+        let rows = Rows::<_, N>::new((&input[i * N..], distance), 7);
         let mut samples = [simd.shorts(0); 7];
-        for i in 0..7 {
-            samples[i] = simd.load_shorts::<_, N>(&parts[i][start..start + N]);
+        for (k, samples) in samples.iter_mut().enumerate() {
+            *samples = simd.load_shorts::<_, N>(rows.row(k));
         }
         let [s0, s1, s2, s3, s4, s5, s6] = samples;
-        let first = (s0 + s6).interleave(s1 + s5);
-        let last = (s2 + s4).interleave(s3);
-        let mut halves = [simd.ints(0); 2];
-        for i in 0..2 {
-            let sum = first[i].multiply_pairs(outer) + last[i].multiply_pairs(inner);
-            halves[i] = sum.offset(offset + (1 << shift >> 1)).shift_right(shift);
-        }
-        let results = halves[0].pack(halves[1]).clamp(limits.0, limits.1);
-        let output = &mut output[start..];
-        if output.len() >= N {
+        let pairs = [(s0 + s6).pair(s1 + s5), (s2 + s4).pair(s3)];
+        let results = simd.mix(&pairs, &[outer, inner], (offset + (1 << shift >> 1), shift));
+        let results =
+            if O::IS_BYTE && S::LIMITS_BYTES { results } else { results.clamp(limits.0, limits.1) };
+        if output.len() == N {
             results.store::<_, N>(output);
         } else {
             let mut all = [O::default(); N];
             results.store::<_, N>(&mut all);
             output.copy_from_slice(&all[..output.len()]);
         }
-        start += N;
     }
 }
 

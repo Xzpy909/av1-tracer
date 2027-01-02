@@ -99,6 +99,12 @@ impl<const L: usize> Simd for Portable<L> {
     }
 
     #[inline(always)]
+    fn repeat_in_bytes(self, bytes: u64) -> Self::Bytes {
+        let bytes = bytes.to_le_bytes();
+        vector!(|i| [bytes[i % 8] as i8; 4])
+    }
+
+    #[inline(always)]
     fn load_shorts<T: Short, const N: usize>(self, values: &[T]) -> Self::Shorts {
         let values: &[T; N] = first(values);
         let mut result = [[0; 2]; L];
@@ -114,8 +120,9 @@ impl<const L: usize> Simd for Portable<L> {
         rows: Rows<T, C>,
         y: usize,
         factors: &[Self::Shorts; 4],
+        start: i16,
     ) -> Self::Shorts {
-        let mut sums = [[0; 2]; L];
+        let mut sums = [[start; 2]; L];
         for (i, factors) in factors[..N / 2].iter().enumerate() {
             let [first, second] =
                 factors.0[0][0].to_le_bytes().map(|factor| i16::from(factor as i8));
@@ -595,6 +602,11 @@ impl<const L: usize> Bytes for Vector<[i8; 4], L> {
     }
 
     #[inline(always)]
+    fn add_and_limit_unsigned(self, other: Self) -> Self {
+        bytes_of_both!(self, other, |a, b| (a as u8).saturating_add(b as u8) as i8)
+    }
+
+    #[inline(always)]
     fn subtract_and_limit(self, other: Self) -> Self {
         bytes_of_both!(self, other, i8::saturating_sub)
     }
@@ -620,8 +632,18 @@ impl<const L: usize> Bytes for Vector<[i8; 4], L> {
     }
 
     #[inline(always)]
+    fn max_unsigned(self, other: Self) -> Self {
+        bytes_of_both!(self, other, |a, b| (a as u8).max(b as u8) as i8)
+    }
+
+    #[inline(always)]
     fn reduce(self, other: Self) -> Self {
         bytes_of_both!(self, other, |a, b| (a as u8).saturating_sub(b as u8) as i8)
+    }
+
+    #[inline(always)]
+    fn shift_right(self, bits: u32) -> Self {
+        bytes!(|i, j| self.0[i][j] >> bits)
     }
 
     #[inline(always)]
@@ -649,6 +671,47 @@ impl<const L: usize> Bytes for Vector<[i8; 4], L> {
     #[inline(always)]
     fn and(self, mask: Self) -> Self {
         bytes_of_both!(self, mask, |a, b| a & b)
+    }
+
+    #[inline(always)]
+    fn replace(self, mask: Self, other: Self) -> Self {
+        bytes!(|i, j| if mask.0[i][j] != 0 { other.0[i][j] } else { self.0[i][j] })
+    }
+
+    #[inline(always)]
+    fn interleave(self, other: Self) -> [Self; 2] {
+        // Two groups of 4 bytes are a half of a part with 128 bits.
+        [0, 2].map(|half| {
+            bytes!(|i, j| {
+                let place = 4 * (i % 4) + j;
+                let group = i / 4 * 4 + half + place / 8;
+                let source = if j % 2 == 0 { &self } else { &other };
+                source.0[group][place / 2 % 4]
+            })
+        })
+    }
+
+    #[inline(always)]
+    fn transpose(rows: [Self; 8]) -> [Self; 8] {
+        let mut columns = rows;
+        for (k, column) in columns.iter_mut().enumerate() {
+            *column = bytes!(|i, j| rows[i % 2 * 4 + j].0[i / 2 * 2 + k / 4][k % 4]);
+        }
+        columns
+    }
+
+    #[inline(always)]
+    fn widen(self) -> [Self::Shorts; 2] {
+        let widen = |byte: i8| i16::from(byte as u8);
+        [
+            cut(vector!(|i| [widen(self.0[i][0]), widen(self.0[i][1])])),
+            cut(vector!(|i| [widen(self.0[i][2]), widen(self.0[i][3])])),
+        ]
+    }
+
+    #[inline(always)]
+    fn narrow([first, second]: [Self::Shorts; 2]) -> Self {
+        bytes!(|i, j| if j < 2 { first.0[i][j % 2] } else { second.0[i][j % 2] } as i8)
     }
 
     #[inline(always)]
@@ -945,7 +1008,7 @@ fn transpose<T: Copy + Default, const L: usize>(rows: &mut [Vector<T, L>]) {
     *rows = columns;
 }
 
-#[cfg(all(test, target_arch = "x86_64"))]
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod tests {
     use super::*;
     use crate::encode::tests::Random;
@@ -1106,6 +1169,61 @@ mod tests {
         with_all_vectors!(check_equal([(); 64]));
     }
 
+    /// Computes with bytes from 0 to 255, or from -128 to 127.
+    #[inline(always)]
+    fn check_numbers_in_bytes<S: Simd, const L: usize>(simd: S, _: [(); L]) {
+        if L != 4 * S::LANES {
+            return;
+        }
+        let mut random = Random::new(1);
+        let rows: [[u8; L]; 8] =
+            std::array::from_fn(|_| std::array::from_fn(|_| random.below(256) as u8));
+        let vectors = rows.map(|row| simd.load_bytes(&row));
+        let bytes = |vector: S::Bytes| {
+            let mut bytes = [0u8; L];
+            vector.store_start(&mut bytes);
+            bytes
+        };
+        let ([a, b, ..], [first, second, ..]) = (rows, vectors);
+        assert_eq!(bytes(S::Bytes::narrow(first.widen())), a);
+        let sums = first.widen();
+        let other = second.widen();
+        let sums = [sums[0] + other[0], sums[1] + other[1]].map(|sum| sum.shift_right_unsigned(1));
+        let expected = std::array::from_fn(|i| ((u16::from(a[i]) + u16::from(b[i])) / 2) as u8);
+        assert_eq!(bytes(S::Bytes::narrow(sums)), expected);
+        for bits in 1..8 {
+            let expected = std::array::from_fn(|i| (a[i] as i8 >> bits) as u8);
+            assert_eq!(bytes(first.shift_right(bits)), expected);
+            assert_eq!(bytes(first.shift_right_unsigned(bits)), a.map(|byte| byte >> bits));
+        }
+        let expected = std::array::from_fn(|i| a[i].saturating_add(b[i]));
+        assert_eq!(bytes(first.add_and_limit_unsigned(second)), expected);
+        let mask = first.is_at_most(second);
+        assert_eq!(bytes(mask), std::array::from_fn(|i| if a[i] <= b[i] { 255 } else { 0 }));
+        assert_eq!(bytes(first.is_at_most(first)), [255; L]);
+        let largest = std::array::from_fn(|i| a[i].max(b[i]));
+        assert_eq!(bytes(first.replace(mask, second)), largest);
+        assert_eq!(bytes(first.max_unsigned(second)), largest);
+
+        let place = |i: usize, half: usize| i / 16 * 16 + half * 8 + i % 16 / 2;
+        for (half, result) in first.interleave(second).into_iter().enumerate() {
+            let source = |i: usize| if i % 2 == 0 { a } else { b };
+            assert_eq!(bytes(result), std::array::from_fn(|i| source(i)[place(i, half)]));
+        }
+        for (x, column) in S::Bytes::transpose(vectors).into_iter().enumerate() {
+            assert_eq!(bytes(column), std::array::from_fn(|i| rows[i % 8][i / 8 * 8 + x]));
+        }
+        let edges = simd.repeat_in_bytes(u64::from_le_bytes(*a.first_chunk().unwrap()));
+        assert_eq!(bytes(edges), std::array::from_fn(|i| a[i / 4 % 8]));
+    }
+
+    #[test]
+    fn numbers_in_bytes_match() {
+        with_all_vectors!(check_numbers_in_bytes([(); 16]));
+        with_all_vectors!(check_numbers_in_bytes([(); 32]));
+        with_all_vectors!(check_numbers_in_bytes([(); 64]));
+    }
+
     /// Bytes have to give the same as numbers with 16 bits.
     #[inline(always)]
     fn check_bytes<S: Simd, const L: usize>(simd: S, _: [(); L]) {
@@ -1154,7 +1272,8 @@ mod tests {
         if count == 0 || (count > 1 && W > 8) {
             return;
         }
-        let numbers = [-3i8, 7, -20, 64, 50, -12, 9, -1];
+        let mut numbers = [-3i8, 7, -20, 64, 50, -12, 9, -1];
+        numbers[3] += 64 - numbers[..N].iter().sum::<i8>();
         let mut factors = [simd.shorts(0); 4];
         for (factors, numbers) in factors.iter_mut().zip(numbers[..N].chunks_exact(2)) {
             *factors = simd.shorts(i16::from_le_bytes([numbers[0] as u8, numbers[1] as u8]));
@@ -1163,12 +1282,12 @@ mod tests {
         let (stride, height) = (C + 3, count + 1);
         let rows = Rows::<_, C>::new((&bytes[..(height - 1) * stride + C], stride), height);
         let mut sums = [0i16; L];
-        simd.sum_bytes::<_, W, C, N>(rows, 1, &factors).store::<_, L>(&mut sums);
+        simd.sum_bytes::<_, W, C, N>(rows, 1, &factors, 33).store::<_, L>(&mut sums);
         for (y, sums) in sums.chunks_exact(W).enumerate() {
             for (bytes, &sum) in rows.row(y + 1).windows(N).zip(sums) {
                 let products =
                     bytes.iter().zip(&numbers).map(|(&byte, &n)| i16::from(byte) * i16::from(n));
-                assert_eq!(products.sum::<i16>(), sum);
+                assert_eq!(33 + products.sum::<i16>(), sum);
             }
         }
     }
@@ -1193,6 +1312,95 @@ mod tests {
                 .zip(expected)
                 .all(|(&a, &b)| a == b.into()));
         }
+    }
+
+    /// Sums of products, for which a processor can have its own order of the numbers
+    #[inline(always)]
+    fn check_mix<S: Simd, const L: usize>(simd: S, _: [(); L]) {
+        if L != 2 * S::LANES {
+            return;
+        }
+        let mut random = Random::new(1);
+        for i in 0..200 {
+            let largest = [128, 2048, 32768][i % 3];
+            let mut number = || (random.below(2 * largest) as i32 - largest as i32) as i16;
+            let inputs: [[i16; L]; 8] = std::array::from_fn(|_| std::array::from_fn(|_| number()));
+            let factors: [[i32; 8]; 2] =
+                std::array::from_fn(|_| std::array::from_fn(|_| random.below(8193) as i32 - 4096));
+            let count = 1 + random.below(4);
+            let shift = 1 + random.below(15) as u32;
+            let offset = match i % 4 {
+                0 => 0,
+                1 => 5 << shift | 1,
+                _ => 1 << shift >> 1,
+            };
+            let mut pairs = [[simd.shorts(0); 2]; 4];
+            for (pair, inputs) in pairs.iter_mut().zip(inputs.chunks_exact(2)) {
+                let [a, b] = [0, 1].map(|k| simd.load_shorts::<_, L>(&inputs[k]));
+                *pair = a.pair(b);
+            }
+            let lists = factors.map(|factors| {
+                [0, 2, 4, 6].map(|k| simd.short_pairs(factors[k] as i16, factors[k + 1] as i16))
+            });
+            let expected = |list: usize, place: usize| {
+                let products =
+                    (0..2 * count).map(|k| i32::from(inputs[k][place]) * factors[list][k]);
+                let result = (products.sum::<i32>() + offset) >> shift;
+                result.clamp(i16::MIN.into(), i16::MAX.into()) as i16
+            };
+            let mut result = [0i16; L];
+            simd.mix(&pairs[..count], &lists[0][..count], (offset, shift)).store_start(&mut result);
+            assert_eq!(result, std::array::from_fn(|i| expected(0, i)));
+            let halves = [&lists[0][..count], &lists[1][..count]];
+            simd.mix_halves(&pairs[..count], halves, (offset, shift)).store_start(&mut result);
+            assert_eq!(result, std::array::from_fn(|i| expected(i / 4 % 2, i / 8 * 8 + i % 4)));
+        }
+    }
+
+    #[test]
+    fn sums_of_products_match() {
+        with_all_vectors!(check_mix([(); 8]));
+        with_all_vectors!(check_mix([(); 16]));
+        with_all_vectors!(check_mix([(); 32]));
+    }
+
+    #[inline(always)]
+    fn check_limits<S: Simd, const L: usize>(simd: S, _: [(); L]) {
+        if L != 2 * S::LANES {
+            return;
+        }
+        let mut random = Random::new(1);
+        for limit in [0, 1, 20, 127] {
+            let [a, b]: [[u8; L]; 2] =
+                std::array::from_fn(|_| std::array::from_fn(|_| random.below(256) as u8));
+            let limit_signed = |number: i16| number.clamp(-limit, limit);
+            let [first, second] = [&a, &b].map(|bytes| simd.load_shorts::<_, L>(bytes));
+            let mut result = [0i16; L];
+            first.distance(second).store_start(&mut result);
+            assert_eq!(result, std::array::from_fn(|i| a[i].abs_diff(b[i]).into()));
+            let numbers = first - second;
+            numbers.limit_size(numbers.abs(), simd.shorts(limit)).store_start(&mut result);
+            let expected = std::array::from_fn(|i| limit_signed(i16::from(a[i]) - i16::from(b[i])));
+            assert_eq!(result, expected);
+
+            let (a, b) = ([a; 2], [b; 2]);
+            let (a, b) = (a.as_flattened(), b.as_flattened());
+            let [first, second] = [a, b].map(|bytes| simd.load_bytes(bytes));
+            let mut result = [0u8; 64];
+            first.distance(second).store_start(&mut result[..2 * L]);
+            assert!((0..2 * L).all(|i| result[i] == a[i].abs_diff(b[i])));
+            let largest = simd.bytes(limit as u8);
+            first.limit_size(first.abs(), largest).store_start(&mut result[..2 * L]);
+            let expected = |i: usize| limit_signed((a[i] as i8).into()) as u8;
+            assert!((0..2 * L).all(|i| result[i] == expected(i)));
+        }
+    }
+
+    #[test]
+    fn numbers_are_limited() {
+        with_all_vectors!(check_limits([(); 8]));
+        with_all_vectors!(check_limits([(); 16]));
+        with_all_vectors!(check_limits([(); 32]));
     }
 
     #[test]

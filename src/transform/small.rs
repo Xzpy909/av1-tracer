@@ -43,6 +43,7 @@ fn rows_of_any_height<S: Simd, const N: usize>(
     let (four, eight) = (simd.four(), simd.eight());
     match input.height.min(N) {
         4 if N <= 16 => rows::<Spread<_>, N, 4>(four, pass, input, output, large),
+        _ if S::IS_TWICE => rows::<Full<_>, N, 8>(four, pass, input, output, large),
         8 if N >= 8 && N <= 32 => rows::<Spread<_>, N, 8>(eight, pass, input, output, large),
         _ if N >= 16 => rows::<Full<_>, N, 16>(eight, pass, input, output, large),
         _ => {}
@@ -124,6 +125,7 @@ fn columns_of_any_width<S: Simd, const N: usize>(
     let (four, eight) = (simd.four(), simd.eight());
     match output.width {
         4 if N <= 16 => columns::<Spread<_>, N, 4>(four, pass, input, output),
+        _ if S::IS_TWICE => columns::<Full<_>, N, 8>(four, pass, input, output),
         8 if N <= 32 => columns::<Spread<_>, N, 8>(eight, pass, input, output),
         32.. if S::LANES == 16 && N >= 16 => columns::<Full<_>, N, 32>(simd, pass, input, output),
         _ => columns::<Full<_>, N, 16>(eight, pass, input, output),

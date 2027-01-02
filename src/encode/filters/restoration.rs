@@ -282,14 +282,9 @@ fn filter_with_vectors<S: Simd>(
         for (k, part) in parts.iter_mut().enumerate() {
             *part = simd.load_shorts::<_, LANES>(&input[i * LANES + k..]);
         }
-        let outside = (parts[0] + parts[6]).interleave(parts[1] + parts[5]);
-        let inside = (parts[2] + parts[4]).interleave(parts[3]);
-        let mut halves = [simd.ints(0); 2];
-        for (half, (outside, inside)) in halves.iter_mut().zip(outside.into_iter().zip(inside)) {
-            let sum = outside.multiply_pairs(outer) + inside.multiply_pairs(inner);
-            *half = sum.offset(round).shift_right(shift);
-        }
-        let result = halves[0].pack(halves[1]);
+        let outside = (parts[0] + parts[6]).pair(parts[1] + parts[5]);
+        let inside = (parts[2] + parts[4]).pair(parts[3]);
+        let result = simd.mix(&[outside, inside], &[outer, inner], (round, shift));
         if output.len() == LANES {
             result.store::<_, LANES>(output);
         } else {

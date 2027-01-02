@@ -13,7 +13,15 @@ env:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: test, runner: ubuntu-latest }
+          # These processors have vector instructions of their own.
+          - { name: test on ARM, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - name: Install FFmpeg, to compare with other decoders

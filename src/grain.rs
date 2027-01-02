@@ -567,10 +567,8 @@ fn blend_rows_with<S: Simd>(
     let weights = simd.short_pairs(weights[0], weights[1]);
     let step = 2 * S::LANES;
     for (row, above) in row.chunks_exact_mut(step).zip(above.chunks_exact(step)) {
-        let [low, high] = simd.load_line(above).interleave(simd.load_line(row));
-        let low = low.multiply_pairs(weights).offset(16).shift_right(5);
-        let high = high.multiply_pairs(weights).offset(16).shift_right(5);
-        range.limit(low.pack(high)).store_line(row);
+        let pair = simd.load_line(above).pair(simd.load_line(row));
+        range.limit(simd.mix(&[pair], &[weights], (16, 5))).store_line(row);
     }
 }
 
@@ -676,10 +674,9 @@ fn mix_brightness_with<S: Simd, T: Sample>(
     let max = (256 << more_bits) - 1;
     let step = 2 * S::LANES;
     for (brightness, samples) in brightness.chunks_exact_mut(step).zip(samples.chunks_exact(step)) {
-        let [low, high] = simd.load_line(brightness).interleave(simd.load_line(samples));
-        let low = low.multiply_pairs(factors).shift_right(6);
-        let high = high.multiply_pairs(factors).shift_right(6);
-        (low.pack(high) + offset).clamp(0, max).store_line(brightness);
+        let pair = simd.load_line(brightness).pair(simd.load_line(samples));
+        let sums = simd.mix(&[pair], &[factors], (0, 6));
+        (sums + offset).clamp(0, max).store_line(brightness);
     }
 }
 

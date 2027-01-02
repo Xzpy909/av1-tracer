@@ -1,8 +1,9 @@
 # Speed and size of the encoder
 
 On x86-64, the encoder uses SSE4.1, AVX2 or AVX-512 for most of its work. It finds out which of these
-the processor has while it runs, so this needs no special build. On other processors, the compiler
-has to find vector instructions by itself. The results are always the same.
+the processor has while it runs, so this needs no special build. On ARM processors with 64 bits, it
+uses NEON, which all of them have. On others, the compiler has to find vector instructions by itself.
+The results are always the same.
 
 At the default speed, encoding takes about 1 second per megapixel for photos and videos on one
 thread, and 2 for screenshots. Flat drawings and photos of the stars take about 3 times as long as

@@ -586,7 +586,32 @@ pub(crate) fn predict<T: Sample, R: Rounding>(
     let input = source.fetch(rows, columns, buffers);
     let taps = [&SUBPEL_FILTERS[kinds[0]][phases[0]], &SUBPEL_FILTERS[kinds[1]][phases[1]]];
     let shift = first_shift(bit_depth);
-    filter(input, taps, work, shift, rounding, (output, stride), (width, count));
+    let (output, size) = ((output, stride), (width, count));
+    #[cfg(target_arch = "aarch64")]
+    if T::IS_BYTE {
+        if let Some(simd) = crate::simd::Neon::with_matrices() {
+            filter_with_matrices(simd, input, taps, work, shift, rounding, output, size);
+            return;
+        }
+    }
+    filter(input, taps, work, shift, rounding, output, size);
+}
+
+/// The same as [`filter`] for ARM processors that can multiply matrices of bytes.
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn filter_with_matrices<T: Sample, R: Rounding>(
+    simd: impl Simd,
+    input: (&[T], usize),
+    taps: [&[i16; 8]; 2],
+    work: Work,
+    shift: u32,
+    rounding: R,
+    output: (&mut [R::Sample], usize),
+    size: (usize, usize),
+) {
+    filter_any_width(simd, input, taps, work, shift, rounding, output, size);
 }
 
 /// The same for a frame with another size. Each row and each sample can need another filter.
@@ -832,12 +857,22 @@ impl<S: Simd, T: Sample, const W: usize, const C: usize, const N: usize> Input<S
     fn rows(self, simd: S, y: usize) -> S::Shorts {
         let (offset, shift) = self.steps;
         if T::IS_BYTE {
-            let sums = simd.sum_bytes::<T, W, C, N>(self.samples, y, &self.factors);
             // The upper bits are added after the shift, because there would be no room for them
             // before.
             let (before, after) = (offset & ((1 << shift) - 1), offset >> shift);
-            let results = (sums + simd.shorts(before as i16 / 2)).shift_right(shift - 1);
+            let (samples, factors) = (self.samples, &self.factors);
+            let sums = simd.sum_bytes::<T, W, C, N>(samples, y, factors, before as i16 / 2);
+            let results = sums.shift_right(shift - 1);
             return if after == 0 { results } else { results + simd.shorts(after as i16) };
+        }
+        if S::PAIRS_ARE_FREE {
+            let mut pairs = [[simd.shorts(0); 2]; 4];
+            for (i, pair) in pairs[..N / 2].iter_mut().enumerate() {
+                let first: Rows<T, W> = self.samples.columns(2 * i);
+                let second: Rows<T, W> = self.samples.columns(2 * i + 1);
+                *pair = first.rows(simd, y).pair(second.rows(simd, y));
+            }
+            return simd.mix(&pairs[..N / 2], &self.factors[..N / 2], self.steps);
         }
         // The products of neighbors give the sums for every second sample.
         let (mut even, mut odd) = (simd.ints(offset), simd.ints(offset));
@@ -913,7 +948,7 @@ fn filter_columns<S: Simd, R: Rounding, I: Input<S, W>, const W: usize, const N:
         }
         for y in (0..output.height).step_by(count) {
             window.add::<W, N>(input.rows(simd, y + N - 1), count);
-            let results = mix_pairs::<S, N>(simd, &window.pairs, &factors, steps);
+            let results = simd.mix(&window.pairs[..N / 2], &factors[..N / 2], steps);
             output.store(simd, results, y);
         }
         return;
@@ -925,21 +960,26 @@ fn filter_columns<S: Simd, R: Rounding, I: Input<S, W>, const W: usize, const N:
     let mut last = input.rows(simd, 0);
     for y in 1..N - 1 {
         let next = input.rows(simd, y);
-        pairs[(y - 1) % 2][(y - 1) / 2] = last.interleave(next);
+        pairs[(y - 1) % 2][(y - 1) / 2] = last.pair(next);
         last = next;
     }
-    for start in (0..output.height).step_by(2) {
-        for (i, pairs) in pairs.iter_mut().enumerate() {
-            let y = start + i;
-            let next = input.rows(simd, y + N - 1);
-            pairs[N / 2 - 1] = last.interleave(next);
+    /// Filters the next row with one of the lists. With a loop for both of them, compilers keep the
+    /// lists in memory.
+    macro_rules! next_row {
+        ($pairs:expr, $y:expr) => {
+            let next = input.rows(simd, $y + N - 1);
+            $pairs[N / 2 - 1] = last.pair(next);
             last = next;
-            let results = mix_pairs::<S, N>(simd, pairs, &factors, steps);
-            output.store(simd, results, y);
+            let results = simd.mix(&$pairs[..N / 2], &factors[..N / 2], steps);
+            output.store(simd, results, $y);
             for i in 1..N / 2 {
-                pairs[i - 1] = pairs[i];
+                $pairs[i - 1] = $pairs[i];
             }
-        }
+        };
+    }
+    for y in (0..output.height).step_by(2) {
+        next_row!(pairs[0], y);
+        next_row!(pairs[1], y + 1);
     }
 }
 
@@ -962,26 +1002,10 @@ impl<V: Shorts> Window<V> {
         for i in 0..new {
             let first = self.last.slide((2 * i + 1) * W / 4, next);
             let second = self.last.slide((2 * i + 2) * W / 4, next);
-            self.pairs[N / 2 - new + i] = first.interleave(second);
+            self.pairs[N / 2 - new + i] = first.pair(second);
         }
         self.last = next;
     }
-}
-
-/// The weighted sums of rows, which are given in pairs.
-#[inline(always)]
-fn mix_pairs<S: Simd, const N: usize>(
-    simd: S,
-    pairs: &[[S::Shorts; 2]; 4],
-    factors: &[S::Shorts; 4],
-    (offset, shift): (i32, u32),
-) -> S::Shorts {
-    let (mut first, mut second) = (simd.ints(offset), simd.ints(offset));
-    for (&[a, b], &factors) in pairs[..N / 2].iter().zip(factors) {
-        first = first + a.multiply_pairs(factors);
-        second = second + b.multiply_pairs(factors);
-    }
-    first.shift_right(shift).pack(second.shift_right(shift))
 }
 
 /// Pairs of the `N` factors in the middle.
@@ -1014,9 +1038,9 @@ fn filter_scaled_columns<S: Simd, R: Rounding>(
             let mut pairs = [[simd.shorts(0); 2]; 4];
             for (i, pair) in pairs.iter_mut().enumerate() {
                 let (a, b) = (rows.rows(simd, 2 * i), rows.rows(simd, 2 * i + 1));
-                *pair = a.interleave(b);
+                *pair = a.pair(b);
             }
-            let values = mix_pairs::<_, 8>(simd, &pairs, &factors, rounding.steps());
+            let values = simd.mix(&pairs, &factors, rounding.steps());
             let mut results = RowsMut::<_, 16>::new((&mut results[x..], 16), 1);
             rounding.part(y, x).store(simd, values, &mut results, 0);
         }

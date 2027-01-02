@@ -1,9 +1,10 @@
-//! Smoothing edges. Vectors have 16-bit numbers for the lines that cross an edge, and each of them can
-//! have another level and reach another number of samples.
+//! Smoothing edges. A vector has a sample of each line that crosses an edge. Each of the lines can have
+//! another level and reach another number of samples.
 
 use super::edges::{LEVEL, LONG, LONGEST};
 use crate::sample::Sample;
-use crate::simd::{dispatch, Rows, RowsMut, Shorts, Simd};
+use crate::simd::{dispatch, Bytes, Rows, RowsMut, Shorts, Simd};
+use std::ops::{Add, Sub};
 
 /// The edges that cross 8 places next to each other, if the rest is zero.
 const LEVELS: u64 = LEVEL as u64 * 0x0101_0101_0101_0101;
@@ -28,9 +29,12 @@ enum Reach {
 }
 
 impl Settings {
-    /// `edges` has all bits of some edges.
+    /// `edges` has up to 8 edges, whose bits are all taken together.
     #[inline(always)]
-    fn reach(&self, edges: u8) -> Reach {
+    fn reach(&self, edges: u64) -> Reach {
+        let edges = edges | edges >> 32;
+        let edges = edges | edges >> 16;
+        let edges = (edges | edges >> 8) as u8;
         match (edges & LONG != 0, edges & LONGEST != 0) {
             (false, _) => Reach::Two,
             _ if self.is_color => Reach::Three,
@@ -94,31 +98,29 @@ fn rows_with_vectors<S: Simd, T: Sample>(
                 edges |= (part >> bit & 0xff) << (8 * i);
             }
             if rows == 4 {
-                let reach = settings.reach((all >> bit) as u8);
-                smooth_lines::<_, T, 16>(
-                    simd.eight(),
-                    samples,
-                    stride,
-                    place,
-                    edges,
-                    reach,
-                    settings,
-                );
+                let samples = (&mut *samples, stride);
+                if T::IS_BYTE {
+                    smooth_lines::<_, T, 16>(InBytes(simd.four()), samples, place, edges, settings);
+                } else if S::Eight::IS_TWICE {
+                    for i in 0..2 {
+                        let edges = edges >> (16 * i) & 0xffff;
+                        if edges & LEVELS != 0 {
+                            let samples = (&mut samples.0[8 * i * stride..], stride);
+                            let numbers = InShorts(simd.four());
+                            smooth_lines::<_, T, 8>(numbers, samples, place, edges, settings);
+                        }
+                    }
+                } else {
+                    let numbers = InShorts(simd.eight());
+                    smooth_lines::<_, T, 16>(numbers, samples, place, edges, settings);
+                }
                 continue;
             }
             for i in 0..rows {
-                let edge = (edges >> (8 * i)) as u8;
-                if edge & LEVEL != 0 {
-                    let (samples, reach) = (&mut samples[4 * i * stride..], settings.reach(edge));
-                    smooth_lines::<_, T, 4>(
-                        simd.four(),
-                        samples,
-                        stride,
-                        place,
-                        edge.into(),
-                        reach,
-                        settings,
-                    );
+                let edge = edges >> (8 * i) & 0xff;
+                if edge & LEVELS != 0 {
+                    let samples = (&mut samples[4 * i * stride..], stride);
+                    smooth_lines::<_, T, 4>(InShorts(simd.four()), samples, place, edge, settings);
                 }
             }
         }
@@ -127,141 +129,598 @@ fn rows_with_vectors<S: Simd, T: Sample>(
 
 /// Smooths `LINES` rows of samples at a vertical edge.
 #[inline(always)]
-fn smooth_lines<S: Simd, T: Sample, const LINES: usize>(
-    simd: S,
-    samples: &mut [T],
-    stride: usize,
+fn smooth_lines<N: Numbers, T: Sample, const LINES: usize>(
+    numbers: N,
+    samples: (&mut [T], usize),
     place: usize,
     edges: u64,
-    reach: Reach,
     settings: &Settings,
 ) {
-    let edges = simd.repeat_bytes(edges);
-    match reach {
+    match settings.reach(edges) {
         Reach::Two => {
-            short_lines::<_, T, 2, 4, LINES>(simd, samples, stride, place, edges, settings)
+            short_lines::<_, T, 2, 4, LINES>(numbers, samples, place, edges, settings);
         }
         Reach::Three => {
-            short_lines::<_, T, 3, 6, LINES>(simd, samples, stride, place, edges, settings);
+            short_lines::<_, T, 3, 6, LINES>(numbers, samples, place, edges, settings);
         }
         Reach::Four => {
-            short_lines::<_, T, 4, 8, LINES>(simd, samples, stride, place, edges, settings);
+            short_lines::<_, T, 4, 8, LINES>(numbers, samples, place, edges, settings);
         }
-        Reach::Seven => long_lines::<_, T, LINES>(simd, samples, stride, place, edges, settings),
+        Reach::Seven => long_lines::<_, T, LINES>(numbers, samples, place, edges, settings),
     }
 }
 
 /// The same with up to 4 samples on each side of the edge.
 #[inline(always)]
-fn short_lines<S: Simd, T: Sample, const N: usize, const BOTH: usize, const LINES: usize>(
-    simd: S,
-    samples: &mut [T],
-    stride: usize,
+fn short_lines<N: Numbers, T: Sample, const SIDE: usize, const BOTH: usize, const LINES: usize>(
+    numbers: N,
+    (samples, stride): (&mut [T], usize),
     place: usize,
-    edges: S::Shorts,
+    edges: u64,
     settings: &Settings,
 ) {
     let samples = &mut samples[place - 4..][..(LINES - 1) * stride + 8];
-    let mut columns = load_columns::<_, T, LINES>(simd, samples, stride);
-    let mut line = [edges; BOTH];
-    line.copy_from_slice(&columns[4 - N..4 + N]);
-    match smooth::<S, N, BOTH>(simd, &mut line, edges, settings) {
+    let mut columns = numbers.load_columns::<T, LINES>(samples, stride);
+    let mut line = [numbers.repeat(0); BOTH];
+    line.copy_from_slice(&columns[4 - SIDE..4 + SIDE]);
+    match smooth::<N, SIDE, BOTH>(numbers, &mut line, edges, settings) {
         0 => {}
         1..=2 => {
-            let columns = [line[N - 2], line[N - 1], line[N], line[N + 1]];
-            store_four_columns::<S, T, LINES>(columns, &mut samples[2..], stride);
+            let columns = [line[SIDE - 2], line[SIDE - 1], line[SIDE], line[SIDE + 1]];
+            numbers.store_four_columns::<T, LINES>(columns, &mut samples[2..], stride);
         }
         _ => {
-            columns[4 - N..4 + N].copy_from_slice(&line);
-            store_columns::<S, T, LINES>(columns, samples, stride);
+            columns[4 - SIDE..4 + SIDE].copy_from_slice(&line);
+            numbers.store_columns::<T, LINES>(columns, samples, stride);
         }
     }
 }
 
 /// The same with 7 samples on each side of the edge.
 #[inline(always)]
-fn long_lines<S: Simd, T: Sample, const LINES: usize>(
-    simd: S,
-    samples: &mut [T],
-    stride: usize,
+fn long_lines<N: Numbers, T: Sample, const LINES: usize>(
+    numbers: N,
+    (samples, stride): (&mut [T], usize),
     place: usize,
-    edges: S::Shorts,
+    edges: u64,
     settings: &Settings,
 ) {
     let samples = &mut samples[place - 8..][..(LINES - 1) * stride + 16];
-    let first = load_columns::<_, T, LINES>(simd, samples, stride);
-    let last = load_columns::<_, T, LINES>(simd, &samples[8..], stride);
-    let mut line = [edges; 14];
+    let first = numbers.load_columns::<T, LINES>(samples, stride);
+    let last = numbers.load_columns::<T, LINES>(&samples[8..], stride);
+    let mut line = [numbers.repeat(0); 14];
     line[..7].copy_from_slice(&first[1..]);
     line[7..].copy_from_slice(&last[..7]);
-    match smooth::<S, 7, 14>(simd, &mut line, edges, settings) {
+    match smooth::<N, 7, 14>(numbers, &mut line, edges, settings) {
         0 => {}
         1..=2 => {
             let columns = [line[5], line[6], line[7], line[8]];
-            store_four_columns::<S, T, LINES>(columns, &mut samples[6..], stride);
+            numbers.store_four_columns::<T, LINES>(columns, &mut samples[6..], stride);
         }
         3..=4 => {
-            let mut columns = [edges; 8];
+            let mut columns = first;
             columns.copy_from_slice(&line[3..11]);
-            store_columns::<S, T, LINES>(columns, &mut samples[4..], stride);
+            numbers.store_columns::<T, LINES>(columns, &mut samples[4..], stride);
         }
         _ => {
             let (mut before, mut behind) = (first, last);
             before[1..].copy_from_slice(&line[..7]);
             behind[..7].copy_from_slice(&line[7..]);
-            store_columns::<S, T, LINES>(before, samples, stride);
-            store_columns::<S, T, LINES>(behind, &mut samples[8..], stride);
+            numbers.store_columns::<T, LINES>(before, samples, stride);
+            numbers.store_columns::<T, LINES>(behind, &mut samples[8..], stride);
         }
     }
 }
 
-/// Loads 8 columns. Each part of a vector with 128 bits has the next 8 lines.
+/// The next 8 places with an edge, and where they start. `start` is a multiple of 8.
 #[inline(always)]
-fn load_columns<S: Simd, T: Sample, const LINES: usize>(
+fn find_edges(edges: &[u8], start: usize) -> Option<(usize, u64)> {
+    (start..edges.len())
+        .step_by(8)
+        .map(|x| (x, load_edges(edges, x)))
+        .find(|(_, edges)| edges & LEVELS != 0)
+}
+
+#[inline(always)]
+fn columns_with_vectors<S: Simd, T: Sample>(
     simd: S,
-    samples: &[T],
-    stride: usize,
-) -> [S::Shorts; 8] {
-    let mut lines = [simd.shorts(0); 8];
-    for i in 0..LINES.min(8) {
-        let parts = Rows::<_, 8>::new((&samples[i * stride..], 8 * stride), LINES.div_ceil(8));
-        lines[i] = simd.load_rows(parts, 0);
-    }
-    transpose(lines)
-}
-
-#[inline(always)]
-fn store_columns<S: Simd, T: Sample, const LINES: usize>(
-    columns: [S::Shorts; 8],
     samples: &mut [T],
     stride: usize,
+    above: usize,
+    edges: &[u8],
+    settings: &Settings,
 ) {
-    let lines = transpose(columns);
-    for i in 0..LINES.min(8) {
-        let parts = (&mut samples[i * stride..], 8 * stride);
-        lines[i].store_rows(&mut RowsMut::<_, 8>::new(parts, LINES.div_ceil(8)), 0);
-    }
-}
-
-/// Stores only 4 columns.
-#[inline(always)]
-fn store_four_columns<S: Simd, T: Sample, const LINES: usize>(
-    columns: [S::Shorts; 4],
-    samples: &mut [T],
-    stride: usize,
-) {
-    let (first, last) = (columns[0].interleave(columns[2]), columns[1].interleave(columns[3]));
-    for i in 0..LINES.min(8) / 4 {
-        // Each part of these has two lines.
-        let pairs = first[i].interleave(last[i]);
-        for (k, pair) in pairs.into_iter().enumerate() {
-            let samples = (&mut samples[(4 * i + 2 * k) * stride..], stride);
-            if LINES == 16 {
-                pair.store_rows(&mut RowsMut::<_, 4, 2>::pair(samples, 2, 8), 0);
+    let whole = edges.len() / 4 * 4;
+    let mut next = 0;
+    while let Some((x, eight)) = find_edges(edges, next) {
+        next = x + 8;
+        let [first, last] = [eight & LEVELS & 0xffff_ffff, (eight & LEVELS) >> 32];
+        if T::IS_BYTE && !S::Eight::IS_TWICE && first != 0 && last != 0 && x + 8 <= whole {
+            let samples = (&mut samples[4 * x..], stride);
+            smooth_edge::<_, T, 32>(InBytes(simd.eight()), samples, above, eight, settings);
+            continue;
+        }
+        for x in (x..whole.min(x + 8)).step_by(4) {
+            let edges = eight >> (8 * (x % 8)) & 0xffff_ffff;
+            if edges & LEVELS == 0 {
+                continue;
+            }
+            let samples = (&mut samples[4 * x..], stride);
+            if T::IS_BYTE {
+                smooth_edge::<_, T, 16>(InBytes(simd.four()), samples, above, edges, settings);
+            } else if S::Eight::IS_TWICE {
+                for i in 0..2 {
+                    let edges = edges >> (16 * i) & 0xffff;
+                    if edges & LEVELS != 0 {
+                        let samples = (&mut samples.0[8 * i..], stride);
+                        let numbers = InShorts(simd.four());
+                        smooth_edge::<_, T, 8>(numbers, samples, above, edges, settings);
+                    }
+                }
             } else {
-                pair.store_rows(&mut RowsMut::<_, 4>::new(samples, 2), 0);
+                smooth_edge::<_, T, 16>(InShorts(simd.eight()), samples, above, edges, settings);
             }
         }
+        // There can be a few places left.
+        for x in whole.max(x)..edges.len().min(x + 8) {
+            let edge = edges[x].into();
+            if edge & LEVELS != 0 {
+                let samples = (&mut samples[4 * x..], stride);
+                smooth_edge::<_, T, 4>(InShorts(simd.four()), samples, above, edge, settings);
+            }
+        }
+    }
+}
+
+/// Smooths `COLUMNS` columns of samples at a horizontal edge.
+#[inline(always)]
+fn smooth_edge<N: Numbers, T: Sample, const COLUMNS: usize>(
+    numbers: N,
+    samples: (&mut [T], usize),
+    above: usize,
+    edges: u64,
+    settings: &Settings,
+) {
+    match settings.reach(edges) {
+        Reach::Two => columns::<_, T, 2, 4, COLUMNS>(numbers, samples, above, edges, settings),
+        Reach::Three => columns::<_, T, 3, 6, COLUMNS>(numbers, samples, above, edges, settings),
+        Reach::Four => columns::<_, T, 4, 8, COLUMNS>(numbers, samples, above, edges, settings),
+        Reach::Seven => columns::<_, T, 7, 14, COLUMNS>(numbers, samples, above, edges, settings),
+    }
+}
+
+/// The same with `SIDE` samples on each side of the edge.
+#[inline(always)]
+fn columns<N: Numbers, T: Sample, const SIDE: usize, const BOTH: usize, const COLUMNS: usize>(
+    numbers: N,
+    (samples, stride): (&mut [T], usize),
+    above: usize,
+    edges: u64,
+    settings: &Settings,
+) {
+    let samples = (&mut samples[(above - SIDE) * stride..], stride);
+    let mut rows = RowsMut::<_, COLUMNS>::new(samples, BOTH);
+    let mut line = [numbers.repeat(0); BOTH];
+    for i in 0..BOTH {
+        line[i] = numbers.load::<T, COLUMNS>(rows.as_rows().row(i));
+    }
+    let changed = smooth::<N, SIDE, BOTH>(numbers, &mut line, edges, settings);
+    for i in SIDE - changed..SIDE + changed {
+        numbers.store::<T, COLUMNS>(line[i], rows.row(i));
+    }
+}
+
+/// How the filter computes with the samples in a vector. Masks have all bits or none of them.
+trait Numbers: Copy {
+    type Vector: Copy + Add<Output = Self::Vector> + Sub<Output = Self::Vector>;
+    /// Sums of up to 16 samples for each line.
+    type Sums: Copy;
+
+    fn load<T: Sample, const LINES: usize>(self, samples: &[T]) -> Self::Vector;
+    fn store<T: Sample, const LINES: usize>(self, numbers: Self::Vector, samples: &mut [T]);
+    fn load_columns<T: Sample, const LINES: usize>(
+        self,
+        samples: &[T],
+        stride: usize,
+    ) -> [Self::Vector; 8];
+    fn store_columns<T: Sample, const LINES: usize>(
+        self,
+        columns: [Self::Vector; 8],
+        samples: &mut [T],
+        stride: usize,
+    );
+    fn store_four_columns<T: Sample, const LINES: usize>(
+        self,
+        columns: [Self::Vector; 4],
+        samples: &mut [T],
+        stride: usize,
+    );
+
+    fn repeat(self, number: u8) -> Self::Vector;
+    /// Repeats each edge for its lines.
+    fn repeat_edges(self, edges: u64) -> Self::Vector;
+    /// Turns a limit for samples with 8 bits into one for the bit depth.
+    fn scale(self, limit: Self::Vector, settings: &Settings) -> Self::Vector;
+    fn shift_right(self, numbers: Self::Vector, bits: u32) -> Self::Vector;
+    fn min(self, a: Self::Vector, b: Self::Vector) -> Self::Vector;
+    fn max(self, a: Self::Vector, b: Self::Vector) -> Self::Vector;
+    fn distance(self, a: Self::Vector, b: Self::Vector) -> Self::Vector;
+    /// The step at the edge: two times the distance between the closest samples, and a half of the one
+    /// between the next samples. It can be lower if it is larger than every limit.
+    fn step_across(self, closest: Self::Vector, next: Self::Vector) -> Self::Vector;
+    fn is_at_most(self, numbers: Self::Vector, limit: Self::Vector) -> Self::Vector;
+    fn and(self, numbers: Self::Vector, mask: Self::Vector) -> Self::Vector;
+    /// Takes the numbers from the other vector where the mask is set.
+    fn replace(
+        self,
+        numbers: Self::Vector,
+        mask: Self::Vector,
+        other: Self::Vector,
+    ) -> Self::Vector;
+    fn is_zero(self, mask: Self::Vector) -> bool;
+
+    /// Changes the two closest samples on each side of the edge, or only the closest one if there is a
+    /// detail.
+    fn smooth_narrow(
+        self,
+        samples: [Self::Vector; 4],
+        is_plain: Self::Vector,
+        settings: &Settings,
+    ) -> [Self::Vector; 4];
+
+    fn sums(self, number: i16) -> Self::Sums;
+    fn add(self, sums: Self::Sums, samples: Self::Vector) -> Self::Sums;
+    fn subtract(self, sums: Self::Sums, samples: Self::Vector) -> Self::Sums;
+    /// Divides sums by a power of two. The results are samples.
+    fn divide(self, sums: Self::Sums, shift: u32) -> Self::Vector;
+}
+
+/// Computes with 16 bits.
+#[derive(Clone, Copy)]
+struct InShorts<S>(S);
+
+impl<S: Simd> Numbers for InShorts<S> {
+    type Vector = S::Shorts;
+    type Sums = S::Shorts;
+
+    #[inline(always)]
+    fn load<T: Sample, const LINES: usize>(self, samples: &[T]) -> S::Shorts {
+        self.0.load_shorts::<T, LINES>(samples)
+    }
+
+    #[inline(always)]
+    fn store<T: Sample, const LINES: usize>(self, numbers: S::Shorts, samples: &mut [T]) {
+        numbers.store::<T, LINES>(samples);
+    }
+
+    #[inline(always)]
+    fn load_columns<T: Sample, const LINES: usize>(
+        self,
+        samples: &[T],
+        stride: usize,
+    ) -> [S::Shorts; 8] {
+        let rows = Rows::<_, 8>::new((samples, stride), LINES);
+        // Each part of a vector with 128 bits has the next 8 lines.
+        let mut lines = [self.0.shorts(0); 8];
+        for i in 0..LINES.min(8) {
+            lines[i] = self.0.load_rows(rows.every::<8>(i), 0);
+        }
+        transpose(lines)
+    }
+
+    #[inline(always)]
+    fn store_columns<T: Sample, const LINES: usize>(
+        self,
+        columns: [S::Shorts; 8],
+        samples: &mut [T],
+        stride: usize,
+    ) {
+        let mut rows = RowsMut::<_, 8>::new((samples, stride), LINES);
+        let lines = transpose(columns);
+        for i in 0..LINES.min(8) {
+            lines[i].store_rows(&mut rows.every::<8>(i), 0);
+        }
+    }
+
+    #[inline(always)]
+    fn store_four_columns<T: Sample, const LINES: usize>(
+        self,
+        columns: [S::Shorts; 4],
+        samples: &mut [T],
+        stride: usize,
+    ) {
+        let (first, last) = (columns[0].interleave(columns[2]), columns[1].interleave(columns[3]));
+        for i in 0..LINES.min(8) / 4 {
+            // Each part of these has two lines.
+            let pairs = first[i].interleave(last[i]);
+            for (k, pair) in pairs.into_iter().enumerate() {
+                let samples = (&mut samples[(4 * i + 2 * k) * stride..], stride);
+                if LINES == 16 {
+                    pair.store_rows(&mut RowsMut::<_, 4, 2>::pair(samples, 2, 8), 0);
+                } else {
+                    pair.store_rows(&mut RowsMut::<_, 4>::new(samples, 2), 0);
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn repeat(self, number: u8) -> S::Shorts {
+        self.0.shorts(number.into())
+    }
+
+    #[inline(always)]
+    fn repeat_edges(self, edges: u64) -> S::Shorts {
+        self.0.repeat_bytes(edges)
+    }
+
+    #[inline(always)]
+    fn scale(self, limit: S::Shorts, settings: &Settings) -> S::Shorts {
+        limit.multiply(self.0.shorts(1 << (settings.bit_depth - 8)))
+    }
+
+    #[inline(always)]
+    fn shift_right(self, numbers: S::Shorts, bits: u32) -> S::Shorts {
+        numbers.shift_right(bits)
+    }
+
+    #[inline(always)]
+    fn min(self, a: S::Shorts, b: S::Shorts) -> S::Shorts {
+        a.min(b)
+    }
+
+    #[inline(always)]
+    fn max(self, a: S::Shorts, b: S::Shorts) -> S::Shorts {
+        a.max(b)
+    }
+
+    #[inline(always)]
+    fn distance(self, a: S::Shorts, b: S::Shorts) -> S::Shorts {
+        a.distance(b)
+    }
+
+    #[inline(always)]
+    fn step_across(self, closest: S::Shorts, next: S::Shorts) -> S::Shorts {
+        closest + closest + next.shift_right(1)
+    }
+
+    #[inline(always)]
+    fn is_at_most(self, numbers: S::Shorts, limit: S::Shorts) -> S::Shorts {
+        (limit + self.0.shorts(1)).is_above(numbers)
+    }
+
+    #[inline(always)]
+    fn and(self, numbers: S::Shorts, mask: S::Shorts) -> S::Shorts {
+        numbers.and(mask)
+    }
+
+    #[inline(always)]
+    fn replace(self, numbers: S::Shorts, mask: S::Shorts, other: S::Shorts) -> S::Shorts {
+        numbers.replace(mask, other)
+    }
+
+    #[inline(always)]
+    fn is_zero(self, mask: S::Shorts) -> bool {
+        mask.is_zero()
+    }
+
+    #[inline(always)]
+    fn smooth_narrow(
+        self,
+        [p1, p0, q0, q1]: [S::Shorts; 4],
+        is_plain: S::Shorts,
+        settings: &Settings,
+    ) -> [S::Shorts; 4] {
+        let simd = self.0;
+        let half = 128 << (settings.bit_depth - 8);
+        let (lowest, highest) = (-half, half - 1);
+        let across = q0 - p0;
+        let difference = (p1 - q1).clamp(lowest, highest).replace(is_plain, simd.shorts(0));
+        let difference = (difference + across + across + across).clamp(lowest, highest);
+        let change_p = (difference + simd.shorts(3)).clamp(lowest, highest).shift_right(3);
+        let change_q = (difference + simd.shorts(4)).clamp(lowest, highest).shift_right(3);
+        let outer = (change_q + simd.shorts(1)).shift_right(1).and(is_plain);
+        let mut results = [p1 + outer, p0 + change_p, q0 - change_q, q1 - outer];
+        for result in &mut results {
+            *result = result.clamp(0, 2 * half - 1);
+        }
+        results
+    }
+
+    #[inline(always)]
+    fn sums(self, number: i16) -> S::Shorts {
+        self.0.shorts(number)
+    }
+
+    #[inline(always)]
+    fn add(self, sums: S::Shorts, samples: S::Shorts) -> S::Shorts {
+        sums + samples
+    }
+
+    #[inline(always)]
+    fn subtract(self, sums: S::Shorts, samples: S::Shorts) -> S::Shorts {
+        sums - samples
+    }
+
+    #[inline(always)]
+    fn divide(self, sums: S::Shorts, shift: u32) -> S::Shorts {
+        // They can need all 16 bits.
+        sums.shift_right_unsigned(shift)
+    }
+}
+
+/// Computes with 8 bits, for samples that have as many.
+#[derive(Clone, Copy)]
+struct InBytes<S>(S);
+
+impl<S: Simd> Numbers for InBytes<S> {
+    type Vector = S::Bytes;
+    type Sums = [S::Shorts; 2];
+
+    #[inline(always)]
+    fn load<T: Sample, const LINES: usize>(self, samples: &[T]) -> S::Bytes {
+        self.0.load_bytes(&samples[..LINES])
+    }
+
+    #[inline(always)]
+    fn store<T: Sample, const LINES: usize>(self, numbers: S::Bytes, samples: &mut [T]) {
+        numbers.store_start(&mut samples[..LINES]);
+    }
+
+    #[inline(always)]
+    fn load_columns<T: Sample, const LINES: usize>(
+        self,
+        samples: &[T],
+        stride: usize,
+    ) -> [S::Bytes; 8] {
+        let rows = Rows::<_, 8>::new((samples, stride), LINES);
+        // Each vector has a line and the one that comes 8 lines later.
+        let mut lines = [self.0.bytes(0); 8];
+        for i in 0..8 {
+            lines[i] = self.0.load_rows_of_bytes(rows.every::<8>(i), 0);
+        }
+        S::Bytes::transpose(lines)
+    }
+
+    #[inline(always)]
+    fn store_columns<T: Sample, const LINES: usize>(
+        self,
+        columns: [S::Bytes; 8],
+        samples: &mut [T],
+        stride: usize,
+    ) {
+        let mut rows = RowsMut::<_, 8>::new((samples, stride), LINES);
+        let lines = S::Bytes::transpose(columns);
+        for i in 0..8 {
+            lines[i].store_rows(&mut rows.every::<8>(i), 0);
+        }
+    }
+
+    #[inline(always)]
+    fn store_four_columns<T: Sample, const LINES: usize>(
+        self,
+        [a, b, c, d]: [S::Bytes; 4],
+        samples: &mut [T],
+        stride: usize,
+    ) {
+        let mut rows = RowsMut::<_, 4>::new((samples, stride), LINES);
+        let (first, last) = (a.interleave(c), b.interleave(d));
+        for i in 0..2 {
+            for (k, lines) in first[i].interleave(last[i]).into_iter().enumerate() {
+                lines.store_rows(&mut rows, 8 * i + 4 * k);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn repeat(self, number: u8) -> S::Bytes {
+        self.0.bytes(number)
+    }
+
+    #[inline(always)]
+    fn repeat_edges(self, edges: u64) -> S::Bytes {
+        self.0.repeat_in_bytes(edges)
+    }
+
+    #[inline(always)]
+    fn scale(self, limit: S::Bytes, _: &Settings) -> S::Bytes {
+        limit
+    }
+
+    #[inline(always)]
+    fn shift_right(self, numbers: S::Bytes, bits: u32) -> S::Bytes {
+        numbers.shift_right_unsigned(bits)
+    }
+
+    #[inline(always)]
+    fn min(self, a: S::Bytes, b: S::Bytes) -> S::Bytes {
+        a.min_unsigned(b)
+    }
+
+    #[inline(always)]
+    fn max(self, a: S::Bytes, b: S::Bytes) -> S::Bytes {
+        a.max_unsigned(b)
+    }
+
+    #[inline(always)]
+    fn distance(self, a: S::Bytes, b: S::Bytes) -> S::Bytes {
+        a.distance(b)
+    }
+
+    #[inline(always)]
+    fn step_across(self, closest: S::Bytes, next: S::Bytes) -> S::Bytes {
+        let next = next.shift_right_unsigned(1);
+        closest.add_and_limit_unsigned(closest).add_and_limit_unsigned(next)
+    }
+
+    #[inline(always)]
+    fn is_at_most(self, numbers: S::Bytes, limit: S::Bytes) -> S::Bytes {
+        numbers.is_at_most(limit)
+    }
+
+    #[inline(always)]
+    fn and(self, numbers: S::Bytes, mask: S::Bytes) -> S::Bytes {
+        numbers.and(mask)
+    }
+
+    #[inline(always)]
+    fn replace(self, numbers: S::Bytes, mask: S::Bytes, other: S::Bytes) -> S::Bytes {
+        numbers.replace(mask, other)
+    }
+
+    #[inline(always)]
+    fn is_zero(self, mask: S::Bytes) -> bool {
+        mask.to_shorts().is_zero()
+    }
+
+    #[inline(always)]
+    fn smooth_narrow(
+        self,
+        samples: [S::Bytes; 4],
+        is_plain: S::Bytes,
+        _: &Settings,
+    ) -> [S::Bytes; 4] {
+        // Samples that are 128 lower are from -128 to 127, like the numbers that change them.
+        let half = self.repeat(128);
+        let [p1, p0, q0, q1] =
+            [samples[0] - half, samples[1] - half, samples[2] - half, samples[3] - half];
+        let across = q0.subtract_and_limit(p0);
+        let mut difference = p1.subtract_and_limit(q1).replace(is_plain, self.repeat(0));
+        for _ in 0..3 {
+            difference = difference.add_and_limit(across);
+        }
+        let change_p = difference.add_and_limit(self.repeat(3)).shift_right(3);
+        let change_q = difference.add_and_limit(self.repeat(4)).shift_right(3);
+        // A half of it, rounded up
+        let outer = ((change_q + half).average(half) - half).and(is_plain);
+        [
+            p1.add_and_limit(outer) + half,
+            p0.add_and_limit(change_p) + half,
+            q0.subtract_and_limit(change_q) + half,
+            q1.subtract_and_limit(outer) + half,
+        ]
+    }
+
+    #[inline(always)]
+    fn sums(self, number: i16) -> [S::Shorts; 2] {
+        [self.0.shorts(number); 2]
+    }
+
+    #[inline(always)]
+    fn add(self, sums: [S::Shorts; 2], samples: S::Bytes) -> [S::Shorts; 2] {
+        let samples = samples.widen();
+        [sums[0] + samples[0], sums[1] + samples[1]]
+    }
+
+    #[inline(always)]
+    fn subtract(self, sums: [S::Shorts; 2], samples: S::Bytes) -> [S::Shorts; 2] {
+        let samples = samples.widen();
+        [sums[0] - samples[0], sums[1] - samples[1]]
+    }
+
+    #[inline(always)]
+    fn divide(self, [first, second]: [S::Shorts; 2], shift: u32) -> S::Bytes {
+        S::Bytes::narrow([first.shift_right_unsigned(shift), second.shift_right_unsigned(shift)])
     }
 }
 
@@ -280,190 +739,127 @@ fn transpose<T: Shorts>(mut rows: [T; 8]) -> [T; 8] {
     rows
 }
 
-#[inline(always)]
-fn columns_with_vectors<S: Simd, T: Sample>(
-    simd: S,
-    samples: &mut [T],
-    stride: usize,
-    above: usize,
-    edges: &[u8],
-    settings: &Settings,
-) {
-    let whole = edges.len() / 4 * 4;
-    for x in (0..edges.len()).step_by(8) {
-        let eight = load_edges(edges, x);
-        if eight & LEVELS == 0 {
-            continue;
-        }
-        for x in (x..whole.min(x + 8)).step_by(4) {
-            let edges = eight >> (8 * (x % 8)) & 0xffff_ffff;
-            if edges & LEVELS != 0 {
-                let reach = settings.reach((edges | edges >> 8 | edges >> 16 | edges >> 24) as u8);
-                let samples = (&mut samples[4 * x..], stride);
-                smooth_edge::<_, T, 16>(simd.eight(), samples, above, edges, reach, settings);
-            }
-        }
-        // There can be a few places left.
-        for x in whole.max(x)..edges.len().min(x + 8) {
-            let edge = edges[x];
-            if edge & LEVEL != 0 {
-                let (samples, reach) = ((&mut samples[4 * x..], stride), settings.reach(edge));
-                smooth_edge::<_, T, 4>(simd.four(), samples, above, edge.into(), reach, settings);
-            }
-        }
-    }
-}
-
-/// Smooths `COLUMNS` columns of samples at a horizontal edge.
-#[inline(always)]
-fn smooth_edge<S: Simd, T: Sample, const COLUMNS: usize>(
-    simd: S,
-    samples: (&mut [T], usize),
-    above: usize,
-    edges: u64,
-    reach: Reach,
-    settings: &Settings,
-) {
-    let edges = simd.repeat_bytes(edges);
-    match reach {
-        Reach::Two => columns::<_, T, 2, 4, COLUMNS>(simd, samples, above, edges, settings),
-        Reach::Three => columns::<_, T, 3, 6, COLUMNS>(simd, samples, above, edges, settings),
-        Reach::Four => columns::<_, T, 4, 8, COLUMNS>(simd, samples, above, edges, settings),
-        Reach::Seven => columns::<_, T, 7, 14, COLUMNS>(simd, samples, above, edges, settings),
-    }
-}
-
-/// The same with `N` samples on each side of the edge.
-#[inline(always)]
-fn columns<S: Simd, T: Sample, const N: usize, const BOTH: usize, const COLUMNS: usize>(
-    simd: S,
-    (samples, stride): (&mut [T], usize),
-    above: usize,
-    edges: S::Shorts,
-    settings: &Settings,
-) {
-    let samples = &mut samples[(above - N) * stride..][..(BOTH - 1) * stride + COLUMNS];
-    let mut line = [edges; BOTH];
-    for i in 0..BOTH {
-        line[i] = simd.load_shorts::<_, COLUMNS>(&samples[i * stride..]);
-    }
-    let changed = smooth::<S, N, BOTH>(simd, &mut line, edges, settings);
-    for i in N - changed..N + changed {
-        line[i].store::<_, COLUMNS>(&mut samples[i * stride..]);
-    }
-}
-
 /// Limits for the differences between samples for each kind of smoothing.
 struct Limits<V> {
-    /// Between neighbors on one side. They have to be below this.
+    /// Between neighbors on one side
     inner: V,
-    /// The same across the edge.
+    /// The same across the edge
     edge: V,
-    /// The same in a flat area, where more samples are changed.
+    /// The same in a flat area, where more samples are changed
     flat: V,
     /// Above this, only the closest samples are changed.
     detail: V,
-    /// Masks for the edges that have a level, and for the kinds of the transforms.
+    /// Masks for the edges that have a level, and for the kinds of the transforms
     is_used: V,
     is_long: V,
     is_longest: V,
 }
 
-impl<V: Shorts> Limits<V> {
+impl<V: Copy + Add<Output = V>> Limits<V> {
     #[inline(always)]
-    fn new<S: Simd<Shorts = V>>(simd: S, edges: V, settings: &Settings) -> Self {
-        let level = edges.and(simd.shorts(LEVEL.into()));
+    fn new<N: Numbers<Vector = V>>(numbers: N, edges: u64, settings: &Settings) -> Self {
+        let edges = numbers.repeat_edges(edges);
+        let level = numbers.and(edges, numbers.repeat(LEVEL));
         let mut inner = level;
         if settings.sharpness > 0 {
-            inner = level.shift_right(1 + u32::from(settings.sharpness > 4));
-            inner = inner.min(simd.shorts(9 - i16::from(settings.sharpness)));
+            inner = numbers.shift_right(level, 1 + u32::from(settings.sharpness > 4));
+            inner = numbers.min(inner, numbers.repeat(9 - settings.sharpness));
         }
-        let one = simd.shorts(1);
-        let inner = inner.max(one);
-        let edge = level + level + inner + simd.shorts(4);
-        let scale = simd.shorts(1 << (settings.bit_depth - 8));
+        let one = numbers.repeat(1);
+        let inner = numbers.max(inner, one);
+        let edge = level + level + inner + numbers.repeat(4);
         Limits {
-            inner: inner.multiply(scale) + one,
-            edge: edge.multiply(scale) + one,
-            flat: scale + one,
-            detail: level.shift_right(4).multiply(scale),
-            is_used: level.is_above(simd.shorts(0)),
-            is_long: edges.is_above(simd.shorts(i16::from(LONG) - 1)),
-            is_longest: edges.is_above(simd.shorts(i16::from(LONGEST) - 1)),
+            inner: numbers.scale(inner, settings),
+            edge: numbers.scale(edge, settings),
+            flat: numbers.scale(one, settings),
+            detail: numbers.scale(numbers.shift_right(level, 4), settings),
+            is_used: numbers.is_at_most(one, level),
+            is_long: numbers.is_at_most(numbers.repeat(LONG), edges),
+            is_longest: numbers.is_at_most(numbers.repeat(LONGEST), edges),
         }
     }
 }
 
-/// Smooths lines with `N` samples on each side of the edge. Returns how many of them have changed at
+/// Smooths lines with `SIDE` samples on each side of the edge. Returns how many of them have changed at
 /// most.
 #[inline(always)]
-fn smooth<S: Simd, const N: usize, const BOTH: usize>(
-    simd: S,
-    line: &mut [S::Shorts; BOTH],
-    edges: S::Shorts,
+fn smooth<N: Numbers, const SIDE: usize, const BOTH: usize>(
+    numbers: N,
+    line: &mut [N::Vector; BOTH],
+    edges: u64,
     settings: &Settings,
 ) -> usize {
-    let limits = Limits::new(simd, edges, settings);
-    let (p1, p0, q0, q1) = (line[N - 2], line[N - 1], line[N], line[N + 1]);
-    let first_steps = (p1 - p0).abs().max((q1 - q0).abs());
-    let mut steps = first_steps;
-    if N > 2 {
-        let mut more = (line[N - 3] - p1).abs().max((line[N + 2] - q1).abs());
-        if N > 3 {
-            more = more.max((line[N - 4] - line[N - 3]).abs());
-            more = more.max((line[N + 3] - line[N + 2]).abs());
-        }
-        steps = steps.max(more.and(limits.is_long));
+    let limits = Limits::new(numbers, edges, settings);
+    // The places of the closest samples
+    let (p, q) = (SIDE - 1, SIDE);
+    let (p1, p0, q0, q1) = (line[p - 1], line[p], line[q], line[q + 1]);
+    /// The largest difference between any of the pairs of samples.
+    macro_rules! largest {
+        ($first:expr $(, $from:expr => $to:expr)*) => {{
+            let mut largest = $first;
+            $(largest = numbers.max(largest, numbers.distance($from, $to));)*
+            largest
+        }};
     }
-    let edge = (p0 - q0).abs();
-    let edge = edge + edge + (p1 - q1).abs().shift_right(1);
-    let is_smooth = limits.inner.is_above(steps).and(limits.edge.is_above(edge));
-    let is_smooth = is_smooth.and(limits.is_used);
-    if is_smooth.is_zero() {
+    let first_steps = largest!(numbers.distance(p1, p0), q1 => q0);
+    let mut steps = first_steps;
+    if SIDE > 2 {
+        let mut more = largest!(numbers.distance(line[p - 2], p1), line[q + 2] => q1);
+        if SIDE > 3 {
+            more = largest!(more, line[p - 3] => line[p - 2], line[q + 3] => line[q + 2]);
+        }
+        steps = numbers.max(steps, numbers.and(more, limits.is_long));
+    }
+    let step = numbers.step_across(numbers.distance(p0, q0), numbers.distance(p1, q1));
+    let is_smooth = numbers.and(numbers.is_at_most(steps, limits.inner), limits.is_used);
+    let is_smooth = numbers.and(is_smooth, numbers.is_at_most(step, limits.edge));
+    if numbers.is_zero(is_smooth) {
         return 0;
     }
 
-    let mut is_flat = simd.shorts(0);
-    if N > 2 {
+    let mut is_flat = numbers.repeat(0);
+    if SIDE > 2 {
         let mut distance = first_steps;
-        for i in 2..N.min(4) {
-            distance = distance.max((line[N - 1 - i] - p0).abs()).max((line[N + i] - q0).abs());
+        for i in 2..SIDE.min(4) {
+            distance = largest!(distance, line[p - i] => p0, line[q + i] => q0);
         }
-        is_flat = limits.flat.is_above(distance).and(limits.is_long).and(is_smooth);
+        is_flat = numbers.and(numbers.is_at_most(distance, limits.flat), limits.is_long);
+        is_flat = numbers.and(is_flat, is_smooth);
     }
     let mut result = *line;
     let mut changed = 2;
-    if !(is_smooth - is_flat).is_zero() {
-        let has_detail = first_steps.is_above(limits.detail);
-        let narrow = smooth_narrow(simd, [p1, p0, q0, q1], has_detail, settings);
+    if !numbers.is_zero(is_smooth - is_flat) {
+        let is_plain = numbers.is_at_most(first_steps, limits.detail);
+        let narrow = numbers.smooth_narrow([p1, p0, q0, q1], is_plain, settings);
         for i in 0..4 {
-            result[N - 2 + i] = result[N - 2 + i].replace(is_smooth, narrow[i]);
+            result[p - 1 + i] = numbers.replace(result[p - 1 + i], is_smooth, narrow[i]);
         }
     }
-    if N > 2 && !is_flat.is_zero() {
-        if N == 3 {
-            let flat = average::<S, 4, BOTH>(simd, line, 1, 3);
+    if SIDE > 2 && !numbers.is_zero(is_flat) {
+        if SIDE == 3 {
+            let flat = average::<N, 4, BOTH>(numbers, line, 1, 3);
             for i in 0..4 {
-                result[N - 2 + i] = result[N - 2 + i].replace(is_flat, flat[i]);
+                result[p - 1 + i] = numbers.replace(result[p - 1 + i], is_flat, flat[i]);
             }
         } else {
             changed = 3;
-            let flat = average::<S, 6, BOTH>(simd, line, 0, 3);
+            let flat = average::<N, 6, BOTH>(numbers, line, 0, 3);
             for i in 0..6 {
-                result[N - 3 + i] = result[N - 3 + i].replace(is_flat, flat[i]);
+                result[p - 2 + i] = numbers.replace(result[p - 2 + i], is_flat, flat[i]);
             }
         }
-        if N == 7 {
-            let mut distance = simd.shorts(0);
+        if SIDE == 7 {
+            let mut distance = numbers.repeat(0);
             for i in 4..7 {
-                distance = distance.max((line[N - 1 - i] - p0).abs()).max((line[N + i] - q0).abs());
+                distance = largest!(distance, line[p - i] => p0, line[q + i] => q0);
             }
-            let is_wide = limits.flat.is_above(distance).and(limits.is_longest).and(is_flat);
-            if !is_wide.is_zero() {
+            let is_wide = numbers.and(numbers.is_at_most(distance, limits.flat), is_flat);
+            let is_wide = numbers.and(is_wide, limits.is_longest);
+            if !numbers.is_zero(is_wide) {
                 changed = 6;
-                let wide = average::<S, 12, BOTH>(simd, line, 1, 4);
+                let wide = average::<N, 12, BOTH>(numbers, line, 1, 4);
                 for i in 0..12 {
-                    result[1 + i] = result[1 + i].replace(is_wide, wide[i]);
+                    result[1 + i] = numbers.replace(result[1 + i], is_wide, wide[i]);
                 }
             }
         }
@@ -472,57 +868,34 @@ fn smooth<S: Simd, const N: usize, const BOTH: usize>(
     changed
 }
 
-/// Changes the two closest samples on each side of the edge.
-#[inline(always)]
-fn smooth_narrow<S: Simd>(
-    simd: S,
-    [p1, p0, q0, q1]: [S::Shorts; 4],
-    has_detail: S::Shorts,
-    settings: &Settings,
-) -> [S::Shorts; 4] {
-    let half = 128 << (settings.bit_depth - 8);
-    let (lowest, highest) = (-half, half - 1);
-    let across = q0 - p0;
-    let difference = (p1 - q1).clamp(lowest, highest).and(has_detail);
-    let difference = (difference + across + across + across).clamp(lowest, highest);
-    let change_p = (difference + simd.shorts(3)).clamp(lowest, highest).shift_right(3);
-    let change_q = (difference + simd.shorts(4)).clamp(lowest, highest).shift_right(3);
-    let none = simd.shorts(0);
-    let outer = (change_q + simd.shorts(1)).shift_right(1).replace(has_detail, none);
-    let mut results = [p1 + outer, p0 + change_p, q0 - change_q, q1 - outer];
-    for result in &mut results {
-        *result = result.clamp(0, 2 * half - 1);
-    }
-    results
-}
-
 /// Gives averages for the `COUNT` samples around the edge. An average has `COUNT / 2` samples on
 /// each side of the center, and the ones up to `doubled` away from it count twice.
 #[inline(always)]
-fn average<S: Simd, const COUNT: usize, const BOTH: usize>(
-    simd: S,
-    line: &[S::Shorts; BOTH],
+fn average<N: Numbers, const COUNT: usize, const BOTH: usize>(
+    numbers: N,
+    line: &[N::Vector; BOTH],
     doubled: usize,
     shift: u32,
-) -> [S::Shorts; COUNT] {
+) -> [N::Vector; COUNT] {
     let (edge, taps) = (BOTH / 2, COUNT / 2);
     // The outermost samples that are used stay the same.
     let (first, last) = (edge - taps - 1, edge + taps);
     // The sample at a distance from the first average
     let at = |i: usize, before: usize| (edge - taps + i).saturating_sub(before).clamp(first, last);
-    // The sums can need all 16 bits.
-    let mut sum = simd.shorts(1 << shift >> 1);
+    let mut sums = numbers.sums(1 << shift >> 1);
     for i in 0..=2 * taps {
-        sum = sum + line[at(i, taps)];
+        sums = numbers.add(sums, line[at(i, taps)]);
     }
     for i in 0..=2 * doubled {
-        sum = sum + line[at(i, doubled)];
+        sums = numbers.add(sums, line[at(i, doubled)]);
     }
-    let mut output = [sum; COUNT];
+    let mut output = [line[0]; COUNT];
     for i in 0..COUNT {
-        output[i] = sum.shift_right_unsigned(shift);
-        sum = sum + line[at(i + taps + 1, 0)] - line[at(i, taps)];
-        sum = sum + line[at(i + doubled + 1, 0)] - line[at(i, doubled)];
+        output[i] = numbers.divide(sums, shift);
+        sums = numbers.add(sums, line[at(i + taps + 1, 0)]);
+        sums = numbers.subtract(sums, line[at(i, taps)]);
+        sums = numbers.add(sums, line[at(i + doubled + 1, 0)]);
+        sums = numbers.subtract(sums, line[at(i, doubled)]);
     }
     output
 }

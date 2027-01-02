@@ -440,7 +440,7 @@ impl Constraint {
     #[inline(always)]
     pub fn apply<S: Simd>(self, simd: S, difference: S::Shorts, size: S::Shorts) -> S::Shorts {
         let limit = simd.shorts(self.threshold).reduce(size.shift_right_unsigned(self.shift));
-        limit.min_unsigned(size).negate_with(difference)
+        difference.limit_size(size, limit)
     }
 }
 
@@ -887,7 +887,7 @@ impl<S: Simd> Numbers for InBytes<S> {
         let size = difference.abs();
         let threshold = self.0.bytes(constraint.threshold as u8);
         let limit = threshold.reduce(size.shift_right_unsigned(constraint.shift));
-        limit.min_unsigned(size).negate_with(difference)
+        difference.limit_size(size, limit)
     }
 
     #[inline(always)]

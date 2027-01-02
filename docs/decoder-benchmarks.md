@@ -2,7 +2,8 @@
 
 On one thread, dav1d is 1.09 times as fast as av1-tracer. On four threads, av1-tracer is 1.05 to 1.1
 times as fast as dav1d with its default settings. These are the
-[latest numbers](#making-the-samples), from January 2027.
+[latest numbers](#making-the-samples), from January 2027. On [ARM processors](#on-arm-processors),
+dav1d is 1.12 times as fast on one thread, and there is hardly a difference on four.
 
 The comparison of five decoders below is older than most changes to av1-tracer. In December 2026,
 dav1d was 1.95 times as fast on one thread, and 1.64 times on four. rav1d, which is dav1d translated
@@ -317,6 +318,36 @@ With the delay, videos are 1.26 times as fast on average. That is 1.32 times as 
 default settings, and 1.03 times as fast as dav1d with 4 frames. Videos with tiles gain nothing,
 because several threads read each frame anyway. The delay needs 1.3 to 1.7 times as much memory.
 
+### On ARM processors
+
+Until version 0.4.0, only x86-64 had code with vector instructions. On ARM processors, the compiler
+had to find them by itself. Now the decoder and the encoder use NEON there, with the same code as on
+x86-64. Newer processors can also multiply matrices of bytes (i8mm), for example the Apple M2. This
+makes prediction from other frames faster for videos with 8 bits.
+
+These are the times on a server with 4 cores of an Arm Neoverse N2, as the median of 4 runs. The
+videos come from the same sources as those above, but they were encoded again there:
+
+| Video | 1 thread, 0.4.0 | Now | dav1d | 4 threads, 0.4.0 | Now | dav1d |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Sports, SVT-AV1, 8 bits | 1178 ms | 618 ms | 507 ms | 329 ms | 229 ms | 232 ms |
+| Baseball, SVT-AV1, 8 bits | 3396 ms | 1565 ms | 1472 ms | 883 ms | 482 ms | 564 ms |
+| Animated graphics, libaom, 8 bits | 3815 ms | 1854 ms | 1681 ms | 987 ms | 724 ms | 719 ms |
+| Game, libaom, 8 bits | 1408 ms | 987 ms | 878 ms | 566 ms | 557 ms | 495 ms |
+| HDR, SVT-AV1, 10 bits | 1464 ms | 765 ms | 636 ms | 404 ms | 233 ms | 262 ms |
+| Vlog, film grain, SVT-AV1, 10 bits | 3430 ms | 1855 ms | 1681 ms | 912 ms | 523 ms | 612 ms |
+| A lot of detail, SVT-AV1, 10 bits | 3341 ms | 2437 ms | 2334 ms | 1355 ms | 1327 ms | 1125 ms |
+
+On average, videos are 1.79 times as fast as with version 0.4.0 on one thread, and 1.41 times on
+four. dav1d 1.6.0 is 1.12 times as fast on one thread. Before, it was 2.0 times as fast. On four
+threads, av1-tracer is 1.02 times as fast as dav1d.
+
+On a server with the newer Arm Neoverse V3, videos were 1.83 and 1.43 times as fast as before. There,
+dav1d was 1.10 times as fast on one thread, and av1-tracer 1.06 times as fast on four.
+
+The encoder gains as much. At speeds 2 and 8, it is 1.84 to 1.90 times as fast on one core, and 1.71
+to 1.80 times on four. The files are the same as before, and the same as on x86-64.
+
 ## Older numbers from a desktop computer
 
 These were measured before the comparison above, with other videos in 1920x1080. They are frames per
@@ -339,5 +370,6 @@ the data of an image or a frame, and the others work on the samples. If a frame 
 threads read them at the same time.
 
 On x86-64, the decoder uses SSE4.1, AVX2 or AVX-512 for most of its work. It finds out which of these
-the processor has while it runs, so this needs no special build. On other processors, the compiler
-has to find vector instructions by itself. The results are always the same.
+the processor has while it runs, so this needs no special build. On ARM processors with 64 bits, it
+uses NEON, which all of them have. On others, the compiler has to find vector instructions by itself.
+The results are always the same.

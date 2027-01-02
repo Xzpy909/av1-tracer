@@ -317,26 +317,24 @@ fn plain<S: Simd, T: Sample, const W: usize, const N: usize, const COUNT: usize>
             let (mut samples, mut weights) = ([[zero; 2]; COUNT], [[zero; 2]; COUNT]);
             for i in 0..COUNT {
                 let row = simd.load_shorts::<_, N>(&above[i * N..]);
-                samples[i] = row.interleave(simd.shorts(last_left));
+                samples[i] = row.pair(simd.shorts(last_left));
                 let row = simd.load_shorts::<_, N>(&smooth_weights(W)[i * N..]);
-                weights[i] = row.interleave(simd.shorts(256) - row);
+                weights[i] = row.pair(simd.shorts(256) - row);
             }
             let rows = smooth_weights(height);
             for y in 0..height {
                 let row_weights = simd.short_pairs(rows[y], 256 - rows[y]);
                 let row_samples = simd.short_pairs(left[y] as i16, last_above);
                 for i in 0..COUNT {
-                    let mut parts = [simd.ints(0); 2];
-                    for j in 0..2 {
-                        let vertical = samples[i][j].multiply_pairs(row_weights);
-                        let horizontal = weights[i][j].multiply_pairs(row_samples);
-                        parts[j] = match mode {
-                            mode::SMOOTH => (vertical + horizontal).offset(256).shift_right(9),
-                            mode::SMOOTH_V => vertical.offset(128).shift_right(8),
-                            _ => horizontal.offset(128).shift_right(8),
-                        };
-                    }
-                    parts[0].pack(parts[1]).store::<_, N>(&mut output.row(y)[i * N..]);
+                    let mixed = match mode {
+                        mode::SMOOTH => {
+                            let pairs = [samples[i], weights[i]];
+                            simd.mix(&pairs, &[row_weights, row_samples], (256, 9))
+                        }
+                        mode::SMOOTH_V => simd.mix(&[samples[i]], &[row_weights], (128, 8)),
+                        _ => simd.mix(&[weights[i]], &[row_samples], (128, 8)),
+                    };
+                    mixed.store::<_, N>(&mut output.row(y)[i * N..]);
                 }
             }
         }
