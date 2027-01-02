@@ -25,7 +25,8 @@ pub(crate) use parts::Parts;
 #[cfg(any(test, not(target_arch = "aarch64")))]
 pub(crate) use portable::Portable;
 pub(crate) use rows::{
-    Distances, Lines, LinesAround, LinesMut, Offset, Rows, RowsMut, Strip, StripMut, Surroundings,
+    Distances, Lines, LinesAround, LinesMut, Offset, Rows, RowsAndSide, RowsMut, Strip, StripMut,
+    Surroundings,
 };
 use std::ops::{Add, Deref, DerefMut, Mul, Neg, Sub};
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -194,6 +195,8 @@ pub(crate) trait Simd: Copy {
     }
     /// Repeats a number.
     fn bytes(self, value: u8) -> Self::Bytes;
+    /// Gives each part with 128 bits the 8 bytes of both numbers, from the lowest one on.
+    fn bytes_of(self, numbers: [u64; 2]) -> Self::Bytes;
     /// Loads as many bytes as the vector has room for.
     fn load_bytes<T: Short>(self, values: &[T]) -> Self::Bytes;
     /// The same as [`load_rows`](Self::load_rows) for a vector of bytes, which has twice as many.
@@ -415,6 +418,9 @@ pub(crate) trait Shorts: Copy + Add<Output = Self> + Sub<Output = Self> {
     fn multiply_pairs(self, other: Self) -> Self::Ints;
     /// Multiplies the numbers of both vectors, divides by 2^15, and rounds.
     fn multiply_high(self, other: Self) -> Self;
+    /// The numbers in the middle between those of both vectors, which are from 0 to 65535. If there
+    /// are two, it is the larger one.
+    fn average(self, other: Self) -> Self;
 }
 
 /// Four times as many whole numbers with 8 bits as `Simd::LANES`. If a sum is too large, its upper
@@ -427,6 +433,8 @@ pub(crate) trait Bytes: Copy + Add<Output = Self> + Sub<Output = Self> {
     fn pack(values: [Self::Shorts; 2]) -> Self;
     /// Each pair of bytes as one number, whose lower bits are the first byte.
     fn to_shorts(self) -> Self::Shorts;
+    /// The opposite of this.
+    fn from_shorts(values: Self::Shorts) -> Self;
     /// Stores as many of the first bytes as there is room for. This is a multiple of 4.
     fn store_start<T: Short>(self, output: &mut [T]);
     /// Stores several rows, see [`Simd::load_rows_of_bytes`].
@@ -496,6 +504,11 @@ pub(crate) trait Bytes: Copy + Add<Output = Self> + Sub<Output = Self> {
     /// Multiplies the numbers of both vectors with a factor each, and adds the products. The results
     /// are in an order that only [`pack`](Self::pack) knows.
     fn mix(self, other: Self, factors: [u8; 2]) -> [Self::Shorts; 2];
+    /// The numbers at some places in the same part with 128 bits. The places are from 0 to 15.
+    fn look_up(self, places: Self) -> Self;
+    /// Multiplies numbers from 0 to 255 with factors from -128 to 127, and adds the products of
+    /// neighbors. No sum may need more than 16 bits.
+    fn multiply_pairs(self, factors: Self) -> Self::Shorts;
 }
 
 /// Numbers in memory that become `i16` in vectors. Those with 16 bits stay as they are, so `u16` can

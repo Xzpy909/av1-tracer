@@ -141,12 +141,7 @@ fn double_dct<V: Numbers, const N: usize, const PART: usize, const HALF: usize>(
 
 /// What the second half of `2 * HALF` values goes through in a DCT before it meets the first half.
 #[inline(always)]
-pub(super) fn second_half<
-    V: Numbers,
-    const N: usize,
-    const PART: usize,
-    const HALF: usize,
->(
+pub(super) fn second_half<V: Numbers, const N: usize, const PART: usize, const HALF: usize>(
     values: &mut [V],
     range: u32,
 ) {

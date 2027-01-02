@@ -153,6 +153,11 @@ impl<S: Simd> Simd for Twice<S> {
     }
 
     #[inline(always)]
+    fn bytes_of(self, numbers: [u64; 2]) -> Self::Bytes {
+        Twice(self.0.bytes_of(numbers), self.1.bytes_of(numbers))
+    }
+
+    #[inline(always)]
     fn load_bytes<T: Short>(self, values: &[T]) -> Self::Bytes {
         Twice(self.0.load_bytes(values), self.1.load_bytes(&values[4 * S::LANES..]))
     }
@@ -619,6 +624,11 @@ impl<T: Shorts> Shorts for Twice<T> {
     fn multiply_high(self, other: Self) -> Self {
         Twice(self.0.multiply_high(other.0), self.1.multiply_high(other.1))
     }
+
+    #[inline(always)]
+    fn average(self, other: Self) -> Self {
+        Twice(self.0.average(other.0), self.1.average(other.1))
+    }
 }
 
 /// Turns 8 rows into columns with a function for 4 rows.
@@ -649,6 +659,11 @@ impl<T: Bytes> Bytes for Twice<T> {
     #[inline(always)]
     fn to_shorts(self) -> Self::Shorts {
         Twice(self.0.to_shorts(), self.1.to_shorts())
+    }
+
+    #[inline(always)]
+    fn from_shorts(values: Self::Shorts) -> Self {
+        Twice(T::from_shorts(values.0), T::from_shorts(values.1))
     }
 
     #[inline(always)]
@@ -804,5 +819,15 @@ impl<T: Bytes> Bytes for Twice<T> {
     fn mix(self, other: Self, factors: [u8; 2]) -> [Self::Shorts; 2] {
         let ([a, b], [c, d]) = (self.0.mix(other.0, factors), self.1.mix(other.1, factors));
         [Twice(a, c), Twice(b, d)]
+    }
+
+    #[inline(always)]
+    fn look_up(self, places: Self) -> Self {
+        Twice(self.0.look_up(places.0), self.1.look_up(places.1))
+    }
+
+    #[inline(always)]
+    fn multiply_pairs(self, factors: Self) -> Self::Shorts {
+        Twice(self.0.multiply_pairs(factors.0), self.1.multiply_pairs(factors.1))
     }
 }

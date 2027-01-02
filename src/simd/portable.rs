@@ -143,6 +143,16 @@ impl<const L: usize> Simd for Portable<L> {
     }
 
     #[inline(always)]
+    fn bytes_of(self, numbers: [u64; 2]) -> Self::Bytes {
+        let parts = numbers.map(|number| number.to_le_bytes().map(|byte| byte as i8));
+        let mut result = [[0; 4]; L];
+        for (i, group) in result.iter_mut().enumerate() {
+            *group = parts[i / 2 % 2].as_chunks().0[i % 2];
+        }
+        Vector(result)
+    }
+
+    #[inline(always)]
     fn load_bytes<T: Short>(self, values: &[T]) -> Self::Bytes {
         let mut result = [[0; 4]; L];
         for (output, value) in result.as_flattened_mut().iter_mut().zip(&values[..4 * L]) {
@@ -576,6 +586,11 @@ impl<const L: usize> Bytes for Vector<[i8; 4], L> {
     }
 
     #[inline(always)]
+    fn from_shorts(values: Self::Shorts) -> Self {
+        bytes!(|i, j| values.0[i][j / 2].to_le_bytes()[j % 2] as i8)
+    }
+
+    #[inline(always)]
     fn store_start<T: Short>(self, output: &mut [T]) {
         assert!(output.len() <= 4 * L);
         for (output, &value) in output.iter_mut().zip(self.0.as_flattened()) {
@@ -734,6 +749,22 @@ impl<const L: usize> Bytes for Vector<[i8; 4], L> {
             cut(vector!(|i| [mix(a[i][0], b[i][0]), mix(a[i][1], b[i][1])])),
             cut(vector!(|i| [mix(a[i][2], b[i][2]), mix(a[i][3], b[i][3])])),
         ]
+    }
+
+    #[inline(always)]
+    fn look_up(self, places: Self) -> Self {
+        bytes!(|i, j| {
+            let place = places.0[i][j] as usize % 16;
+            self.0[i / 4 * 4 + place / 4][place % 4]
+        })
+    }
+
+    #[inline(always)]
+    fn multiply_pairs(self, factors: Self) -> Self::Shorts {
+        vector!(|i| {
+            let product = |j: usize| i16::from(self.0[i][j] as u8) * i16::from(factors.0[i][j]);
+            [product(0) + product(1), product(2) + product(3)]
+        })
     }
 }
 
@@ -1005,6 +1036,15 @@ impl<const L: usize> Shorts for Vector<[i16; 2], L> {
             [(first >> 15) as i16, (second >> 15) as i16]
         })
     }
+
+    #[inline(always)]
+    fn average(self, other: Self) -> Self {
+        vector!(|i| {
+            let ([a, b], [c, d]) = (self.0[i], other.0[i]);
+            let average = |a, b| (u32::from(a as u16) + u32::from(b as u16)).div_ceil(2) as i16;
+            [average(a, c), average(b, d)]
+        })
+    }
 }
 
 #[inline(always)]
@@ -1238,6 +1278,32 @@ mod tests {
         }
         let edges = simd.repeat_in_bytes(u64::from_le_bytes(*a.first_chunk().unwrap()));
         assert_eq!(bytes(edges), std::array::from_fn(|i| a[i / 4 % 8]));
+
+        let parts = a.as_chunks::<8>().0;
+        let joined = simd.bytes_of([parts[0], parts[1]].map(u64::from_le_bytes));
+        assert_eq!(bytes(joined), std::array::from_fn(|i| a[i % 16]));
+
+        assert_eq!(bytes(S::Bytes::from_shorts(first.to_shorts())), a);
+        let places = b.map(|byte| byte % 16);
+        let found = first.look_up(simd.load_bytes(&places));
+        assert_eq!(bytes(found), std::array::from_fn(|i| a[i / 16 * 16 + usize::from(places[i])]));
+        // Numbers with a sum that needs up to 16 bits
+        let factors =
+            b.map(|byte| if byte < 128 { byte % 65 } else { 0u8.wrapping_sub(byte % 65) });
+        let sums = first.multiply_pairs(simd.load_bytes(&factors));
+        let mut results = vec![0i16; L / 2];
+        sums.store_line(&mut results);
+        for (i, result) in results.into_iter().enumerate() {
+            let product = |i: usize| i32::from(a[i]) * i32::from(factors[i] as i8);
+            assert_eq!(i32::from(result), product(2 * i) + product(2 * i + 1));
+        }
+        let mut averages = vec![0u16; L / 2];
+        first.to_shorts().average(second.to_shorts()).store_line(&mut averages);
+        for (i, result) in averages.into_iter().enumerate() {
+            let pair =
+                |bytes: &[u8]| u32::from(u16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]]));
+            assert_eq!(u32::from(result), (pair(&a) + pair(&b)).div_ceil(2));
+        }
     }
 
     #[test]

@@ -431,7 +431,7 @@ macro_rules! shorts {
     ($($shorts:ident, $ints:ident {
         store: $store:ident, $store_rows:ident, $store_start:ident,
         limits: $max:ident, $min:ident, $set:ident, $add_and_limit:ident, $subtract_and_limit:ident,
-        unsigned: $min_unsigned:ident, $reduce:ident,
+        unsigned: $min_unsigned:ident, $reduce:ident, $average:ident,
         others: $shift:ident, $shift_unsigned:ident, $abs:ident, $negate_with:ident,
         masks: $above:ident, $and:ident, $replace:ident, $is_zero:ident,
         order: $slide:ident, $low:ident, $high:ident, $shuffle_ints:ident, $join_halves:ident,
@@ -595,6 +595,11 @@ macro_rules! shorts {
             fn multiply_high(self, other: Self) -> Self {
                 run!($shorts($multiply_high(self.0, other.0)))
             }
+
+            #[inline(always)]
+            fn average(self, other: Self) -> Self {
+                run!($shorts($average(self.0, other.0)))
+            }
         }
     )*};
 }
@@ -602,7 +607,7 @@ shorts! {
     Shorts8, Ints4 {
         store: store_shorts8, store_rows8, store_start16,
         limits: _mm_max_epi16, _mm_min_epi16, _mm_set1_epi16, _mm_adds_epi16, _mm_subs_epi16,
-        unsigned: _mm_min_epu16, _mm_subs_epu16,
+        unsigned: _mm_min_epu16, _mm_subs_epu16, _mm_avg_epu16,
         others: _mm_sra_epi16, _mm_srl_epi16, _mm_abs_epi16, negate_with8,
         masks: is_short_above8, _mm_and_si128, replace_shorts8, is_zero8,
         order: slide8, _mm_unpacklo_epi16, _mm_unpackhi_epi16, _mm_shuffle_epi32, join_halves8,
@@ -612,7 +617,7 @@ shorts! {
     Shorts16, Ints8 {
         store: store_shorts16, store_rows16, store_start32,
         limits: _mm256_max_epi16, _mm256_min_epi16, _mm256_set1_epi16, _mm256_adds_epi16, _mm256_subs_epi16,
-        unsigned: _mm256_min_epu16, _mm256_subs_epu16,
+        unsigned: _mm256_min_epu16, _mm256_subs_epu16, _mm256_avg_epu16,
         others: _mm256_sra_epi16, _mm256_srl_epi16, _mm256_abs_epi16, negate_with16,
         masks: is_short_above16, _mm256_and_si256, replace_shorts16, is_zero16,
         order: slide16, _mm256_unpacklo_epi16, _mm256_unpackhi_epi16, _mm256_shuffle_epi32, join_halves16,
@@ -622,7 +627,7 @@ shorts! {
     Shorts32, Ints16 {
         store: store_shorts32, store_rows32, store_start64,
         limits: _mm512_max_epi16, _mm512_min_epi16, _mm512_set1_epi16, _mm512_adds_epi16, _mm512_subs_epi16,
-        unsigned: _mm512_min_epu16, _mm512_subs_epu16,
+        unsigned: _mm512_min_epu16, _mm512_subs_epu16, _mm512_avg_epu16,
         others: _mm512_sra_epi16, _mm512_srl_epi16, _mm512_abs_epi16, negate_with32,
         masks: is_short_above32, _mm512_and_si512, replace_shorts32, is_zero32,
         order: slide32, _mm512_unpacklo_epi16, _mm512_unpackhi_epi16, _mm512_shuffle_epi32, join_halves32,
@@ -643,7 +648,7 @@ macro_rules! instructions {
         narrow: $shorts_from_ints:ident, $spread:ident, $gather:ident,
         $(special: $look_up:ident,)?
         repeat_bytes: $repeat_bytes:ident, $repeat_in_bytes:ident,
-        rows: $bytes:ident, $repeat_byte:ident, $load_bytes:ident,
+        rows: $bytes:ident, $repeat_byte:ident, $join_numbers:ident, $load_bytes:ident,
         bytes: $block:ty, $load_block:ident, $find_closest:ident,
         differences: $add_up_differences:ident, $add_up_four_differences:ident,
     })*) => {$(
@@ -768,6 +773,11 @@ macro_rules! instructions {
             }
 
             #[inline(always)]
+            fn bytes_of(self, numbers: [u64; 2]) -> $bytes {
+                $join_numbers(numbers)
+            }
+
+            #[inline(always)]
             fn load_bytes<T: Short>(self, values: &[T]) -> $bytes {
                 <$bytes>::load(values)
             }
@@ -863,7 +873,7 @@ instructions! {
         shorts: load_shorts8, load_rows8, load_parts8, sum_bytes8,
         narrow: shorts8_from_ints, spread8, gather8,
         repeat_bytes: repeat_bytes8, repeat_in_bytes16,
-        rows: Bytes16, repeat16, load16,
+        rows: Bytes16, repeat16, join_numbers16, load16,
         bytes: [__m128i; 4], load_block16, find_closest16,
         differences: add_up_differences16, add_up_four_differences16,
     }
@@ -877,7 +887,7 @@ instructions! {
         shorts: load_shorts16, load_rows16, load_parts16, sum_bytes16,
         narrow: shorts16_from_ints, spread16, gather16,
         repeat_bytes: repeat_bytes16, repeat_in_bytes32,
-        rows: Bytes32, repeat32, load32,
+        rows: Bytes32, repeat32, join_numbers32, load32,
         bytes: [__m256i; 4], load_block32, find_closest32,
         differences: add_up_differences32, add_up_four_differences32,
     }
@@ -892,7 +902,7 @@ instructions! {
         narrow: shorts32_from_ints, spread32, gather32,
         special: look_up32,
         repeat_bytes: repeat_bytes32, repeat_in_bytes64,
-        rows: Bytes64, repeat64, load64,
+        rows: Bytes64, repeat64, join_numbers64, load64,
         bytes: [__m256i; 4], load_block32, find_closest32,
         differences: add_up_differences32, add_up_four_differences32,
     }

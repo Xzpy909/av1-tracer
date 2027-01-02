@@ -170,8 +170,12 @@ fn double_dct_step<S: Simd, const L: usize, const N: usize, const PART: usize>(
     output: &mut Strip,
 ) {
     match N {
-        32 => with_vectors!(simd: S, L, second_half_of_strip::<16, N, PART>(input, stride, extras, output)),
-        _ => with_vectors!(simd: S, L, second_half_of_strip::<32, N, PART>(input, stride, extras, output)),
+        32 => {
+            with_vectors!(simd: S, L, second_half_of_strip::<16, N, PART>(input, stride, extras, output))
+        }
+        _ => {
+            with_vectors!(simd: S, L, second_half_of_strip::<32, N, PART>(input, stride, extras, output))
+        }
     }
 }
 
@@ -411,7 +415,9 @@ pub(super) fn transform(
     room: &mut Room,
     output: &mut Output,
 ) {
-    BLOCKS[transform.size as usize][(transform.kind as usize).min(4)](transform, input, room, output)
+    BLOCKS[transform.size as usize][(transform.kind as usize).min(4)](
+        transform, input, room, output,
+    )
 }
 
 #[inline(always)]

@@ -6,7 +6,7 @@ use crate::simd::{dispatch, Aligned, Ints, RowsMut, Shorts, Simd};
 
 /// How far to move along the edge for each step away from it, in units of 1/64 sample. The index
 /// is the angle to the edge divided by 3.
-const DIRECTION_STEPS: [u16; 30] = [
+pub(super) const DIRECTION_STEPS: [u16; 30] = [
     0, 1023, 547, 372, 273, 215, 178, 151, 132, 116, 102, 0, 90, 80, 71, 64, 57, 51, 45, 40, 35,
     31, 27, 23, 19, 15, 0, 11, 7, 3,
 ];
@@ -141,20 +141,18 @@ fn preparations(
 
 /// How much to smooth an edge, from 0 to 3. This depends on the sum of the width and height of the
 /// block, and on the angle between the direction and the edge.
-fn edge_strength(size: usize, is_smooth: bool, angle: usize) -> usize {
-    // The smallest angles for each strength
-    const NEVER: usize = 90;
-    let limits = match (is_smooth, size) {
-        (false, 0..=8) => [56, NEVER, NEVER],
-        (false, 9..=16) => [40, NEVER, NEVER],
-        (false, 17..=24) => [8, 16, 32],
-        (false, 25..=32) => [0, 4, 32],
-        (true, 0..=8) => [40, 64, NEVER],
-        (true, 9..=16) => [20, 48, NEVER],
-        (true, 17..=24) => [4, 4, 4],
-        _ => [0, 0, 0],
-    };
-    limits.iter().filter(|&&limit| angle >= limit).count()
+#[inline(always)]
+pub(super) const fn edge_strength(size: usize, is_smooth: bool, angle: usize) -> usize {
+    // The smallest angles for each strength, by the size
+    const NEVER: u8 = 90;
+    const LIMITS: [[[u8; 3]; 5]; 2] = [
+        [[56, NEVER, NEVER], [40, NEVER, NEVER], [8, 16, 32], [0, 4, 32], [0, 0, 0]],
+        [[40, 64, NEVER], [20, 48, NEVER], [4, 4, 4], [0, 0, 0], [0, 0, 0]],
+    ];
+    let index = (size - 1) / 8;
+    let limits = &LIMITS[is_smooth as usize][if index < 4 { index } else { 4 }];
+    let angle = angle as u8;
+    (angle >= limits[0]) as usize + (angle >= limits[1]) as usize + (angle >= limits[2]) as usize
 }
 
 impl Preparation {
