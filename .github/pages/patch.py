@@ -5,10 +5,13 @@ def change(p,*pairs):
     for a,b in pairs:
         assert a in s,(p,a); s=s.replace(a,b)
     open(p,'w').write(s)
-change('src/simd/x86.rs',
- ('        if !has!("sse4.1") {','        let limit = std::env::var("LEVEL").unwrap_or_default();\n        if !has!("sse4.1") || limit == "none" {'),
- ('        } else if !has!("avx2" "bmi1" "bmi2" "fma" "lzcnt" "popcnt") {','        } else if !has!("avx2" "bmi1" "bmi2" "fma" "lzcnt" "popcnt") || limit == "sse4" {'),
- ('        } else if has!("avx512f"','        } else if limit != "avx2" && has!("avx512f"'))
+s=open('src/simd/x86.rs').read()
+# Both the old form, where each way returns its level, and the new one, which keeps a number.
+for a,b in ((r'( +)((?:let level = )?if )!has!\("sse4\.1"\) \{',r'\1let limit = std::env::var("LEVEL").unwrap_or_default();\n\1\2!has!("sse4.1") || limit == "none" {'),
+            (r'(\} else if !has!\("avx2" "bmi1" "bmi2" "fma" "lzcnt" "popcnt"\)) \{',r'\1 || limit == "sse4" {'),
+            (r'(\} else if )(has!\("avx512f")',r'\1limit != "avx2" && \2')):
+    s,n=re.subn(a,b,s,count=1); assert n==1,a
+open('src/simd/x86.rs','w').write(s)
 s=open('src/lib.rs').read()
 s=re.sub(r'pub use encode::\{.*?\};\n','',s,flags=re.S).replace('pub mod avif;\n','').replace('mod encode;\n','')
 open('src/lib.rs','w').write('#![allow(dead_code, unused)]\n'+s)
