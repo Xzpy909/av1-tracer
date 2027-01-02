@@ -1524,6 +1524,43 @@ pub(crate) mod tests {
         }
     }
 
+    /// The threads switch between the tiles. That changes neither the frame nor the error, even if
+    /// several tiles are damaged.
+    #[test]
+    fn threads_read_damaged_tiles_in_the_same_way() {
+        let (mut random, mut errors) = (Random::new(1), 0);
+        for i in 0..8 {
+            let frame = test_frame(520, 260, 8, ALL_LAYOUTS[i % 4]);
+            let weights = Grid::new(0..33, 0..65, 2.0);
+            let quality =
+                FrameQuality { base: 40, weights, color: None, noise: None, with_lines: None };
+            let (data, _) = encode_alone(&frame, &quality, |header| {
+                let (columns_log2, rows_log2) = [(2, 2), (3, 2), (0, 2), (2, 0)][i / 2];
+                header.tiles = TileInfo::equal(&header.size, false, columns_log2, rows_log2);
+            });
+            for count in 0..12 {
+                let mut data = data.clone();
+                for _ in 0..count {
+                    let place = 60 + random.below(data.len() - 60);
+                    data[place] ^= 1 << random.below(8);
+                }
+                let decode = |threads| {
+                    let mut decoder = Decoder::new();
+                    decoder.set_threads(threads);
+                    let frames = decoder.decode(&data)?;
+                    let rows = frames[0].planes().flat_map(|plane| plane.rows());
+                    Ok::<Vec<u16>, crate::DecodeError>(rows.flatten().copied().collect())
+                };
+                let expected = decode(1);
+                errors += usize::from(expected.is_err());
+                for threads in [2, 3, 5, 16] {
+                    assert!(decode(threads) == expected, "{i}, {count} changes, {threads} threads");
+                }
+            }
+        }
+        assert!(errors > 20, "{errors}");
+    }
+
     /// The first row of a tile may be drawn before the last one of the tile above is read. It gets the
     /// same samples, and so does something that takes them instead of the frame.
     #[test]

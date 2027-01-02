@@ -281,7 +281,28 @@ impl Queue {
         self.changed.notify_one();
     }
 
-    /// Lets the threads in [`help_until`](Self::help_until) look again.
+    /// The same, but only with tasks that make samples, and only as long as all other threads have
+    /// something to do. Threads that read data can call this.
+    pub fn draw_until(&self, has_happened: impl Fn() -> bool) {
+        let mut state = lock(&self.state);
+        while !has_happened() {
+            let task = match state.idle {
+                0 => state.ready_task().or_else(|| state.next_drawing()),
+                _ => None,
+            };
+            if let Some(task) = task {
+                drop(state);
+                self.run(task);
+                state = lock(&self.state);
+            } else {
+                // Another thread should have been woken up for the new task.
+                self.changed.notify_one();
+                state = wait(&self.changed, state);
+            }
+        }
+    }
+
+    /// Lets the threads that wait for something look again.
     pub fn wake(&self) {
         // With the lock, nobody can miss this between looking and waiting.
         drop(lock(&self.state));

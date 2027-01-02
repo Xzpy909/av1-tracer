@@ -111,13 +111,13 @@ fn threads_find_the_same_errors() {
         let results = packets.iter().map(|packet| decoder.decode(packet));
         results.map(|frames| frames.map(|frames| checksum(&frames))).collect::<Vec<_>>()
     };
-    for _ in 0..60 {
+    for i in 0..60 {
         let mut packets = packets.clone();
         for packet in &mut packets {
             let at = random.below(packet.len());
             packet[at] ^= 1 << random.below(8);
         }
-        assert_eq!(decode(&packets, 1), decode(&packets, 4));
+        assert_eq!(decode(&packets, 1), decode(&packets, [2, 3, 4, 8][i % 4]));
     }
 }
 

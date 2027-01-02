@@ -34,6 +34,13 @@ impl<'a> SymbolDecoder<'a> {
         decoder
     }
 
+    /// Goes on at the same position with the same data, which can be somewhere else in memory. Without
+    /// the data, the position can be kept for later.
+    pub fn with_data<'b>(&self, data: &'b [u8]) -> SymbolDecoder<'b> {
+        let &SymbolDecoder { position, window, range, kept, .. } = self;
+        SymbolDecoder { data, position, window, range, kept }
+    }
+
     /// Fills the window.
     #[inline(always)]
     fn refill(&mut self) {

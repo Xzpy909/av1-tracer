@@ -1,6 +1,6 @@
 //! Reading how each block is predicted.
 
-use super::{set_few, Block, Tile, TransformPart};
+use super::{set_few, Block, Reader, TransformPart};
 use crate::block::{flag, mode, BlockInfo, BlockSize, TxSize};
 use crate::error::{DecodeError, Result};
 use crate::header::{Feature, TxMode};
@@ -73,7 +73,7 @@ fn decode_segment(coded: u8, predicted: u8, count: u8) -> Option<u8> {
     (segment < count).then_some(segment)
 }
 
-impl Tile<'_> {
+impl Reader<'_> {
     /// Reads everything about a block except for palettes, transform sizes and coefficients.
     pub(super) fn read_mode_info(&mut self, block: &mut Block) -> Result<()> {
         if self.frame.header.frame_type.has_references() {

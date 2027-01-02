@@ -3,7 +3,7 @@
 use super::levels::{places_for, read_above, LevelReader, Levels, ABOVE, STRIDE};
 use super::plan::Coefficient;
 use super::scaling::{Factors, Scaling};
-use super::{set_few, Block, Tile};
+use super::{set_few, Block, Reader};
 use crate::block::{flag, mode, BlockSize, TxSize};
 use crate::simd::{dispatch, Simd};
 use crate::symbol::{Bits, SymbolDecoder};
@@ -257,7 +257,7 @@ pub(super) struct Coded {
     pub count: usize,
 }
 
-impl Tile<'_> {
+impl Reader<'_> {
     /// Reads the coefficients of a transform block at a position in units of 4 samples of the
     /// plane, and adds them to the plan. Returns nothing if there are none.
     pub(super) fn read_coefficients(
@@ -305,7 +305,7 @@ impl Tile<'_> {
         let mut reader = LevelReader {
             symbols: &mut self.symbols,
             rows: self.level_rows.get(size_context, is_chroma),
-            levels: &mut self.levels,
+            levels: self.levels,
             count: 1,
         };
         let context = match last {
@@ -371,7 +371,7 @@ impl Tile<'_> {
         if count_after > 0 {
             let output = &mut self.plan.coefficients;
             let symbols = &mut self.symbols;
-            total += read_signs(symbols, &mut self.levels, count_after, &scaling, output);
+            total += read_signs(symbols, self.levels, count_after, &scaling, output);
         }
         self.set_coefficient_contexts(plane, (row, column), size, edge_value(total, first));
         Some(Coded { kind, columns, rows, count: found })

@@ -1,6 +1,6 @@
 //! Reading the parameters of the loop restoration filter.
 
-use super::Tile;
+use super::Reader;
 use crate::header::{inverse_recenter, RestorationKind, SUPERRES_NUMERATOR};
 use crate::symbol::SymbolDecoder;
 
@@ -55,7 +55,7 @@ const RADII: [[u8; 2]; 16] = {
     radii
 };
 
-impl Tile<'_> {
+impl Reader<'_> {
     /// Reads the filters of all units that start in a superblock.
     pub(super) fn read_restoration_units(&mut self, row: usize, column: usize, size: usize) {
         let header = self.frame.header;
