@@ -9,8 +9,9 @@
 - Breaking: images and frames that are larger than allowed give `DecodeError::TooLarge`, no longer
   `DecodeError::Unsupported`
 - AVIF images are decoded 1.3 to 1.6 times as fast on one thread. On four threads, light pages of
-  comics are up to 2.9 times as fast. Photos with 24 to 50 megapixels are 1.4 to 1.6 times as fast
-  there, and need 40 to 50 % less memory
+  comics are up to 2.9 times as fast. Photos with 24 to 50 megapixels are about 1.5 times as fast
+  there, or 1.7 times if they are rotated, and twice as fast if they are a grid of smaller images.
+  They need 35 to 50 % less memory
 - Videos are decoded up to 1.1 times as fast, and those with a very high bitrate 1.15 times
 - Programs that only read pictures can leave out the feature `video`, and are
   [smaller](docs/usage.md#smaller-programs) then. With that and other changes, this library takes

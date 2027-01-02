@@ -3,7 +3,8 @@
 On one thread, dav1d is 1.09 times as fast as av1-tracer. On four threads, av1-tracer is 1.05 to 1.1
 times as fast as dav1d with its default settings. These are the
 [latest numbers](#making-the-samples), from January 2027. On [ARM processors](#on-arm-processors),
-dav1d is 1.12 times as fast on one thread, and there is hardly a difference on four.
+dav1d is 1.12 times as fast on one thread, and there is hardly a difference on four. The same goes for
+[large photos](#large-photos), where av1-tracer also makes RGB in that time.
 
 The comparison of five decoders below is older than most changes to av1-tracer. In December 2026,
 dav1d was 1.95 times as fast on one thread, and 1.64 times on four. rav1d, which is dav1d translated
@@ -349,22 +350,25 @@ The full pages also gain from what was made for larger photos.
 ### Large photos
 
 Photos with 24 and 50 megapixels have tiles, so several threads can read them. These are two photos,
-written by av1-tracer at quality 80, and by Pillow with libaom at the same number. The times are the
-median of 3 runs on one thread and of 4 runs on four, in ms. Those of av1-tracer are with the
-conversion to RGB again, and the others are without it:
+written by av1-tracer at quality 80, and by Pillow with libaom at the same number. The times are in
+ms, as the median of 3 runs on one thread. On four threads, they are the best of 25 runs, because
+other programs on the server disturb these more. Those of av1-tracer are with the conversion to RGB
+again, and the others are without it:
 
 | Photo | 0.4.0 | av1-tracer | dav1d | rav1d | 0.4.0, 4 threads | av1-tracer | dav1d | rav1d |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 24 megapixels, av1-tracer | 412 | 294 | 289 | 311 | 120 | 78 | 84 | 91 |
-| 24 megapixels, libaom | 571 | 444 | 409 | 446 | 164 | 115 | 110 | 121 |
-| 50 megapixels, av1-tracer | 727 | 509 | 473 | 513 | 205 | 132 | 133 | 142 |
-| 50 megapixels, libaom | 1058 | 818 | 722 | 790 | 292 | 212 | 193 | 216 |
+| 24 megapixels, av1-tracer | 421 | 291 | 294 | 313 | 121 | 77 | 86 | 91 |
+| 24 megapixels, libaom | 580 | 431 | 416 | 452 | 167 | 110 | 112 | 121 |
+| 50 megapixels, av1-tracer | 738 | 505 | 481 | 514 | 201 | 129 | 130 | 140 |
+| 50 megapixels, libaom | 1079 | 800 | 728 | 804 | 299 | 202 | 196 | 217 |
 
-On average, these photos are 1.35 times as fast as with version 0.4.0 on one thread, and 1.47 times on
-four. dav1d is 1.08 times as fast on one thread, and there is hardly a difference on four.
+On average, these photos are 1.40 times as fast as with version 0.4.0 on one thread, and 1.53 times on
+four. dav1d is 1.04 times as fast on one thread, and av1-tracer is 1.02 times as fast on four.
 
-- **Tiles below others:** Their rows of blocks no longer wait for the tiles above. Each one is drawn as
-  soon as it is read, because what was read is still in the cache of the processor then.
+- **Order of the work:** A thread no longer stays with a tile until all of it is read, and tiles no
+  longer wait for those above them. Each thread takes the next row of blocks from the tile that is most
+  behind, so all tiles are ready at about the same time. It also draws this row right away, because
+  what it has read is still in the cache of the processor then.
 - **RGB right away:** Each row also turns into RGB right after it was drawn. So nothing has to be
   loaded again, and the samples of the whole frame need no memory of their own. The large photo from
   libaom takes 179 MB instead of 346.
@@ -374,7 +378,26 @@ four. dav1d is 1.08 times as fast on one thread, and there is hardly a differenc
   and videos with a high bitrate gain too: the one with a lot of detail is 1.12 times as fast on one
   thread, and 1.18 times on four.
 - **Small blocks:** Only those samples around a block are loaded that its mode needs. The simplest
-  modes take them right from the picture.
+  modes take them right from the picture. Transforms of 4x4 and 8x8 samples stay in the registers of
+  the processor from the first to the last step.
+
+In some photos, a large part of the work was left to one thread. They gain more on four threads:
+
+| Photo | 0.4.0 | av1-tracer |
+| --- | ---: | ---: |
+| 24 megapixels, rotated | 174 | 100 |
+| 50 megapixels, rotated | 449 | 254 |
+| 24 megapixels, a grid of 96 images | 160 | 77 |
+
+- **Rotated photos:** The file can say that a photo has to be turned or mirrored. All threads do that
+  together now.
+- **Grids:** Some programs divide a photo into many small images. They were decoded in groups, and each
+  group waited for its slowest image. Now a thread that is done goes on with the next one. So the grid
+  takes as long as the same photo in one piece.
+
+Photos from av1-tracer with less than 9.4 megapixels had only one tile, and larger ones as few as
+possible. From 3 megapixels and a quality of 50 on, they have one for each 1.5 megapixels now. A photo
+with 6 megapixels takes 31 ms instead of 72 on four threads, and 32 instead of 109 with dav1d.
 
 ### On ARM processors
 
@@ -425,7 +448,8 @@ second on one thread, and 680 to 1040 on all cores.
 
 An AVIF photo with 12 megapixels takes about 0.1 seconds. One thread reads
 the data of an image or a frame, and the others work on the samples. If a frame has tiles, several
-threads read them at the same time.
+threads read them at the same time. Images with up to 128x128 pixels are made on one thread, because
+starting others would take longer.
 
 On x86-64, the decoder uses SSE4.1, AVX2 or AVX-512 for most of its work. It finds out which of these
 the processor has while it runs, so this needs no special build. On ARM processors with 64 bits, it
