@@ -242,7 +242,7 @@ impl Offset {
     }
 
     #[inline(always)]
-    pub fn position(self) -> (isize, isize) {
+    pub const fn position(self) -> (isize, isize) {
         (self.y, self.x)
     }
 }

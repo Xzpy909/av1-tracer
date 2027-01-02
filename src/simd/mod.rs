@@ -14,6 +14,7 @@ mod parts;
 #[cfg(any(test, not(target_arch = "aarch64")))]
 mod portable;
 mod rows;
+mod strips;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod twice;
 #[cfg(target_arch = "x86_64")]
@@ -29,6 +30,7 @@ pub(crate) use rows::{
     Surroundings,
 };
 use std::ops::{Add, Deref, DerefMut, Mul, Neg, Sub};
+pub(crate) use strips::{ColumnStrip, Step};
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) use twice::Twice;
 #[cfg(all(test, target_arch = "x86_64"))]
@@ -80,6 +82,8 @@ pub(crate) trait Simd: Copy {
     const IS_PORTABLE: bool;
     /// Whether there is [`look_up`](Self::look_up).
     const CAN_LOOK_UP: bool = false;
+    /// Whether a vector has room for 8x8 bytes, and there is [`fill_strips`](Self::fill_strips).
+    const HAS_STRIPS: bool = false;
     /// Whether the processor has no vectors of this size, and two smaller ones are used instead.
     const IS_TWICE: bool = false;
     /// Whether [`Shorts::pair`] leaves the numbers where they are, so that it takes no time.
@@ -228,6 +232,16 @@ pub(crate) trait Simd: Copy {
     /// two bytes of the table have to be the same.
     fn look_up(self, _table: &[u8; 257], _places: Self::Shorts) -> Self::Shorts {
         panic!("there is no instruction for this");
+    }
+
+    /// Divides 12 rows into strips, and adds 128 to each sample. The upper bits are lost.
+    fn fill_strips<T: Short>(self, _rows: Rows<T, 64>, _strips: &mut [ColumnStrip; 8]) {
+        panic!("there are no instructions for this");
+    }
+    /// Loads 8x8 samples that are some rows and columns away from those of a block. The strips are the
+    /// one with the first columns of the block and the next one.
+    fn load_from_strips(self, _strips: [&ColumnStrip; 2], _step: &Step) -> Self::Bytes {
+        panic!("there are no instructions for this");
     }
 
     fn load_block(self, rows: Rows<u8, 8>) -> Self::Block;
@@ -506,6 +520,11 @@ pub(crate) trait Bytes: Copy + Add<Output = Self> + Sub<Output = Self> {
     fn mix(self, other: Self, factors: [u8; 2]) -> [Self::Shorts; 2];
     /// The numbers at some places in the same part with 128 bits. The places are from 0 to 15.
     fn look_up(self, places: Self) -> Self;
+    /// Takes the number for -32 from the start of a table, and so on up to 31. All others become 0.
+    /// This is only for vectors with [`Simd::HAS_STRIPS`].
+    fn look_up_near(self, _table: &[u8; 64]) -> Self {
+        panic!("there is no instruction for this");
+    }
     /// Multiplies numbers from 0 to 255 with factors from -128 to 127, and adds the products of
     /// neighbors. No sum may need more than 16 bits.
     fn multiply_pairs(self, factors: Self) -> Self::Shorts;
@@ -611,7 +630,8 @@ macro_rules! dispatch {
                 }
 
                 #[target_feature(enable = "avx2,bmi1,bmi2,fma,lzcnt,popcnt")]
-                #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi,avx512vnni")]
+                #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+                #[target_feature(enable = "avx512vbmi,avx512vbmi2,avx512vnni")]
                 fn with_avx512 $(<$($generics)*>)? (
                     simd: Zmm, $($argument: $type),*
                 ) $(-> $result)? {

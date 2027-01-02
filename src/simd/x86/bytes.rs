@@ -26,6 +26,7 @@ macro_rules! bytes {
         bits: $and:ident, $replace:ident, $set:ident, $set_pair:ident,
         pairs: $low:ident, $high:ident, $multiply:ident, $pack:ident,
         order: $first_half:ident, $second_half:ident, $narrow:ident, $look_up:ident,
+        $(special: $look_up_near:ident,)?
     })*) => {$(
         impl $bytes {
             /// Loads as many bytes as there is room for.
@@ -218,6 +219,13 @@ macro_rules! bytes {
                 run!($bytes($look_up(self.0, places.0)))
             }
 
+            $(
+                #[inline(always)]
+                fn look_up_near(self, table: &[u8; 64]) -> Self {
+                    strips::$look_up_near(self, table)
+                }
+            )?
+
             #[inline(always)]
             fn multiply_pairs(self, factors: Self) -> $shorts {
                 run!($shorts($multiply(self.0, factors.0)))
@@ -258,6 +266,7 @@ bytes! {
         pairs: _mm512_unpacklo_epi8, _mm512_unpackhi_epi8, _mm512_maddubs_epi16, _mm512_packs_epi16,
         order: _mm512_unpacklo_epi64, _mm512_unpackhi_epi64, _mm512_packus_epi16,
         _mm512_shuffle_epi8,
+        special: look_up_near64,
     }
 }
 
