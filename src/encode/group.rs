@@ -25,6 +25,10 @@ pub(super) const BASE_LEVEL: usize = 1;
 /// others refer to.
 const MORE_LEVELS: usize = 6;
 
+/// In a fade, a frame comes first if its share is closer to the average by at least this part of the
+/// whole change.
+const CLEARLY_CLOSER: f32 = 0.003;
+
 /// No reference frame is this far away, so that the numbers of the frames in the stream always
 /// show which one comes first.
 const MAX_DISTANCE: usize = 60;
@@ -42,7 +46,8 @@ pub(super) enum Step {
 }
 
 /// The steps for a group of frames, whose indices start at zero. If these are part of a fade, its
-/// `shares` tell how much of it has happened in the frame before the group and in those after it.
+/// `shares` tell how much of the brighter picture is in the frame before the group and in those after
+/// it.
 pub(super) fn steps(count: usize, shares: &[f32]) -> Vec<Step> {
     let mut steps = Vec::new();
     if count == 0 {
@@ -122,12 +127,17 @@ fn middle(shares: &[f32], first: usize, last: usize, level: usize) -> usize {
     if shares.len() <= last {
         return usual;
     }
+    let change = shares[last] - shares[first];
+    // If a fade is even, two frames are often equally close to the average. The darker one should
+    // have the lower level, because it has less contrast and the same errors are easier to see there.
+    let darker = if change < 0.0 { (first + last).div_ceil(2) } else { usual };
     // There have to be enough levels for the frames on both sides.
     let longest = 1 << (BASE_LEVEL + MORE_LEVELS - level);
     let places = (first + 1..last).filter(|place| (place - first).max(last - place) <= longest);
     let error = |place: &usize| {
         let difference = shares[*place] - 0.5 * (shares[first] + shares[last]);
-        (difference.abs(), place.abs_diff(usual))
+        let advantage = if *place == darker { CLEARLY_CLOSER * change.abs() } else { 0.0 };
+        (difference.abs() - advantage, place.abs_diff(darker))
     };
     places
         .min_by(|a, b| error(a).partial_cmp(&error(b)).expect("shares are numbers"))
@@ -453,5 +463,8 @@ mod tests {
             [8, 2, 1, 4, 3, 6, 5, 7]
         );
         assert_eq!(order(&[1.0, 0.95, 0.9, 0.7, 0.45, 0.2, 0.0]), [6, 4, 3, 2, 1, 5]);
+        // Two frames are equally good, except for some noise. The darker one comes first.
+        assert_eq!(order(&[0.0, 0.2, 0.399, 0.6, 0.8, 1.0]), [5, 2, 1, 3, 4]);
+        assert_eq!(order(&[1.0, 0.8, 0.6, 0.399, 0.2, 0.0]), [5, 3, 2, 1, 4]);
     }
 }

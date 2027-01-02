@@ -21,8 +21,8 @@ pub(super) struct Turn {
     /// The place in the group of the first frame that shows a picture which then gets brighter. The
     /// frame before the group has the place 0.
     pub first_visible: Option<usize>,
-    /// If a fade has started before the group, this tells how much of it has happened in the frame
-    /// before the group, and in each of those after it until the fade ends.
+    /// If a fade has started before the group, this tells how much of its brighter picture is in the
+    /// frame before the group, and in each of those after it until the fade ends.
     pub shares: Vec<f32>,
     /// Whether the fade may go on after that, because more frames are not known yet.
     pub is_open: bool,
@@ -56,7 +56,8 @@ pub(super) fn find_turn<'a>(
         _ if is_open => LONGEST_GROUP,
         _ => end.min(LONGEST_GROUP),
     };
-    let shares = (0..=end).map(|place| products.share(place, fade) as f32).collect();
+    let from_dark = if gets_brighter { fade } else { [end, start] };
+    let shares = (0..=end).map(|place| products.share(place, from_dark) as f32).collect();
     Turn { count: Some(count), first_visible, shares, is_open }
 }
 
@@ -361,12 +362,17 @@ mod tests {
         let mut random = Random::new(6);
         let black = Grid::new(0..128, 0..128, 16);
         let [first, second] = [0; 2].map(|_| rectangles(128, &mut random));
+        let brightness = |picture: &Grid<u16>| {
+            picture.data().iter().map(|&sample| (i64::from(sample) - 16).pow(2)).sum::<i64>()
+        };
         for pictures in [[&black, &first], [&first, &black], [&first, &second]] {
+            let gets_darker = brightness(pictures[1]) < brightness(pictures[0]);
             for power in [0.7, 1.0, 1.5] {
                 let uneven: Vec<f32> = fade(1, 12, 20).map(|share| share.powf(power)).collect();
                 let turn = find(&mix(pictures, uneven.iter().copied()));
                 assert_eq!(turn.count, Some(12), "{turn:?}");
                 for (share, expected) in turn.shares.iter().zip(&uneven) {
+                    let expected = if gets_darker { 1.0 - expected } else { *expected };
                     assert!((share - expected).abs() < 0.03, "{share} instead of {expected}");
                 }
             }

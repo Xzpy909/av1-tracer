@@ -192,10 +192,11 @@ SSIMULACRA2 and Butteraugli stay the same, and so does how visible the edges of 
 The frames of a fade are close to the average of its first and last one, but only if no other frames
 are in the same group. So groups end where a fade starts or ends. If nothing moves in it, a fade is
 one group of up to 32 frames instead of 16. Many fades are faster at one end, so the next frame to
-encode is the one in the middle by brightness, not by time. What happens after a fade has nothing to
-do with the fade itself. So the encoder compares the next 16 frames too, to find out how much they
-need its last frame. At speed 5, 19 scenes with fades are 17 % smaller than with 0.3.0 at the same
-SSIMULACRA2, and 3 % smaller than with 0.4.0.
+encode is the one in the middle by brightness, not by time. If two are equally good, it is the darker
+one, where errors are easier to see. What happens after a fade has nothing to do with the fade itself.
+So the encoder compares the next 16 frames too, to find out how much they need its last frame. At
+speed 5, 19 scenes with fades are 17 % smaller than with 0.3.0 at the same SSIMULACRA2, and 3 %
+smaller than with 0.4.0.
 
 ## Noise
 
