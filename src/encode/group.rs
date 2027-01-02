@@ -21,6 +21,10 @@ pub(super) const GROUP_SIZE: usize = 16;
 /// The level of the last frame of a group. Key frames have the level 0.
 pub(super) const BASE_LEVEL: usize = 1;
 
+/// The number of levels below that. With more, there would not be enough slots for the frames that
+/// others refer to.
+const MORE_LEVELS: usize = 6;
+
 /// No reference frame is this far away, so that the numbers of the frames in the stream always
 /// show which one comes first.
 const MAX_DISTANCE: usize = 60;
@@ -37,8 +41,9 @@ pub(super) enum Step {
     Repeat { place: usize },
 }
 
-/// The steps for a group of frames, whose indices start at zero.
-pub(super) fn steps(count: usize) -> Vec<Step> {
+/// The steps for a group of frames, whose indices start at zero. If these are part of a fade, its
+/// `shares` tell how much of it has happened in the frame before the group and in those after it.
+pub(super) fn steps(count: usize, shares: &[f32]) -> Vec<Step> {
     let mut steps = Vec::new();
     if count == 0 {
         return steps;
@@ -47,7 +52,7 @@ pub(super) fn steps(count: usize) -> Vec<Step> {
     let is_shown = count == 1;
     steps.push(Step::Encode { index, level: BASE_LEVEL, is_shown, is_reference: true });
     // Positions are higher by one than indices, because the frame before the group is zero.
-    add_steps_between(&mut steps, 0, count, BASE_LEVEL + 1);
+    add_steps_between(&mut steps, shares, 0, count, BASE_LEVEL + 1);
     if !is_shown {
         steps.push(Step::Show { index });
     }
@@ -88,20 +93,45 @@ pub(super) fn without_repeats(
 }
 
 /// Adds the steps for the frames between two others that have been encoded.
-fn add_steps_between(steps: &mut Vec<Step>, first: usize, last: usize, level: usize) {
+fn add_steps_between(
+    steps: &mut Vec<Step>,
+    shares: &[f32],
+    first: usize,
+    last: usize,
+    level: usize,
+) {
     if last - first < 2 {
         return;
     }
-    let middle = (first + last) / 2;
+    let middle = middle(shares, first, last, level);
     let index = middle - 1;
     let is_shown = middle - first == 1;
     let is_reference = last - first > 2;
     steps.push(Step::Encode { index, level, is_shown, is_reference });
-    add_steps_between(steps, first, middle, level + 1);
+    add_steps_between(steps, shares, first, middle, level + 1);
     if !is_shown {
         steps.push(Step::Show { index });
     }
-    add_steps_between(steps, middle, last, level + 1);
+    add_steps_between(steps, shares, middle, last, level + 1);
+}
+
+/// Chooses the frame between two others that comes first. In a fade, it should look like their
+/// average. Many fades are faster at the start, so this is not always the one in the middle.
+fn middle(shares: &[f32], first: usize, last: usize, level: usize) -> usize {
+    let usual = (first + last) / 2;
+    if shares.len() <= last {
+        return usual;
+    }
+    // There have to be enough levels for the frames on both sides.
+    let longest = 1 << (BASE_LEVEL + MORE_LEVELS - level);
+    let places = (first + 1..last).filter(|place| (place - first).max(last - place) <= longest);
+    let error = |place: &usize| {
+        let difference = shares[*place] - 0.5 * (shares[first] + shares[last]);
+        (difference.abs(), place.abs_diff(usual))
+    };
+    places
+        .min_by(|a, b| error(a).partial_cmp(&error(b)).expect("shares are numbers"))
+        .unwrap_or(usual)
 }
 
 /// A frame that later ones can refer to.
@@ -267,14 +297,25 @@ mod tests {
     use super::*;
     use crate::encode::tests::Random;
 
+    /// The shares of a fade with very different steps.
+    fn uneven_shares(count: usize, random: &mut Random) -> Vec<f32> {
+        let mut shares = vec![0.0];
+        for _ in 0..count {
+            shares.push(shares[shares.len() - 1] + random.below(10).pow(4) as f32);
+        }
+        shares
+    }
+
     /// Every frame is encoded once and shown once in the right order, and frames that are not
     /// shown right away are references.
     #[test]
     fn all_frames_are_shown_in_order() {
-        for count in 0..40 {
+        let mut random = Random::new(1);
+        for (count, is_fade) in (0..40).flat_map(|count| [(count, false), (count, true)]) {
+            let shares = if is_fade { uneven_shares(count, &mut random) } else { Vec::new() };
             let mut shown = Vec::new();
             let mut encoded = Vec::new();
-            for step in steps(count) {
+            for step in steps(count, &shares) {
                 match step {
                     Step::Encode { index, is_shown, is_reference, .. } => {
                         assert!(is_shown || is_reference);
@@ -303,7 +344,7 @@ mod tests {
         let mut slots = Slots::default();
         slots.store(&PlannedFrame::new(0, 0), 0xff);
         for (first, count) in [(1, 16), (17, 16), (33, 7), (40, 16), (56, 32), (88, 16)] {
-            for step in steps(count) {
+            for step in steps(count, &[]) {
                 let Step::Encode { index, level, is_reference, .. } = step else { continue };
                 let number = first + index;
                 let references = slots.by_name(&slots.choose(number, level, first));
@@ -339,8 +380,12 @@ mod tests {
                 let count = if random.below(3) == 0 { 1 + random.below(32) } else { 16 };
                 let same: Vec<bool> = (0..33 * 33).map(|_| random.below(10) < share).collect();
                 let looks_same = |place: usize, other: usize| same[33 * place + other];
+                let shares = match random.below(2) {
+                    0 => Vec::new(),
+                    _ => uneven_shares(count, &mut random),
+                };
                 let mut shown = 0;
-                for step in without_repeats(steps(count), looks_same) {
+                for step in without_repeats(steps(count, &shares), looks_same) {
                     let place = match step {
                         Step::Encode { index, level, is_shown, is_reference } => {
                             let number = first + index;
@@ -387,6 +432,26 @@ mod tests {
             encode(2, 3, true, false),
             Step::Show { index: 3 },
         ];
-        assert_eq!(steps(4), expected);
+        assert_eq!(steps(4, &[]), expected);
+    }
+
+    /// In a fade, the frame that looks like the average of two others comes next.
+    #[test]
+    fn fades_are_halved() {
+        let order = |shares: &[f32]| {
+            let steps = steps(shares.len() - 1, shares).into_iter();
+            let encoded = steps.filter_map(|step| match step {
+                Step::Encode { index, .. } => Some(index + 1),
+                _ => None,
+            });
+            encoded.collect::<Vec<usize>>()
+        };
+        let even = [0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0];
+        assert_eq!(order(&even), order(&[0.0; 9]));
+        assert_eq!(
+            order(&[0.0, 0.3, 0.55, 0.7, 0.8, 0.85, 0.9, 0.95, 1.0]),
+            [8, 2, 1, 4, 3, 6, 5, 7]
+        );
+        assert_eq!(order(&[1.0, 0.95, 0.9, 0.7, 0.45, 0.2, 0.0]), [6, 4, 3, 2, 1, 5]);
     }
 }

@@ -173,9 +173,9 @@ a while. The encoder finds this by itself:
   74 % of all frames.
 - Things that stay on the screen get a better quality when they are new. Later frames need less data
   then.
-- Videos from the web have noise from the last time they were encoded. It can stay the same for 48
-  frames, and then there is other noise. So where nothing moves, frames up to 33 places later help to
-  remove the noise from the first frame of a scene.
+- Videos from the web have noise from the last time they were encoded. It often stays about the same
+  for 24 frames or more, and then there is other noise. So where nothing moves, frames up to 35 places
+  later help to remove the noise from the first frame of a scene.
 
 At speed 8, 31 scenes from 7 videos are 6 % smaller with this at the same quality, and take 10 % less
 time. The best scene gets 28 % smaller, and 3 of them get 1 to 3 % larger. Those where the camera
@@ -191,22 +191,36 @@ blocks are.
 
 The frames of a fade are close to the average of its first and last one, but only if no other frames
 are in the same group. So groups end where a fade starts or ends. If nothing moves in it, a fade is
-one group of up to 32 frames instead of 16. At speed 5, 20 scenes with fades are 10 % smaller than
-with 0.3.0 at the same SSIMULACRA2. Those where nothing moves save 12 to 44 %, and the others about
-2 %.
+one group of up to 32 frames instead of 16. Many fades are faster at one end, so the next frame to
+encode is the one in the middle by brightness, not by time. What happens after a fade has nothing to
+do with the fade itself. So the encoder compares the next 16 frames too, to find out how much they
+need its last frame. At speed 5, 19 scenes with fades are 17 % smaller than with 0.3.0 at the same
+SSIMULACRA2, and 3 % smaller than with 0.4.0.
 
 ## Noise
 
 Noise in a frame costs data, and then again in all frames that are predicted from it, where it is
-wrong. So the first frame of a scene and the last one of each group are mixed with others that show
-the same. At speed 2, 51 anime scenes would be 11 % larger at the same quality without this.
+wrong. So before a frame is encoded that others depend on, it is mixed with those around it. The
+average of many frames has much less noise:
+
+- The more noise there is, the more frames it takes: 3 to 16 before the frame, and as many after it.
+  Where nothing moves, others that are further away help too.
+- The encoder follows each block of 64x64 samples from one frame to the next, and its parts if they
+  move in other ways.
+- A frame without noise would look different from the ones around it, which still have theirs. So each
+  part of it keeps more of the noise if fewer other frames depend on it.
 
 These frames are shown too, so nothing but noise may get lost. The encoder measures how much noise
 there is in each plane, and only mixes what does not differ much more. Then it looks at the averages
 of areas with 4x4 to 32x32 samples. There is not much noise in these. So if one has changed by more
 than what gets lost anyway, and by more than is usual in the whole frame, it was a color, a line or
-something that has moved, and it comes back. In a dark film scene with grain, the weakest frame has a
-SSIMULACRA2 of 87 instead of 84 since then, and the file is 14 % smaller.
+something that has moved, and it comes back.
+
+At speed 2, 51 anime scenes would be at least 11 % larger at the same quality without this. Until
+0.4.0, only 3 frames on each side helped, and only for the first frame of a scene and the last one of
+each group. At speed 5, 79 scenes are 2.4 % smaller since then at the same SSIMULACRA2, and 3.2 %
+smaller at the same score of the weakest tenth of the frames. Noisy ones save 5 to 17 %, and two games
+with almost no noise get 1 to 2 % larger.
 
 ## HDR
 

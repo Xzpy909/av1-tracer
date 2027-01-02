@@ -60,6 +60,9 @@ pub(super) struct Later {
     across: Grid<Change>,
     /// How many frames the next group has, and how many follow after that. A full group is 1.
     parts: [f32; 2],
+    /// How the frames of the next group depend on each other. Without this, they are expected to do
+    /// the same as those of the group before.
+    group: Option<Comparison>,
 }
 
 /// How the frames of a group depend on each other.
@@ -71,9 +74,10 @@ pub(super) struct Comparison {
 }
 
 impl Comparison {
-    /// Compares the frames of a group. The first one is that before the group. `step` is the size
-    /// of the steps between levels, in samples with 8 bits.
-    pub fn new(frames: &[&Original], step: f32, threads: &Threads) -> Self {
+    /// Compares the frames of a group. The first one is that before the group. `shares` are those of
+    /// a fade, see `group::steps`, and `step` is the size of the steps between levels, in samples
+    /// with 8 bits.
+    pub fn new(frames: &[&Original], shares: &[f32], step: f32, threads: &Threads) -> Self {
         let compare = |position: Position| {
             let others = position.others.map(|other| {
                 let (frame, other) = (frames[position.index], other?);
@@ -87,38 +91,62 @@ impl Comparison {
         let FrameSize { width, height, .. } = frames[0].picture.size;
         Comparison {
             size: (height.div_ceil(SIZE), width.div_ceil(SIZE)),
-            frames: threads.in_parallel(positions(frames.len() - 1), compare),
+            frames: threads.in_parallel(positions(frames.len() - 1, shares), compare),
         }
     }
 
     /// Finds out how important the parts of the frames are. The first ones are those of the frame
     /// before the group. The scene can end with the group, or go on.
     pub fn importance(&self, later: Option<&Later>) -> Vec<Importance> {
-        let (rows, columns) = self.size;
-        let mut importance = vec![Grid::new(0..rows, 0..columns, 1.0); self.frames.len() + 1];
+        let mut importance = self.unimportant();
         // Frames that are encoded late depend on earlier ones.
         for (i, (position, blocks)) in self.frames.iter().enumerate().rev() {
             let mut own = std::mem::take(&mut importance[position.index]);
-            let mut all = None;
-            if i == 0 {
-                all = later.map(|later| later.look_ahead(&mut own, &importance[0], blocks));
-            }
-            let passed = all.as_ref().unwrap_or(&own);
-            for place in (0..rows).flat_map(|row| (0..columns).map(move |column| (row, column))) {
-                let block = &blocks[place];
-                for (list, other) in position.others.iter().enumerate() {
-                    let amount = passed[place] * block.shares[list];
-                    if let (Some(other), true) = (other, amount > 0.0) {
-                        spread(&mut importance[*other], place, block.offsets[list], amount);
-                    }
-                }
-            }
+            let later = later.filter(|_| i == 0);
+            let all = later.map(|later| later.look_ahead(&mut own, &importance[0], blocks));
+            self.pass_on(i, all.as_ref().unwrap_or(&own), &mut importance);
             if i > 0 {
                 self.ignore_noise(position, blocks, &mut own);
             }
             importance[position.index] = own;
         }
         importance
+    }
+
+    /// The importance of the frame before the group, if the last frame of the group has `more` of it
+    /// than only for the group.
+    fn first_importance(&self, more: Option<&Importance>) -> Importance {
+        let mut importance = self.unimportant();
+        for (i, (position, _)) in self.frames.iter().enumerate().rev() {
+            let mut own = std::mem::take(&mut importance[position.index]);
+            if let Some(more) = more.filter(|_| i == 0) {
+                own.data_mut().iter_mut().zip(more.data()).for_each(|(own, more)| *own += more);
+            }
+            self.pass_on(i, &own, &mut importance);
+        }
+        importance.swap_remove(0)
+    }
+
+    /// The importance of all frames, as long as no others depend on them.
+    fn unimportant(&self) -> Vec<Importance> {
+        let (rows, columns) = self.size;
+        vec![Grid::new(0..rows, 0..columns, 1.0); self.frames.len() + 1]
+    }
+
+    /// Makes other frames more important, because one is predicted from them. `own` tells how much
+    /// that one matters. It is the one with the index `i` in the order in which they are encoded.
+    fn pass_on(&self, i: usize, own: &Importance, importance: &mut [Importance]) {
+        let (rows, columns) = self.size;
+        let (position, blocks) = &self.frames[i];
+        for place in (0..rows).flat_map(|row| (0..columns).map(move |column| (row, column))) {
+            let block = &blocks[place];
+            for (list, other) in position.others.iter().enumerate() {
+                let amount = own[place] * block.shares[list];
+                if let (Some(other), true) = (other, amount > 0.0) {
+                    spread(&mut importance[*other], place, block.offsets[list], amount);
+                }
+            }
+        }
     }
 
     /// Lowers the importance of a frame where most of what is new in it is noise. Frames that depend
@@ -180,10 +208,10 @@ impl Comparison {
 }
 
 /// The frames of a group in the order in which they are encoded.
-fn positions(count: usize) -> Vec<Position> {
+fn positions(count: usize, shares: &[f32]) -> Vec<Position> {
     let mut encoded = vec![0];
     let mut positions = Vec::new();
-    for step in steps(count) {
+    for step in steps(count, shares) {
         if let Step::Encode { index, .. } = step {
             let index = index + 1;
             let before = encoded.iter().copied().filter(|&other| other < index).max();
@@ -198,21 +226,28 @@ fn positions(count: usize) -> Vec<Position> {
 impl Later {
     /// Looks at the frames of the scene that follow after a group. The group ends with `last`, and
     /// `before` is the frame in front of it. There are `count` frames until the scene ends, and
-    /// `next` are the first ones.
+    /// `next` are the first ones. `is_different` tells whether other things happen in them than in
+    /// the group.
     pub fn new(
         [before, last]: [&Original; 2],
         next: &[Arc<Original>],
         count: usize,
+        is_different: bool,
         step: f32,
         threads: &Threads,
     ) -> Option<Self> {
         let known = count.min(next.len()).min(LOOK_AHEAD);
         let end = &next[known.checked_sub(1)?];
+        let group = is_different.then(|| {
+            let frames = next[..known].iter().map(|frame| &**frame);
+            let frames: Vec<&Original> = std::iter::once(last).chain(frames).collect();
+            Comparison::new(&frames, &[], step, threads)
+        });
         let part = |count: usize| count.min(GROUP_SIZE) as f32 / GROUP_SIZE as f32;
         let compare = |other: &Original| compare_with(end, other, step);
         let mut changes = threads.in_parallel(vec![last, before], compare).into_iter();
         let (next, across) = (changes.next()?, changes.next()?);
-        Some(Later { next, across, parts: [part(known), part(count - known)] })
+        Some(Later { next, across, parts: [part(known), part(count - known)], group })
     }
 
     /// Changes the importance of the last frame of a group, so that it is not only for the group.
@@ -231,8 +266,40 @@ impl Later {
         first: &Importance,
         blocks: &Grid<Dependence>,
     ) -> Importance {
+        let all = match &self.group {
+            Some(group) => self.add_group(own, group),
+            None => self.add_same_group(own, first),
+        };
+        for (i, (own, all)) in own.data_mut().iter_mut().zip(all.data()).enumerate() {
+            let [next, across] = [&self.next, &self.across].map(|changes| changes.data()[i].error);
+            let new = 1.0 - ((next + 0.02) / (across + 0.02)).powi(4);
+            *own += new.max(0.0) * (all - *own);
+            let Dependence { offsets, shares, .. } = blocks.data()[i];
+            if offsets[0] == (0, 0) {
+                let changed = 1.0 - shares[0];
+                *own = 1.0 + (*own - 1.0) * changed / (changed + 0.1 * shares[0]);
+            }
+        }
+        all
+    }
+
+    /// Adds what all later frames take from the last one of a group, where `own` is for those of the
+    /// group itself. This looks at how the frames of the next group depend on each other.
+    fn add_group(&self, own: &Importance, group: &Comparison) -> Importance {
+        // There may be another group after the next one. It is not known, but these two are often
+        // similar.
+        let mut more = group.first_importance(None);
+        more.data_mut().iter_mut().for_each(|value| *value = self.parts[1] * (*value - 1.0));
+        let mut all = group.first_importance(Some(&more));
+        all.data_mut().iter_mut().zip(own.data()).for_each(|(all, own)| *all += own - 1.0);
+        all
+    }
+
+    /// The same if all groups are expected to be similar. `first` is the importance of the frame
+    /// before the group.
+    fn add_same_group(&self, own: &Importance, first: &Importance) -> Importance {
         // What the frames of its own group and those of the next one take from the last frame of a
-        // group. This is not known for the next groups, but they are often similar.
+        // group
         let start = |[this, next]: [f32; 2]| {
             let mut start = own.clone();
             for (value, first) in start.data_mut().iter_mut().zip(first.data()) {
@@ -248,16 +315,6 @@ impl Later {
             // There may be another group after the next one.
             let amount = next[place] * (1.0 + self.parts[1] * share);
             spread(&mut all, place, change.offset, share * amount);
-        }
-        for (i, (own, all)) in own.data_mut().iter_mut().zip(all.data()).enumerate() {
-            let [next, across] = [&self.next, &self.across].map(|changes| changes.data()[i].error);
-            let new = 1.0 - ((next + 0.02) / (across + 0.02)).powi(4);
-            *own += new.max(0.0) * (all - *own);
-            let Dependence { offsets, shares, .. } = blocks.data()[i];
-            if offsets[0] == (0, 0) {
-                let changed = 1.0 - shares[0];
-                *own = 1.0 + (*own - 1.0) * changed / (changed + 0.1 * shares[0]);
-            }
         }
         all
     }
@@ -414,7 +471,7 @@ mod tests {
         };
         let frames: Vec<Original> = (0..9).map(&mut change).collect();
         let frames: Vec<&Original> = frames.iter().collect();
-        let comparison = Comparison::new(&frames, 10.0, &Threads::new(2));
+        let comparison = Comparison::new(&frames, &[], 10.0, &Threads::new(2));
         let importance = comparison.importance(None);
         assert_eq!(importance.len(), frames.len());
         // All 8 frames after the first one depend on it, but many also on others.
@@ -448,9 +505,10 @@ mod tests {
         let (group, next) = frames.split_at(1 + GROUP_SIZE);
         let group: Vec<&Original> = group.iter().map(|frame| &**frame).collect();
         let threads = &Threads::new(2);
-        let comparison = Comparison::new(&group, 10.0, threads);
+        let comparison = Comparison::new(&group, &[], 10.0, threads);
         let look = |count: usize| {
-            let later = Later::new([group[0], group[GROUP_SIZE]], next, count, 10.0, threads);
+            let later =
+                Later::new([group[0], group[GROUP_SIZE]], next, count, false, 10.0, threads);
             let importance = comparison.importance(later.as_ref());
             [0, GROUP_SIZE].map(|i| [1, 6, 10].map(|column| importance[i][(5, column)]))
         };
@@ -484,7 +542,7 @@ mod tests {
         };
         let frames: Vec<Original> = (0..=GROUP_SIZE).map(&mut frame).collect();
         let frames: Vec<&Original> = frames.iter().collect();
-        let importance = Comparison::new(&frames, 10.0, &Threads::new(2)).importance(None);
+        let importance = Comparison::new(&frames, &[], 10.0, &Threads::new(2)).importance(None);
         // Many others depend on the frame in the middle, and some on those in the middle of a half.
         for (index, least) in [(8, 5.0), (4, 1.5), (12, 1.5)] {
             let [noisy, new] = [2, 9].map(|column| importance[index][(5, column)]);

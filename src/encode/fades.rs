@@ -14,15 +14,18 @@ const LONGEST_GROUP: usize = 2 * GROUP_SIZE;
 const REACH: usize = 3 * GROUP_SIZE;
 
 /// What a group of frames has to do with a fade.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Turn {
     /// The group should have so many frames.
     pub count: Option<usize>,
     /// The place in the group of the first frame that shows a picture which then gets brighter. The
     /// frame before the group has the place 0.
     pub first_visible: Option<usize>,
-    /// The number of frames until the end of a fade that has started before the group.
-    pub rest: usize,
+    /// If a fade has started before the group, this tells how much of it has happened in the frame
+    /// before the group, and in each of those after it until the fade ends.
+    pub shares: Vec<f32>,
+    /// Whether the fade may go on after that, because more frames are not known yet.
+    pub is_open: bool,
 }
 
 /// Looks for the next place where a fade starts or ends. `before` is the frame before the group, and
@@ -42,7 +45,8 @@ pub(super) fn find_turn<'a>(
     let is_visible = start == 0 || products.speed([start - 1, start], fade) >= JUMP;
     let first_visible = (gets_brighter && is_visible).then_some(start);
     if start > 0 {
-        return Turn { count: Some(start.min(GROUP_SIZE)), first_visible, rest: 0 };
+        let count = Some(start.min(GROUP_SIZE));
+        return Turn { count, first_visible, ..Turn::default() };
     }
     // More frames may show that it goes on.
     let is_open = end + 1 == planes.len();
@@ -52,11 +56,15 @@ pub(super) fn find_turn<'a>(
         _ if is_open => LONGEST_GROUP,
         _ => end.min(LONGEST_GROUP),
     };
-    Turn { count: Some(count), first_visible, rest: if is_open { 0 } else { end } }
+    let shares = (0..=end).map(|place| products.share(place, fade) as f32).collect();
+    Turn { count: Some(count), first_visible, shares, is_open }
 }
 
 /// Something else happens if a frame changes so many times as much as those of a fade do.
 const JUMP: f64 = 3.0;
+
+/// Nothing happens if it is less than this.
+const STILL: f64 = 0.1;
 
 /// Finds the most even fade of those that start soon. Gives the places of the last frame before it,
 /// and of its last frame.
@@ -68,7 +76,16 @@ fn find_fade(products: &Products) -> Option<[usize; 2]> {
     let starts = 0..(last + 1).saturating_sub(SHORTEST).min(GROUP_SIZE + 5);
     let fades = starts.flat_map(|start| (start + SHORTEST..=last).map(move |end| [start, end]));
     let fades = fades.filter_map(|fade| Some((products.unevenness(fade)?, fade)));
-    fades.min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, fade)| fade)
+    let (_, [mut start, mut end]) = fades.min_by(|a, b| a.0.total_cmp(&b.0))?;
+    // If it is faster at one end, it can look more even with some of the frames that are the same
+    // as the first or the last one.
+    while end - start > SHORTEST && products.speed([start, start + 1], [start, end]) < STILL {
+        start += 1;
+    }
+    while end - start > SHORTEST && products.speed([end - 1, end], [start, end]) < STILL {
+        end -= 1;
+    }
+    Some([start, end])
 }
 
 /// The products of all samples in two planes, where black is 0. These are averages, and they tell
@@ -104,6 +121,11 @@ impl Products {
         self.data[place * (self.count + 1)]
     }
 
+    /// How much of a fade has happened in a frame. This goes from 0 to 1.
+    fn share(&self, place: usize, fade: [usize; 2]) -> f64 {
+        self.of([fade[0], place], fade) / self.of(fade, fade)
+    }
+
     /// How fast something changes in the same way as in a fade. This is 1 for the average of the
     /// fade.
     fn speed(&self, [from, to]: [usize; 2], fade: [usize; 2]) -> f64 {
@@ -125,8 +147,7 @@ impl Products {
         let limit = 0.25 * (length as f64 / 16.0).min(1.0);
         let (mut before, mut squares) = (0.0, 0.0);
         for place in start + 1..=end {
-            let own = [start, place];
-            let share = self.of(own, fade) / size;
+            let (own, share) = ([start, place], self.share(place, fade));
             let rest = self.of(own, own) / size - share * share;
             if share < before - 0.02 || rest > limit * limit {
                 return None;
@@ -156,9 +177,7 @@ impl Products {
 fn is_still(planes: &[&SmallPlane], products: &Products, [start, end]: [usize; 2]) -> bool {
     const SIZE: usize = 4;
     let middle = (start + end) / 2;
-    let share =
-        products.of([start, middle], [start, end]) / products.of([start, end], [start, end]);
-    let share = share as f32;
+    let share = products.share(middle, [start, end]) as f32;
     let (width, height) = (planes[0].width, planes[0].height);
     // The differences from the averages of small blocks
     let (mut change, mut rest) = (0.0, 0.0);
@@ -322,17 +341,36 @@ mod tests {
         for pictures in [[&black, &first], [&first, &black], [&first, &second]] {
             let check = |length, after| {
                 let turn = find(&mix(pictures, fade(1, length, after)));
-                (turn.count, turn.rest)
+                (turn.count, turn.shares.len() - 1, turn.is_open)
             };
-            assert_eq!(check(25, 20), (Some(25), 25));
-            assert_eq!(check(40, 5), (Some(LONGEST_GROUP), 40));
+            assert_eq!(check(25, 20), (Some(25), 25, false));
+            assert_eq!(check(40, 5), (Some(LONGEST_GROUP), 40, false));
             // The end is not known yet.
-            assert_eq!(check(60, 0), (Some(LONGEST_GROUP), 0));
+            assert_eq!(check(60, 0), (Some(LONGEST_GROUP), REACH, true));
         }
         for pictures in [[&black, &first], [&first, &black]] {
             let turn = find(&mix_moving(pictures, fade(1, 25, 20), 1));
             assert_eq!(turn.count, Some(GROUP_SIZE));
-            assert!(turn.rest.abs_diff(25) < 2, "{}", turn.rest);
+            assert!(turn.shares.len().abs_diff(26) < 2, "{}", turn.shares.len());
+        }
+    }
+
+    /// Fades can be faster at the start or at the end.
+    #[test]
+    fn shares_are_found() {
+        let mut random = Random::new(6);
+        let black = Grid::new(0..128, 0..128, 16);
+        let [first, second] = [0; 2].map(|_| rectangles(128, &mut random));
+        for pictures in [[&black, &first], [&first, &black], [&first, &second]] {
+            for power in [0.7, 1.0, 1.5] {
+                let uneven: Vec<f32> = fade(1, 12, 20).map(|share| share.powf(power)).collect();
+                let turn = find(&mix(pictures, uneven.iter().copied()));
+                assert_eq!(turn.count, Some(12), "{turn:?}");
+                for (share, expected) in turn.shares.iter().zip(&uneven) {
+                    assert!((share - expected).abs() < 0.03, "{share} instead of {expected}");
+                }
+            }
+            assert_eq!(find(&mix(pictures, fade(6, 12, 20))).shares, []);
         }
     }
 
