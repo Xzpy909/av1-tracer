@@ -68,7 +68,8 @@ let image = avif::decode_with(&file, &options)?;
 ```
 
 This hardly takes longer than an image with three channels. To convert one later, a program has to go
-through all of its memory again. For large photos, that can take half as long as decoding them.
+through all of its memory again. For large photos, that takes almost as long as decoding them on four
+threads.
 
 Programs that open many images should use one `ImageDecoder` for all of them. It keeps its threads and
 its memory for the next image, and new ones take time, above all on Windows:
