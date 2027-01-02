@@ -15,7 +15,7 @@
   about half as much room in them
 - Videos lose more of the noise that would cost data again in the next frames. Frames that others depend
   on are mixed with up to 16 frames before and after them, and with more where nothing moves. At the
-  same quality, videos are about 2 % smaller, and noisy ones 5 to 17 %. Encoding them takes about 3 %
+  same quality, videos are about 3 % smaller, and noisy ones 5 to 18 %. Encoding them takes about 3 %
   longer, and 7 % at speeds 8 and 9
 - Scenes with a fade are about 3 % smaller at the same quality
 - On ARM processors with 64 bits, such as those in newer Macs, decoding videos is about 1.8 times as

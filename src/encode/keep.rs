@@ -3,7 +3,7 @@
 //! There is not much noise in the average of an area. So if cleaning has changed such an average a
 //! lot, it was something else: the light, a color, or something that has moved in another way than it
 //! seemed. Small changes do not matter, because they get lost with the steps between levels anyway.
-//! Everything that is larger than these steps would be visible, so it comes back.
+//! Everything that is much larger than these steps would be visible, so it comes back.
 //!
 //! Videos that have been encoded before can have noise in large blotches, which also changes the
 //! averages. But it does so all over the frame, and in each area in another way. So the changes have
@@ -29,6 +29,10 @@ const WIDTH: usize = 32;
 
 /// The number of areas next to each other in these samples.
 const COUNT: usize = WIDTH / CELL;
+
+/// Without noise, half of a difference comes back if it is as large as so many steps in a transform
+/// of the area. Large areas may change a bit more, but small ones can have thin lines and lights.
+const STEPS: [f32; SIZES] = [1.0, 2.0, 2.0, 2.0];
 
 /// Without steps, half of a difference comes back if its square is so many times as large as the usual
 /// one. In noise, this is three times the standard deviation.
@@ -116,8 +120,7 @@ fn choose(differences: Grid<f32>, step: f32, cleaned_part: f32) -> Grid<f32> {
         };
         // Large blotches of noise are also there in smaller areas, where they look the same all around.
         usual = usual.max(usual_square(&differences, cleaned_part));
-        // In a transform of this area, the difference would be as large as a step.
-        let limit = (step / (CELL << i) as f32).powi(2) + ABOVE_NOISE * usual;
+        let limit = (STEPS[i] * step / (CELL << i) as f32).powi(2) + ABOVE_NOISE * usual;
         for (value, known) in differences.data_mut().iter_mut().zip(known.data()) {
             let rest = *value - known;
             let square = (rest.powi(2) / limit).powi(2);
@@ -328,7 +331,7 @@ mod tests {
         let original = Grid::new(0..SIDE, 0..SIDE, 100);
         let is_inside = |place: usize| (40..80).contains(&place);
         for (change, step, error) in
-            [(8.0, 10.0, 1), (3.0, 10.0, 1), (3.0, 60.0, 3), (90.0, 60.0, 4)]
+            [(8.0, 10.0, 1), (3.0, 10.0, 1), (3.0, 60.0, 3), (90.0, 60.0, 6)]
         {
             let darker = |row, column| {
                 100.0 - if is_inside(row) && is_inside(column) { change } else { 0.0 }

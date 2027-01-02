@@ -208,19 +208,21 @@ average of many frames has much less noise:
 - The encoder follows each block of 64x64 samples from one frame to the next, and its parts if they
   move in other ways.
 - A frame without noise would look different from the ones around it, which still have theirs. So each
-  part of it keeps more of the noise if fewer other frames depend on it.
+  part of it keeps more of the noise if fewer other frames depend on it. At lower qualities, weak
+  noise gets lost in all frames anyway, so more of it goes before.
 
 These frames are shown too, so nothing but noise may get lost. The encoder measures how much noise
-there is in each plane, and only mixes what does not differ much more. Then it looks at the averages
-of areas with 4x4 to 32x32 samples. There is not much noise in these. So if one has changed by more
-than what gets lost anyway, and by more than is usual in the whole frame, it was a color, a line or
-something that has moved, and it comes back.
+there is in each plane, and only mixes what does not differ much more. Edges can differ a bit more,
+because no motion is exactly right. Then it looks at the averages of areas with 4x4 to 32x32 samples.
+There is not much noise in these. So if one has changed by more than what gets lost anyway, and by
+more than is usual in the whole frame, it was a color, a line or something that has moved, and it
+comes back.
 
 At speed 2, 51 anime scenes would be at least 11 % larger at the same quality without this. Until
 0.4.0, only 3 frames on each side helped, and only for the first frame of a scene and the last one of
-each group. At speed 5, 79 scenes are 2.4 % smaller since then at the same SSIMULACRA2, and 3.2 %
-smaller at the same score of the weakest tenth of the frames. Noisy ones save 5 to 17 %, and two games
-with almost no noise get 1 to 2 % larger.
+each group. At speed 5, 79 scenes are 2.7 % smaller since then at the same SSIMULACRA2, and 3.5 %
+smaller at the same score of the weakest tenth of the frames. Noisy ones save 5 to 18 %, and a few
+with almost no noise get 1 to 3 % larger.
 
 ## HDR
 

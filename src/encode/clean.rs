@@ -10,7 +10,8 @@
 //! mixes what does not differ much more. Then [`finish`] brings back what would be visible.
 //!
 //! A frame without noise would also look different from those around it, which still have theirs. So
-//! the frame keeps a part of the noise where not many others depend on it.
+//! the frame keeps a part of the noise where not many others depend on it. This only matters if the
+//! steps between levels are small enough to keep noise at all.
 
 use super::follow::{area_of, noise_left, Follower, Place, Samples, Side, COUNT, SIZE, WHOLE};
 use super::frame::Original;
@@ -57,6 +58,12 @@ const FAR_TOLERANCE: f32 = 2.0;
 /// So many frames more than others need should be known, so that there are some of these.
 pub(super) const MORE_FRAMES: usize = 3;
 
+/// So much of the noise would be kept in a frame, compared with the squared differences from noise if
+/// the steps between levels are one. With larger steps, more of the noise gets lost anyway. Then it
+/// does not matter much for the frame itself if it goes before. But some of it always does.
+const KEPT_NOISE: f32 = 60.0;
+const LEAST_KEPT: f32 = 0.25;
+
 /// Blocks stay like they are if less than this part of their noise should go.
 const LEAST_SHARE: f32 = 0.05;
 
@@ -77,6 +84,11 @@ const LIMIT: f32 = 4.0;
 /// This protects thin lines.
 const LEAST_OWN: f32 = 0.7;
 
+/// At edges, samples differ a lot after a motion that is only wrong by a small part of a sample. So
+/// this part of the mean squared change from one sample to the next is tolerated too. It is about
+/// what comes from a tenth of a sample. With more of it, weak lines that move would get lost.
+const EDGES: f32 = 0.01;
+
 /// How a frame should be cleaned.
 pub(super) struct Cleaning<'a> {
     /// The other frames of its scene, before and after it. Both start with the closest one.
@@ -87,8 +99,8 @@ pub(super) struct Cleaning<'a> {
     /// on that, so it should be the average of more of them. With this number, frames that are even
     /// further away on both sides help where nothing moves.
     pub reach_for_new: Option<usize>,
-    /// How much of the noise should go in each 16x16 luma samples.
-    pub shares: Grid<f32>,
+    /// How many other frames depend on each 16x16 luma samples.
+    pub dependents: Grid<f32>,
     /// The size of the steps between levels, in samples with 8 bits.
     pub step: f32,
 }
@@ -104,6 +116,7 @@ struct Cleaner<'a> {
     usual: usize,
     /// From here on, they only help where nothing moves.
     far: usize,
+    /// How much of the noise should go in each 16x16 luma samples.
     shares: Grid<f32>,
     /// Another frame counts much less if the squared differences between the samples in a plane are
     /// larger.
@@ -116,6 +129,8 @@ struct Sums {
     totals: Vec<f32>,
     /// How much all frames together count in each cell.
     weights: Cells,
+    /// What is added to the tolerance in each cell, because there are edges.
+    edges: Cells,
 }
 
 type Cells = [[f32; CELLS]; CELLS];
@@ -124,7 +139,7 @@ type Cells = [[f32; CELLS]; CELLS];
 /// nothing.
 pub(super) fn clean(
     original: &Original,
-    Cleaning { others, reach, reach_for_new, shares, step }: Cleaning,
+    Cleaning { others, reach, reach_for_new, dependents, step }: Cleaning,
     threads: &Threads,
 ) -> Option<Original> {
     let [before, after] = others;
@@ -136,7 +151,7 @@ pub(super) fn clean(
         distances: Vec::new(),
         usual: reach,
         far: usize::MAX,
-        shares,
+        shares: dependents,
         tolerances: [0.0; 3],
     };
     let bit_depth = original.picture.bit_depth;
@@ -148,6 +163,9 @@ pub(super) fn clean(
     let noise = noise.find(|noise| noise[0] > 0.0)?;
     let largest = step.powi(2).min(MAX_TOLERANCE) * unit.powi(2);
     cleaner.tolerances = noise.map(|noise| (ABOVE_NOISE * noise).clamp(same, largest));
+    // What is gone is missing in this frame, and what is left is wrong in those that depend on it.
+    let kept = (KEPT_NOISE * noise[0] / (step * unit).powi(2)).clamp(LEAST_KEPT, 1.0);
+    cleaner.shares.data_mut().iter_mut().for_each(|value| *value /= *value + kept);
     let wanted = ((REACH * noise[0] / unit.powi(2)) as usize).max(LEAST_REACH);
     cleaner.usual = wanted.min(reach);
     let reach = wanted.min(reach_for_new.unwrap_or(reach));
@@ -247,7 +265,10 @@ impl Cleaner<'_> {
         let (mut follower, mut room) = (Follower::new(self.original), vec![0; AREA]);
         let mut sums: Vec<Sums> = outputs
             .iter()
-            .map(|_| Sums { totals: vec![0.0; AREA], weights: [[0.0; CELLS]; CELLS] })
+            .map(|_| {
+                let empty = [[0.0; CELLS]; CELLS];
+                Sums { totals: vec![0.0; AREA], weights: empty, edges: empty }
+            })
             .collect();
         let mut count = 0;
         for column in 0..self.original.planes()[0].stride() / WHOLE {
@@ -334,11 +355,11 @@ impl Cleaner<'_> {
                 cells: [[0.0; CELLS]; CELLS],
                 averages: [[0.0; COUNT]; COUNT],
                 counts: std::array::from_fn(|i| std::array::from_fn(|j| counts(i, j))),
-                scale: 0.0,
+                tolerance: 0.0,
             };
-            let tolerance = if is_far { FAR_TOLERANCE } else { 1.0 };
+            let factor = if is_far { FAR_TOLERANCE } else { 1.0 };
             let is_there = sums.iter_mut().enumerate().all(|(plane, sums)| {
-                errors.scale = 1.0 / (tolerance * self.tolerances[plane]);
+                errors.tolerance = factor * self.tolerances[plane];
                 let found = match plane {
                     _ if is_far => samples_of(other, block, plane),
                     0 => follower.luma(),
@@ -381,8 +402,8 @@ struct Errors {
     averages: [[f32; COUNT]; COUNT],
     /// Whether the part counts at all.
     counts: [[bool; COUNT]; COUNT],
-    /// This makes them from the averages of the squared differences in the plane that is added.
-    scale: f32,
+    /// The tolerance in the plane that is added, where there are no edges.
+    tolerance: f32,
 }
 
 dispatch! {
@@ -412,20 +433,39 @@ dispatch! {
 #[inline(always)]
 fn start_with(_: impl Simd, samples: Samples, (shift_x, shift_y): (usize, usize), sums: &mut Sums) {
     #[inline(always)]
-    fn start<const W: usize>(samples: Samples, height: usize, totals: &mut [f32]) {
+    fn start<const W: usize>(samples: Samples, height: usize, sums: &mut Sums) {
         let samples = Rows::<_, W>::new(samples, height);
-        let mut totals = RowsMut::<_, W>::new((totals, W), height);
-        for y in 0..height {
-            let (samples, totals) = (samples.row(y), totals.row(y));
-            for x in 0..W {
-                totals[x] = f32::from(samples[x]);
+        let mut totals = RowsMut::<_, W>::new((&mut sums.totals, W), height);
+        for (i, edges) in sums.edges.iter_mut().enumerate().take(height / CELL) {
+            // The squared changes at both sides of each sample, in both directions
+            let mut squares = [0.0; W];
+            for y in CELL * i..CELL * (i + 1) {
+                let (row, totals) = (samples.row(y), totals.row(y));
+                for x in 0..W {
+                    totals[x] = f32::from(row[x]);
+                }
+                for other in [y.saturating_sub(1), (y + 1).min(height - 1)] {
+                    let other = samples.row(other);
+                    for x in 0..W {
+                        squares[x] += (totals[x] - f32::from(other[x])).powi(2);
+                    }
+                }
+                for x in 0..W - 1 {
+                    let square = (totals[x] - totals[x + 1]).powi(2);
+                    squares[x] += square;
+                    squares[x + 1] += square;
+                }
+            }
+            for (edge, squares) in edges.iter_mut().zip(squares.chunks_exact(CELL)) {
+                let sum = squares[0] + squares[1] + squares[2] + squares[3];
+                *edge = EDGES / (2 * CELL * CELL) as f32 * sum;
             }
         }
     }
     sums.weights = [[1.0; CELLS]; CELLS];
     match shift_x {
-        0 => start::<WHOLE>(samples, WHOLE >> shift_y, &mut sums.totals),
-        _ => start::<{ WHOLE / 2 }>(samples, WHOLE >> shift_y, &mut sums.totals),
+        0 => start::<WHOLE>(samples, WHOLE >> shift_y, sums),
+        _ => start::<{ WHOLE / 2 }>(samples, WHOLE >> shift_y, sums),
     }
 }
 
@@ -503,7 +543,8 @@ fn add_cells<const W: usize>(
             for x in CELL * j..CELL * (j + 1) {
                 square += squares[x];
             }
-            errors[j] = luma.scale / (CELL * CELL) as f32 * square as f32;
+            let tolerance = luma.tolerance + sums.edges[i][j];
+            errors[j] = square as f32 / ((CELL * CELL) as f32 * tolerance);
         }
     }
     if shifts.is_none() {
@@ -595,30 +636,38 @@ mod tests {
 
     const SIDE: usize = 2 * WHOLE;
 
-    /// Cleans the first frame with those after it, so that all of the noise should go.
+    /// The usual size of the steps between levels.
+    const STEP: f32 = 8.0;
+
+    /// If so many frames depend on something, nearly all of its noise should go.
+    const MANY: f32 = 1000.0;
+
+    /// Cleans the first frame with those after it. Many frames depend on it.
     fn clean_first(
         frames: &[Original],
         reach: usize,
         reach_for_new: Option<usize>,
     ) -> Option<Original> {
-        clean_part(frames, 0, (reach, reach_for_new), |_| 1.0)
+        clean_part(frames, 0, (reach, reach_for_new), STEP, |_| MANY)
     }
 
-    /// Cleans the frame with this index. `share` is for each column of 16x16 luma samples.
+    /// Cleans the frame with this index. `dependents` tells how many frames depend on each column of
+    /// 16x16 luma samples.
     fn clean_part(
         frames: &[Original],
         index: usize,
         (reach, reach_for_new): (usize, Option<usize>),
-        share: impl Fn(usize) -> f32,
+        step: f32,
+        dependents: impl Fn(usize) -> f32,
     ) -> Option<Original> {
         let count = SIDE / importance::SIZE;
-        let mut shares = Grid::new(0..count, 0..count, 0.0);
+        let mut counts = Grid::new(0..count, 0..count, 0.0);
         for row in 0..count {
-            let shares = shares.row_mut(row, 0..count).iter_mut().enumerate();
-            shares.for_each(|(column, value)| *value = share(column));
+            let counts = counts.row_mut(row, 0..count).iter_mut().enumerate();
+            counts.for_each(|(column, value)| *value = dependents(column));
         }
         let others = [frames[..index].iter().rev().collect(), frames[index + 1..].iter().collect()];
-        let cleaning = Cleaning { others, reach, reach_for_new, shares, step: 8.0 };
+        let cleaning = Cleaning { others, reach, reach_for_new, dependents: counts, step };
         clean(&frames[index], cleaning, &Threads::new(2))
     }
 
@@ -798,15 +847,15 @@ mod tests {
         clear[0].data_mut().iter_mut().for_each(|sample| *sample += 1);
         let clear = pictures[1].with_planes(clear, &Threads::new(1));
         let [usual, longer] = [None, Some(12)].map(|reach_for_new| {
-            let result = clean_part(&frames, index, (2, reach_for_new), |_| 1.0);
+            let result = clean_part(&frames, index, (2, reach_for_new), STEP, |_| MANY);
             let result = result.expect("there is noise");
             [8..SIDE / 2 - 8, SIDE / 2 + 8..SIDE - 8].map(|half| error(&result, &clear, 0, half))
         });
         assert!((longer[0] - usual[0]).abs() < 0.02 * usual[0], "{usual:?}, {longer:?}");
-        assert!(usual[1] > 1.2 * usual[0] && longer[1] < 0.8 * usual[0], "{usual:?}, {longer:?}");
+        assert!(usual[1] > 1.2 * usual[0] && longer[1] < 0.85 * usual[0], "{usual:?}, {longer:?}");
     }
 
-    /// Only the left half matters for other frames.
+    /// Other frames only depend on the left half.
     #[test]
     fn noise_stays_where_it_does_not_matter() {
         let mut random = Random::new(1);
@@ -819,11 +868,51 @@ mod tests {
                 .for_each(|sample| *sample = 98 + random.below(5) as u16);
             clear.with_planes(planes, &Threads::new(1))
         });
-        let result = clean_part(&frames, 0, (5, None), |column| if column < 4 { 1.0 } else { 0.0 });
-        let result = result.expect("there is noise");
+        let clean = |step: f32, dependents: f32| {
+            let dependents = |column| if column < 4 { dependents } else { 0.0 };
+            clean_part(&frames, 0, (5, None), step, dependents).expect("there is noise")
+        };
+        let result = clean(STEP, MANY);
         let [before, after] = [&frames[0], &result].map(|frame| error(frame, &clear, 0, 0..56));
         assert!(after < 0.4 * before, "the error is {after} instead of {before}");
         assert_eq!(error(&result, &frames[0], 0, SIDE / 2 + 8..SIDE), 0.0);
+        // With large steps, the noise gets lost anyway. So more of it goes if only one frame depends
+        // on this one.
+        let [small, large] =
+            [STEP, 5.0 * STEP].map(|step| error(&clean(step, 1.0), &frames[0], 0, 0..56));
+        assert!(
+            large > 1.5 * small,
+            "the change is {large} with large steps, and {small} with small ones"
+        );
+    }
+
+    /// Bright stripes whose edges are not always at the same place, but the difference is only a small
+    /// part of a sample.
+    #[test]
+    fn noise_at_edges_is_removed() {
+        let mut random = Random::new(1);
+        let mut frame = |width: f32, noise: usize| {
+            let mut picture = Grid::new(0..SIDE, 0..SIDE, 0);
+            for row in 0..SIDE {
+                for (column, sample) in picture.row_mut(row, 0..SIDE).iter_mut().enumerate() {
+                    let distance = ((column % 16) as f32 - 7.5).abs();
+                    let covered = (width / 2.0 + 0.5 - distance).clamp(0.0, 1.0);
+                    let value = 20.0 + 200.0 * covered + random.below(2 * noise + 1) as f32;
+                    *sample = value as u16 - noise as u16;
+                }
+            }
+            part(&picture, 0, 0, SIDE)
+        };
+        let clear = frame(8.0, 0);
+        let frames = [8.0, 8.06, 7.94, 8.04, 7.95, 7.98, 8.05].map(|width| frame(width, 1));
+        let result = clean_first(&frames, 6, None).expect("there is noise");
+        // The inner halves of the stripes, and of those between them
+        let errors = [&frames[0], &result].map(|frame| {
+            let middles = (0..SIDE / 8).map(|i| error(frame, &clear, 0, 8 * i + 6..8 * i + 10));
+            middles.take(SIDE / 8 - 1).sum::<f32>()
+        });
+        let [before, after] = errors;
+        assert!(after < 0.4 * before, "the error is {after} instead of {before}");
     }
 
     #[test]
