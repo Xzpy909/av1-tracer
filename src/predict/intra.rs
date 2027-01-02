@@ -163,7 +163,7 @@ const FILTER_PAIRS: [[[i16; 16]; 4]; 5] = {
     pairs
 };
 
-fn smooth_weights(count: usize) -> &'static [i16] {
+pub(super) fn smooth_weights(count: usize) -> &'static [i16] {
     &SMOOTH_WEIGHTS[count - 4..][..count]
 }
 
@@ -417,7 +417,7 @@ fn predict_from<T: Sample, const W: usize>(
 /// The average of `count` samples, which is the sum of one or two sides. `shorter` is the length of the
 /// shorter side. Without samples, this is the value in the middle.
 #[inline(always)]
-fn average(sum: u32, count: usize, shorter: usize, bit_depth: u8) -> i32 {
+pub(super) fn average(sum: u32, count: usize, shorter: usize, bit_depth: u8) -> i32 {
     if count == 0 {
         return 1 << (bit_depth - 1);
     }

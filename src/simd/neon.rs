@@ -597,6 +597,11 @@ impl<const MATRICES: bool> Simd for Neon<MATRICES> {
     }
 
     #[inline(always)]
+    fn bytes_of(self, [first, last]: [u64; 2]) -> Bytes16 {
+        run!(Bytes16(vcombine_s8(vcreate_s8(first), vcreate_s8(last))))
+    }
+
+    #[inline(always)]
     fn load_bytes<T: Short>(self, values: &[T]) -> Bytes16 {
         assert!(T::IS_BYTE);
         let values: &[T; 16] = first(values);
@@ -1098,6 +1103,14 @@ impl Shorts for Shorts8 {
     fn multiply_high(self, other: Self) -> Self {
         run!(Shorts8(vqrdmulhq_s16(self.0, other.0)))
     }
+
+    #[inline(always)]
+    fn average(self, other: Self) -> Self {
+        run! {
+            let average = vrhaddq_u16(vreinterpretq_u16_s16(self.0), vreinterpretq_u16_s16(other.0));
+            Shorts8(vreinterpretq_s16_u16(average))
+        }
+    }
 }
 
 impl Bytes16 {
@@ -1137,6 +1150,11 @@ impl Bytes for Bytes16 {
     #[inline(always)]
     fn to_shorts(self) -> Shorts8 {
         run!(Shorts8(vreinterpretq_s16_s8(self.0)))
+    }
+
+    #[inline(always)]
+    fn from_shorts(values: Shorts8) -> Self {
+        run!(Bytes16(vreinterpretq_s8_s16(values.0)))
     }
 
     #[inline(always)]
@@ -1321,6 +1339,21 @@ impl Bytes for Bytes16 {
                 Shorts8(vmlal_s8(first, vget_low_s8(other.0), vget_low_s8(b))),
                 Shorts8(vmlal_high_s8(second, other.0, b)),
             ]
+        }
+    }
+
+    #[inline(always)]
+    fn look_up(self, places: Self) -> Self {
+        run!(Bytes16(vqtbl1q_s8(self.0, places.unsigned())))
+    }
+
+    #[inline(always)]
+    fn multiply_pairs(self, factors: Self) -> Shorts8 {
+        let [first, last] = self.widen();
+        run! {
+            let first = vmulq_s16(first.0, vmovl_s8(vget_low_s8(factors.0)));
+            let last = vmulq_s16(last.0, vmovl_high_s8(factors.0));
+            Shorts8(vpaddq_s16(first, last))
         }
     }
 }

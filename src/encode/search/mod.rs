@@ -381,8 +381,8 @@ impl<'a> Search<'a> {
     }
 
     fn search_superblock(&mut self, square: Square) {
-        let tile_end = (self.tile_rows.end, self.columns.end);
-        self.known.start((square.row, square.column), square.length4(), tile_end);
+        let tile = (&self.tile_rows, &self.columns);
+        self.known.start((square.row, square.column), square.length4(), tile);
         if self.effort.adapts {
             self.recording.start_superblock(&self.cdfs);
         }

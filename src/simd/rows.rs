@@ -155,6 +155,45 @@ impl<T, const W: usize> RowsMut<'_, T, W> {
     }
 }
 
+/// Some columns of a block that can change, and the values to the left of the block.
+pub(crate) struct RowsAndSide<'a, T, const W: usize> {
+    /// The value to the left of the first row
+    start: *mut T,
+    /// How far behind it the columns begin
+    first: usize,
+    stride: usize,
+    height: usize,
+    values: PhantomData<&'a mut [T]>,
+}
+
+#[allow(unsafe_code)]
+impl<'a, T: Copy, const W: usize> RowsAndSide<'a, T, W> {
+    /// The array starts with the value to the left of the first row. `x` is the first column.
+    #[inline(always)]
+    pub fn new((values, stride): (&'a mut [T], usize), height: usize, x: usize) -> Self {
+        assert!(x < usize::MAX - W);
+        assert!(is_large_enough(values.len(), stride, 1 + x + W, height));
+        let (start, first) = (values.as_mut_ptr(), 1 + x);
+        RowsAndSide { start, first, stride, height, values: PhantomData }
+    }
+
+    /// The value to the left of a row.
+    #[inline(always)]
+    pub fn side(&self, y: usize) -> T {
+        assert!(y < self.height);
+        // SAFETY: `new` checked that all rows are in the array.
+        unsafe { *self.start.add(y * self.stride) }
+    }
+
+    #[inline(always)]
+    pub fn row(&mut self, y: usize) -> &mut [T; W] {
+        assert!(y < self.height);
+        // SAFETY: `new` checked that all rows are in the array. There cannot be a reference to another
+        // one, because that would still borrow `self`.
+        unsafe { &mut *self.start.add(y * self.stride + self.first).cast() }
+    }
+}
+
 /// A block with the 2 rows and columns around it on each side.
 pub(crate) struct Surroundings<'a, T, const W: usize, const BLOCKS: usize = 1> {
     block: Rows<'a, T, W, BLOCKS>,

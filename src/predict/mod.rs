@@ -3,6 +3,7 @@
 pub(crate) mod blend;
 pub(crate) mod cfl;
 pub(crate) mod copy;
+pub(crate) mod direct;
 mod directional;
 pub(crate) mod inter;
 pub(crate) mod intra;

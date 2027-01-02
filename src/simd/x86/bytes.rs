@@ -25,7 +25,7 @@ macro_rules! bytes {
         signs: $abs:ident, $negate_with:ident, $is_equal:ident,
         bits: $and:ident, $replace:ident, $set:ident, $set_pair:ident,
         pairs: $low:ident, $high:ident, $multiply:ident, $pack:ident,
-        order: $first_half:ident, $second_half:ident, $narrow:ident,
+        order: $first_half:ident, $second_half:ident, $narrow:ident, $look_up:ident,
     })*) => {$(
         impl $bytes {
             /// Loads as many bytes as there is room for.
@@ -48,6 +48,11 @@ macro_rules! bytes {
             #[inline(always)]
             fn to_shorts(self) -> $shorts {
                 $shorts(self.0)
+            }
+
+            #[inline(always)]
+            fn from_shorts(values: $shorts) -> Self {
+                $bytes(values.0)
             }
 
             #[inline(always)]
@@ -207,6 +212,16 @@ macro_rules! bytes {
                     ]
                 }
             }
+
+            #[inline(always)]
+            fn look_up(self, places: Self) -> Self {
+                run!($bytes($look_up(self.0, places.0)))
+            }
+
+            #[inline(always)]
+            fn multiply_pairs(self, factors: Self) -> $shorts {
+                run!($shorts($multiply(self.0, factors.0)))
+            }
         }
     )*};
 }
@@ -220,6 +235,7 @@ bytes! {
         bits: _mm_and_si128, replace_shorts8, _mm_set1_epi8, _mm_set1_epi16,
         pairs: _mm_unpacklo_epi8, _mm_unpackhi_epi8, _mm_maddubs_epi16, _mm_packs_epi16,
         order: _mm_unpacklo_epi64, _mm_unpackhi_epi64, _mm_packus_epi16,
+        _mm_shuffle_epi8,
     }
     Bytes32, Shorts16 {
         memory: _mm256_loadu_si256, store_rows32, store_start32,
@@ -230,6 +246,7 @@ bytes! {
         bits: _mm256_and_si256, replace_shorts16, _mm256_set1_epi8, _mm256_set1_epi16,
         pairs: _mm256_unpacklo_epi8, _mm256_unpackhi_epi8, _mm256_maddubs_epi16, _mm256_packs_epi16,
         order: _mm256_unpacklo_epi64, _mm256_unpackhi_epi64, _mm256_packus_epi16,
+        _mm256_shuffle_epi8,
     }
     Bytes64, Shorts32 {
         memory: _mm512_loadu_si512, store_rows64, store_start64,
@@ -240,6 +257,7 @@ bytes! {
         bits: _mm512_and_si512, replace_shorts32, _mm512_set1_epi8, _mm512_set1_epi16,
         pairs: _mm512_unpacklo_epi8, _mm512_unpackhi_epi8, _mm512_maddubs_epi16, _mm512_packs_epi16,
         order: _mm512_unpacklo_epi64, _mm512_unpackhi_epi64, _mm512_packus_epi16,
+        _mm512_shuffle_epi8,
     }
 }
 
@@ -256,6 +274,21 @@ pub(super) fn repeat32(value: u8) -> Bytes32 {
 #[inline(always)]
 pub(super) fn repeat64(value: u8) -> Bytes64 {
     run!(Bytes64(_mm512_set1_epi8(value as i8)))
+}
+
+#[inline(always)]
+pub(super) fn join_numbers16([first, last]: [u64; 2]) -> Bytes16 {
+    run!(Bytes16(_mm_set_epi64x(last as i64, first as i64)))
+}
+
+#[inline(always)]
+pub(super) fn join_numbers32(numbers: [u64; 2]) -> Bytes32 {
+    run!(Bytes32(_mm256_broadcastsi128_si256(join_numbers16(numbers).0)))
+}
+
+#[inline(always)]
+pub(super) fn join_numbers64(numbers: [u64; 2]) -> Bytes64 {
+    run!(Bytes64(_mm512_broadcast_i32x4(join_numbers16(numbers).0)))
 }
 
 /// The places for repeating each of 8 bytes 4 times.

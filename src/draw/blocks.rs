@@ -7,10 +7,12 @@ use crate::filter::cdef::Region;
 use crate::filter::deblock::Edges;
 use crate::grid::Grid;
 use crate::predict::cfl::{luma_end, LumaChanges};
+use crate::predict::direct::{self, Way};
 use crate::predict::inter::Source;
 use crate::predict::intra::{predict_directly, EdgeFilter, IntraMode, IntraPredictor};
 use crate::predict::known::KnownParts;
-use crate::sample::Sample;
+use crate::sample::{AnySamples, Sample};
+use crate::simd::has_vectors;
 use crate::tile::{palette_areas, Plan, PlannedBlock, PlannedTransform};
 use crate::transform::{Coefficients, Transform};
 use std::ops::Range;
@@ -38,6 +40,8 @@ pub(super) struct Painter<'a, T> {
     known_above: usize,
     /// The samples around the last transform.
     predictor: IntraPredictor,
+    /// Memory for predicting straight from the picture.
+    lines: direct::Lines,
     /// What a color plane gets from luma, which is the same for both of them.
     luma_changes: LumaChanges,
 }
@@ -82,6 +86,7 @@ impl<'a, T: Sample> Painter<'a, T> {
             known: KnownParts::new(drawing.shifts(1), &drawing.header.size),
             known_above: 0,
             predictor: IntraPredictor::new(2, 2, 8),
+            lines: direct::Lines::default(),
             luma_changes: LumaChanges::default(),
         }
     }
@@ -118,7 +123,7 @@ impl<'a, T: Sample> Painter<'a, T> {
                     self.finish_superblock(size);
                 }
                 is_first = false;
-                self.known.start(superblock, size, (self.rows.end, self.columns.end));
+                self.known.start(superblock, size, (&self.rows, &self.columns));
                 unmarked = i;
                 changes = level_changes.next().copied().unwrap_or_default();
             }
@@ -160,7 +165,7 @@ impl<'a, T: Sample> Painter<'a, T> {
                 // The transform reads several of these at once, which has to wait for writing them. So
                 // something else comes between.
                 for coefficient in take(&mut coefficients, usize::from(transform.count)) {
-                    self.coefficients.values[coefficient.position()] = coefficient.value();
+                    self.coefficients.set::<T>(coefficient.position(), coefficient.value());
                 }
                 if !is_inter {
                     self.predict_transform(block, plane, place, size, palettes.as_ref());
@@ -269,6 +274,9 @@ impl<'a, T: Sample> Painter<'a, T> {
         size: TxSize,
         mode: IntraMode,
     ) {
+        if self.predict_from_picture(block, plane, (row, column), size, mode) {
+            return;
+        }
         let (shift_x, shift_y) = self.drawing.shifts(plane);
         let bit_depth = self.drawing.sequence.info.bit_depth;
 
@@ -280,13 +288,8 @@ impl<'a, T: Sample> Painter<'a, T> {
         let reach = mode.reach(size.width(), size.height());
 
         let (y, x) = (row * 4, column * 4);
-        if row == self.known.superblock.0 >> shift_y && have_above {
-            // The line above belongs to another task.
-            let end = ((x + above_count.min(reach.0.max(4))) << shift_x).div_ceil(4);
-            if self.known_above < end {
-                self.known_above =
-                    self.drawing.take_line(self.index, self.planes, self.known_above, end);
-            }
+        if self.known.plane(plane).is_first_row(row) && have_above {
+            self.take_line(((x + above_count.min(reach.0.max(4))) << shift_x).div_ceil(4));
         }
         let counts = (above_count, left_count);
         if predict_directly(&mut self.planes[plane], (y, x), size, mode, counts, bit_depth) {
@@ -304,6 +307,57 @@ impl<'a, T: Sample> Painter<'a, T> {
         let output = &mut self.planes[plane];
         let stride = output.stride();
         predictor.run(mode, edge_filter, output.tail_mut(y, x), stride);
+    }
+
+    /// Predicts an area straight from the picture, if this is possible: for most areas with 8-bit
+    /// samples that are not at the edges of a tile.
+    #[inline(always)]
+    fn predict_from_picture(
+        &mut self,
+        block: &PlannedBlock,
+        plane: usize,
+        place: (usize, usize),
+        size: TxSize,
+        mode: IntraMode,
+    ) -> bool {
+        if !T::IS_BYTE || !has_vectors() {
+            return false;
+        }
+        let known = self.known.plane(plane);
+        let Some(way) = Way::new(mode, size).filter(|_| known.surrounds(place, size)) else {
+            return false;
+        };
+        let [needs_above, needs_left] = way.needs_more();
+        let goes_on_above = needs_above && known.goes_on_above(place, size);
+        let goes_on = goes_on_above || needs_left && known.goes_on_left(place, size);
+        let more = if goes_on { size.width4().min(size.height4()) } else { 0 };
+        if known.is_first_row(place.0) {
+            let end = place.1 + size.width4() + if goes_on_above { more } else { 0 };
+            self.take_line(end << self.drawing.shifts(plane).0);
+        }
+
+        let edges = match block.has_smooth_neighbors[plane.min(1)] {
+            _ if !self.drawing.sequence.intra_edge_filter => direct::Edges::Plain,
+            false => direct::Edges::Filtered,
+            true => direct::Edges::FilteredMore,
+        };
+        let plane = &mut self.planes[plane];
+        let stride = plane.stride();
+        let samples = T::any(plane.tail_mut(place.0 * 4 - 1, place.1 * 4 - 1));
+        if let AnySamples::Bytes(samples) = samples {
+            way.predict(&mut self.lines, samples, stride, size, edges, more * 4);
+        }
+        true
+    }
+
+    /// Gets the line above the row from the task that makes it, at least up to `end`. This is in
+    /// units of 4 luma samples.
+    #[inline(always)]
+    fn take_line(&mut self, end: usize) {
+        if self.known_above < end {
+            self.known_above =
+                self.drawing.take_line(self.index, self.planes, self.known_above, end);
+        }
     }
 
     /// Adds the differences between luma samples and their average to a color plane.

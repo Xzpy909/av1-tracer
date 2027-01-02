@@ -74,8 +74,6 @@ pub(super) trait Small: Numbers {
     /// Loads numbers with 32 bits. Those that need more than 16 become the closest number that does
     /// not.
     fn load_ints<const L: usize>(simd: Self::Simd, values: &[i32; L]) -> Self;
-    /// Replaces numbers with zeros.
-    fn clear<const L: usize>(simd: Self::Simd, values: &mut [i32; L]);
     /// Divides by a power of two, which is not one.
     fn divide(self, shift: u32) -> Self;
     /// Adds the absolute values of other numbers.
@@ -134,13 +132,6 @@ macro_rules! small_vectors {
         #[inline(always)]
         fn repeat(simd: S, value: i16) -> Self {
             Self(simd, simd.shorts(value))
-        }
-
-        #[inline(always)]
-        fn clear<const L: usize>(simd: S, values: &mut [i32; L]) {
-            for values in values.chunks_exact_mut(S::LANES) {
-                simd.ints(0).store(values);
-            }
         }
 
         #[inline(always)]
