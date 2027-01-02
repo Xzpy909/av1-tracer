@@ -596,20 +596,6 @@ impl<'a> Plane<'a> {
         self.picture.wide_band(self.index, band).into_row(y, 0..self.width)
     }
 
-    /// The same as [`row`](Self::row), but if the samples have to be converted, the result goes into a
-    /// buffer. This needs less memory than keeping all rows.
-    pub(crate) fn read_row<'b>(&self, y: usize, buffer: &'b mut Vec<u16>) -> &'b [u16]
-    where
-        'a: 'b,
-    {
-        if !self.has_bytes() {
-            return self.row(y);
-        }
-        buffer.clear();
-        buffer.extend(self.samples::<u8>(y).iter().map(|&sample| u16::from(sample)));
-        buffer
-    }
-
     pub(crate) fn has_bytes(&self) -> bool {
         matches!(self.picture.samples, Samples::Bytes(..))
     }
@@ -623,9 +609,15 @@ impl<'a> Plane<'a> {
 
     /// A row, whose samples have to be of this kind.
     pub(crate) fn samples<T: Sample>(&self, y: usize) -> &'a [T] {
-        let band = self.picture.band_of(y, self.shift_y);
-        self.picture.help_with(band);
-        self.picture.bands(self.index, band, band).into_row(y, 0..self.width)
+        self.part(y..y + 1).into_row(y, 0..self.width)
+    }
+
+    /// Some rows, and maybe others around them. The samples have to be of this kind.
+    pub(crate) fn part<T: Sample>(&self, rows: Range<usize>) -> Grid<T, &'a [T]> {
+        let [first, last] =
+            [rows.start, rows.end - 1].map(|y| self.picture.band_of(y, self.shift_y));
+        (first..=last).for_each(|band| self.picture.help_with(band));
+        self.picture.bands(self.index, first, last)
     }
 }
 
@@ -697,12 +689,10 @@ pub(crate) mod tests {
         assert!(shorts.rows_of_bytes().is_none());
         let rows = bytes.rows_of_bytes().unwrap();
         assert_eq!((rows.len(), bytes.rows().len()), (height, height));
-        let mut buffer = Vec::new();
         for (y, row) in rows.enumerate() {
             let row: Vec<_> = row.iter().map(|&sample| u16::from(sample)).collect();
             assert_eq!(row, shorts.row(y));
             assert_eq!(row, bytes.row(y));
-            assert_eq!(row, bytes.read_row(y, &mut buffer));
         }
     }
 

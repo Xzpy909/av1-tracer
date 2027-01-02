@@ -982,7 +982,7 @@ pub(crate) mod tests {
         Original::new(&frame, &Threads::new(1))
     }
 
-    const ALL_LAYOUTS: [ChromaLayout; 4] = [
+    pub const ALL_LAYOUTS: [ChromaLayout; 4] = [
         ChromaLayout::Monochrome,
         ChromaLayout::Yuv420,
         ChromaLayout::Yuv422,

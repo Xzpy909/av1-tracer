@@ -107,6 +107,11 @@ impl Default for Decoder {
 impl Decoder {
     /// A decoder that has not seen any data yet.
     pub fn new() -> Self {
+        Self::with_pool(Arc::new(Pool::new(default_threads())))
+    }
+
+    /// The same with the threads of a pool, and with the memory that was used there before.
+    pub(crate) fn with_pool(pool: Arc<Pool>) -> Self {
         Decoder {
             film_grain: true,
             max_samples: 16384 * 16384,
@@ -121,7 +126,7 @@ impl Decoder {
             shown_before: 0,
             shown_samples: 0,
             frame_count: 0,
-            pool: Arc::new(Pool::new(default_threads())),
+            pool,
             delay: 0,
             pending: VecDeque::new(),
             ahead: None,

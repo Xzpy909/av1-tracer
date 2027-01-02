@@ -91,6 +91,15 @@ struct SharedState<T> {
 }
 
 impl<T> Shared<T> {
+    pub fn new(value: T) -> Self {
+        let state = SharedState { value, has_failed: false, waiting: 0 };
+        Shared { state: Mutex::new(state), changed: Condvar::new() }
+    }
+
+    pub fn into_inner(self) -> T {
+        self.state.into_inner().unwrap_or_else(PoisonError::into_inner).value
+    }
+
     /// Changes the value, and lets the others know.
     pub fn change(&self, change: impl FnOnce(&mut T)) {
         self.change_some(|value| {
