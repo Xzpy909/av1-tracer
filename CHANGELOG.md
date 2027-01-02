@@ -9,9 +9,15 @@
 - Breaking: images and frames that are larger than allowed give `DecodeError::TooLarge`, no longer
   `DecodeError::Unsupported`
 - AVIF images are decoded 1.3 to 1.6 times as fast on one thread. On four threads, light pages of
-  comics are up to 2.9 times as fast. Photos with 24 to 50 megapixels are about 1.5 times as fast
-  there, or 1.7 times if they are rotated, and twice as fast if they are a grid of smaller images.
-  They need 35 to 50 % less memory
+  comics are up to 2.8 times as fast. Photos with 24 to 50 megapixels are about 1.5 times as fast
+  there, or 1.9 times if they are rotated, and twice as fast if they are a grid of smaller images.
+  They need 35 to 60 % less memory
+- Programs that open many images can use one `avif::ImageDecoder` for all of them, which keeps its
+  threads and its memory. On Windows with four threads, light pages of comics take 17 % less time with
+  it, and large photos 5 %
+- With `avif::Options::rgba`, all images have four channels: red, green, blue and alpha. Graphics cards
+  need them like this. To convert a large photo later takes almost as long as decoding it on four
+  threads
 - Videos are decoded up to 1.1 times as fast, and those with a very high bitrate 1.15 times
 - Programs that only read pictures can leave out the feature `video`, and are
   [smaller](docs/usage.md#smaller-programs) then. With that and other changes, this library takes

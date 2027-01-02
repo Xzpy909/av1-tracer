@@ -323,18 +323,18 @@ because several threads read each frame anyway. The delay needs 1.3 to 1.7 times
 
 These are six pages like those of comics, with 1600x2400 pixels, written by Pillow with libaom at
 quality 65. The light ones have flat colors, lines and text, and the others are full of detail. The
-times are the median of 15 runs, in ms. Those of av1-tracer are for `avif::decode`, which also turns
-the samples into RGB. dav1d 1.6.0 and rav1d 1.1.0 only decode, so a program needs a bit more time with
+times are the best of 60 runs, in ms. Those of av1-tracer are for `avif::decode`, which also turns the
+samples into RGB. dav1d 1.6.0 and rav1d 1.1.0 only decode, so a program needs a bit more time with
 them.
 
 | Page | 0.4.0 | av1-tracer | dav1d | rav1d | 0.4.0, 4 threads | av1-tracer | dav1d | rav1d |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Light, 4:2:0 | 41.6 | 26.5 | 16.1 | 26.4 | 21.7 | 7.5 | 4.6 | 8.2 |
-| Light, 4:4:4 | 42.2 | 29.6 | 18.7 | 31.8 | 23.4 | 8.4 | 5.2 | 10.0 |
-| Light, gray | 25.0 | 16.1 | 11.2 | 20.5 | 12.8 | 5.3 | 3.3 | 6.5 |
-| Full, 4:2:0 | 82.4 | 61.4 | 57.2 | 61.9 | 24.6 | 16.8 | 17.8 | 19.2 |
-| Full, 4:4:4 | 85.7 | 67.8 | 64.1 | 68.7 | 25.7 | 19.2 | 18.8 | 21.6 |
-| Full, gray | 56.9 | 43.7 | 45.1 | 48.3 | 16.5 | 12.3 | 13.5 | 15.1 |
+| Light, 4:2:0 | 42.2 | 26.1 | 15.9 | 26.5 | 20.5 | 7.3 | 4.6 | 7.7 |
+| Light, 4:4:4 | 43.4 | 29.8 | 18.5 | 32.4 | 23.1 | 9.1 | 5.1 | 9.9 |
+| Light, gray | 25.7 | 16.1 | 11.2 | 20.2 | 10.5 | 4.7 | 3.2 | 6.1 |
+| Full, 4:2:0 | 83.7 | 60.9 | 57.0 | 61.7 | 23.6 | 16.4 | 16.8 | 18.6 |
+| Full, 4:4:4 | 87.3 | 67.5 | 63.1 | 68.7 | 25.9 | 18.4 | 19.1 | 21.1 |
+| Full, gray | 57.6 | 43.3 | 44.8 | 48.1 | 16.6 | 11.8 | 13.0 | 14.4 |
 
 - **Conversion to RGB:** It took 10 to 14 ms of each page with colors on one thread, and takes 3 to 4
   ms now. The samples of the color planes and the factors have 16 bits, so that vector instructions
@@ -343,7 +343,8 @@ them.
   which a processor often guesses wrong.
 - **Order of the work:** Light pages copy blocks from other places on the same page, so each row of
   them needs all rows above it. Different threads took turns, and waking up the next one took longer
-  than its work. Now a thread goes on with the next row itself.
+  than its work. Now a thread goes on with the next row itself. Each row also turns into RGB while it
+  is still in the cache of the processor.
 
 The full pages also gain from what was made for larger photos.
 
@@ -385,12 +386,13 @@ In some photos, a large part of the work was left to one thread. They gain more 
 
 | Photo | 0.4.0 | av1-tracer |
 | --- | ---: | ---: |
-| 24 megapixels, rotated | 174 | 100 |
-| 50 megapixels, rotated | 449 | 254 |
+| 24 megapixels, rotated | 178 | 91 |
+| 50 megapixels, rotated | 443 | 237 |
 | 24 megapixels, a grid of 96 images | 160 | 77 |
 
-- **Rotated photos:** The file can say that a photo has to be turned or mirrored. All threads do that
-  together now.
+- **Rotated photos:** The file can say that a photo has to be turned or mirrored. One thread did that
+  at the end. Now each row goes to its place in the rotated photo right after it was drawn. So there is
+  no second image in memory either: 50 megapixels take 184 MB instead of 476.
 - **Grids:** Some programs divide a photo into many small images. They were decoded in groups, and each
   group waited for its slowest image. Now a thread that is done goes on with the next one. So the grid
   takes as long as the same photo in one piece.
@@ -398,6 +400,25 @@ In some photos, a large part of the work was left to one thread. They gain more 
 Photos from av1-tracer with less than 9.4 megapixels had only one tile, and larger ones as few as
 possible. From 3 megapixels and a quality of 50 on, they have one for each 1.5 megapixels now. A photo
 with 6 megapixels takes 31 ms instead of 72 on four threads, and 32 instead of 109 with dav1d.
+
+### Programs that open many images
+
+`avif::decode` starts new threads for each image, and the system has to clear new memory for it. An
+`ImageDecoder` keeps both, and takes back images that nobody needs any longer (`reuse`). This helps most
+on Windows, where new threads and new memory take longer. These are the times in ms on a server with
+Windows and 4 threads on 2 cores of an AMD EPYC 7763, as the best of 14 runs for the photos and of 62 for
+the pages, together with freeing the memory. The two photos are generated. dav1d 1.6.0 starts new
+threads for each image as well, and does not convert it to RGB:
+
+| Image | `avif::decode` | `ImageDecoder` | with `reuse` | dav1d |
+| --- | ---: | ---: | ---: | ---: |
+| Light page, 4:2:0 | 16.1 | 14.6 | 13.4 | 9.8 |
+| Full page, 4:2:0 | 33.6 | 33.1 | 31.5 | 28.9 |
+| 24 megapixels | 163 | 162 | 156 | 148 |
+| 50 megapixels | 358 | 349 | 338 | 311 |
+
+On Linux, pages gain 2 to 3 %, and large photos 2 to 5 %. Rotated ones gain 11 %, because their rows are
+spread over all of the new memory.
 
 ### On ARM processors
 

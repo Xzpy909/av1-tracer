@@ -317,7 +317,7 @@ impl Converter {
         first: usize,
         row: FindRow<P>,
         alpha: Option<&Alpha>,
-        output: &mut dyn Iterator<Item = &'o mut [T]>,
+        output: &mut dyn Iterator<Item = &mut [T]>,
     ) {
         let &Converter { width, height, bit_depth, ref matrix, format, .. } = self;
         // Each channel has a row of its own first. The one for alpha stays as it is if nothing is
