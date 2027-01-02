@@ -20,6 +20,8 @@ pub(crate) struct Picture {
     pub layout: ChromaLayout,
     pub color: ColorInfo,
     samples: Samples,
+    /// What gets the bands as soon as they are finished.
+    taker: Option<AnyTaker>,
     band_count: usize,
     /// The height of a band in luma rows.
     band_log2: u32,
@@ -41,14 +43,14 @@ pub(crate) enum Samples {
     Bytes(Canvas<u8>, OnceLock<Vec<WideBand>>),
     /// The same for those with more bits.
     Shorts(Canvas<u16>),
-    /// Something else takes the bands, and the picture does not keep them.
-    Taken(AnyTaker),
+    /// The picture does not keep the bands, because something else takes them.
+    Missing,
 }
 
 /// Takes the bands of a picture as soon as they are finished, in any order.
 pub(crate) trait Taker<T>: Send + Sync {
     /// `planes` have the rows of [`Picture::band_rows`].
-    fn take(&self, band: usize, planes: &[Grid<T>]);
+    fn take(&self, band: usize, planes: &[Grid<T, &[T]>]);
 }
 
 /// The same for one of the two kinds of samples.
@@ -57,8 +59,8 @@ pub(crate) enum AnyTaker {
     Shorts(Arc<dyn Taker<u16>>),
 }
 
-/// Gives something that takes the bands of a picture, if it does not have to keep them. The picture
-/// has no samples yet.
+/// Gives something that takes the bands of a picture, if this is possible. The picture has no samples
+/// yet.
 pub(crate) type FindTaker = dyn Fn(&Picture) -> Option<AnyTaker> + Send + Sync;
 
 /// The samples of a band with 16 bits, as soon as someone needs them.
@@ -66,8 +68,8 @@ type WideBand = OnceLock<Vec<u16>>;
 
 impl Picture {
     /// A picture without samples, for as many bands as there are superblock rows. These have `1 <<
-    /// band_log2` lines, and the bands lie higher by `band_offset` lines. `taker` can tell that the
-    /// picture does not have to keep them.
+    /// band_log2` lines, and the bands lie higher by `band_offset` lines. If `taker` gives something
+    /// that takes them, the picture does not keep them without [`keep`](Self::keep).
     pub fn new(
         size: FrameSize,
         bit_depth: u8,
@@ -83,7 +85,8 @@ impl Picture {
             bit_depth,
             layout,
             color,
-            samples: Samples::Finished(Vec::new()),
+            samples: Samples::Missing,
+            taker: None,
             band_count: count,
             band_log2,
             band_offset,
@@ -91,12 +94,25 @@ impl Picture {
             changed: Condvar::new(),
             queue: Some(queue.clone()),
         };
-        picture.samples = match (taker.and_then(|find| find(&picture)), bit_depth) {
-            (Some(taker), _) => Samples::Taken(taker),
-            (None, 8) => picture.new_planes::<u8>(queue),
-            (None, _) => picture.new_planes::<u16>(queue),
-        };
+        picture.taker = taker.and_then(|find| find(&picture));
+        if picture.taker.is_none() {
+            picture.keep(queue);
+        }
         picture
+    }
+
+    /// Makes room for the samples, if the picture would not keep them.
+    pub fn keep(&mut self, queue: &Queue) {
+        if !self.keeps_samples() {
+            self.samples = match self.bit_depth {
+                8 => self.new_planes::<u8>(queue),
+                _ => self.new_planes::<u16>(queue),
+            };
+        }
+    }
+
+    pub fn keeps_samples(&self) -> bool {
+        !matches!(self.samples, Samples::Missing)
     }
 
     fn new_planes<T: Sample>(&self, queue: &Queue) -> Samples {
@@ -130,6 +146,7 @@ impl Picture {
             layout,
             color,
             samples: Samples::Finished(planes),
+            taker: None,
             band_count: 1,
             band_log2: 0,
             band_offset: 0,
@@ -221,7 +238,7 @@ impl Picture {
 
     fn is_finished(&self, band: usize) -> bool {
         match &self.samples {
-            Samples::Finished(_) | Samples::Taken(_) => true,
+            Samples::Finished(_) | Samples::Missing => true,
             Samples::Bytes(canvas, _) => canvas.is_finished(band),
             Samples::Shorts(canvas) => canvas.is_finished(band),
         }
@@ -262,9 +279,28 @@ impl Picture {
         canvas.expect("the picture is made in bands with this kind of samples").fill(band)
     }
 
-    /// What takes the bands, if the picture does not keep them.
+    /// What takes the bands, if there is something.
     pub fn taker<T: Sample>(&self) -> Option<&dyn Taker<T>> {
-        T::taker(&self.samples)
+        self.taker.as_ref().and_then(T::taker)
+    }
+
+    /// Shows a band that the picture also keeps to what takes the bands. It has to be finished.
+    pub fn show_band<T: Sample>(&self, band: usize) {
+        /// Lets the others know about a panic, so that they do not wait forever.
+        struct Guard<'a>(&'a Picture);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    self.0.fail();
+                }
+            }
+        }
+        let _guard = Guard(self);
+        if let Some(taker) = self.taker() {
+            let planes = (0..self.layout.planes()).map(|plane| self.bands::<T>(plane, band, band));
+            taker.take(band, &planes.collect::<Vec<_>>());
+            self.notify();
+        }
     }
 
     /// Hands in the samples of a band.
@@ -289,12 +325,12 @@ impl Picture {
 
 impl Drop for Picture {
     fn drop(&mut self) {
-        let samples = std::mem::replace(&mut self.samples, Samples::Finished(Vec::new()));
+        let samples = std::mem::replace(&mut self.samples, Samples::Missing);
         let Some(queue) = &self.queue else { return };
         // Most often, this is enough for two pictures.
         let limit = (2 + queue.more_frames()) * self.layout.planes();
         match samples {
-            Samples::Finished(_) | Samples::Taken(_) => {}
+            Samples::Finished(_) | Samples::Missing => {}
             Samples::Bytes(canvas, _) => queue.keep(canvas.into_samples(), limit),
             Samples::Shorts(canvas) => queue.keep(canvas.into_samples(), limit),
         }

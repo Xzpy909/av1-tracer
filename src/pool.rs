@@ -202,6 +202,19 @@ impl Queue {
         self.start(|state| state.drawing.push_back((task, None)));
     }
 
+    /// The same, but without waiting for other tasks: either another thread has nothing to do, or this
+    /// one runs it at once.
+    pub fn add_or_run(self: &Arc<Self>, task: Task) {
+        let state = lock(&self.state);
+        let has_help = state.idle > 0 || state.workers + 1 < self.threads;
+        drop(state);
+        if has_help {
+            self.add(task);
+        } else {
+            self.run(task);
+        }
+    }
+
     /// The same for one that should start early, as soon as it is ready. It must not need anything
     /// from tasks that no thread has started yet then.
     pub fn add_early(self: &Arc<Self>, task: Task, is_ready: IsReady) {

@@ -294,11 +294,17 @@ impl<T: Sample> Drawing<T> {
             let (deblock, header) = (&self.filters.deblock, &self.header);
             deblock.smooth_horizontal_edges(edges, header, planes, start..start + 1);
         }
-        let Some(taker) = self.picture.taker() else {
+        if self.picture.keeps_samples() {
             let mut band = self.picture.fill(row);
             filter::finish_band(self, region, row, planes, &mut band.planes(), filters);
-            return self.picture.finish(band);
-        };
+            self.picture.finish(band);
+            if self.picture.taker::<T>().is_some() {
+                let picture = self.picture.clone();
+                self.queue.add_or_run(Box::new(move |_| picture.show_band::<T>(row)));
+            }
+            return;
+        }
+        let taker = self.picture.taker().expect("something takes what is not kept");
         output.resize_with(planes.len(), Grid::default);
         for (plane, output) in output.iter_mut().enumerate() {
             let (shift_x, shift_y) = self.shifts(plane);
@@ -307,7 +313,7 @@ impl<T: Sample> Drawing<T> {
         }
         let mut outputs: Vec<_> = output.iter_mut().map(Grid::view_mut).collect();
         filter::finish_band(self, region, row, planes, &mut outputs, filters);
-        taker.take(row, output);
+        taker.take(row, &output.iter().map(Grid::view).collect::<Vec<_>>());
         self.picture.notify();
     }
 

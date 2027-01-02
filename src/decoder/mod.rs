@@ -394,9 +394,9 @@ impl Decoder {
         if header.size.upscaled_width.saturating_mul(header.size.height) > self.max_samples {
             return Err(DecodeError::TooLarge);
         }
-        // Nobody may need the samples again, for film grain or for copies of blocks.
+        // Film grain would still change the samples.
         let has_grain = self.film_grain && header.film_grain.apply;
-        let is_final = is_last && header.show_frame && !has_grain && !header.intrabc;
+        let is_final = is_last && header.show_frame && !has_grain;
         let taker = self.taker.as_deref().filter(|_| is_final);
         let slots = &self.state.references;
         let setup = Setup::new(sequence, header, slots, self.pool.queue(), taker)?;

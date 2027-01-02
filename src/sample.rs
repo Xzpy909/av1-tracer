@@ -34,8 +34,8 @@ pub(crate) trait Sample: Short + Debug + PartialEq {
     /// The planes of a picture that is made in bands.
     fn canvas(samples: &Samples) -> Option<&Canvas<Self>>;
     fn new_planes(canvas: Canvas<Self>) -> Samples;
-    /// What takes the bands of a picture that does not keep them.
-    fn taker(samples: &Samples) -> Option<&dyn Taker<Self>>;
+    /// The same object, if it takes samples of this kind.
+    fn taker(taker: &AnyTaker) -> Option<&dyn Taker<Self>>;
     /// Memory of pictures that nobody uses any longer.
     fn buffers(all: &SampleBuffers) -> &Mutex<VecDeque<SharedSamples<Self>>>;
     /// The memory of a thread for drawing.
@@ -74,10 +74,10 @@ impl Sample for u8 {
         Samples::Bytes(canvas, Default::default())
     }
 
-    fn taker(samples: &Samples) -> Option<&dyn Taker<Self>> {
-        match samples {
-            Samples::Taken(AnyTaker::Bytes(taker)) => Some(&**taker),
-            _ => None,
+    fn taker(taker: &AnyTaker) -> Option<&dyn Taker<Self>> {
+        match taker {
+            AnyTaker::Bytes(taker) => Some(&**taker),
+            AnyTaker::Shorts(_) => None,
         }
     }
 
@@ -126,10 +126,10 @@ impl Sample for u16 {
         Samples::Shorts(canvas)
     }
 
-    fn taker(samples: &Samples) -> Option<&dyn Taker<Self>> {
-        match samples {
-            Samples::Taken(AnyTaker::Shorts(taker)) => Some(&**taker),
-            _ => None,
+    fn taker(taker: &AnyTaker) -> Option<&dyn Taker<Self>> {
+        match taker {
+            AnyTaker::Shorts(taker) => Some(&**taker),
+            AnyTaker::Bytes(_) => None,
         }
     }
 
