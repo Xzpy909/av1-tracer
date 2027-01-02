@@ -285,11 +285,10 @@ impl Search<'_> {
             if row >= end.0 || column >= end.1 {
                 continue;
             }
-            let around = (row > self.tile_rows.start, column > self.columns.start);
             let mut averages = [[0; 16]; 3];
             for plane in 0..planes {
                 let (above_count, left_count) =
-                    self.known.samples_around(plane, (row, column), SIZE, around);
+                    self.known.samples_around(plane, (row, column), SIZE);
                 let corner = (row * 4, column * 4);
                 predictor.load_edges(&self.planes[plane], corner, above_count, left_count);
                 let filter = EdgeFilter::new(false, corner, SIZE, self.known.plane_end(plane));

@@ -96,27 +96,29 @@ impl Default for Coefficients {
 }
 
 impl Coefficients {
-    /// Sets a coefficient of a block whose samples have the type `T`. The place is that of its column
-    /// times the height of the block, which counts as 32 if it is larger, plus the row.
+    /// Sets coefficients of a block whose samples have the type `T`. Each comes with its place: that
+    /// of its column times the height of the block, which counts as 32 if it is larger, plus the row.
     #[inline(always)]
-    pub fn set<T: Sample>(&mut self, place: usize, value: i32) {
-        if T::IS_BYTE {
-            self.shorts[place % 1024] = value as i16;
-        } else {
-            self.values[place % 1024] = value;
+    pub fn set<T: Sample>(&mut self, coefficients: impl Iterator<Item = (usize, i32)>) {
+        let (values, shorts) = (&mut **self.values, &mut **self.shorts);
+        for (place, value) in coefficients {
+            if T::IS_BYTE {
+                shorts[place % 1024] = value as i16;
+            } else {
+                values[place % 1024] = value;
+            }
         }
     }
 }
 
 /// How to transform a block.
+#[derive(Clone, Copy)]
 pub(crate) struct Transform {
     pub size: TxSize,
     pub kind: TxType,
-    pub lossless: bool,
     /// Only the first columns and rows, as many as given here, have coefficients.
-    pub columns: usize,
-    pub rows: usize,
-    pub bit_depth: u8,
+    pub columns: u8,
+    pub rows: u8,
 }
 
 /// How many numbers each row or column has.
@@ -165,55 +167,99 @@ macro_rules! with_length {
     };
 }
 
+/// Adds the results of a lossless transform, which always has 4x4 coefficients, to the samples in
+/// `output`. Clears the coefficients.
+pub(crate) fn add_lossless<T: Sample>(
+    coefficients: &mut Coefficients,
+    output: &mut [T],
+    stride: usize,
+    bit_depth: u8,
+) {
+    let Coefficients { values, shorts, .. } = coefficients;
+    let values = &mut values[..16];
+    if T::IS_BYTE {
+        widen(&mut shorts[..16], values);
+    }
+    let max = ((1 << bit_depth) - 1) as i16;
+    let mut output = Output { samples: T::any(output), stride, width: 4, max };
+    large::transform_lossless(values, (u32::from(bit_depth) + 6).max(16), &mut output);
+    values.fill(0);
+}
+
+/// Moves coefficients.
+fn widen(shorts: &mut [i16], values: &mut [i32]) {
+    for (value, short) in values.iter_mut().zip(shorts) {
+        *value = std::mem::take(short).into();
+    }
+}
+
 impl Transform {
     /// Adds the transformed coefficients to the samples in `output`, and clears them.
-    pub fn add<T: Sample>(&self, coefficients: &mut Coefficients, output: &mut [T], stride: usize) {
+    #[inline(always)]
+    pub fn add<T: Sample>(
+        self,
+        coefficients: &mut Coefficients,
+        output: &mut [T],
+        stride: usize,
+        bit_depth: u8,
+    ) {
+        if !T::IS_BYTE || !has_vectors() {
+            return self.add_large(coefficients, output, stride, bit_depth);
+        }
+        let Coefficients { shorts, room, .. } = coefficients;
+        let (width, height) = (self.size.width(), self.size.height());
+        let mut output = Output { samples: T::any(output), stride, width, max: 255 };
+        if self.is_constant() {
+            let value = self.constant(std::mem::take(&mut shorts[0]).into(), 16).clamp(-255, 255);
+            return small::add_constant(value as i16, height, &mut output);
+        }
+        small::transform(self, shorts, room, &mut output);
+    }
+
+    /// The same for numbers that can need more than 16 bits, and without vectors.
+    #[inline(never)]
+    fn add_large<T: Sample>(
+        self,
+        coefficients: &mut Coefficients,
+        output: &mut [T],
+        stride: usize,
+        bit_depth: u8,
+    ) {
         let Coefficients { values, shorts, room, large } = coefficients;
         let (width, height) = (self.size.width(), self.size.height());
-        let max = ((1 << self.bit_depth) - 1) as i16;
+        let max = ((1 << bit_depth) - 1) as i16;
         let mut output = Output { samples: T::any(output), stride, width, max };
-        let is_constant = self.kind == TxType::DctDct && self.columns == 1 && self.rows == 1;
-        let length = self.columns * height.min(32);
-        if T::IS_BYTE && has_vectors() && !self.lossless {
-            if is_constant {
-                let value = self.constant(i32::from(std::mem::take(&mut shorts[0])), 16);
-                let value = value.clamp(-i32::from(max), i32::from(max));
-                small::add_constant(value as i16, height, &mut output);
-                return;
-            }
-            return small::transform(self, &mut shorts[..], room, &mut output);
-        }
+        let length = usize::from(self.columns) * height.min(32);
+        let values = &mut values[..length];
         if T::IS_BYTE {
-            for (value, short) in values[..length].iter_mut().zip(&mut shorts[..length]) {
-                *value = std::mem::take(short).into();
-            }
+            widen(&mut shorts[..length], values);
         }
-        let range = (u32::from(self.bit_depth) + 6).max(16);
-        if self.lossless {
-            large::transform_lossless(&values[..16], range, &mut output);
-            values[..16].fill(0);
-            return;
-        }
-        if is_constant {
+        let range = (u32::from(bit_depth) + 6).max(16);
+        if self.is_constant() {
             let value = self.constant(values[0], range).clamp(-i32::from(max), i32::from(max));
             values[0] = 0;
             small::add_constant(value as i16, height, &mut output);
             return;
         }
-        let values = &mut values[..length];
         if range == 16 && has_vectors() {
             let limit = self.kind.kernels().1.limit(width);
             if small::narrow(values, height.min(32), limit, &mut shorts[..length]) {
                 values.fill(0);
-                return small::transform(self, &mut shorts[..], room, &mut output);
+                return small::transform(self, shorts, room, &mut output);
             }
             shorts[..length].fill(0);
         }
-        let [rows, columns] = self.passes();
-        let input = self.input(values);
-        with_length!(width, large::transform_rows(&rows, &input, 0..self.rows, &mut large[..]));
-        with_length!(height, large::transform_columns(&columns, &large[..], &mut output));
+        let [row_pass, column_pass] = self.passes(bit_depth);
+        let (input, rows) = (self.input(values), 0..usize::from(self.rows));
+        with_length!(width, large::transform_rows(&row_pass, &input, rows, &mut large[..]));
+        with_length!(height, large::transform_columns(&column_pass, &large[..], &mut output));
         values.fill(0);
+    }
+
+    /// Whether there is only the first coefficient, so that all samples change by the same.
+    #[inline(always)]
+    fn is_constant(self) -> bool {
+        self.kind == TxType::DctDct && self.columns == 1 && self.rows == 1
     }
 
     /// Whether the sides of the block differ by a factor of two.
@@ -222,16 +268,16 @@ impl Transform {
     }
 
     /// How to transform the rows and the columns.
-    fn passes(&self) -> [Pass; 2] {
+    fn passes(&self, bit_depth: u8) -> [Pass; 2] {
         let (columns, rows) = self.kind.kernels();
-        let bits = u32::from(self.bit_depth);
+        let bits = u32::from(bit_depth);
         let (range, result_range) = (bits + 8, (bits + 6).max(16));
         let shift = row_shift(self.size);
         [
-            Pass { kernel: rows, filled: self.columns, shift, range, result_range },
+            Pass { kernel: rows, filled: self.columns.into(), shift, range, result_range },
             Pass {
                 kernel: columns,
-                filled: self.rows,
+                filled: self.rows.into(),
                 shift: 4,
                 range: result_range,
                 result_range,
@@ -243,7 +289,7 @@ impl Transform {
         Input { columns: values, height: self.size.height().min(32), scale: self.scale() }
     }
 
-    /// If only the first coefficient is there, all differences are the same.
+    /// By how much samples change if only the first coefficient is there.
     fn constant(&self, coefficient: i32, column_range: u32) -> i32 {
         let scale = |value: i32| round(value.wrapping_mul(2896), 12);
         let mut value = coefficient;
@@ -472,7 +518,7 @@ mod tests {
             if i % 2 == 0 {
                 (columns, rows) = (columns.div_ceil(4), rows.div_ceil(4));
             }
-            let transform = Transform { size, kind, lossless: false, columns, rows, bit_depth };
+            let transform = Transform { size, kind, columns: columns as u8, rows: rows as u8 };
             // The sum of all absolute values is so large that numbers almost need more than 16 bits.
             // With 10 bits, they can need more in the rows.
             let (column_kernel, row_kernel) = kind.kernels();
@@ -495,7 +541,7 @@ mod tests {
                 (0..height * 70).map(|_| random.below(max as usize + 1) as u16).collect();
             let mut expected = samples.clone();
             let mut values = coefficients.values.clone();
-            let [row_pass, column_pass] = transform.passes();
+            let [row_pass, column_pass] = transform.passes(bit_depth);
             let input = transform.input(&mut values[..]);
             // What is left from earlier blocks must not matter.
             let mut between = vec![12345678; 64 * 32];
@@ -508,17 +554,15 @@ mod tests {
 
             let values = coefficients.values.clone();
             let mut output = samples.clone();
-            transform.add(&mut coefficients, &mut output, 70);
+            transform.add(&mut coefficients, &mut output, 70, bit_depth);
             assert!(output == expected, "{size:?} {kind:?} with {bit_depth} bits, {i}");
             assert!(coefficients.values.iter().all(|&value| value == 0));
             assert!(coefficients.shorts.iter().all(|&value| value == 0));
             if bit_depth == 8 {
                 coefficients.room.fill(-4321);
-                for (place, &value) in values.iter().enumerate().filter(|(_, &value)| value != 0) {
-                    coefficients.set::<u8>(place, value);
-                }
+                coefficients.set::<u8>(values.iter().copied().enumerate());
                 let mut output: Vec<u8> = samples.iter().map(|&sample| sample as u8).collect();
-                transform.add(&mut coefficients, &mut output, 70);
+                transform.add(&mut coefficients, &mut output, 70, 8);
                 assert!(output.into_iter().map(u16::from).eq(expected), "{size:?} {kind:?}: bytes");
                 assert!(coefficients.values.iter().all(|&value| value == 0));
                 assert!(coefficients.shorts.iter().all(|&value| value == 0));
@@ -548,9 +592,8 @@ mod tests {
                     let mut coefficients = Coefficients::default();
                     coefficients.values[0] = value;
                     let mut output = vec![512u16; 64 * 64];
-                    let transform =
-                        Transform { size, kind, lossless: false, columns, rows: 1, bit_depth: 10 };
-                    transform.add(&mut coefficients, &mut output, 64);
+                    let transform = Transform { size, kind, columns, rows: 1 };
+                    transform.add(&mut coefficients, &mut output, 64, 10);
                     assert!(coefficients.values.iter().all(|&value| value == 0));
                     output
                 });

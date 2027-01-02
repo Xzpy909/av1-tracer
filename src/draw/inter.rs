@@ -105,7 +105,10 @@ impl<T: Sample> Painter<'_, T> {
                 let position = (area.row / 4, area.column / 4);
                 let size = TxSize::from_log2(plane_size.width_log2(), plane_size.height_log2());
                 let mode = IntraMode { mode: inter_intra.mode, ..IntraMode::default() };
-                self.predict_intra(block, plane, position, size, mode);
+                let known = self.known.plane(plane.min(1));
+                let around = known.around(position, (size.width4(), size.height4()));
+                let goes_on = around.goes_on(position, size);
+                self.predict_intra(block, plane, position, size, mode, goes_on);
             }
             // Several very small blocks can share an area of the color planes. These are always the last
             // ones, and they have the same size.

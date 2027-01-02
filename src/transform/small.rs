@@ -83,14 +83,14 @@ dispatch! {
 
     /// Transforms a block with any kernels.
     fn transform_block[const W: usize, const H: usize](
-        size: Size<W, H>, transform: &Transform, input: &mut [i16], room: &mut Room,
+        size: Size<W, H>, transform: Transform, input: &mut [i16; 1024], room: &mut Room,
         output: &mut Output,
     ) = block_of_size;
 
     /// Transforms a block with 4x4 or 8x8 samples. The kernels for the rows and for the columns are
     /// ADST or DCT. All numbers stay in registers, because all steps are known.
     fn transform_square[const N: usize, const ROWS: bool, const COLUMNS: bool](
-        kernels: Adst<N, ROWS, COLUMNS>, input: &mut [i16], output: &mut Output,
+        kernels: Adst<N, ROWS, COLUMNS>, input: &mut [i16; 1024], output: &mut Output,
     ) = square_of_any_size;
 
     /// Adds the same number to all samples of a block.
@@ -378,7 +378,7 @@ impl Room {
 }
 
 /// Transforms the coefficients of a block, adds the results to the samples, and clears them.
-type Block = fn(&Transform, &mut [i16], &mut Room, &mut Output);
+type Block = fn(Transform, &mut [i16; 1024], &mut Room, &mut Output);
 
 /// The functions for each size: those for the first four types of transforms, and one for all others.
 static BLOCKS: [[Block; 5]; 19] = {
@@ -410,8 +410,8 @@ static BLOCKS: [[Block; 5]; 19] = {
 /// Transforms a block, adds the results to the samples and clears the coefficients.
 #[inline]
 pub(super) fn transform(
-    transform: &Transform,
-    input: &mut [i16],
+    transform: Transform,
+    input: &mut [i16; 1024],
     room: &mut Room,
     output: &mut Output,
 ) {
@@ -424,8 +424,8 @@ pub(super) fn transform(
 fn block_of_size<S: Simd, const W: usize, const H: usize>(
     _: S,
     _: Size<W, H>,
-    transform: &Transform,
-    input: &mut [i16],
+    transform: Transform,
+    input: &mut [i16; 1024],
     room: &mut Room,
     output: &mut Output,
 ) {
@@ -433,13 +433,13 @@ fn block_of_size<S: Simd, const W: usize, const H: usize>(
         return;
     }
     let Room { results, strips } = room;
-    let input = &mut input[..1024];
     let (width, height) = (W.min(32), H.min(32));
     // How many rows and columns there are side by side
     let most = if S::IS_TWICE { 8 } else { 16 };
     let lanes = W.min(H).min(most);
     let strip = if S::LANES == 16 && W >= 32 && H >= 16 { 32 } else { W.min(most) };
-    let (filled, filled_rows) = (transform.columns.min(width), transform.rows.min(height));
+    let (filled, filled_rows) = (transform.columns.into(), transform.rows.into());
+    let (filled, filled_rows) = (width.min(filled), height.min(filled_rows));
     if W == 2 * H || H == 2 * W {
         scale_down(&mut input[..(filled * height).next_multiple_of(8)]);
     }
@@ -686,7 +686,7 @@ fn add_rows<V: Small, const L: usize>(values: &[V], output: &mut Output, (x, y):
 fn square_of_any_size<S: Simd, const N: usize, const ROWS: bool, const COLUMNS: bool>(
     simd: S,
     _: Adst<N, ROWS, COLUMNS>,
-    input: &mut [i16],
+    input: &mut [i16; 1024],
     output: &mut Output,
 ) {
     match N {
@@ -700,7 +700,7 @@ fn square_of_any_size<S: Simd, const N: usize, const ROWS: bool, const COLUMNS: 
 #[inline(always)]
 fn square<V: Small, const N: usize, const ROWS: bool, const COLUMNS: bool>(
     simd: V::Simd,
-    input: &mut [i16],
+    input: &mut [i16; 1024],
     output: &mut Output,
 ) {
     let zero = V::repeat(simd, 0);
