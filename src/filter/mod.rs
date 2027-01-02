@@ -80,7 +80,8 @@ impl FrameFilters {
 /// Memory that is used again for each band.
 #[derive(Default)]
 pub(crate) struct FilterBuffers<T> {
-    restoration: restoration::Buffers,
+    /// For the restoration filter, as soon as it is used.
+    restoration: Option<restoration::Buffers>,
     /// Memory for steps between the first and the last filter.
     steps: Vec<Vec<T>>,
 }
@@ -157,7 +158,7 @@ pub(crate) fn finish_band<T: Sample>(
         }
         if let Some(units) = units {
             let deblocked = wide_deblocked.as_ref().unwrap_or(deblocked);
-            units.restore(deblocked, output, rows, &mut buffers.restoration);
+            units.restore(deblocked, output, rows, buffers.restoration.get_or_insert_default());
         }
         wide_deblocked.into_iter().for_each(|grid| buffers.keep(grid));
     }

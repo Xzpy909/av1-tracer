@@ -53,17 +53,18 @@ pub(crate) struct Drawing<T> {
     queue: Arc<Queue>,
 }
 
-/// Memory that a thread uses again for each row, for both kinds of samples.
+/// Memory that a thread uses again for each row. Most threads only need one of the two kinds.
 #[derive(Default)]
 pub(crate) struct Scratch {
-    pub bytes: Memory<u8>,
-    pub shorts: Memory<u16>,
+    pub bytes: Option<Memory<u8>>,
+    pub shorts: Option<Memory<u16>>,
 }
 
 pub(crate) struct Memory<T> {
     /// The samples of the row, and some lines above.
     planes: Vec<Grid<T>>,
-    predictions: Predictions<T>,
+    /// This is there as soon as a block comes from another frame, or from earlier in the same one.
+    predictions: Option<Box<Predictions<T>>>,
     coefficients: Coefficients,
     /// What the filters need to know about the blocks.
     edges: Edges,
@@ -77,7 +78,7 @@ impl<T: Sample> Default for Memory<T> {
     fn default() -> Self {
         Memory {
             planes: Vec::new(),
-            predictions: Predictions::default(),
+            predictions: None,
             coefficients: Coefficients::default(),
             edges: Edges::default(),
             region: Region::default(),

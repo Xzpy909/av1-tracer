@@ -86,7 +86,7 @@ impl Sample for u8 {
     }
 
     fn memory(scratch: &mut Scratch) -> &mut Memory<Self> {
-        &mut scratch.bytes
+        scratch.bytes.get_or_insert_default()
     }
 }
 
@@ -138,6 +138,6 @@ impl Sample for u16 {
     }
 
     fn memory(scratch: &mut Scratch) -> &mut Memory<Self> {
-        &mut scratch.shorts
+        scratch.shorts.get_or_insert_default()
     }
 }

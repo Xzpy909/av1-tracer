@@ -143,7 +143,7 @@ impl<T: Sample> Painter<'_, T> {
     ) {
         let bit_depth = self.drawing.sequence.info.bit_depth;
         let (shifts, size) = ((area.shift_x, area.shift_y), (area.width, area.height));
-        let predictions = &mut self.predictions;
+        let predictions = self.predictions.get_or_insert_default();
         let grid = &mut self.planes[area.plane];
         let stride = grid.stride();
         let output = grid.tail_mut(area.row, area.column);
@@ -233,7 +233,7 @@ impl<T: Sample> Painter<'_, T> {
                 ..*whole
             }
         };
-        let predictions = &mut self.predictions;
+        let predictions = self.predictions.get_or_insert_default();
         let mut predictor = Predictor {
             drawing: self.drawing,
             sources: &mut self.sources,
@@ -272,7 +272,7 @@ impl<T: Sample> Painter<'_, T> {
         let first_line = self.drawing.lines(self.index).start >> shifts.1;
         let picture = &self.drawing.picture;
         let grid = &mut self.planes[area.plane];
-        let copy = &mut self.predictions.other;
+        let copy = &mut self.predictions.get_or_insert_default().other;
         copy.resize(MAX_SIZE * MAX_SIZE + 2 * MAX_SIZE + 1, T::default());
         for (row, copy) in source.rows().zip(copy.chunks_exact_mut(source.columns().len())) {
             let band = picture.band_of(row, shifts.1);

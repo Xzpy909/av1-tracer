@@ -24,7 +24,7 @@ pub(super) struct Painter<'a, T> {
     /// The number of the row.
     pub index: usize,
     pub planes: &'a mut [Grid<T>],
-    pub predictions: &'a mut Predictions<T>,
+    pub predictions: &'a mut Option<Box<Predictions<T>>>,
     pub sources: Sources<'a, T>,
     coefficients: &'a mut Coefficients,
     /// What the filters need to know about the blocks.
@@ -61,7 +61,7 @@ impl<'a, T: Sample> Painter<'a, T> {
         drawing: &'a Drawing<T>,
         index: usize,
         planes: &'a mut [Grid<T>],
-        predictions: &'a mut Predictions<T>,
+        predictions: &'a mut Option<Box<Predictions<T>>>,
         coefficients: &'a mut Coefficients,
         (edges, region): (&'a mut Edges, &'a mut Region),
     ) -> Self {

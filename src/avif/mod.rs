@@ -483,7 +483,7 @@ impl<'m, 'a> MainImage<'m, 'a> {
         match &item.kind {
             b"av01" => {
                 let data = self.meta.data(item)?;
-                let pool = Arc::new(Pool::new(options.threads));
+                let pool = Arc::new(Pool::new(threads_for(self.meta, item, options)));
                 decode_av1(self.meta, item, &data, options.max_pixels, &pool, taker)
             }
             b"grid" => {
@@ -501,6 +501,18 @@ enum Layers<'m, 'a> {
     Item(&'m Item<'a>),
     /// Tiles in the same places as those of the main image.
     Tiles(Vec<&'m Item<'a>>),
+}
+
+/// How many threads can help with an image.
+fn threads_for(meta: &Meta, item: &Item, options: &Options) -> usize {
+    /// Starting another thread for fewer pixels takes longer than decoding them.
+    const PIXELS_PER_THREAD: u64 = 30_000;
+    let count = meta.properties(item).find_map(|property| match *property {
+        Property::Size(width, height) => Some(u64::from(width) * u64::from(height)),
+        _ => None,
+    });
+    let most = count.map_or(usize::MAX, |count| 1 + (count / PIXELS_PER_THREAD) as usize);
+    options.threads.min(most)
 }
 
 /// Decodes the data of an image that is stored as AV1, with the threads and the memory of a pool.
