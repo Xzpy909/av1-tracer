@@ -20,10 +20,12 @@ macro_rules! bytes {
     ($($bytes:ident, $shorts:ident {
         memory: $load:ident, $store_rows:ident, $store_start:ident,
         limits: $add:ident, $subtract:ident, $min:ident, $max:ident,
-        unsigned: $min_unsigned:ident, $reduce:ident, $average:ident, $shift:ident,
+        unsigned: $min_unsigned:ident, $max_unsigned:ident, $add_unsigned:ident, $reduce:ident,
+        $average:ident, $shift:ident,
         signs: $abs:ident, $negate_with:ident, $is_equal:ident,
-        bits: $and:ident, $set:ident, $set_pair:ident,
+        bits: $and:ident, $replace:ident, $set:ident, $set_pair:ident,
         pairs: $low:ident, $high:ident, $multiply:ident, $pack:ident,
+        order: $first_half:ident, $second_half:ident, $narrow:ident,
     })*) => {$(
         impl $bytes {
             /// Loads as many bytes as there is room for.
@@ -69,6 +71,11 @@ macro_rules! bytes {
             }
 
             #[inline(always)]
+            fn add_and_limit_unsigned(self, other: Self) -> Self {
+                run!($bytes($add_unsigned(self.0, other.0)))
+            }
+
+            #[inline(always)]
             fn subtract_and_limit(self, other: Self) -> Self {
                 run!($bytes($subtract(self.0, other.0)))
             }
@@ -94,8 +101,22 @@ macro_rules! bytes {
             }
 
             #[inline(always)]
+            fn max_unsigned(self, other: Self) -> Self {
+                run!($bytes($max_unsigned(self.0, other.0)))
+            }
+
+            #[inline(always)]
             fn reduce(self, other: Self) -> Self {
                 run!($bytes($reduce(self.0, other.0)))
+            }
+
+            #[inline(always)]
+            fn shift_right(self, bits: u32) -> Self {
+                // There is no instruction for this, so the numbers are made larger than zero.
+                run! {
+                    let shifted = (self + $bytes($set(-128))).shift_right_unsigned(bits);
+                    shifted - $bytes($set((0x80 >> bits) as i8))
+                }
             }
 
             #[inline(always)]
@@ -128,6 +149,49 @@ macro_rules! bytes {
             }
 
             #[inline(always)]
+            fn replace(self, mask: Self, other: Self) -> Self {
+                let [values, mask, other] = [self, mask, other].map(Self::to_shorts);
+                $bytes($replace(values, mask, other).0)
+            }
+
+            #[inline(always)]
+            fn interleave(self, other: Self) -> [Self; 2] {
+                run!([$bytes($low(self.0, other.0)), $bytes($high(self.0, other.0))])
+            }
+
+            #[inline(always)]
+            fn transpose(mut rows: [Self; 8]) -> [Self; 8] {
+                // The place of a byte in a part with 128 bits is made of a bit for the half and 3 bits
+                // for the column, and the vector is chosen by 3 bits of the row. Each step moves all of
+                // these bits up by one, and the highest one to the end.
+                for _ in 0..3 {
+                    let mut next = rows;
+                    for i in 0..4 {
+                        [next[2 * i], next[2 * i + 1]] = rows[i].interleave(rows[i + 4]);
+                    }
+                    rows = next;
+                }
+                // Now the half and the first two bits of the column choose the vector.
+                let mut columns = rows;
+                for i in 0..4 {
+                    let (first, second) = (rows[i].0, rows[i + 4].0);
+                    columns[2 * i] = run!($bytes($first_half(first, second)));
+                    columns[2 * i + 1] = run!($bytes($second_half(first, second)));
+                }
+                columns
+            }
+
+            #[inline(always)]
+            fn widen(self) -> [$shorts; 2] {
+                self.interleave(run!($bytes($set(0)))).map(Self::to_shorts)
+            }
+
+            #[inline(always)]
+            fn narrow([first, second]: [$shorts; 2]) -> Self {
+                run!($bytes($narrow(first.0, second.0)))
+            }
+
+            #[inline(always)]
             fn mix(self, other: Self, factors: [u8; 2]) -> [$shorts; 2] {
                 run! {
                     let factors = $set_pair(i16::from_le_bytes(factors));
@@ -144,26 +208,32 @@ bytes! {
     Bytes16, Shorts8 {
         memory: _mm_loadu_si128, store_rows16, store_start16,
         limits: _mm_adds_epi8, _mm_subs_epi8, _mm_min_epi8, _mm_max_epi8,
-        unsigned: _mm_min_epu8, _mm_subs_epu8, _mm_avg_epu8, _mm_srl_epi16,
+        unsigned: _mm_min_epu8, _mm_max_epu8, _mm_adds_epu8, _mm_subs_epu8,
+        _mm_avg_epu8, _mm_srl_epi16,
         signs: _mm_abs_epi8, negate_with16, is_equal16,
-        bits: _mm_and_si128, _mm_set1_epi8, _mm_set1_epi16,
+        bits: _mm_and_si128, replace_shorts8, _mm_set1_epi8, _mm_set1_epi16,
         pairs: _mm_unpacklo_epi8, _mm_unpackhi_epi8, _mm_maddubs_epi16, _mm_packs_epi16,
+        order: _mm_unpacklo_epi64, _mm_unpackhi_epi64, _mm_packus_epi16,
     }
     Bytes32, Shorts16 {
         memory: _mm256_loadu_si256, store_rows32, store_start32,
         limits: _mm256_adds_epi8, _mm256_subs_epi8, _mm256_min_epi8, _mm256_max_epi8,
-        unsigned: _mm256_min_epu8, _mm256_subs_epu8, _mm256_avg_epu8, _mm256_srl_epi16,
+        unsigned: _mm256_min_epu8, _mm256_max_epu8, _mm256_adds_epu8, _mm256_subs_epu8,
+        _mm256_avg_epu8, _mm256_srl_epi16,
         signs: _mm256_abs_epi8, negate_with32, is_equal32,
-        bits: _mm256_and_si256, _mm256_set1_epi8, _mm256_set1_epi16,
+        bits: _mm256_and_si256, replace_shorts16, _mm256_set1_epi8, _mm256_set1_epi16,
         pairs: _mm256_unpacklo_epi8, _mm256_unpackhi_epi8, _mm256_maddubs_epi16, _mm256_packs_epi16,
+        order: _mm256_unpacklo_epi64, _mm256_unpackhi_epi64, _mm256_packus_epi16,
     }
     Bytes64, Shorts32 {
         memory: _mm512_loadu_si512, store_rows64, store_start64,
         limits: _mm512_adds_epi8, _mm512_subs_epi8, _mm512_min_epi8, _mm512_max_epi8,
-        unsigned: _mm512_min_epu8, _mm512_subs_epu8, _mm512_avg_epu8, _mm512_srl_epi16,
+        unsigned: _mm512_min_epu8, _mm512_max_epu8, _mm512_adds_epu8, _mm512_subs_epu8,
+        _mm512_avg_epu8, _mm512_srl_epi16,
         signs: _mm512_abs_epi8, negate_with64, is_equal64,
-        bits: _mm512_and_si512, _mm512_set1_epi8, _mm512_set1_epi16,
+        bits: _mm512_and_si512, replace_shorts32, _mm512_set1_epi8, _mm512_set1_epi16,
         pairs: _mm512_unpacklo_epi8, _mm512_unpackhi_epi8, _mm512_maddubs_epi16, _mm512_packs_epi16,
+        order: _mm512_unpacklo_epi64, _mm512_unpackhi_epi64, _mm512_packus_epi16,
     }
 }
 
@@ -180,6 +250,41 @@ pub(super) fn repeat32(value: u8) -> Bytes32 {
 #[inline(always)]
 pub(super) fn repeat64(value: u8) -> Bytes64 {
     run!(Bytes64(_mm512_set1_epi8(value as i8)))
+}
+
+/// The places for repeating each of 8 bytes 4 times.
+const REPEATED: Aligned<[u8; 64]> = {
+    let mut places = [0; 64];
+    let mut i = 0;
+    while i < 64 {
+        places[i] = (i / 4 % 8) as u8;
+        i += 1;
+    }
+    Aligned(places)
+};
+
+#[inline(always)]
+pub(super) fn repeat_in_bytes16(bytes: u64) -> Bytes16 {
+    run! {
+        let places = _mm_load_si128(const { &REPEATED }.0.as_ptr().cast());
+        Bytes16(_mm_shuffle_epi8(_mm_cvtsi64_si128(bytes as i64), places))
+    }
+}
+
+#[inline(always)]
+pub(super) fn repeat_in_bytes32(bytes: u64) -> Bytes32 {
+    run! {
+        let places = _mm256_load_si256(const { &REPEATED }.0.as_ptr().cast());
+        Bytes32(_mm256_shuffle_epi8(_mm256_set1_epi64x(bytes as i64), places))
+    }
+}
+
+#[inline(always)]
+pub(super) fn repeat_in_bytes64(bytes: u64) -> Bytes64 {
+    run! {
+        let places = _mm512_load_si512(const { &REPEATED }.0.as_ptr().cast());
+        Bytes64(_mm512_shuffle_epi8(_mm512_set1_epi64(bytes as i64), places))
+    }
 }
 
 #[inline(always)]

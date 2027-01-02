@@ -118,6 +118,8 @@ pub(crate) trait Simd: Copy {
     /// Repeats each byte of a number 4 times, from the lowest one on, as many as the vector has room
     /// for.
     fn repeat_bytes(self, bytes: u64) -> Self::Shorts;
+    /// The same with 8 bits, so there is room for twice as many. They start again after the 8th byte.
+    fn repeat_in_bytes(self, bytes: u64) -> Self::Bytes;
     /// Loads `N` numbers. If the vector has 128 bits, this can also be 2 or 4 instead of 8, and then
     /// the others are zero.
     fn load_shorts<T: Short, const N: usize>(self, values: &[T]) -> Self::Shorts;
@@ -128,13 +130,27 @@ pub(crate) trait Simd: Copy {
     ///
     /// `W` is at least 4, and `C` is `W + 4` or, if `W` is larger, `W + 8`. `N` is 4, 6 or 8, but only
     /// 4 if `W` is. The factors have 8 bits and are in pairs, whose second one is in the upper bits. No
-    /// sum may need more than 16 bits, not even with only some of the products.
+    /// sum may need more than 16 bits, not even with only some of the products. The sum of all factors
+    /// is 64.
     fn sum_bytes<T: Short, const W: usize, const C: usize, const N: usize>(
         self,
         rows: Rows<T, C>,
         y: usize,
         factors: &[Self::Shorts; 4],
     ) -> Self::Shorts;
+    /// The same for 16 bytes and two vectors with 8 numbers.
+    #[inline(always)]
+    fn sum_bytes_twice<T: Short, const N: usize>(
+        self,
+        bytes: &[T; 24],
+        factors: &[Self::Shorts; 4],
+    ) -> [Self::Shorts; 2] {
+        let row = Rows::<T, 24>::new((bytes, 24), 1);
+        [
+            self.sum_bytes::<T, 8, 16, N>(row.columns(0), 0, factors),
+            self.sum_bytes::<T, 8, 16, N>(row.columns(8), 0, factors),
+        ]
+    }
     /// Multiplies the numbers of several pairs of vectors with two factors each, and adds the products
     /// to a number. The sums are divided by a power of two and rounded down. Those that need more than
     /// 16 bits become the closest number that does not.
@@ -348,8 +364,19 @@ pub(crate) trait Shorts: Copy + Add<Output = Self> + Sub<Output = Self> {
     fn min_unsigned(self, other: Self) -> Self;
     /// Subtracts numbers from 0 to 65535. The result is zero if it would be below.
     fn reduce(self, other: Self) -> Self;
+    /// How far numbers are from those of another vector. All differences have to fit in 16 bits.
+    #[inline(always)]
+    fn distance(self, other: Self) -> Self {
+        (self - other).abs()
+    }
     /// Negates the numbers where the others are negative. They must be zero where those are.
     fn negate_with(self, other: Self) -> Self;
+    /// Brings numbers closer to zero whose absolute value is above a limit. `size` has the absolute
+    /// values.
+    #[inline(always)]
+    fn limit_size(self, size: Self, limit: Self) -> Self {
+        limit.min_unsigned(size).negate_with(self)
+    }
     /// Multiplies the numbers of both vectors. The upper bits of the products are lost.
     fn multiply(self, other: Self) -> Self;
     /// Compares each number: sets all bits of those that are larger than the others, and none of
@@ -406,26 +433,60 @@ pub(crate) trait Bytes: Copy + Add<Output = Self> + Sub<Output = Self> {
     );
     /// Adds numbers. If a sum needs more than 8 bits, the result is the closest number that does not.
     fn add_and_limit(self, other: Self) -> Self;
-    /// The same for the difference.
+    /// The same for numbers from 0 to 255.
+    fn add_and_limit_unsigned(self, other: Self) -> Self;
+    /// Subtracts numbers in the same way.
     fn subtract_and_limit(self, other: Self) -> Self;
     fn abs(self) -> Self;
     fn min(self, other: Self) -> Self;
     fn max(self, other: Self) -> Self;
     /// The same for numbers from 0 to 255.
     fn min_unsigned(self, other: Self) -> Self;
+    fn max_unsigned(self, other: Self) -> Self;
     /// Subtracts numbers from 0 to 255. The result is zero if it would be below.
     fn reduce(self, other: Self) -> Self;
-    /// Divides numbers from 0 to 255 by a power of two, and rounds down.
+    /// Divides by a power of two, and rounds down.
+    fn shift_right(self, bits: u32) -> Self;
+    /// The same for numbers from 0 to 255.
     fn shift_right_unsigned(self, bits: u32) -> Self;
     /// The numbers in the middle between those of both vectors, which are from 0 to 255. If there are
     /// two, it is the larger one.
     fn average(self, other: Self) -> Self;
+    /// How far numbers from 0 to 255 are from those of another vector.
+    #[inline(always)]
+    fn distance(self, other: Self) -> Self {
+        // One of the two is zero.
+        self.reduce(other) + other.reduce(self)
+    }
     /// Negates the numbers where the others are negative. They must be zero where those are.
     fn negate_with(self, other: Self) -> Self;
+    /// Brings numbers closer to zero whose absolute value is above a limit, which is up to 127. `size`
+    /// has the absolute values.
+    #[inline(always)]
+    fn limit_size(self, size: Self, limit: Self) -> Self {
+        limit.min_unsigned(size).negate_with(self)
+    }
     /// Compares each number: sets all bits of those that are the same as the others, and none of the
     /// rest. The result can be used as a mask.
     fn is_equal(self, other: Self) -> Self;
+    /// The same for numbers from 0 to 255 that are not above a limit.
+    #[inline(always)]
+    fn is_at_most(self, limit: Self) -> Self {
+        self.min_unsigned(limit).is_equal(self)
+    }
     fn and(self, mask: Self) -> Self;
+    /// Takes the numbers from the other vector where the mask is set.
+    fn replace(self, mask: Self, other: Self) -> Self;
+    /// Takes numbers from both vectors in turns. The first result has the first 8 of each part with 128
+    /// bits, and the second the last 8.
+    fn interleave(self, other: Self) -> [Self; 2];
+    /// Turns 8 rows into columns, in both halves of each part with 128 bits.
+    fn transpose(rows: [Self; 8]) -> [Self; 8];
+    /// Turns numbers from 0 to 255 into numbers with 16 bits. The results are in an order that only
+    /// [`narrow`](Self::narrow) knows.
+    fn widen(self) -> [Self::Shorts; 2];
+    /// Turns such numbers into bytes again. They still have to be from 0 to 255.
+    fn narrow(values: [Self::Shorts; 2]) -> Self;
     /// Multiplies the numbers of both vectors with a factor each, and adds the products. The results
     /// are in an order that only [`pack`](Self::pack) knows.
     fn mix(self, other: Self, factors: [u8; 2]) -> [Self::Shorts; 2];

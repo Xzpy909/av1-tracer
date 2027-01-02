@@ -3,7 +3,7 @@
 set -e
 # Names of programs, each with a commit
 versions="before=4976389 new=HEAD"
-rounds=5
+rounds=4
 profiled="new dav1d"
 mkdir -p work/clips work/bin
 cd work

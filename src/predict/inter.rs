@@ -928,18 +928,23 @@ fn filter_columns<S: Simd, R: Rounding, I: Input<S, W>, const W: usize, const N:
         pairs[(y - 1) % 2][(y - 1) / 2] = last.pair(next);
         last = next;
     }
-    for start in (0..output.height).step_by(2) {
-        for (i, pairs) in pairs.iter_mut().enumerate() {
-            let y = start + i;
-            let next = input.rows(simd, y + N - 1);
-            pairs[N / 2 - 1] = last.pair(next);
+    /// Filters the next row with one of the lists. With a loop for both of them, compilers keep the
+    /// lists in memory.
+    macro_rules! next_row {
+        ($pairs:expr, $y:expr) => {
+            let next = input.rows(simd, $y + N - 1);
+            $pairs[N / 2 - 1] = last.pair(next);
             last = next;
-            let results = simd.mix(&pairs[..N / 2], &factors[..N / 2], steps);
-            output.store(simd, results, y);
+            let results = simd.mix(&$pairs[..N / 2], &factors[..N / 2], steps);
+            output.store(simd, results, $y);
             for i in 1..N / 2 {
-                pairs[i - 1] = pairs[i];
+                $pairs[i - 1] = $pairs[i];
             }
-        }
+        };
+    }
+    for y in (0..output.height).step_by(2) {
+        next_row!(pairs[0], y);
+        next_row!(pairs[1], y + 1);
     }
 }
 

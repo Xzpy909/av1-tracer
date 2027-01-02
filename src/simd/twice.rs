@@ -86,6 +86,12 @@ impl<S: Simd> Simd for Twice<S> {
     }
 
     #[inline(always)]
+    fn repeat_in_bytes(self, bytes: u64) -> Self::Bytes {
+        // A vector uses a byte for every 4 of its own.
+        Twice(self.0.repeat_in_bytes(bytes), self.1.repeat_in_bytes(bytes >> (8 * S::LANES)))
+    }
+
+    #[inline(always)]
     fn load_shorts<T: Short, const N: usize>(self, values: &[T]) -> Self::Shorts {
         assert!(N == 16);
         Twice(self.0.load_shorts::<T, 8>(values), self.1.load_shorts::<T, 8>(&values[8..]))
@@ -101,11 +107,9 @@ impl<S: Simd> Simd for Twice<S> {
         let (first, second) = (factors.map(|both| both.0), factors.map(|both| both.1));
         if W == 16 {
             // Each vector has a half of the row.
-            let halves = [rows.columns::<16>(0), rows.columns::<16>(8)];
-            return Twice(
-                self.0.sum_bytes::<T, 8, 16, N>(halves[0], y, &first),
-                self.1.sum_bytes::<T, 8, 16, N>(halves[1], y, &second),
-            );
+            let row = rows.columns::<24>(0).row(y);
+            let [first, second] = self.0.sum_bytes_twice::<T, N>(row, &first);
+            return Twice(first, second);
         }
         let last = self.1.sum_bytes::<T, W, C, N>(rows, y + 8 / W, &second);
         Twice(self.0.sum_bytes::<T, W, C, N>(rows, y, &first), last)
@@ -529,6 +533,17 @@ impl<T: Shorts> Shorts for Twice<T> {
     }
 
     #[inline(always)]
+    fn distance(self, other: Self) -> Self {
+        Twice(self.0.distance(other.0), self.1.distance(other.1))
+    }
+
+    #[inline(always)]
+    fn limit_size(self, size: Self, limit: Self) -> Self {
+        let first = self.0.limit_size(size.0, limit.0);
+        Twice(first, self.1.limit_size(size.1, limit.1))
+    }
+
+    #[inline(always)]
     fn multiply(self, other: Self) -> Self {
         Twice(self.0.multiply(other.0), self.1.multiply(other.1))
     }
@@ -659,6 +674,12 @@ impl<T: Bytes> Bytes for Twice<T> {
     }
 
     #[inline(always)]
+    fn add_and_limit_unsigned(self, other: Self) -> Self {
+        let first = self.0.add_and_limit_unsigned(other.0);
+        Twice(first, self.1.add_and_limit_unsigned(other.1))
+    }
+
+    #[inline(always)]
     fn subtract_and_limit(self, other: Self) -> Self {
         Twice(self.0.subtract_and_limit(other.0), self.1.subtract_and_limit(other.1))
     }
@@ -684,8 +705,18 @@ impl<T: Bytes> Bytes for Twice<T> {
     }
 
     #[inline(always)]
+    fn max_unsigned(self, other: Self) -> Self {
+        Twice(self.0.max_unsigned(other.0), self.1.max_unsigned(other.1))
+    }
+
+    #[inline(always)]
     fn reduce(self, other: Self) -> Self {
         Twice(self.0.reduce(other.0), self.1.reduce(other.1))
+    }
+
+    #[inline(always)]
+    fn shift_right(self, bits: u32) -> Self {
+        Twice(self.0.shift_right(bits), self.1.shift_right(bits))
     }
 
     #[inline(always)]
@@ -704,13 +735,61 @@ impl<T: Bytes> Bytes for Twice<T> {
     }
 
     #[inline(always)]
+    fn distance(self, other: Self) -> Self {
+        Twice(self.0.distance(other.0), self.1.distance(other.1))
+    }
+
+    #[inline(always)]
+    fn limit_size(self, size: Self, limit: Self) -> Self {
+        let first = self.0.limit_size(size.0, limit.0);
+        Twice(first, self.1.limit_size(size.1, limit.1))
+    }
+
+    #[inline(always)]
     fn is_equal(self, other: Self) -> Self {
         Twice(self.0.is_equal(other.0), self.1.is_equal(other.1))
     }
 
     #[inline(always)]
+    fn is_at_most(self, limit: Self) -> Self {
+        Twice(self.0.is_at_most(limit.0), self.1.is_at_most(limit.1))
+    }
+
+    #[inline(always)]
     fn and(self, mask: Self) -> Self {
         Twice(self.0.and(mask.0), self.1.and(mask.1))
+    }
+
+    #[inline(always)]
+    fn replace(self, mask: Self, other: Self) -> Self {
+        Twice(self.0.replace(mask.0, other.0), self.1.replace(mask.1, other.1))
+    }
+
+    #[inline(always)]
+    fn interleave(self, other: Self) -> [Self; 2] {
+        let ([a, b], [c, d]) = (self.0.interleave(other.0), self.1.interleave(other.1));
+        [Twice(a, c), Twice(b, d)]
+    }
+
+    #[inline(always)]
+    fn transpose(mut rows: [Self; 8]) -> [Self; 8] {
+        let first = T::transpose(rows.map(|row| row.0));
+        let second = T::transpose(rows.map(|row| row.1));
+        for i in 0..8 {
+            rows[i] = Twice(first[i], second[i]);
+        }
+        rows
+    }
+
+    #[inline(always)]
+    fn widen(self) -> [Self::Shorts; 2] {
+        let ([a, b], [c, d]) = (self.0.widen(), self.1.widen());
+        [Twice(a, c), Twice(b, d)]
+    }
+
+    #[inline(always)]
+    fn narrow([first, second]: [Self::Shorts; 2]) -> Self {
+        Twice(T::narrow([first.0, second.0]), T::narrow([first.1, second.1]))
     }
 
     #[inline(always)]

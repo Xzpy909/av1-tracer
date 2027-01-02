@@ -4,7 +4,7 @@
 use super::{
     first, first_mut, Bytes, Floats, Ints, Mask, Rows, RowsMut, Short, Shorts, Simd, Twice,
 };
-use std::arch::aarch64::*;
+use std::arch::{aarch64::*, asm};
 use std::ops::{Add, Mul, Neg, Sub};
 
 /// Vectors with 128 bits.
@@ -222,6 +222,80 @@ fn load_part<const W: usize>(rows: [Rows<u8, W>; 2], y: usize, x: usize) -> uint
     load(bytes)
 }
 
+/// Makes numbers from -128 to 127 out of those from 0 to 255, which can be multiplied with factors that
+/// have a sign.
+#[inline(always)]
+fn signed(bytes: uint8x16_t) -> int8x16_t {
+    run!(vreinterpretq_s8_u8(veorq_u8(bytes, vdupq_n_u8(0x80))))
+}
+
+/// What is missing in the sums of products then. The sum of all factors is 64.
+const ADDED_TO_SUMS: i16 = 128 * 64;
+
+/// The factors for [`Simd::sum_bytes`], each in a vector of its own.
+#[inline(always)]
+fn factors_of_bytes<const N: usize>(pairs: &[Shorts8; 4]) -> [int8x16_t; 8] {
+    let mut factors = [run!(vdupq_n_s8(0)); 8];
+    for i in 0..N / 2 {
+        let pair = run!(vreinterpretq_s8_s16(pairs[i].0));
+        factors[2 * i] = hide(run!(vdupq_laneq_s8::<0>(pair)));
+        factors[2 * i + 1] = hide(run!(vdupq_laneq_s8::<1>(pair)));
+    }
+    factors
+}
+
+/// Hides from the compiler that all numbers are the same. It would use another register for one half of
+/// them then.
+#[inline(always)]
+fn hide(mut numbers: int8x16_t) -> int8x16_t {
+    run!(asm!("/* {0:v} */", inout(vreg) numbers, options(pure, nomem, nostack, preserves_flags)));
+    numbers
+}
+
+/// Multiplies the upper halves of two vectors, and adds the products to sums. The function for this
+/// makes compilers take the upper halves out of the vectors first.
+#[inline(always)]
+fn add_products_of_upper(mut sums: int16x8_t, a: int8x16_t, b: int8x16_t) -> int16x8_t {
+    run! {
+        asm!(
+            "smlal2 {0:v}.8h, {1:v}.16b, {2:v}.16b",
+            inout(vreg) sums,
+            in(vreg) a,
+            in(vreg) b,
+            options(pure, nomem, nostack, preserves_flags),
+        )
+    }
+    sums
+}
+
+/// The places of 4 bytes in two rows with 8, for each factor.
+const fn places_in_two_rows() -> [[u8; 8]; 8] {
+    let mut places = [[0; 8]; 8];
+    let mut i = 0;
+    while i < 64 {
+        let (factor, x) = (i / 8, i % 8);
+        places[factor][x] = (x / 4 * 8 + x % 4 + factor) as u8;
+        i += 1;
+    }
+    places
+}
+
+/// Leaves out up to 7 of the first bytes, and adds as many from another vector.
+#[inline(always)]
+fn skip(bytes: int8x16_t, next: int8x16_t, count: usize) -> int8x16_t {
+    run!(match count {
+        0 => bytes,
+        1 => vextq_s8::<1>(bytes, next),
+        2 => vextq_s8::<2>(bytes, next),
+        3 => vextq_s8::<3>(bytes, next),
+        4 => vextq_s8::<4>(bytes, next),
+        5 => vextq_s8::<5>(bytes, next),
+        6 => vextq_s8::<6>(bytes, next),
+        7 => vextq_s8::<7>(bytes, next),
+        _ => panic!("there are not so many factors"),
+    })
+}
+
 impl Simd for Neon {
     const LANES: usize = 4;
     const LIMITS_BYTES: bool = true;
@@ -322,6 +396,15 @@ impl Simd for Neon {
     }
 
     #[inline(always)]
+    fn repeat_in_bytes(self, bytes: u64) -> Bytes16 {
+        run! {
+            let bytes = vcreate_u8(bytes);
+            let pairs = vzip1_u8(bytes, bytes);
+            Bytes16::from_unsigned(vzip1q_u8(vcombine_u8(pairs, pairs), vcombine_u8(pairs, pairs)))
+        }
+    }
+
+    #[inline(always)]
     fn load_shorts<T: Short, const N: usize>(self, values: &[T]) -> Shorts8 {
         let values: &[T; N] = first(values);
         load_shorts(values)
@@ -335,45 +418,47 @@ impl Simd for Neon {
         factors: &[Shorts8; 4],
     ) -> Shorts8 {
         assert!(T::IS_BYTE);
-        // The two factors of each pair, as numbers with 16 bits
-        let mut numbers = [self.shorts(0); 8];
-        for (i, pair) in factors[..N / 2].iter().enumerate() {
-            run! {
-                numbers[2 * i] = Shorts8(vshrq_n_s16::<8>(vshlq_n_s16::<8>(pair.0)));
-                numbers[2 * i + 1] = Shorts8(vshrq_n_s16::<8>(pair.0));
-            }
-        }
-        let mut sum = self.shorts(0);
-        let mut add = |i: usize, bytes: uint8x8_t| {
-            sum.0 = run!(vmlaq_s16(sum.0, vreinterpretq_s16_u16(vmovl_u8(bytes)), numbers[i].0));
-        };
+        let factors = factors_of_bytes::<N>(factors);
+        let mut sum = run!(vdupq_n_s16(ADDED_TO_SUMS));
         if W == 4 {
             let rows: Rows<T, 8> = rows.columns(0);
-            let rows = [load(rows.row(y)), load(rows.row(y + 1))];
-            macro_rules! add_all {
-                ($($i:literal)*) => {$(
-                    let [first, second] = run!(rows.map(|row| vextq_u8::<$i>(row, row)));
-                    let both = run!(vzip1q_u32(
-                        vreinterpretq_u32_u8(first),
-                        vreinterpretq_u32_u8(second)
-                    ));
-                    add($i, run!(vget_low_u8(vreinterpretq_u8_u32(both))));
-                )*};
+            let bytes = signed(join(load(rows.row(y)), load(rows.row(y + 1))));
+            for i in 0..N {
+                let places = const { &places_in_two_rows() };
+                let bytes = run!(vqtbl1_s8(bytes, vld1_u8(places[i].as_ptr())));
+                sum = run!(vmlal_s8(sum, bytes, vget_low_s8(factors[i])));
             }
-            add_all!(0 1 2 3);
-            return sum;
+            return Shorts8(sum);
         }
         let bytes: &[T; 16] = first(rows.row(y));
-        let bytes = load(bytes);
-        macro_rules! add_all {
-            ($($i:literal)*) => {$(
-                if $i < N {
-                    add($i, run!(vget_low_u8(vextq_u8::<$i>(bytes, bytes))));
-                }
-            )*};
+        let bytes = signed(load(bytes));
+        for i in 0..N {
+            let bytes = skip(bytes, bytes, i);
+            sum = run!(vmlal_s8(sum, vget_low_s8(bytes), vget_low_s8(factors[i])));
         }
-        add_all!(0 1 2 3 4 5 6 7);
-        sum
+        Shorts8(sum)
+    }
+
+    #[inline(always)]
+    fn sum_bytes_twice<T: Short, const N: usize>(
+        self,
+        bytes: &[T; 24],
+        factors: &[Shorts8; 4],
+    ) -> [Shorts8; 2] {
+        assert!(T::IS_BYTE);
+        let (start, end): (&[T; 16], &[T; 16]) = (first(bytes), first(&bytes[8..]));
+        let (start, end) = (signed(load(start)), signed(load(end)));
+        let end = run!(vextq_s8::<8>(end, end));
+        let factors = factors_of_bytes::<N>(factors);
+        let mut sums = [run!(vdupq_n_s16(ADDED_TO_SUMS)); 2];
+        for i in 0..N {
+            let bytes = skip(start, end, i);
+            run! {
+                sums[0] = vmlal_s8(sums[0], vget_low_s8(bytes), vget_low_s8(factors[i]));
+            }
+            sums[1] = add_products_of_upper(sums[1], bytes, factors[i]);
+        }
+        sums.map(Shorts8)
     }
 
     #[inline(always)]
@@ -455,7 +540,8 @@ impl Simd for Neon {
         if !T::IS_BYTE {
             return run!(Shorts8(vreinterpretq_s16_u8(load_rows(rows, y))));
         }
-        let rows = [load(rows.row(y)), load(rows.row(y + 1))].map(|row| run!(vreinterpretq_u32_u8(row)));
+        let rows =
+            [load(rows.row(y)), load(rows.row(y + 1))].map(|row| run!(vreinterpretq_u32_u8(row)));
         run! {
             let both = vget_low_u8(vreinterpretq_u8_u32(vzip1q_u32(rows[0], rows[1])));
             Shorts8(vreinterpretq_s16_u16(vmovl_u8(both)))
@@ -837,6 +923,16 @@ impl Shorts for Shorts8 {
     }
 
     #[inline(always)]
+    fn distance(self, other: Self) -> Self {
+        run!(Shorts8(vabdq_s16(self.0, other.0)))
+    }
+
+    #[inline(always)]
+    fn limit_size(self, _: Self, limit: Self) -> Self {
+        run!(Shorts8(vminq_s16(vmaxq_s16(self.0, vnegq_s16(limit.0)), limit.0)))
+    }
+
+    #[inline(always)]
     fn multiply(self, other: Self) -> Self {
         run!(Shorts8(vmulq_s16(self.0, other.0)))
     }
@@ -914,6 +1010,32 @@ impl Shorts for Shorts8 {
     }
 }
 
+impl Bytes16 {
+    /// The same bits as numbers from 0 to 255.
+    #[inline(always)]
+    fn unsigned(self) -> uint8x16_t {
+        run!(vreinterpretq_u8_s8(self.0))
+    }
+
+    #[inline(always)]
+    fn from_unsigned(bytes: uint8x16_t) -> Self {
+        run!(Bytes16(vreinterpretq_s8_u8(bytes)))
+    }
+}
+
+/// Replaces each pair of rows with this distance.
+#[inline(always)]
+fn exchange(
+    rows: &mut [Bytes16; 8],
+    distance: usize,
+    replace: impl Fn(int8x16_t, int8x16_t) -> [int8x16_t; 2],
+) {
+    for i in (0..8).filter(|i| i & distance == 0) {
+        let [first, second] = replace(rows[i].0, rows[i + distance].0);
+        (rows[i], rows[i + distance]) = (Bytes16(first), Bytes16(second));
+    }
+}
+
 impl Bytes for Bytes16 {
     type Shorts = Shorts8;
 
@@ -930,7 +1052,7 @@ impl Bytes for Bytes16 {
     #[inline(always)]
     fn store_start<T: Short>(self, output: &mut [T]) {
         assert!(T::IS_BYTE && output.len() <= 16);
-        let mut bytes = run!(vreinterpretq_u8_s8(self.0));
+        let mut bytes = self.unsigned();
         if output.len() == 16 {
             let output: &mut [T; 16] = first_mut(output);
             return store(bytes, output);
@@ -954,12 +1076,17 @@ impl Bytes for Bytes16 {
         y: usize,
     ) {
         assert!(T::IS_BYTE);
-        store_rows(run!(vreinterpretq_u8_s8(self.0)), rows, y);
+        store_rows(self.unsigned(), rows, y);
     }
 
     #[inline(always)]
     fn add_and_limit(self, other: Self) -> Self {
         run!(Bytes16(vqaddq_s8(self.0, other.0)))
+    }
+
+    #[inline(always)]
+    fn add_and_limit_unsigned(self, other: Self) -> Self {
+        Self::from_unsigned(run!(vqaddq_u8(self.unsigned(), other.unsigned())))
     }
 
     #[inline(always)]
@@ -984,34 +1111,32 @@ impl Bytes for Bytes16 {
 
     #[inline(always)]
     fn min_unsigned(self, other: Self) -> Self {
-        run! {
-            let (a, b) = (vreinterpretq_u8_s8(self.0), vreinterpretq_u8_s8(other.0));
-            Bytes16(vreinterpretq_s8_u8(vminq_u8(a, b)))
-        }
+        Self::from_unsigned(run!(vminq_u8(self.unsigned(), other.unsigned())))
+    }
+
+    #[inline(always)]
+    fn max_unsigned(self, other: Self) -> Self {
+        Self::from_unsigned(run!(vmaxq_u8(self.unsigned(), other.unsigned())))
     }
 
     #[inline(always)]
     fn reduce(self, other: Self) -> Self {
-        run! {
-            let (a, b) = (vreinterpretq_u8_s8(self.0), vreinterpretq_u8_s8(other.0));
-            Bytes16(vreinterpretq_s8_u8(vqsubq_u8(a, b)))
-        }
+        Self::from_unsigned(run!(vqsubq_u8(self.unsigned(), other.unsigned())))
+    }
+
+    #[inline(always)]
+    fn shift_right(self, bits: u32) -> Self {
+        run!(Bytes16(vshlq_s8(self.0, vdupq_n_s8(-(bits as i8)))))
     }
 
     #[inline(always)]
     fn shift_right_unsigned(self, bits: u32) -> Self {
-        run! {
-            let shifted = vshlq_u8(vreinterpretq_u8_s8(self.0), vdupq_n_s8(-(bits as i8)));
-            Bytes16(vreinterpretq_s8_u8(shifted))
-        }
+        Self::from_unsigned(run!(vshlq_u8(self.unsigned(), vdupq_n_s8(-(bits as i8)))))
     }
 
     #[inline(always)]
     fn average(self, other: Self) -> Self {
-        run! {
-            let (a, b) = (vreinterpretq_u8_s8(self.0), vreinterpretq_u8_s8(other.0));
-            Bytes16(vreinterpretq_s8_u8(vrhaddq_u8(a, b)))
-        }
+        Self::from_unsigned(run!(vrhaddq_u8(self.unsigned(), other.unsigned())))
     }
 
     #[inline(always)]
@@ -1020,13 +1145,72 @@ impl Bytes for Bytes16 {
     }
 
     #[inline(always)]
+    fn distance(self, other: Self) -> Self {
+        Self::from_unsigned(run!(vabdq_u8(self.unsigned(), other.unsigned())))
+    }
+
+    #[inline(always)]
+    fn limit_size(self, _: Self, limit: Self) -> Self {
+        run!(Bytes16(vminq_s8(vmaxq_s8(self.0, vnegq_s8(limit.0)), limit.0)))
+    }
+
+    #[inline(always)]
     fn is_equal(self, other: Self) -> Self {
-        run!(Bytes16(vreinterpretq_s8_u8(vceqq_s8(self.0, other.0))))
+        Self::from_unsigned(run!(vceqq_s8(self.0, other.0)))
+    }
+
+    #[inline(always)]
+    fn is_at_most(self, limit: Self) -> Self {
+        Self::from_unsigned(run!(vcleq_u8(self.unsigned(), limit.unsigned())))
     }
 
     #[inline(always)]
     fn and(self, mask: Self) -> Self {
         run!(Bytes16(vandq_s8(self.0, mask.0)))
+    }
+
+    #[inline(always)]
+    fn replace(self, mask: Self, other: Self) -> Self {
+        run!(Bytes16(vbslq_s8(mask.unsigned(), other.0, self.0)))
+    }
+
+    #[inline(always)]
+    fn interleave(self, other: Self) -> [Self; 2] {
+        run!([Bytes16(vzip1q_s8(self.0, other.0)), Bytes16(vzip2q_s8(self.0, other.0))])
+    }
+
+    #[inline(always)]
+    fn transpose(mut rows: [Self; 8]) -> [Self; 8] {
+        // Exchanges bytes of neighbors, then pairs of bytes between rows with a distance of two, and
+        // then groups of 4.
+        exchange(&mut rows, 1, |a, b| run!([vtrn1q_s8(a, b), vtrn2q_s8(a, b)]));
+        exchange(&mut rows, 2, |a, b| {
+            run! {
+                let (a, b) = (vreinterpretq_s16_s8(a), vreinterpretq_s16_s8(b));
+                [vtrn1q_s16(a, b), vtrn2q_s16(a, b)].map(|row| vreinterpretq_s8_s16(row))
+            }
+        });
+        exchange(&mut rows, 4, |a, b| {
+            run! {
+                let (a, b) = (vreinterpretq_s32_s8(a), vreinterpretq_s32_s8(b));
+                [vtrn1q_s32(a, b), vtrn2q_s32(a, b)].map(|row| vreinterpretq_s8_s32(row))
+            }
+        });
+        rows
+    }
+
+    #[inline(always)]
+    fn widen(self) -> [Shorts8; 2] {
+        run! {
+            let bytes = self.unsigned();
+            let (first, last) = (vmovl_u8(vget_low_u8(bytes)), vmovl_high_u8(bytes));
+            [Shorts8(vreinterpretq_s16_u16(first)), Shorts8(vreinterpretq_s16_u16(last))]
+        }
+    }
+
+    #[inline(always)]
+    fn narrow([first, last]: [Shorts8; 2]) -> Self {
+        run!(Bytes16(vmovn_high_s16(vmovn_s16(first.0), last.0)))
     }
 
     #[inline(always)]

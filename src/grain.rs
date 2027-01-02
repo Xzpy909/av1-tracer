@@ -546,9 +546,9 @@ fn fill_blocks<S: Simd, const W: usize>(
         }
         if noise.overlap {
             // No more than the first 2 change.
-            let pair = before.pair(four.load_shorts::<_, 4>(values));
-            let sums = four.mix(&[pair], &[weights], (16, 5));
-            noise.range.limit(sums).store::<_, 4>(output);
+            let pairs = before.interleave(four.load_shorts::<_, 4>(values))[0];
+            let sums = pairs.multiply_pairs(weights).offset(16).shift_right(5);
+            noise.range.limit(sums.pack(sums)).store::<_, 4>(output);
             before = four.load_shorts::<_, 4>(&values[W..]);
         }
     }

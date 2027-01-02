@@ -629,7 +629,7 @@ macro_rules! instructions {
         shorts: $load_shorts:ident, $load_rows:ident, $load_parts:ident, $sum_bytes:ident,
         narrow: $shorts_from_ints:ident, $spread:ident, $gather:ident,
         $(special: $look_up:ident,)?
-        repeat_bytes: $repeat_bytes:ident,
+        repeat_bytes: $repeat_bytes:ident, $repeat_in_bytes:ident,
         rows: $bytes:ident, $repeat_byte:ident, $load_bytes:ident,
         bytes: $block:ty, $load_block:ident, $find_closest:ident,
         differences: $add_up_differences:ident, $add_up_four_differences:ident,
@@ -725,6 +725,11 @@ macro_rules! instructions {
             #[inline(always)]
             fn repeat_bytes(self, bytes: u64) -> $shorts {
                 $repeat_bytes(bytes)
+            }
+
+            #[inline(always)]
+            fn repeat_in_bytes(self, bytes: u64) -> $bytes {
+                $repeat_in_bytes(bytes)
             }
 
             #[inline(always)]
@@ -843,7 +848,7 @@ instructions! {
         half: _mm_loadl_epi64, _mm_cvtepi16_epi32, _mm_cvtepu16_epi32, _mm_cvtepi32_ps,
         shorts: load_shorts8, load_rows8, load_parts8, sum_bytes8,
         narrow: shorts8_from_ints, spread8, gather8,
-        repeat_bytes: repeat_bytes8,
+        repeat_bytes: repeat_bytes8, repeat_in_bytes16,
         rows: Bytes16, repeat16, load16,
         bytes: [__m128i; 4], load_block16, find_closest16,
         differences: add_up_differences16, add_up_four_differences16,
@@ -857,7 +862,7 @@ instructions! {
         half: _mm_loadu_si128, _mm256_cvtepi16_epi32, _mm256_cvtepu16_epi32, _mm256_cvtepi32_ps,
         shorts: load_shorts16, load_rows16, load_parts16, sum_bytes16,
         narrow: shorts16_from_ints, spread16, gather16,
-        repeat_bytes: repeat_bytes16,
+        repeat_bytes: repeat_bytes16, repeat_in_bytes32,
         rows: Bytes32, repeat32, load32,
         bytes: [__m256i; 4], load_block32, find_closest32,
         differences: add_up_differences32, add_up_four_differences32,
@@ -872,7 +877,7 @@ instructions! {
         shorts: load_shorts32, load_rows32, load_parts32, sum_bytes32,
         narrow: shorts32_from_ints, spread32, gather32,
         special: look_up32,
-        repeat_bytes: repeat_bytes32,
+        repeat_bytes: repeat_bytes32, repeat_in_bytes64,
         rows: Bytes64, repeat64, load64,
         bytes: [__m256i; 4], load_block32, find_closest32,
         differences: add_up_differences32, add_up_four_differences32,
