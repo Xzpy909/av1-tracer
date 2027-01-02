@@ -5,9 +5,9 @@
 
 use super::kernels::scale;
 use super::numbers::{Full, Small, Spread};
-use super::{large, Input, Kernel, Length, Output, Pass};
+use super::{large, Input, Kernel, Length, Output, Pass, TxType};
 use crate::sample::AnySamples;
-use crate::simd::{dispatch, first, Rows, RowsMut, Simd};
+use crate::simd::{dispatch, Rows, RowsMut, Simd};
 
 dispatch! {
     /// Transforms the rows of a block, and clears the coefficients. The results are stored row after
@@ -20,6 +20,12 @@ dispatch! {
     pub(super) fn transform_columns[const N: usize](
         length: Length<N>, pass: &Pass, input: &[i16], output: &mut Output,
     ) = columns_of_any_width;
+
+    /// Does both for the most common blocks: those with 4x4 or 8x8 samples and no other kernels than
+    /// DCT and ADST. Otherwise, and if a number needs more than 16 bits, this returns false.
+    pub(super) fn transform_square[const N: usize](
+        length: Length<N>, kind: TxType, input: &mut [i32], output: &mut Output,
+    ) -> bool = square_of_any_size;
 
     /// Adds the same number to all samples of a block.
     pub(super) fn add_constant(
@@ -105,8 +111,13 @@ fn rows<V: Small, const N: usize, const L: usize>(
                 *value = value.divide(pass.shift);
             }
         }
-        for (x, values) in values.chunks_exact(L).enumerate() {
-            V::store_columns::<L>(first(values), RowsMut::new((&mut output[x * L..], N), L));
+        for (x, values) in values.chunks_exact_mut(L).enumerate() {
+            let values: &mut [V; L] = values.try_into().expect("there are so many");
+            V::transpose(values);
+            let mut output = RowsMut::<_, L>::new((&mut output[x * L..], N), L);
+            for y in 0..L {
+                values[y].store(output.row(y));
+            }
         }
     }
 }
@@ -187,6 +198,73 @@ fn add_rows<V: Small, const L: usize>(values: &[V], output: &mut Output, (x, y):
             }
         }
     }
+}
+
+#[inline(always)]
+fn square_of_any_size<S: Simd, const N: usize>(
+    simd: S,
+    _: Length<N>,
+    kind: TxType,
+    input: &mut [i32],
+    output: &mut Output,
+) -> bool {
+    match N {
+        _ if S::IS_PORTABLE => false,
+        4 => square::<Spread<_>, N>(simd.four(), kind, input, output),
+        8 if S::IS_TWICE => square::<Full<_>, N>(simd.four(), kind, input, output),
+        8 => square::<Spread<_>, N>(simd.eight(), kind, input, output),
+        _ => false,
+    }
+}
+
+/// Transforms a block with as many rows and columns as there are numbers in a vector. They stay in
+/// registers, because all steps are known.
+#[inline(always)]
+fn square<V: Small, const N: usize>(
+    simd: V::Simd,
+    kind: TxType,
+    input: &mut [i32],
+    output: &mut Output,
+) -> bool {
+    let (columns, rows) = kind.kernels();
+    let is_common = |kernel| matches!(kernel, Kernel::Dct | Kernel::Adst);
+    if !is_common(columns) || !is_common(rows) {
+        return false;
+    }
+    let zero = V::repeat(simd, 0);
+    let (mut values, mut sum) = ([zero; N], zero);
+    let mut input = RowsMut::<_, N>::new((input, N), N);
+    for x in 0..N {
+        values[x] = V::load_ints(simd, input.row(x));
+    }
+    if output.max > 255 {
+        for x in 0..N {
+            sum = sum.add_absolute(values[x]);
+        }
+        if !sum.is_below(rows.limit(N)) {
+            return false;
+        }
+    }
+    for x in 0..N {
+        V::clear(simd, input.row(x));
+    }
+    for is_second in [false, true] {
+        if [rows, columns][usize::from(is_second)] == Kernel::Dct {
+            Kernel::Dct.apply::<V, N>(1, &mut values, zero, 16);
+        } else {
+            Kernel::Adst.apply::<V, N>(1, &mut values, zero, 16);
+        }
+        if is_second || N == 8 {
+            for value in &mut values {
+                *value = value.divide(if is_second { 4 } else { 1 });
+            }
+        }
+        if !is_second {
+            V::transpose(&mut values);
+        }
+    }
+    add_rows::<V, N>(&values, output, (0, 0));
+    true
 }
 
 #[inline(always)]

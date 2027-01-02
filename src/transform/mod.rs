@@ -188,6 +188,15 @@ impl Transform {
             small::add_constant(value as i16, height, &mut output);
             return;
         }
+        if range == 16 && width == height && width <= 8 {
+            let is_done = match width {
+                4 => small::transform_square(Length::<4>, self.kind, values, &mut output),
+                _ => small::transform_square(Length::<8>, self.kind, values, &mut output),
+            };
+            if is_done {
+                return;
+            }
+        }
         let [rows, columns] = self.passes();
         let mut input = self.input(values, &columns);
         if range == 16 && has_vectors() {
