@@ -457,7 +457,8 @@ impl<'m, 'a> MainImage<'m, 'a> {
         let color = color.unwrap_or(frame.color());
         let transforms: Vec<_> = self.transforms().filter(|_| options.apply_transforms).collect();
         let premultiplied_alpha = self.is_premultiplied();
-        let settings = Settings { color, icc_profile, transforms, premultiplied_alpha };
+        let threads = options.threads;
+        let settings = Settings { color, icc_profile, transforms, premultiplied_alpha, threads };
         if let Some(direct) = direct.get() {
             return direct.finish(&frame, settings);
         }
@@ -676,6 +677,7 @@ struct Settings<'a> {
     icc_profile: Option<Vec<u8>>,
     transforms: Vec<&'a Transform>,
     premultiplied_alpha: bool,
+    threads: usize,
 }
 
 /// An image that is made while its frame is drawn.
@@ -786,15 +788,13 @@ fn check_transforms(transforms: &[&Transform]) -> Result<()> {
 
 /// Turns and crops the finished pixels.
 fn finish_raster<T: Sample>(
-    mut raster: Raster<T>,
+    raster: Raster<T>,
     settings: Settings,
     bit_depth: u8,
     wrap: fn(Vec<T>) -> Pixels,
 ) -> Result<Image> {
-    let Settings { color, icc_profile, transforms, premultiplied_alpha } = settings;
-    for transform in transforms {
-        raster = raster.apply(transform)?;
-    }
+    let Settings { color, icc_profile, transforms, premultiplied_alpha, threads } = settings;
+    let raster = raster.apply(&transforms, threads)?;
     Ok(Image {
         width: raster.width as u32,
         height: raster.height as u32,

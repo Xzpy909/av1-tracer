@@ -289,6 +289,7 @@ impl<'m, 'a> MainImage<'m, 'a> {
             icc_profile: icc_profile.or_else(|| first.icc_profile.clone()),
             transforms,
             premultiplied_alpha,
+            threads: options.threads,
         };
         let raster = canvas.finish(is_gray, has_alpha);
         finish_raster(raster, settings, first.bit_depth as u8, wrap)

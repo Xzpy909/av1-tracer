@@ -149,9 +149,8 @@ fn turn(image: Image, orientation: u8, options: &Options) -> Result<Image> {
         samples,
     };
     if options.apply_transforms {
-        for transform in transforms {
-            raster = raster.apply(transform)?;
-        }
+        let transforms: Vec<_> = transforms.iter().collect();
+        raster = raster.apply(&transforms, options.threads)?;
     }
     let (width, height) = (raster.width as u32, raster.height as u32);
     Ok(Image { width, height, pixels: Pixels::U8(raster.samples), ..image })
