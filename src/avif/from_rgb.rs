@@ -309,6 +309,7 @@ mod tests {
     use crate::avif::color::to_rgb;
     use crate::avif::raster::Raster;
     use crate::avif::{Pixels, Upsampling};
+    use crate::canvas::SharedSamples;
     use crate::encode::tests::Random;
     use crate::frame::Frame;
     use crate::simd::with_all_vectors;
@@ -447,7 +448,8 @@ mod tests {
                 upsampling: Upsampling::Nearest,
                 threads: 1,
             };
-            let raster: Raster<u8> = to_rgb(&frame, None, &format.color, &output).unwrap();
+            let raster: Raster<u8> =
+                to_rgb(&frame, None, &format.color, &output, SharedSamples::new).unwrap();
             assert!(raster.samples == samples, "matrix {matrix}");
         }
     }

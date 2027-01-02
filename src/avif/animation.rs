@@ -7,6 +7,7 @@ use crate::decoder::Decoder;
 use crate::error::{DecodeError, Result};
 use crate::frame::Frame;
 use crate::header::ColorInfo;
+use crate::pool::SampleBuffers;
 use std::time::Duration;
 
 /// An animated image. Many files hold a still image too, which [`decode`](super::decode) gives.
@@ -170,7 +171,8 @@ impl Frames<'_> {
             premultiplied_alpha: alpha.as_ref().is_some_and(|alpha| track.is_multiplied_by(alpha)),
             threads: options.threads,
         };
-        let image = finish(&frame, opacity.as_ref(), settings, options)?;
+        let memory = SampleBuffers::default();
+        let image = finish(&frame, opacity.as_ref(), settings, options, &memory)?;
         Ok(AnimationFrame { image, duration: track.packets[index].duration })
     }
 }

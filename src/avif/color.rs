@@ -5,7 +5,7 @@ mod rows;
 
 use super::raster::Raster;
 use super::{Format, Upsampling};
-use crate::canvas::Canvas;
+use crate::canvas::{Canvas, SharedSamples};
 use crate::error::{DecodeError, Result};
 use crate::frame::{Frame, Picture, Plane};
 use crate::header::{ChromaLayout, ChromaPosition, ColorInfo};
@@ -217,12 +217,14 @@ impl<'a> Alpha<'a> {
 const SMALL_IMAGE: usize = 1 << 18;
 
 /// Makes an image with the colors of a frame: one channel for gray, or red, green and blue. The
-/// transparency follows if there is some. The format can also ask for all four channels.
+/// transparency follows if there is some. The format can also ask for all four channels. `memory` gives
+/// room for so many samples.
 pub(super) fn to_rgb<T: Sample>(
     frame: &Frame,
     alpha: Option<Alpha>,
     color: &ColorInfo,
     format: &Format,
+    memory: impl FnOnce(usize) -> SharedSamples<T>,
 ) -> Result<Raster<T>> {
     /// So many rows are a piece of work.
     const ROWS: usize = 64;
@@ -230,7 +232,8 @@ pub(super) fn to_rgb<T: Sample>(
     let (width, height) = (converter.width, converter.height);
     let channels = converter.channels(alpha.is_some());
     let parts = (0..height).step_by(ROWS).map(|start| start..(start + ROWS).min(height));
-    let samples = Canvas::with_one_plane(width * channels, parts.collect());
+    let parts = parts.collect();
+    let samples = Canvas::with_one_plane(width * channels, parts, memory);
 
     let planes: Vec<Plane> = frame.planes().collect();
     let has_bytes = planes.iter().all(Plane::has_bytes);
@@ -431,7 +434,7 @@ mod tests {
         let color = color(matrix, full_range);
         let planes = samples.map(|sample| vec![vec![sample]]);
         let frame = frame(ChromaLayout::Yuv444, 8, color, &planes);
-        let raster: Raster<u8> = to_rgb(&frame, None, &color, &FORMAT).unwrap();
+        let raster: Raster<u8> = to_rgb(&frame, None, &color, &FORMAT, SharedSamples::new).unwrap();
         raster.samples.try_into().unwrap()
     }
 
@@ -467,7 +470,8 @@ mod tests {
             let color = color(16, true);
             assert_eq!(rgb_depth(ChromaLayout::Yuv444, 10, &color), 8);
             let frame = frame(ChromaLayout::Yuv444, 10, color, &planes);
-            let raster: Raster<u8> = to_rgb(&frame, None, &color, &FORMAT).unwrap();
+            let raster: Raster<u8> =
+                to_rgb(&frame, None, &color, &FORMAT, SharedSamples::new).unwrap();
             assert_eq!(raster.samples, rgb.map(|sample| sample as u8));
         }
     }
@@ -588,10 +592,13 @@ mod tests {
                 for frame in &frames {
                     let name = format!("{width}x{height}, {layout:?}, {bit_depth}, {color:?}");
                     let samples: Vec<u16> = if output_depth == 8 {
-                        let raster = to_rgb::<u8>(frame, None, &color, &format).unwrap();
+                        let raster =
+                            to_rgb::<u8>(frame, None, &color, &format, SharedSamples::new).unwrap();
                         raster.samples.into_iter().map(u16::from).collect()
                     } else {
-                        to_rgb::<u16>(frame, None, &color, &format).unwrap().samples
+                        to_rgb::<u16>(frame, None, &color, &format, SharedSamples::new)
+                            .unwrap()
+                            .samples
                     };
                     assert!(samples == expected, "{name}, {format:?}");
                 }
@@ -622,7 +629,8 @@ mod tests {
         let to_rgb = |frame: &Frame, has_alpha: bool, rgba| {
             let alpha = has_alpha.then(|| Alpha::new(&small).unwrap());
             let format = Format { rgba, ..FORMAT };
-            let raster = to_rgb::<u8>(frame, alpha, &frame.color(), &format).unwrap();
+            let raster =
+                to_rgb::<u8>(frame, alpha, &frame.color(), &format, SharedSamples::new).unwrap();
             (raster.channels, raster.samples)
         };
         let frames = [[1, 4], [2, 5], [3, 6]].map(|samples| vec![samples.to_vec()]);
