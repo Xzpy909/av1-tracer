@@ -1,16 +1,16 @@
 //! Reading transform coefficients.
 
+use super::levels::{places_for, read_above, LevelReader, Levels, ABOVE, STRIDE};
 use super::plan::Coefficient;
 use super::scaling::{Factors, Scaling};
 use super::{set_few, Block, Tile};
 use crate::block::{flag, mode, BlockSize, TxSize};
-use crate::cdf::CoeffCdfs;
 use crate::simd::{dispatch, Simd};
-use crate::symbol::{Four, SymbolDecoder};
+use crate::symbol::{Bits, SymbolDecoder};
 use crate::transform::TxType;
 
 /// How the coefficients of a block depend on each other.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Class {
     /// Transformed in both directions, or in none.
     Both,
@@ -154,180 +154,7 @@ pub(crate) const fn scan<const N: usize>(width: usize, height: usize, shape: i32
     order
 }
 
-/// The same for reading the levels, where the position is the one in [`Levels`]:
-///
-/// - Bits 0 to 10 are the position.
-/// - Bits 11 to 15 are added to the context for the base level.
-const fn places<const N: usize>(width: usize, height: usize, shape: i32) -> [u16; N] {
-    let mut order: [u16; N] = scan(width, height, shape);
-    let mut i = 0;
-    while i < N {
-        let entry = order[i] as usize;
-        let position = entry % 1024;
-        let place = position / height * STRIDE + position % height;
-        order[i] = (place | ((entry >> 10) % 32) << 11) as u16;
-        i += 1;
-    }
-    order
-}
-
-static PLACES_4X4: [u16; 16] = places(4, 4, 0);
-static PLACES_4X8: [u16; 32] = places(4, 8, -1);
-static PLACES_8X4: [u16; 32] = places(8, 4, 1);
-static PLACES_8X8: [u16; 64] = places(8, 8, 0);
-static PLACES_4X16: [u16; 64] = places(4, 16, -1);
-static PLACES_16X4: [u16; 64] = places(16, 4, 1);
-static PLACES_8X16: [u16; 128] = places(8, 16, -1);
-static PLACES_16X8: [u16; 128] = places(16, 8, 1);
-static PLACES_16X16: [u16; 256] = places(16, 16, 0);
-static PLACES_8X32: [u16; 256] = places(8, 32, -1);
-static PLACES_32X8: [u16; 256] = places(32, 8, 1);
-static PLACES_16X32: [u16; 512] = places(16, 32, -1);
-static PLACES_32X16: [u16; 512] = places(32, 16, 1);
-static PLACES_32X32: [u16; 1024] = places(32, 32, 0);
-static PLACES_32X64: [u16; 1024] = places(32, 32, -1);
-static PLACES_64X32: [u16; 1024] = places(32, 32, 1);
-
-fn places_for(size: TxSize) -> &'static [u16] {
-    match size {
-        TxSize::T4x4 => &PLACES_4X4,
-        TxSize::T4x8 => &PLACES_4X8,
-        TxSize::T8x4 => &PLACES_8X4,
-        TxSize::T8x8 => &PLACES_8X8,
-        TxSize::T4x16 => &PLACES_4X16,
-        TxSize::T16x4 => &PLACES_16X4,
-        TxSize::T8x16 => &PLACES_8X16,
-        TxSize::T16x8 => &PLACES_16X8,
-        TxSize::T16x16 => &PLACES_16X16,
-        TxSize::T8x32 => &PLACES_8X32,
-        TxSize::T32x8 => &PLACES_32X8,
-        TxSize::T16x32 | TxSize::T16x64 => &PLACES_16X32,
-        TxSize::T32x16 | TxSize::T64x16 => &PLACES_32X16,
-        TxSize::T32x32 | TxSize::T64x64 => &PLACES_32X32,
-        TxSize::T32x64 => &PLACES_32X64,
-        TxSize::T64x32 => &PLACES_64X32,
-    }
-}
-
-/// Columns are this far apart in [`Levels`]. This is more than needed, but a power of two makes it
-/// easy to tell the column and the row of a position.
-pub(super) const STRIDE: usize = 64;
-
-/// Room for the levels of 32x32 coefficients, with a border so that neighbors can be looked up
-/// without checks.
-pub(super) struct Levels {
-    /// The lower byte of an entry is the level, up to 15. The upper byte is the level up to 3.
-    levels: [u16; 36 * STRIDE],
-    /// The positions of those that are not zero, beginning with the last one.
-    found: [u16; 1024],
-    /// The same levels with their signs, see [`Scaling::pack`], but beginning with the first one.
-    signed: [u32; 1024],
-    /// The factors for their steps.
-    factors: [u8; 1024],
-}
-
-impl Default for Levels {
-    fn default() -> Self {
-        Levels { levels: [0; 36 * STRIDE], found: [0; 1024], signed: [0; 1024], factors: [0; 1024] }
-    }
-}
-
-impl Levels {
-    /// Adds up the levels of the neighbors that select probabilities, at a position below 2048.
-    /// The lower byte of the first sum is for the part of a level above 3. The upper byte of the
-    /// second sum is for the part up to 3.
-    #[inline(always)]
-    fn around(&self, place: usize, class: Class) -> (u16, u16) {
-        let get = |down: usize, right: usize| self.levels[place % 2048 + right * STRIDE + down];
-        let near = get(0, 1) + get(1, 0);
-        let (near, far) = match class {
-            Class::Both => (near + get(1, 1), get(0, 2) + get(2, 0)),
-            Class::Rows => (near + get(0, 2), get(0, 3) + get(0, 4)),
-            Class::Columns => (near + get(2, 0), get(3, 0) + get(4, 0)),
-        };
-        (near, near + far)
-    }
-}
-
-/// The probabilities of the levels of a transform. The first 42 rows are for the part of a level up
-/// to 3, and the next 21 for the part above it.
-type LevelRows = [Four; 64];
-
-/// Where the rows for the part of a level above 3 start.
-const ABOVE: usize = 42;
-
-/// The probabilities of all levels, by the size of the transform and for luma and chroma. Those for
-/// the part above 3 are the same for the two largest sizes. They are in the place for the size
-/// that was used last.
-pub(super) struct AllLevelRows {
-    rows: [[LevelRows; 2]; 5],
-    /// For luma and chroma, which of the two sizes has them.
-    last: [usize; 2],
-}
-
-impl AllLevelRows {
-    pub fn new(cdfs: &CoeffCdfs) -> Self {
-        let mut rows = [[[Four::default(); 64]; 2]; 5];
-        for (size, rows) in rows.iter_mut().enumerate() {
-            for (plane, rows) in rows.iter_mut().enumerate() {
-                let (base, above) = rows.split_at_mut(ABOVE);
-                let from = &cdfs.coeff_base[size][plane];
-                base.iter_mut().zip(from).for_each(|(row, from)| *row = Four::new(from));
-                let from = &cdfs.coeff_br[size.min(3)][plane];
-                above.iter_mut().zip(from).for_each(|(row, from)| *row = Four::new(from));
-            }
-        }
-        AllLevelRows { rows, last: [3; 2] }
-    }
-
-    /// Copies the probabilities to where the others are.
-    pub fn store(&mut self, cdfs: &mut CoeffCdfs) {
-        for plane in 0..2 {
-            self.get(3, plane);
-        }
-        for (size, rows) in self.rows.iter().enumerate() {
-            for (plane, rows) in rows.iter().enumerate() {
-                let (base, above) = rows.split_at(ABOVE);
-                let to = &mut cdfs.coeff_base[size][plane];
-                to.iter_mut().zip(base).for_each(|(to, row)| *to = row.row());
-                let to = &mut cdfs.coeff_br[size][plane];
-                to.iter_mut().zip(above).for_each(|(to, row)| *to = row.row());
-            }
-        }
-    }
-
-    #[inline(always)]
-    fn get(&mut self, size: usize, plane: usize) -> &mut LevelRows {
-        if size >= 3 && size != self.last[plane] {
-            let (all, last) = self.rows.split_at_mut(4);
-            let (a, b) = (&mut all[3][plane][ABOVE..], &mut last[0][plane][ABOVE..]);
-            let (from, to) = if size == 3 { (b, a) } else { (a, b) };
-            to.copy_from_slice(from);
-            self.last[plane] = size;
-        }
-        &mut self.rows[size][plane]
-    }
-}
-
-/// What has to be known to read the levels of a block.
-struct LevelReader<'a, 'b> {
-    symbols: SymbolDecoder<'b>,
-    rows: &'a mut LevelRows,
-    levels: &'a mut Levels,
-    /// How many levels were found that are not zero.
-    count: usize,
-}
-
 dispatch! {
-    /// Reads the levels of all coefficients before the last one. `places` are the positions of
-    /// these coefficients for transforms in both directions. For others only their number is used.
-    fn read_levels(
-        reader: &mut LevelReader,
-        class: Class,
-        places: &[u16],
-        size: (usize, usize),
-    ) = read_levels_with;
-
     /// Reads the signs of all levels that are not zero, but only those of the first `count` that were
     /// found, and the rest of very large levels. Adds the coefficients to `output`, and returns the
     /// sum of the levels.
@@ -341,39 +168,6 @@ dispatch! {
 }
 
 #[inline(always)]
-fn read_levels_with<S: Simd>(
-    _: S,
-    reader: &mut LevelReader,
-    class: Class,
-    places: &[u16],
-    (width_log2, height_log2): (usize, usize),
-) {
-    match class {
-        Class::Both => reader.read(
-            Class::Both,
-            places[1..]
-                .iter()
-                .rev()
-                .map(|&place| (usize::from(place) % 2048, usize::from(place >> 11))),
-        ),
-        Class::Rows => reader.read(
-            Class::Rows,
-            (1..places.len()).rev().map(|i| {
-                let (x, y) = (i >> height_log2, i & ((1 << height_log2) - 1));
-                (x * STRIDE + y, 26 + 5 * x.min(2))
-            }),
-        ),
-        Class::Columns => reader.read(
-            Class::Columns,
-            (1..places.len()).rev().map(|i| {
-                let (x, y) = (i & ((1 << width_log2) - 1), i >> width_log2);
-                (x * STRIDE + y, 26 + 5 * y.min(2))
-            }),
-        ),
-    }
-}
-
-#[inline(always)]
 fn read_signs_with<S: Simd>(
     _: S,
     symbols: &mut SymbolDecoder,
@@ -384,6 +178,7 @@ fn read_signs_with<S: Simd>(
 ) -> u32 {
     // The compiler keeps this copy in registers.
     let mut reader = symbols.clone();
+    let mut bits = Bits::NONE;
     let Levels { levels, found, signed, factors } = levels;
     let mut total = 0;
     let places = found[..count].iter().rev();
@@ -391,12 +186,14 @@ fn read_signs_with<S: Simd>(
         let place = usize::from(place) % 2048;
         let level = u32::from(levels[place] & 15);
         levels[place] = 0;
-        let is_negative = reader.bit();
-        let level = if level < 15 { level } else { read_large_level(&mut reader) };
+        let is_negative = bits.bit(&mut reader);
+        let level =
+            if level < 15 { level } else { bits.golomb(&mut reader).wrapping_add(15) & 0xFFFFF };
         total += level;
         *signed = Scaling::pack(level, is_negative, place);
         *factor = scaling.factors[place];
     }
+    bits.finish(&mut reader);
     *symbols = reader;
     let length = output.len() + count;
     // Whole vectors are faster than a copy of the right length. What is too much is removed after it.
@@ -421,73 +218,6 @@ fn read_large_level(symbols: &mut SymbolDecoder) -> u32 {
     let level = copy.golomb().wrapping_add(15) & 0xFFFFF;
     *symbols = copy;
     level
-}
-
-impl LevelReader<'_, '_> {
-    /// Reads the levels of all coefficients before the last one, from the end to the start.
-    /// `places` are all positions but the first, and what they add to the context for the part of
-    /// the level up to 3.
-    #[inline(always)]
-    fn read(&mut self, class: Class, places: impl Iterator<Item = (usize, usize)>) {
-        // The compiler keeps this copy in registers.
-        let mut copy = LevelReader {
-            symbols: self.symbols.clone(),
-            rows: self.rows,
-            levels: self.levels,
-            count: self.count,
-        };
-        for (place, offset) in places {
-            copy.read_level(class, place, Some(offset));
-        }
-        copy.read_level(class, 0, None);
-        (self.symbols, self.count) = (copy.symbols, copy.count);
-    }
-
-    /// Reads the level at a position. Only the first one has no offset.
-    #[inline(always)]
-    fn read_level(&mut self, class: Class, place: usize, offset: Option<usize>) {
-        let (near, all) = self.levels.around(place, class);
-        let context = usize::from((all + 256) >> 9).min(4);
-        let context = match (offset, class) {
-            (Some(offset), _) => context + offset,
-            (None, Class::Both) => 0,
-            (None, _) => context + 26,
-        };
-        let level = match self.symbols.of_four::<true>(&mut self.rows[context % 64]) {
-            Some(symbol) => ((0x101_u64 << 20 | 0x202 << 40) >> symbol) as u16,
-            None => {
-                let is_near = match class {
-                    Class::Both => place & !(STRIDE + 1) == 0,
-                    Class::Rows => place < STRIDE,
-                    Class::Columns => place % STRIDE == 0,
-                };
-                let offset = match (offset, is_near) {
-                    (None, _) => 0,
-                    (_, true) => 7,
-                    (_, false) => 14,
-                };
-                let context = usize::from(((near & 255) + 1) >> 1).min(6) + offset;
-                0x303 + read_range(&mut self.symbols, &mut self.rows[ABOVE + context])
-            }
-        };
-        self.levels.levels[place] = level;
-        // If the level is zero, the next one replaces it, which is faster than an `if`.
-        self.levels.found[self.count % 1024] = place as u16;
-        self.count += usize::from(level > 0);
-    }
-}
-
-/// Reads by how much a level is above 3, up to 12.
-#[inline(always)]
-fn read_range(symbols: &mut SymbolDecoder, row: &mut Four) -> u16 {
-    let mut total = 0;
-    for _ in 0..4 {
-        match symbols.of_four::<false>(row) {
-            Some(symbol) => return total + (symbol >> 4) as u16,
-            None => total += 3,
-        }
-    }
-    total
 }
 
 /// What a transform with coefficients leaves behind for the next ones: 1, plus 4 if the sum of its
@@ -567,16 +297,13 @@ impl Tile<'_> {
         let places = places_for(size);
         let area = 1 << (width_log2 + height_log2);
         let (x, y) = match class {
-            Class::Both => {
-                let place = usize::from(places[last]) % 2048;
-                (place / STRIDE, place % STRIDE)
-            }
+            Class::Both => places[last].split(),
             Class::Rows => (last >> height_log2, last & ((1 << height_log2) - 1)),
             Class::Columns => (last & ((1 << width_log2) - 1), last >> width_log2),
         };
         let coeffs = &mut self.cdfs.coeffs;
         let mut reader = LevelReader {
-            symbols: self.symbols.clone(),
+            symbols: &mut self.symbols,
             rows: self.level_rows.get(size_context, is_chroma),
             levels: &mut self.levels,
             count: 1,
@@ -600,15 +327,15 @@ impl Tile<'_> {
                 (_, true) => 7,
                 (_, false) => 14,
             };
-            level += read_range(&mut reader.symbols, &mut reader.rows[ABOVE + context]);
+            level += read_above(reader.symbols, &mut reader.rows[ABOVE + context]);
         }
         let place = x * STRIDE + y;
         reader.levels.levels[place] = level;
         reader.levels.found[0] = place as u16;
         if last > 0 {
-            read_levels(&mut reader, class, &places[..last], (width_log2, height_log2));
+            reader.read(class, &places[..last], (width_log2, height_log2));
         }
-        let LevelReader { mut symbols, count: found, .. } = reader;
+        let found = reader.count;
 
         let (columns, rows) = match class {
             Class::Both => ((x + y + 1).min(1 << width_log2), (x + y + 1).min(1 << height_log2)),
@@ -631,11 +358,11 @@ impl Tile<'_> {
         if self.levels.found[found - 1] == 0 {
             count_after -= 1;
             let context = sign_context(above, left);
-            let is_negative = symbols.flag(&mut coeffs.dc_sign[is_chroma][context]);
+            let is_negative = self.symbols.flag(&mut coeffs.dc_sign[is_chroma][context]);
             first = if is_negative { -1 } else { 1 };
             total = u32::from(std::mem::take(&mut self.levels.levels[0]) & 15);
             if total == 15 {
-                total = read_large_level(&mut symbols);
+                total = read_large_level(&mut self.symbols);
             }
             let signed = Scaling::pack(total, is_negative, 0);
             let coefficient = scaling.coefficient(signed, scaling.steps[0], scaling.factors[0]);
@@ -643,9 +370,9 @@ impl Tile<'_> {
         }
         if count_after > 0 {
             let output = &mut self.plan.coefficients;
-            total += read_signs(&mut symbols, &mut self.levels, count_after, &scaling, output);
+            let symbols = &mut self.symbols;
+            total += read_signs(symbols, &mut self.levels, count_after, &scaling, output);
         }
-        self.symbols = symbols;
         self.set_coefficient_contexts(plane, (row, column), size, edge_value(total, first));
         Some(Coded { kind, columns, rows, count: found })
     }

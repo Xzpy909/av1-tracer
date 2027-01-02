@@ -219,4 +219,25 @@ mod tests {
         assert_eq!(others.coeffs.coeff_br, cdfs.coeffs.coeff_br);
         assert_eq!(others.modes.skip, cdfs.modes.skip);
     }
+
+    /// Symbols with four values need this, see [`Four`](crate::symbol::Four).
+    #[test]
+    fn parts_are_neither_0_nor_everything() {
+        for base_index in [0, 50, 100, 255] {
+            let mut count = 0;
+            let mut check = |row: &[u16]| {
+                assert!(row[..3].iter().all(|part| (1..1 << 15).contains(part)), "{row:?}");
+                count += 1;
+            };
+            let mut cdfs = Cdfs::new(base_index);
+            let palettes = [&cdfs.modes.palette_y_color, &cdfs.modes.palette_uv_color];
+            palettes.iter().flat_map(|rows| &rows[2]).for_each(|row| check(row));
+            cdfs.for_each(|row| {
+                if row.len() == 5 {
+                    check(row);
+                }
+            });
+            assert!(count > 600, "{count}");
+        }
+    }
 }

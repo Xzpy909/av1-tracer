@@ -9,6 +9,7 @@ pub(crate) mod candidates;
 pub(crate) mod coefficients;
 mod copies;
 mod inter_modes;
+mod levels;
 pub(crate) mod modes;
 pub(crate) mod neighbors;
 pub(crate) mod palette;
@@ -28,8 +29,8 @@ use crate::symbol::SymbolDecoder;
 use crate::transform::TxType;
 pub(crate) use candidates::WarpSamples;
 use candidates::{Located, Surroundings};
-use coefficients::{AllLevelRows, Levels};
 pub(crate) use inter_modes::{Compound, InterIntra, MotionMode};
+use levels::{AllLevelRows, Levels};
 use neighbors::Neighbors;
 use palette::Palettes;
 pub(crate) use plan::{

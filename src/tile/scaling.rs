@@ -1,6 +1,6 @@
 //! Turning the levels of a transform into coefficients.
 
-use super::coefficients::STRIDE;
+use super::levels::STRIDE;
 use super::plan::Coefficient;
 use crate::block::TxSize;
 use crate::tables::qmatrix;
@@ -33,7 +33,7 @@ impl<'a> Scaling<'a> {
     }
 
     /// Puts a level in a single number with its sign and its position, which is the one in
-    /// [`Levels`](super::coefficients::Levels).
+    /// [`Levels`](super::levels::Levels).
     #[inline(always)]
     pub fn pack(level: u32, is_negative: bool, place: usize) -> u32 {
         level << Self::LEVEL | u32::from(is_negative) << 11 | place as u32
