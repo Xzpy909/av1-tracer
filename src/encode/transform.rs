@@ -914,15 +914,9 @@ mod tests {
                     *value = (*result / (1 << shift) as f32).round() as i32;
                 }
                 let mut output = vec![512u16; width * height];
-                let transform = Transform {
-                    size,
-                    kind,
-                    lossless: false,
-                    columns: width.min(32),
-                    rows: height.min(32),
-                    bit_depth: 10,
-                };
-                transform.add(&mut coefficients, &mut output, width);
+                let (columns, rows) = (width.min(32) as u8, height.min(32) as u8);
+                let transform = Transform { size, kind, columns, rows };
+                transform.add(&mut coefficients, &mut output, width, 10);
                 for (sample, difference) in output.into_iter().zip(differences) {
                     let error = i32::from(sample) - 512 - i32::from(difference);
                     assert!(error.abs() <= 1, "{size:?} {kind:?}: {sample} for {difference}");

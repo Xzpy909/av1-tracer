@@ -2,19 +2,18 @@
 
 use super::inter::{Predictions, Sources};
 use super::Drawing;
-use crate::block::{flag, mode, TxSize};
+use crate::block::flag;
 use crate::filter::cdef::Region;
 use crate::filter::deblock::Edges;
 use crate::grid::Grid;
-use crate::predict::cfl::{luma_end, LumaChanges};
-use crate::predict::direct::{self, Way};
+use crate::predict::cfl::LumaChanges;
+use crate::predict::direct::Lines;
 use crate::predict::inter::Source;
-use crate::predict::intra::{predict_directly, EdgeFilter, IntraMode, IntraPredictor};
+use crate::predict::intra::IntraPredictor;
 use crate::predict::known::KnownParts;
-use crate::sample::{AnySamples, Sample};
-use crate::simd::has_vectors;
-use crate::tile::{palette_areas, Plan, PlannedBlock, PlannedTransform};
-use crate::transform::{Coefficients, Transform};
+use crate::sample::Sample;
+use crate::tile::{palette_areas, Coefficient, Plan, PlannedBlock, PlannedTransform};
+use crate::transform::{add_lossless, Coefficients};
 use std::ops::Range;
 
 /// Makes the samples of a row of superblocks, before the filters.
@@ -28,33 +27,33 @@ pub(super) struct Painter<'a, T> {
     pub planes: &'a mut [Grid<T>],
     pub predictions: &'a mut Option<Box<Predictions<T>>>,
     pub sources: Sources<'a, T>,
-    coefficients: &'a mut Coefficients,
+    pub(super) coefficients: &'a mut Coefficients,
     /// What the filters need to know about the blocks.
     edges: &'a mut Edges,
     region: &'a mut Region,
     /// Where the current tile is.
     rows: Range<usize>,
     columns: Range<usize>,
-    known: KnownParts,
+    pub(super) known: KnownParts,
     /// How much of the line above the row is there.
-    known_above: usize,
+    pub(super) known_above: usize,
     /// The samples around the last transform.
-    predictor: IntraPredictor,
+    pub(super) predictor: IntraPredictor,
     /// Memory for predicting straight from the picture.
-    lines: direct::Lines,
+    pub(super) lines: Lines,
     /// What a color plane gets from luma, which is the same for both of them.
-    luma_changes: LumaChanges,
+    pub(super) luma_changes: LumaChanges,
 }
 
 /// The palettes of a block: the colors of each plane, and the color of each sample.
-struct Palettes<'a> {
-    colors: &'a [[u16; 8]; 3],
+pub(super) struct Palettes<'a> {
+    pub colors: &'a [[u16; 8]; 3],
     /// For luma and for both color planes.
-    indices: [&'a [u8]; 2],
+    pub indices: [&'a [u8]; 2],
 }
 
 /// Takes the first items from a list.
-fn take<'a, T>(list: &mut &'a [T], count: usize) -> &'a [T] {
+pub(super) fn take<'a, T>(list: &mut &'a [T], count: usize) -> &'a [T] {
     let (first, rest) = list.split_at(count);
     *list = rest;
     first
@@ -86,7 +85,7 @@ impl<'a, T: Sample> Painter<'a, T> {
             known: KnownParts::new(drawing.shifts(1), &drawing.header.size),
             known_above: 0,
             predictor: IntraPredictor::new(2, 2, 8),
-            lines: direct::Lines::default(),
+            lines: Lines::default(),
             luma_changes: LumaChanges::default(),
         }
     }
@@ -159,34 +158,28 @@ impl<'a, T: Sample> Painter<'a, T> {
                 let indices = areas.map(|(width, height)| take(&mut color_indices, width * height));
                 palettes = Some(Palettes { colors: &take(&mut colors, 1)[0], indices });
             }
-            for transform in take(&mut transforms, usize::from(block.transforms)) {
-                let (plane, size) = (usize::from(transform.plane), transform.size);
-                let place = (usize::from(transform.row), usize::from(transform.column));
-                // The transform reads several of these at once, which has to wait for writing them. So
-                // something else comes between.
-                for coefficient in take(&mut coefficients, usize::from(transform.count)) {
-                    self.coefficients.set::<T>(coefficient.position(), coefficient.value());
-                }
-                if !is_inter {
-                    self.predict_transform(block, plane, place, size, palettes.as_ref());
-                    self.known.mark(plane, place, (size.width4(), size.height4()));
-                }
-                if transform.count > 0 {
-                    self.add_transform(block, transform);
-                }
+            let transforms = take(&mut transforms, usize::from(block.transforms));
+            if !is_inter {
+                self.draw_intra(block, transforms, &mut coefficients, palettes.as_ref());
+                continue;
+            }
+            for planned in transforms {
+                self.take_coefficients(&mut coefficients, planned);
+                self.add_transform(block, planned);
             }
         }
         self.finish_superblock(size);
     }
 
-    /// Allows predicting others from all planes of a block.
+    /// Allows predicting others from all planes of a block. The color planes have the same size, so one
+    /// of them is enough.
     fn mark_known(&mut self, block: &PlannedBlock) {
         let (row, column) = block.place();
-        for plane in 0..if block.has_chroma { 3 } else { 1 } {
-            let (shift_x, shift_y) = self.drawing.shifts(plane);
-            let size = if plane > 0 { block.uv_size } else { block.info.size };
+        for kind in 0..if block.has_chroma { 2 } else { 1 } {
+            let (shift_x, shift_y) = self.drawing.shifts(kind);
+            let size = [block.info.size, block.uv_size][kind];
             let place = (row >> shift_y, column >> shift_x);
-            self.known.mark(plane, place, (size.width4(), size.height4()));
+            self.known.mark(kind, place, (size.width4(), size.height4()));
         }
     }
 
@@ -195,192 +188,32 @@ impl<'a, T: Sample> Painter<'a, T> {
         self.drawing.hand_over_line(self.index, self.planes, self.known.superblock.1 + size);
     }
 
-    /// Predicts the area of a transform. The position is in units of 4 samples of the plane.
-    fn predict_transform(
+    /// Takes the coefficients of a transform from the plan. The transform reads several of them at once,
+    /// which has to wait for writing them. So it is best if something else comes between.
+    #[inline(always)]
+    pub(super) fn take_coefficients(
         &mut self,
-        block: &PlannedBlock,
-        plane: usize,
-        place: (usize, usize),
-        size: TxSize,
-        palettes: Option<&Palettes>,
+        coefficients: &mut &[Coefficient],
+        planned: &PlannedTransform,
     ) {
-        let kind = plane.min(1);
-        match palettes {
-            Some(palettes) if block.info.palette_sizes()[kind] > 0 => {
-                self.predict_from_palette(block, plane, place, size, palettes);
-            }
-            _ => {
-                let mode = IntraMode {
-                    mode: [block.info.mode, block.info.uv_mode()][kind],
-                    angle_delta: block.angle_delta[kind],
-                    filter: block.filter_intra.filter(|_| plane == 0).map(usize::from),
-                };
-                self.predict_intra(block, plane, place, size, mode);
-                if mode.mode == mode::CFL {
-                    self.add_luma_changes(block, plane, place, size);
-                }
-            }
-        }
+        let coefficients = take(coefficients, usize::from(planned.count)).iter();
+        let places_and_values = coefficients.map(|one| (one.position(), one.value()));
+        self.coefficients.set::<T>(places_and_values);
     }
 
-    /// Adds the transformed coefficients.
-    fn add_transform(&mut self, block: &PlannedBlock, planned: &PlannedTransform) {
-        let transform = Transform {
-            size: planned.size,
-            kind: planned.kind,
-            lossless: block.lossless,
-            columns: usize::from(planned.columns),
-            rows: usize::from(planned.rows),
-            bit_depth: self.drawing.sequence.info.bit_depth,
-        };
+    /// Adds what a transform gives for its coefficients.
+    pub(super) fn add_transform(&mut self, block: &PlannedBlock, planned: &PlannedTransform) {
+        if planned.count == 0 {
+            return;
+        }
         let output = &mut self.planes[usize::from(planned.plane)];
         let stride = output.stride();
-        let place = (usize::from(planned.row) * 4, usize::from(planned.column) * 4);
-        transform.add(self.coefficients, output.tail_mut(place.0, place.1), stride);
-    }
-
-    fn predict_from_palette(
-        &mut self,
-        block: &PlannedBlock,
-        plane: usize,
-        (row, column): (usize, usize),
-        size: TxSize,
-        palettes: &Palettes,
-    ) {
-        let (shift_x, shift_y) = self.drawing.shifts(plane);
-        let first = block.place();
-        let y = (row - (first.0 >> shift_y)) * 4;
-        let x = (column - (first.1 >> shift_x)) * 4;
-        let colors = &palettes.colors[plane];
-        let block_size = if plane > 0 { block.uv_size } else { block.info.size };
-        let width = block_size.width();
-        let indices = palettes.indices[plane.min(1)][y * width + x..].chunks(width);
-        for (y, indices) in indices.enumerate().take(size.height()) {
-            let columns = column * 4..column * 4 + size.width();
-            let row = self.planes[plane].row_mut(row * 4 + y, columns);
-            for (sample, &index) in row.iter_mut().zip(indices) {
-                *sample = T::new(i32::from(colors[usize::from(index % 8)]));
-            }
-        }
-    }
-
-    /// Predicts an area of a block from the samples around it. The position is in units of 4
-    /// samples of the plane.
-    pub(super) fn predict_intra(
-        &mut self,
-        block: &PlannedBlock,
-        plane: usize,
-        (row, column): (usize, usize),
-        size: TxSize,
-        mode: IntraMode,
-    ) {
-        if self.predict_from_picture(block, plane, (row, column), size, mode) {
-            return;
-        }
-        let (shift_x, shift_y) = self.drawing.shifts(plane);
+        let output = output.tail_mut(usize::from(planned.row) * 4, usize::from(planned.column) * 4);
         let bit_depth = self.drawing.sequence.info.bit_depth;
-
-        // Samples of other tiles cannot be used.
-        let have_above = row > self.rows.start >> shift_y;
-        let have_left = column > self.columns.start >> shift_x;
-        let (above_count, left_count) =
-            self.known.samples_around(plane, (row, column), size, (have_above, have_left));
-        let reach = mode.reach(size.width(), size.height());
-
-        let (y, x) = (row * 4, column * 4);
-        if self.known.plane(plane).is_first_row(row) && have_above {
-            self.take_line(((x + above_count.min(reach.0.max(4))) << shift_x).div_ceil(4));
+        if block.lossless {
+            add_lossless(self.coefficients, output, stride, bit_depth);
+        } else {
+            planned.transform.add(self.coefficients, output, stride, bit_depth);
         }
-        let counts = (above_count, left_count);
-        if predict_directly(&mut self.planes[plane], (y, x), size, mode, counts, bit_depth) {
-            return;
-        }
-        let predictor = &mut self.predictor;
-        predictor.set_size(size.width_log2(), size.height_log2(), bit_depth);
-        predictor.load_parts(&self.planes[plane], (y, x), counts, reach);
-
-        let edge_filter = || {
-            let is_smooth = block.has_smooth_neighbors[plane.min(1)];
-            let filter = EdgeFilter::new(is_smooth, (y, x), size, self.known.plane_end(plane));
-            self.drawing.sequence.intra_edge_filter.then_some(filter)
-        };
-        let output = &mut self.planes[plane];
-        let stride = output.stride();
-        predictor.run(mode, edge_filter, output.tail_mut(y, x), stride);
-    }
-
-    /// Predicts an area straight from the picture, if this is possible: for most areas with 8-bit
-    /// samples that are not at the edges of a tile.
-    #[inline(always)]
-    fn predict_from_picture(
-        &mut self,
-        block: &PlannedBlock,
-        plane: usize,
-        place: (usize, usize),
-        size: TxSize,
-        mode: IntraMode,
-    ) -> bool {
-        if !T::IS_BYTE || !has_vectors() {
-            return false;
-        }
-        let known = self.known.plane(plane);
-        let Some(way) = Way::new(mode, size).filter(|_| known.surrounds(place, size)) else {
-            return false;
-        };
-        let [needs_above, needs_left] = way.needs_more();
-        let goes_on_above = needs_above && known.goes_on_above(place, size);
-        let goes_on = goes_on_above || needs_left && known.goes_on_left(place, size);
-        let more = if goes_on { size.width4().min(size.height4()) } else { 0 };
-        if known.is_first_row(place.0) {
-            let end = place.1 + size.width4() + if goes_on_above { more } else { 0 };
-            self.take_line(end << self.drawing.shifts(plane).0);
-        }
-
-        let edges = match block.has_smooth_neighbors[plane.min(1)] {
-            _ if !self.drawing.sequence.intra_edge_filter => direct::Edges::Plain,
-            false => direct::Edges::Filtered,
-            true => direct::Edges::FilteredMore,
-        };
-        let plane = &mut self.planes[plane];
-        let stride = plane.stride();
-        let samples = T::any(plane.tail_mut(place.0 * 4 - 1, place.1 * 4 - 1));
-        if let AnySamples::Bytes(samples) = samples {
-            way.predict(&mut self.lines, samples, stride, size, edges, more * 4);
-        }
-        true
-    }
-
-    /// Gets the line above the row from the task that makes it, at least up to `end`. This is in
-    /// units of 4 luma samples.
-    #[inline(always)]
-    fn take_line(&mut self, end: usize) {
-        if self.known_above < end {
-            self.known_above =
-                self.drawing.take_line(self.index, self.planes, self.known_above, end);
-        }
-    }
-
-    /// Adds the differences between luma samples and their average to a color plane.
-    fn add_luma_changes(
-        &mut self,
-        block: &PlannedBlock,
-        plane: usize,
-        (row, column): (usize, usize),
-        size: TxSize,
-    ) {
-        let (luma, color) = self.planes.split_at_mut(1);
-        // Such a block is small enough to have one area in each plane.
-        if plane == 1 {
-            let frame_size = &self.drawing.header.size;
-            let luma_size = if block.lossless { TxSize::T4x4 } else { block.tx_size };
-            let end = luma_end(block.place(), block.info.size, luma_size, frame_size);
-            let shifts = self.drawing.shifts(plane);
-            self.luma_changes.update(&luma[0], (row, column), size, shifts, end);
-        }
-        let color = &mut color[plane - 1];
-        let stride = color.stride();
-        let output = color.tail_mut(row * 4, column * 4);
-        let alpha = block.cfl_alpha[plane - 1];
-        self.luma_changes.add(alpha, output, stride, self.drawing.sequence.info.bit_depth);
     }
 }

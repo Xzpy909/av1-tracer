@@ -618,7 +618,7 @@ macro_rules! dispatch {
                     $work(simd, $($argument),*)
                 }
 
-                match Level::get() {
+                match Level::known() {
                     // SAFETY: Such a value exists only if the processor has these instructions.
                     Level::Avx512(simd) => return unsafe { with_avx512(simd, $($argument),*) },
                     // SAFETY: Such a value exists only if the processor has these instructions.
@@ -630,6 +630,9 @@ macro_rules! dispatch {
             }
             #[inline(never)]
             fn with_others $(<$($generics)*>)? ($($argument: $type),*) $(-> $result)? {
+                // If nobody knew the level, at least the next call will. All of them do the same.
+                #[cfg(target_arch = "x86_64")]
+                $crate::simd::Level::get();
                 $work($crate::simd::COMMON, $($argument),*)
             }
 

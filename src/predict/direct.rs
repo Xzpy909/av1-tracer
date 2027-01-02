@@ -100,9 +100,9 @@ const BETWEEN: u8 = 8;
 const FROM_LEFT: u8 = 9;
 
 /// For each mode and change of its angle, from -3 on: the group and the angle.
-static GROUPS: [[(u8, u8); 7]; 14] = {
+static GROUPS: [[(u8, u8); 8]; 16] = {
     const ANGLES: [u8; 8] = [90, 180, 45, 135, 113, 157, 203, 67];
-    let mut groups = [[(AVERAGE, 0); 7]; 14];
+    let mut groups = [[(AVERAGE, 0); 8]; 16];
     let mut i = 0;
     while i < 14 * 7 {
         let (mode, change) = (i / 7, i % 7);
@@ -129,31 +129,32 @@ static GROUPS: [[(u8, u8); 7]; 14] = {
     groups
 };
 
-/// Predicts a block. The samples begin with the one above and to the left of it.
+/// Predicts a block. The samples begin with the one above and to the left of it. All functions have the
+/// same arguments, so that calling the next one is only a jump.
 type Predict = fn(&mut Lines, &mut [u8], usize, Choice);
 
-/// The functions for each size and group.
-static FUNCTIONS: [[Predict; 10]; 19] = {
+/// The functions for each group and size.
+static FUNCTIONS: [[Predict; 19]; 10] = {
     // `$n` is how many columns go side by side.
     macro_rules! functions {
         ($($size:ident: $w:literal $n:literal),*) => {{
             let none: Predict = |_, _, _, _| {};
-            let mut functions = [[none; 10]; 19];
-            $(functions[TxSize::$size as usize] = [
+            let mut functions = [[none; 19]; 10];
+            $(let groups: [Predict; 10] = [
                 |_, samples, stride, choice| fill::<$w>(samples, stride, choice.height),
                 |_, samples, stride, choice| copy_down::<$w>(samples, stride, choice.height),
                 |_, samples, stride, choice| copy_right::<$w>(samples, stride, choice.height),
-                |_, samples, stride, choice| {
-                    predict_smooth(Columns::<$n>, samples, stride, choice)
+                |lines, samples, stride, choice| {
+                    predict_smooth(Columns::<$n>, lines, samples, stride, choice)
                 },
-                |_, samples, stride, choice| {
-                    predict_smooth_down(Columns::<$n>, samples, stride, choice)
+                |lines, samples, stride, choice| {
+                    predict_smooth_down(Columns::<$n>, lines, samples, stride, choice)
                 },
-                |_, samples, stride, choice| {
-                    predict_smooth_right(Columns::<$n>, samples, stride, choice)
+                |lines, samples, stride, choice| {
+                    predict_smooth_right(Columns::<$n>, lines, samples, stride, choice)
                 },
-                |_, samples, stride, choice| {
-                    predict_paeth(Columns::<$n>, samples, stride, choice)
+                |lines, samples, stride, choice| {
+                    predict_paeth(Columns::<$n>, lines, samples, stride, choice)
                 },
                 |lines, samples, stride, choice| {
                     predict_from_above(Columns::<$n>, lines, samples, stride, choice)
@@ -164,13 +165,21 @@ static FUNCTIONS: [[Predict; 10]; 19] = {
                 |lines, samples, stride, choice| {
                     predict_from_left(Columns::<$n>, lines, samples, stride, choice)
                 },
-            ];)*
-            functions[TxSize::T4x4 as usize][FROM_ABOVE as usize] =
-                |_, samples, stride, choice| predict_4x4(Zone::<0>, samples, stride, choice);
-            functions[TxSize::T4x4 as usize][BETWEEN as usize] =
-                |_, samples, stride, choice| predict_4x4(Zone::<1>, samples, stride, choice);
-            functions[TxSize::T4x4 as usize][FROM_LEFT as usize] =
-                |_, samples, stride, choice| predict_4x4(Zone::<2>, samples, stride, choice);
+            ];
+            let mut group = 0;
+            while group < 10 {
+                functions[group][TxSize::$size as usize] = groups[group];
+                group += 1;
+            })*
+            functions[FROM_ABOVE as usize][TxSize::T4x4 as usize] =
+                |lines, samples, stride, choice| {
+ predict_4x4(Zone::<0>, lines, samples, stride, choice) };
+            functions[BETWEEN as usize][TxSize::T4x4 as usize] =
+                |lines, samples, stride, choice| {
+ predict_4x4(Zone::<1>, lines, samples, stride, choice) };
+            functions[FROM_LEFT as usize][TxSize::T4x4 as usize] =
+                |lines, samples, stride, choice| {
+ predict_4x4(Zone::<2>, lines, samples, stride, choice) };
             functions
         }};
     }
@@ -181,48 +190,74 @@ static FUNCTIONS: [[Predict; 10]; 19] = {
     )
 };
 
-/// How a block is predicted, if this is possible here.
-#[derive(Clone, Copy)]
+/// The width and height of each size.
+static SIZES: [[u8; 2]; 19] = {
+    let mut sizes = [[0; 2]; 19];
+    let mut i = 0;
+    while i < 5 * 5 {
+        let (width, height) = (2 + i / 5, 2 + i % 5usize);
+        if width.abs_diff(height) <= 2 {
+            sizes[TxSize::from_log2(width, height) as usize] = [1 << width, 1 << height];
+        }
+        i += 1;
+    }
+    sizes
+};
+
+/// How the transforms of a block are predicted in one plane.
 pub(crate) struct Way {
-    group: u8,
+    /// For each size of a transform
+    functions: &'static [Predict; 19],
+    /// Which samples matter that are not next to a transform
+    pub needs: Needs,
     angle: u8,
+    edges: Edges,
+}
+
+/// Samples that are not next to a transform, but go on from there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Needs {
+    Nothing,
+    /// Those above and to the right of it.
+    Above,
+    /// Those below and to the left of it.
+    Left,
 }
 
 impl Way {
-    /// Large blocks between two sides are left to the other functions, and so are blocks where samples
-    /// are predicted from others in the same block.
+    /// There is none for some modes. Large blocks between two sides are left to the other functions,
+    /// and so are blocks where samples are predicted from others in the same block.
     #[inline(always)]
-    pub fn new(mode: IntraMode, size: TxSize) -> Option<Way> {
+    pub fn new(mode: IntraMode, size: TxSize, edges: Edges) -> Option<Way> {
         let (group, angle) =
-            GROUPS[usize::from(mode.mode) % 14][(mode.angle_delta + 3) as usize % 7];
+            GROUPS[usize::from(mode.mode) % 16][(mode.angle_delta + 3) as usize % 8];
         let is_large = size.width() > 16 || size.height() > 16;
         if mode.filter.is_some() || (group == BETWEEN && is_large) {
             return None;
         }
-        Some(Way { group, angle })
+        let needs = match group {
+            FROM_ABOVE => Needs::Above,
+            FROM_LEFT => Needs::Left,
+            _ => Needs::Nothing,
+        };
+        Some(Way { functions: &FUNCTIONS[usize::from(group)], needs, angle, edges })
     }
 
-    /// Whether samples above and to the right of the block matter, or those below and to the left.
-    #[inline(always)]
-    pub fn needs_more(self) -> [bool; 2] {
-        [self.group == FROM_ABOVE, self.group == FROM_LEFT]
-    }
-
-    /// Predicts a block. The samples begin with the one above and to the left of it. `more` is the
-    /// number of samples behind the ones next to it, on the side that needs more.
+    /// Predicts the samples of a transform. The given ones begin with the one above and to the left of
+    /// it. `more` is how many there are behind the ones next to it, on the side that needs more.
     #[inline(always)]
     pub fn predict(
-        self,
+        &self,
         lines: &mut Lines,
         samples: &mut [u8],
         stride: usize,
         size: TxSize,
-        edges: Edges,
         more: usize,
     ) {
-        let (width, height) = (size.width() as u8, size.height() as u8);
-        let choice = Choice { width, height, angle: self.angle, edges, more: more as u8 };
-        FUNCTIONS[size as usize][usize::from(self.group)](lines, samples, stride, choice);
+        let [width, height] = SIZES[size as usize];
+        let choice =
+            Choice { width, height, angle: self.angle, edges: self.edges, more: more as u8 };
+        self.functions[size as usize](lines, samples, stride, choice);
     }
 }
 
@@ -234,19 +269,19 @@ struct Zone<const Z: usize>;
 
 dispatch! {
     fn predict_smooth[const N: usize](
-        columns: Columns<N>, samples: &mut [u8], stride: usize, choice: Choice,
+        columns: Columns<N>, lines: &mut Lines, samples: &mut [u8], stride: usize, choice: Choice,
     ) = smooth_both;
 
     fn predict_smooth_down[const N: usize](
-        columns: Columns<N>, samples: &mut [u8], stride: usize, choice: Choice,
+        columns: Columns<N>, lines: &mut Lines, samples: &mut [u8], stride: usize, choice: Choice,
     ) = smooth_down;
 
     fn predict_smooth_right[const N: usize](
-        columns: Columns<N>, samples: &mut [u8], stride: usize, choice: Choice,
+        columns: Columns<N>, lines: &mut Lines, samples: &mut [u8], stride: usize, choice: Choice,
     ) = smooth_right;
 
     fn predict_paeth[const N: usize](
-        columns: Columns<N>, samples: &mut [u8], stride: usize, choice: Choice,
+        columns: Columns<N>, lines: &mut Lines, samples: &mut [u8], stride: usize, choice: Choice,
     ) = paeth;
 
     fn predict_from_above[const N: usize](
@@ -264,7 +299,7 @@ dispatch! {
 
     /// Predicts 4x4 samples along a direction. All of them fit in one vector.
     fn predict_4x4[const Z: usize](
-        zone: Zone<Z>, samples: &mut [u8], stride: usize, choice: Choice,
+        zone: Zone<Z>, lines: &mut Lines, samples: &mut [u8], stride: usize, choice: Choice,
     ) = small;
 }
 
@@ -305,6 +340,7 @@ fn copy_right<const W: usize>(samples: &mut [u8], stride: usize, height: u8) {
 fn smooth_both<S: Simd, const N: usize>(
     simd: S,
     _: Columns<N>,
+    _: &mut Lines,
     samples: &mut [u8],
     stride: usize,
     choice: Choice,
@@ -319,6 +355,7 @@ fn smooth_both<S: Simd, const N: usize>(
 fn smooth_down<S: Simd, const N: usize>(
     simd: S,
     _: Columns<N>,
+    _: &mut Lines,
     samples: &mut [u8],
     stride: usize,
     choice: Choice,
@@ -333,6 +370,7 @@ fn smooth_down<S: Simd, const N: usize>(
 fn smooth_right<S: Simd, const N: usize>(
     simd: S,
     _: Columns<N>,
+    _: &mut Lines,
     samples: &mut [u8],
     stride: usize,
     choice: Choice,
@@ -384,6 +422,7 @@ fn smooth<S: Simd, const N: usize, const DOWN: bool, const RIGHT: bool>(
 fn paeth<S: Simd, const N: usize>(
     simd: S,
     _: Columns<N>,
+    _: &mut Lines,
     samples: &mut [u8],
     stride: usize,
     choice: Choice,
@@ -1001,6 +1040,7 @@ fn four_on_left(samples: &[u8], stride: usize) -> u32 {
 fn small<S: Simd, const Z: usize>(
     simd: S,
     _: Zone<Z>,
+    _: &mut Lines,
     samples: &mut [u8],
     stride: usize,
     choice: Choice,
@@ -1092,7 +1132,8 @@ mod tests {
         mode: IntraMode,
         (edges, has_more): (usize, bool),
     ) {
-        let Some(way) = Way::new(mode, size) else {
+        let kind = [Edges::Plain, Edges::Filtered, Edges::FilteredMore][edges];
+        let Some(way) = Way::new(mode, size, kind) else {
             assert!(size.width().max(size.height()) > 16);
             return;
         };
@@ -1116,18 +1157,16 @@ mod tests {
         });
         predictor.run(mode, || filter, expected.tail_mut(place.0, place.1), stride);
 
-        let edges = [Edges::Plain, Edges::Filtered, Edges::FilteredMore][edges];
         let more = if has_more { width.min(height) } else { 0 };
         let output = samples.tail_mut(place.0 - 1, place.1 - 1);
-        way.predict(lines, output, stride, size, edges, more);
+        way.predict(lines, output, stride, size, more);
         for y in rows {
             for x in columns.clone() {
                 let (result, expected) = (samples[(y, x)], expected[(y, x)]);
                 let place = (y as isize - 3, x as isize - 5);
                 assert!(
                     result == expected,
-                    "{size:?} {mode:?} {} {has_more}, {place:?}: {result}, {expected}",
-                    edges as u8
+                    "{size:?} {mode:?} {edges} {has_more}, {place:?}: {result}, {expected}"
                 );
             }
         }

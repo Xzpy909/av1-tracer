@@ -10,6 +10,7 @@
 
 mod blocks;
 mod inter;
+mod intra;
 
 use crate::filter::cdef::{Region, RegionEnd};
 use crate::filter::deblock::Edges;

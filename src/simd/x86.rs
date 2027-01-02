@@ -6,7 +6,7 @@ use super::{
 };
 use std::arch::x86_64::*;
 use std::ops::{Add, Mul, Neg, Sub};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 /// Vectors with 128 bits. The processor has SSE4.1.
 #[derive(Clone, Copy)]
@@ -31,11 +31,29 @@ pub(crate) enum Level {
     Lower,
 }
 
+/// The level as a number, or zero until somebody asks for it. Reading it takes fewer instructions
+/// than `OnceLock`.
+static LEVEL: AtomicU8 = AtomicU8::new(0);
+
 impl Level {
     #[inline]
     pub fn get() -> Self {
-        static LEVEL: OnceLock<Level> = OnceLock::new();
-        let level = *LEVEL.get_or_init(Level::find);
+        if LEVEL.load(Ordering::Relaxed) == 0 {
+            Self::find();
+        }
+        Self::known()
+    }
+
+    /// The same, or `Lower` as long as nobody called `get`. Functions that ask for this need nothing
+    /// but a jump, because they never have to keep their arguments for later.
+    #[inline(always)]
+    pub fn known() -> Self {
+        let level = match LEVEL.load(Ordering::Relaxed) {
+            4.. => Level::Avx512(Zmm(())),
+            3 => Level::Avx2(Ymm(())),
+            2 => Level::Sse4(Twice(Xmm(()), Xmm(()))),
+            _ => Level::Lower,
+        };
         #[cfg(test)]
         let level = level.limit(LIMIT.get());
         /// Whether the program is only for processors that have all of these.
@@ -66,19 +84,22 @@ impl Level {
         }
     }
 
-    fn find() -> Self {
+    /// Asks the processor what it has.
+    #[cold]
+    fn find() {
         macro_rules! has {
             ($($feature:tt)*) => { true $(&& is_x86_feature_detected!($feature))* };
         }
-        if !has!("sse4.1") {
-            Level::Lower
+        let level = if !has!("sse4.1") {
+            1
         } else if !has!("avx2" "bmi1" "bmi2" "fma" "lzcnt" "popcnt") {
-            Level::Sse4(Twice(Xmm(()), Xmm(())))
+            2
         } else if has!("avx512f" "avx512bw" "avx512dq" "avx512vl" "avx512vbmi" "avx512vnni") {
-            Level::Avx512(Zmm(()))
+            4
         } else {
-            Level::Avx2(Ymm(()))
-        }
+            3
+        };
+        LEVEL.store(level, Ordering::Relaxed);
     }
 }
 

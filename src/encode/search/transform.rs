@@ -158,10 +158,7 @@ impl Search<'_> {
         size: TxSize,
     ) -> Around {
         let (shift_x, shift_y) = self.frame.shifts(plane);
-        let have_above = row > self.tile_rows.start >> shift_y;
-        let have_left = column > self.columns.start >> shift_x;
-        let (above, left) =
-            self.known.samples_around(plane, (row, column), size, (have_above, have_left));
+        let (above, left) = self.known.samples_around(plane, (row, column), size);
         let bit_depth = self.frame.sequence.info.bit_depth;
         let mut predictor = IntraPredictor::new(size.width_log2(), size.height_log2(), bit_depth);
         let place = (row * 4, column * 4);
@@ -714,8 +711,7 @@ impl TransformCoder {
         let count = (columns << height_log2).next_multiple_of(8);
         let steps = matrix.map(|matrix| &matrix.steps[..]);
         quantizer.inverse(size).run(&mut values[..count], steps);
-        let bit_depth = quantizer.bit_depth;
-        let transform = Transform { size, kind, lossless: false, columns, rows, bit_depth };
-        transform.add(&mut self.coefficients, output, stride);
+        let transform = Transform { size, kind, columns: columns as u8, rows: rows as u8 };
+        transform.add(&mut self.coefficients, output, stride, quantizer.bit_depth);
     }
 }

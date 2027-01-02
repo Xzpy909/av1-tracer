@@ -25,7 +25,7 @@ use crate::header::{FrameHeader, SequenceHeader};
 use crate::motion::{MotionField, SavingRules};
 use crate::predict::inter::Scale;
 use crate::symbol::SymbolDecoder;
-use crate::transform::TxType;
+use crate::transform::{Transform, TxType};
 pub(crate) use candidates::WarpSamples;
 use candidates::{Located, Surroundings};
 pub(crate) use inter_modes::{Compound, InterIntra, MotionMode};
@@ -33,7 +33,7 @@ use levels::{AllLevelRows, Levels};
 use neighbors::Neighbors;
 use palette::Palettes;
 pub(crate) use plan::{
-    palette_areas, Overlap, Plan, PlannedBlock, PlannedTransform, TransformPart,
+    palette_areas, Coefficient, Overlap, Plan, PlannedBlock, PlannedTransform, TransformPart,
 };
 pub(crate) use restoration::{RestorationFilter, RestorationUnit};
 use scaling::Factors;
@@ -675,10 +675,12 @@ impl Reader<'_> {
         let coded = coded.unwrap_or_default();
         self.plan.add_transform(PlannedTransform {
             plane: plane as u8,
-            size,
-            kind: coded.kind,
-            columns: coded.columns as u8,
-            rows: coded.rows as u8,
+            transform: Transform {
+                size,
+                kind: coded.kind,
+                columns: coded.columns as u8,
+                rows: coded.rows as u8,
+            },
             row: row as u16,
             column: column as u16,
             count: coded.count as u16,

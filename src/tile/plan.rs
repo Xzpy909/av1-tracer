@@ -8,7 +8,7 @@ use super::Block;
 use crate::block::{BlockInfo, BlockSize, TxSize};
 use crate::grid::Grid;
 use crate::motion::SavedMotion;
-use crate::transform::TxType;
+use crate::transform::Transform;
 use std::ops::Range;
 
 /// The blocks in a row of superblocks of one tile, in the order in which they were read. Whatever
@@ -111,11 +111,7 @@ pub(crate) struct Overlap {
 #[derive(Clone, Copy)]
 pub(crate) struct PlannedTransform {
     pub plane: u8,
-    pub size: TxSize,
-    pub kind: TxType,
-    /// Only the first columns and rows can have coefficients.
-    pub columns: u8,
-    pub rows: u8,
+    pub transform: Transform,
     /// The position in units of 4 samples of the plane.
     pub row: u16,
     pub column: u16,
