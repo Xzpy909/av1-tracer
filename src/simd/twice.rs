@@ -12,6 +12,7 @@ impl<S: Simd> Simd for Twice<S> {
     const LIMITS_BYTES: bool = S::LIMITS_BYTES;
     const IS_PORTABLE: bool = S::IS_PORTABLE;
     const IS_TWICE: bool = true;
+    const PAIRS_ARE_FREE: bool = S::PAIRS_ARE_FREE;
     type Floats = Twice<S::Floats>;
     type Ints = Twice<S::Ints>;
     type Shorts = Twice<S::Shorts>;

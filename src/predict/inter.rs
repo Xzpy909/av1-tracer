@@ -865,6 +865,15 @@ impl<S: Simd, T: Sample, const W: usize, const C: usize, const N: usize> Input<S
             let results = sums.shift_right(shift - 1);
             return if after == 0 { results } else { results + simd.shorts(after as i16) };
         }
+        if S::PAIRS_ARE_FREE {
+            let mut pairs = [[simd.shorts(0); 2]; 4];
+            for (i, pair) in pairs[..N / 2].iter_mut().enumerate() {
+                let first: Rows<T, W> = self.samples.columns(2 * i);
+                let second: Rows<T, W> = self.samples.columns(2 * i + 1);
+                *pair = first.rows(simd, y).pair(second.rows(simd, y));
+            }
+            return simd.mix(&pairs[..N / 2], &self.factors[..N / 2], self.steps);
+        }
         // The products of neighbors give the sums for every second sample.
         let (mut even, mut odd) = (simd.ints(offset), simd.ints(offset));
         for (i, &factors) in self.factors[..N / 2].iter().enumerate() {

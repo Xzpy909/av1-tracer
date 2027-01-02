@@ -24,9 +24,10 @@ impl Neon<true> {
     }
 }
 
-// SAFETY for everything below: All processors of this kind have these instructions, except for those
-// that need a value of the type above, which has checked the processor. Whatever reads from memory or
-// writes to it has a reference to an array with the right size.
+// SAFETY for everything below: All processors of this kind have these instructions. Only those for
+// matrices are missing in some. They are used with a value of `Neon<true>`, which exists only if the
+// processor has them. Whatever reads from memory or writes to it has a reference to an array with the
+// right size.
 macro_rules! run {
     ($($code:tt)*) => {{
         // SAFETY: see above
@@ -371,6 +372,7 @@ impl<const MATRICES: bool> Simd for Neon<MATRICES> {
     const LANES: usize = 4;
     const LIMITS_BYTES: bool = true;
     const IS_PORTABLE: bool = false;
+    const PAIRS_ARE_FREE: bool = true;
     type Floats = Floats4;
     type Ints = Ints4;
     type Shorts = Shorts8;

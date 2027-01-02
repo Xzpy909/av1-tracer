@@ -81,6 +81,8 @@ pub(crate) trait Simd: Copy {
     const CAN_LOOK_UP: bool = false;
     /// Whether the processor has no vectors of this size, and two smaller ones are used instead.
     const IS_TWICE: bool = false;
+    /// Whether [`Shorts::pair`] leaves the numbers where they are, so that it takes no time.
+    const PAIRS_ARE_FREE: bool = false;
     type Floats: Floats<Ints = Self::Ints>;
     type Ints: Ints<Shorts = Self::Shorts, Mask = Self::Mask>;
     type Shorts: Shorts<Ints = Self::Ints>;

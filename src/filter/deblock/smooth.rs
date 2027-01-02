@@ -101,14 +101,18 @@ fn rows_with_vectors<S: Simd, T: Sample>(
                 let samples = (&mut *samples, stride);
                 if T::IS_BYTE {
                     smooth_lines::<_, T, 16>(InBytes(simd.four()), samples, place, edges, settings);
+                } else if S::Eight::IS_TWICE {
+                    for i in 0..2 {
+                        let edges = edges >> (16 * i) & 0xffff;
+                        if edges & LEVELS != 0 {
+                            let samples = (&mut samples.0[8 * i * stride..], stride);
+                            let numbers = InShorts(simd.four());
+                            smooth_lines::<_, T, 8>(numbers, samples, place, edges, settings);
+                        }
+                    }
                 } else {
-                    smooth_lines::<_, T, 16>(
-                        InShorts(simd.eight()),
-                        samples,
-                        place,
-                        edges,
-                        settings,
-                    );
+                    let numbers = InShorts(simd.eight());
+                    smooth_lines::<_, T, 16>(numbers, samples, place, edges, settings);
                 }
                 continue;
             }
@@ -208,6 +212,15 @@ fn long_lines<N: Numbers, T: Sample, const LINES: usize>(
     }
 }
 
+/// The next 8 places with an edge, and where they start. `start` is a multiple of 8.
+#[inline(always)]
+fn find_edges(edges: &[u8], start: usize) -> Option<(usize, u64)> {
+    (start..edges.len())
+        .step_by(8)
+        .map(|x| (x, load_edges(edges, x)))
+        .find(|(_, edges)| edges & LEVELS != 0)
+}
+
 #[inline(always)]
 fn columns_with_vectors<S: Simd, T: Sample>(
     simd: S,
@@ -218,12 +231,10 @@ fn columns_with_vectors<S: Simd, T: Sample>(
     settings: &Settings,
 ) {
     let whole = edges.len() / 4 * 4;
-    for x in (0..edges.len()).step_by(8) {
-        let eight = load_edges(edges, x);
+    let mut next = 0;
+    while let Some((x, eight)) = find_edges(edges, next) {
+        next = x + 8;
         let [first, last] = [eight & LEVELS & 0xffff_ffff, (eight & LEVELS) >> 32];
-        if first | last == 0 {
-            continue;
-        }
         if T::IS_BYTE && !S::Eight::IS_TWICE && first != 0 && last != 0 && x + 8 <= whole {
             let samples = (&mut samples[4 * x..], stride);
             smooth_edge::<_, T, 32>(InBytes(simd.eight()), samples, above, eight, settings);
@@ -237,6 +248,15 @@ fn columns_with_vectors<S: Simd, T: Sample>(
             let samples = (&mut samples[4 * x..], stride);
             if T::IS_BYTE {
                 smooth_edge::<_, T, 16>(InBytes(simd.four()), samples, above, edges, settings);
+            } else if S::Eight::IS_TWICE {
+                for i in 0..2 {
+                    let edges = edges >> (16 * i) & 0xffff;
+                    if edges & LEVELS != 0 {
+                        let samples = (&mut samples.0[8 * i..], stride);
+                        let numbers = InShorts(simd.four());
+                        smooth_edge::<_, T, 8>(numbers, samples, above, edges, settings);
+                    }
+                }
             } else {
                 smooth_edge::<_, T, 16>(InShorts(simd.eight()), samples, above, edges, settings);
             }
@@ -278,14 +298,15 @@ fn columns<N: Numbers, T: Sample, const SIDE: usize, const BOTH: usize, const CO
     edges: u64,
     settings: &Settings,
 ) {
-    let samples = &mut samples[(above - SIDE) * stride..][..(BOTH - 1) * stride + COLUMNS];
+    let samples = (&mut samples[(above - SIDE) * stride..], stride);
+    let mut rows = RowsMut::<_, COLUMNS>::new(samples, BOTH);
     let mut line = [numbers.repeat(0); BOTH];
     for i in 0..BOTH {
-        line[i] = numbers.load::<T, COLUMNS>(&samples[i * stride..]);
+        line[i] = numbers.load::<T, COLUMNS>(rows.as_rows().row(i));
     }
     let changed = smooth::<N, SIDE, BOTH>(numbers, &mut line, edges, settings);
     for i in SIDE - changed..SIDE + changed {
-        numbers.store::<T, COLUMNS>(line[i], &mut samples[i * stride..]);
+        numbers.store::<T, COLUMNS>(line[i], rows.row(i));
     }
 }
 
