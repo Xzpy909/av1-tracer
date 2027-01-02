@@ -459,7 +459,7 @@ impl Reader<'_> {
         let mut block = Block {
             row,
             column,
-            info: BlockInfo { size, ..BlockInfo::default() },
+            info: BlockInfo::default(),
             neighbors: self.surroundings().neighbors(row, column),
             has_chroma,
             uv_size,
@@ -478,6 +478,8 @@ impl Reader<'_> {
             steps: [[0; 2]; 3],
             matrix_levels: [15; 3],
         };
+        // `info` is copied from somewhere else as a whole, which would have to wait for this.
+        block.info.size = size;
         self.read_mode_info(&mut block)?;
         if block.info.palette_sizes() != [0; 2] {
             self.read_palette_colors(&block);
