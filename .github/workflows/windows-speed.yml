@@ -1,0 +1,25 @@
+# Only for a short while, and only on this branch: times decoding images on Windows.
+name: Speed on Windows
+
+on:
+  push:
+    branches: [claude/project-thread-ffisat]
+    paths: [.github/pages/pages.rs]
+
+permissions:
+  contents: read
+
+jobs:
+  speed:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cp .github/pages/pages.rs examples/ && cargo build --release --example pages
+      - run: powershell -Command "Get-CimInstance Win32_Processor | Select-Object Name,NumberOfCores,MaxClockSpeed"
+      - run: target/release/examples/pages 21 1 .github/pages/light-420.avif .github/pages/full-420.avif
+      - run: target/release/examples/pages 21 4 .github/pages/light-420.avif .github/pages/full-420.avif
