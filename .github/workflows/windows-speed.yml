@@ -4,7 +4,7 @@ name: Speed on Windows
 on:
   push:
     branches: [claude/project-thread-ffisat]
-    paths: [.github/pages/pages.rs]
+    paths: [.github/pages/**, .github/workflows/windows-speed.yml]
 
 permissions:
   contents: read
@@ -12,14 +12,47 @@ permissions:
 jobs:
   speed:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: cp .github/pages/pages.rs examples/ && cargo build --release --example pages
-      - run: powershell -Command "Get-CimInstance Win32_Processor | Select-Object Name,NumberOfCores,MaxClockSpeed"
-      - run: target/release/examples/pages 21 1 .github/pages/light-420.avif .github/pages/full-420.avif
-      - run: target/release/examples/pages 21 4 .github/pages/light-420.avif .github/pages/full-420.avif
+      - run: cp .github/pages/{pages,photo}.rs examples/ && cargo build --release --example pages --example photo
+      - name: Keep the threads and the memory of a decoder, as a trial
+        run: |
+          cp target/release/examples/{pages,photo}.exe .
+          sed -i 's/let pool = Arc::new(Pool::new(threads_for(self.meta, item, options)));/static POOL: OnceLock<Arc<Pool>> = OnceLock::new();\n let pool = POOL.get_or_init(|| Arc::new(Pool::new(threads_for(self.meta, item, options)))).clone();/' src/avif/mod.rs
+          git diff --stat src
+          cargo build --release --example pages
+          cp target/release/examples/pages.exe keep.exe
+      - name: Install dav1d
+        env:
+          MSYSTEM: UCRT64
+          CHERE_INVOKING: 1
+        run: |
+          /c/msys64/usr/bin/bash.exe -lc "pacman -Sy --noconfirm --needed mingw-w64-ucrt-x86_64-dav1d mingw-w64-ucrt-x86_64-gcc > pacman.txt 2>&1; tail -3 pacman.txt; gcc -O2 .github/pages/page_c.c -o pagec.exe -ldav1d && cp /ucrt64/bin/*.dll . ; pacman -Q | grep dav1d"
+          ls -la *.exe
+      - run: powershell -Command "Get-CimInstance Win32_Processor | Select-Object Name,NumberOfCores,NumberOfLogicalProcessors,MaxClockSpeed"
+      - name: Make files
+        run: |
+          ./photo.exe 6000 4000 80 9 p24
+          ./photo.exe 8688 5792 80 9 p50
+          cp .github/pages/*.avif .
+          python -I .github/pages/avif2ivf.py light-420.avif full-420.avif
+          ls -la *.avif *.ivf
+      - name: Photos
+        run: |
+          for turn in 1 2; do for threads in 1 4 8; do
+            ./pages.exe 5 $threads p24.avif p50.avif
+            ./keep.exe 5 $threads p50.avif
+            ./pagec.exe 11 $threads p24.ivf p50.ivf
+          done; done
+      - name: Pages
+        run: |
+          for turn in 1 2; do for threads in 1 4 8 16; do
+            ./pages.exe 21 $threads light-420.avif full-420.avif
+            ./keep.exe 21 $threads light-420.avif full-420.avif
+            ./pagec.exe 41 $threads light-420.ivf full-420.ivf
+          done; done
