@@ -5,7 +5,7 @@ mod rows;
 
 use super::raster::Raster;
 use super::{Format, Upsampling};
-use crate::canvas::{Canvas, NewSamples};
+use crate::canvas::Canvas;
 use crate::error::{DecodeError, Result};
 use crate::frame::{Frame, Picture, Plane};
 use crate::header::{ChromaLayout, ChromaPosition, ColorInfo};
@@ -238,9 +238,14 @@ pub(super) fn to_rgb<T: Sample>(
     let threads = if width * height < SMALL_IMAGE { 1 } else { format.threads.min(8) };
     in_parallel(threads, (0..height.div_ceil(ROWS)).collect(), |i| {
         let (first, alpha) = (i * ROWS, alpha.as_ref());
-        samples.make(i, |output| match has_bytes {
-            true => converter.fill_rows(first, &|i, y| planes[i].samples::<u8>(y), alpha, output),
-            false => converter.fill_rows(first, &|i, y| planes[i].samples::<u16>(y), alpha, output),
+        samples.make(i, |output| {
+            let rows = &mut output.rows(width * channels);
+            match has_bytes {
+                true => converter.fill_rows(first, &|i, y| planes[i].samples::<u8>(y), alpha, rows),
+                false => {
+                    converter.fill_rows(first, &|i, y| planes[i].samples::<u16>(y), alpha, rows)
+                }
+            }
         });
     });
     Ok(Raster { width, height, channels, samples: samples.into_first_plane() })
@@ -297,12 +302,12 @@ impl Converter {
 
     /// Fills some rows of the image. `first` is the number of the first one. `row` gives the rows of the
     /// planes.
-    fn fill_rows<P: Sample, T: Sample>(
+    fn fill_rows<'o, P: Sample, T: Sample>(
         &self,
         first: usize,
         row: FindRow<P>,
         alpha: Option<&Alpha>,
-        output: &mut NewSamples<T>,
+        output: &mut dyn Iterator<Item = &'o mut [T]>,
     ) {
         let &Converter { width, height, bit_depth, ref matrix, format, .. } = self;
         // Each channel has a row of its own first.
@@ -310,8 +315,7 @@ impl Converter {
         let mut channels = vec![vec![T::default(); width.next_multiple_of(BLOCK)]; count];
         let mut upsampler = Upsampler::new(self);
         let mut buffer = Vec::new();
-        let rows = std::iter::from_fn(|| output.next(width * count));
-        for (y, output) in (first..).zip(rows) {
+        for (y, output) in (first..).zip(output) {
             match (&self.conversion, &mut channels[..]) {
                 (Conversion::Planes, [red, green, blue, ..]) => {
                     for (plane, output) in [green, blue, red].into_iter().enumerate() {

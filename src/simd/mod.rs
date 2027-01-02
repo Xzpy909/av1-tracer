@@ -646,7 +646,7 @@ pub(crate) fn load_early<T>(values: &[T], stride: usize, rows: usize, columns: u
 /// The same for the memory around an address. Nothing happens if there is none.
 #[inline(always)]
 #[allow(unsafe_code)]
-fn load_address_early(address: *const u8) {
+pub(crate) fn load_address_early(address: *const u8) {
     #[cfg(target_arch = "x86_64")]
     {
         use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
