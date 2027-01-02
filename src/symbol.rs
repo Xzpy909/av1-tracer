@@ -139,8 +139,8 @@ impl<'a> SymbolDecoder<'a> {
         if let Ok(cdf) = <&mut [u16; 3]>::try_from(&mut cdf[..]) {
             return usize::from(self.flag(cdf));
         }
-        if let Ok(cdf) = <&mut [u16; 4]>::try_from(&mut cdf[..]) {
-            return self.of_three(cdf);
+        if let Ok([first, second, _, uses]) = <&mut [u16; 4]>::try_from(&mut cdf[..]) {
+            return self.of_three([first, second], uses);
         }
         if N < 8 {
             return self.read(cdf, N - 1);
@@ -148,36 +148,94 @@ impl<'a> SymbolDecoder<'a> {
         self.of_many(cdf)
     }
 
+    /// Reads a symbol with `N` possible values, from 2 to 8, from a row with room for eight.
+    #[inline(always)]
+    pub fn of_some<const N: usize>(&mut self, cdf: &mut [u16; 9]) -> usize {
+        let [first, second, third, .., uses] = cdf;
+        match N {
+            2 => usize::from(self.of_two(first, uses)),
+            3 => self.of_three([first, second], uses),
+            4 => {
+                let mut row = Four::new(&[*first, *second, *third, 0, *uses]);
+                let symbol = self.of_four::<false>(&mut row);
+                [*first, *second, *third, _, *uses] = row.row();
+                symbol.map_or(3, |symbol| symbol as usize / 20)
+            }
+            _ => self.of_up_to_eight::<N>(cdf),
+        }
+    }
+
+    /// Reads a symbol like [`of_some`](Self::of_some), but only if it has the first value. This is
+    /// faster if that is likely, because the processor can guess it.
+    #[inline(always)]
+    pub fn is_first<const N: usize>(&mut self, cdf: &mut [u16; 9]) -> bool {
+        let end = self.low(cdf[0], 4 * (N - 1));
+        if self.value() < end {
+            return false;
+        }
+        self.range -= end;
+        self.window -= u64::from(end) << 48;
+        if self.range < 1 << 15 {
+            self.narrow(0, self.range);
+        }
+        let uses = cdf[8];
+        let rate = if N < 4 { 4 } else { 5 } + (uses >> 4);
+        for part in &mut cdf[..N - 1] {
+            *part -= *part >> rate & self.kept as u16;
+        }
+        cdf[8] = uses + u16::from(uses < 32);
+        true
+    }
+
+    /// Reads a symbol with two possible values, which has one probability.
+    #[inline(always)]
+    fn of_two(&mut self, part: &mut u16, uses: &mut u16) -> bool {
+        let result = self.flag_from(self.low(*part, 4));
+        *part = self.adapt_part(*part, result, 4 + (*uses >> 4));
+        *uses += u16::from(*uses < 32);
+        result
+    }
+
     /// Reads a symbol with three possible values.
     #[inline(always)]
-    fn of_three(&mut self, cdf: &mut [u16; 4]) -> usize {
-        let [first, second, _, uses] = *cdf;
-        let ends = [self.low(first, 8), self.low(second, 4)];
+    fn of_three(&mut self, parts: [&mut u16; 2], uses: &mut u16) -> usize {
+        let ends = [self.low(*parts[0], 8), self.low(*parts[1], 4)];
         let is_below = ends.map(|end| self.value() < end);
         let low = select(is_below[0], select(is_below[1], 0, ends[1]), ends[0]);
         let high = select(is_below[0], select(is_below[1], ends[1], ends[0]), self.range);
         self.narrow(low, high);
-        for (part, is_below) in cdf.iter_mut().zip(is_below) {
-            *part = self.adapt_part(*part, is_below, 4 + (uses >> 4));
+        for (part, is_below) in parts.into_iter().zip(is_below) {
+            *part = self.adapt_part(*part, is_below, 4 + (*uses >> 4));
         }
-        cdf[3] = uses + u16::from(uses < 32);
+        *uses += u16::from(*uses < 32);
         usize::from(is_below[0]) + usize::from(is_below[1])
+    }
+
+    /// Reads a symbol with `N` possible values without any decision, like [`of_many`](Self::of_many).
+    #[inline(always)]
+    fn of_up_to_eight<const N: usize>(&mut self, cdf: &mut [u16; 9]) -> usize {
+        let uses = cdf[8];
+        let parts: &mut [u16; 8] = (&mut cdf[..8]).try_into().expect("there are 8");
+        let row = Parts::load(parts);
+        let ends = row.ends(self.range, const { &rests(N, 0) });
+        let mut all = [0; 16];
+        all[0] = self.range as u16;
+        ends.store((&mut all[1..9]).try_into().expect("there are 8"));
+        let mask = ends.not_above(self.value());
+        let symbol = mask.bits(mask).trailing_zeros() as usize;
+        if self.kept > 0 {
+            row.adapt(mask, 5 + (uses >> 4)).store(parts);
+            cdf[8] = uses + u16::from(uses < 32);
+        }
+        let (high, low) = (all[symbol % 16], all[(symbol + 1) % 16]);
+        self.narrow(low.into(), high.into());
+        symbol
     }
 
     /// Reads a symbol with 7 to 16 possible values. This is done without any decision, because they
     /// would be hard to predict.
     #[inline(never)]
     fn of_many<const N: usize>(&mut self, cdf: &mut [u16; N]) -> usize {
-        /// What is kept of the range for all values after each one
-        const fn rests(count: usize, start: usize) -> [u16; 8] {
-            let mut rests = [0; 8];
-            let mut i = 0;
-            while i < 8 && start + i < count {
-                rests[i] = 4 * (count - 1 - start - i) as u16;
-                i += 1;
-            }
-            rests
-        }
         // Two vectors have room for all parts. They overlap if there are less than 16. If there are
         // only 7, the vector has the number of uses too, which is so small that it does not matter.
         let count = N - 1;
@@ -225,18 +283,9 @@ impl<'a> SymbolDecoder<'a> {
         (part + ((target - part) >> rate & self.kept as i32)) as u16
     }
 
-    /// Reads a symbol with fewer possible values than the row has room for.
-    pub fn symbol_of(&mut self, count: usize, cdf: &mut [u16]) -> usize {
-        self.read(cdf, count)
-    }
-
     #[inline(always)]
-    pub fn flag(&mut self, cdf: &mut [u16; 3]) -> bool {
-        let [part, _, uses] = *cdf;
-        let result = self.flag_from(self.low(part, 4));
-        cdf[0] = self.adapt_part(part, result, 4 + (uses >> 4));
-        cdf[2] = uses + u16::from(uses < 32);
-        result
+    pub fn flag(&mut self, [part, _, uses]: &mut [u16; 3]) -> bool {
+        self.of_two(part, uses)
     }
 
     /// Reads a flag that is true below a part of the range.
@@ -284,6 +333,17 @@ impl<'a> SymbolDecoder<'a> {
         }
         (value << 1) - short + self.bits(1)
     }
+}
+
+/// What is kept of the range for all values after each one, for eight of them from `start` on.
+const fn rests(count: usize, start: usize) -> [u16; 8] {
+    let mut rests = [0; 8];
+    let mut i = 0;
+    while i < 8 && start + i < count {
+        rests[i] = 4 * (count - 1 - start - i) as u16;
+        i += 1;
+    }
+    rests
 }
 
 /// Makes a symbol more likely after it was used. The first uses of a row change it the most.
@@ -419,12 +479,33 @@ mod tests {
             let mut other = cdf;
             let symbol = match N {
                 3 => usize::from(decoder.flag((&mut cdf[..]).try_into().unwrap())),
-                _ if random.below(2) > 0 => decoder.symbol_of(N - 1, &mut cdf),
                 _ => decoder.symbol(&mut cdf),
             };
             assert_eq!(symbol, simple.symbol(&mut other));
             assert_eq!(cdf[..N - 1], other[..N - 1]);
             assert!(!simple.adapts || cdf[N - 1] == other[N - 1], "the number of uses");
+            assert_eq!((decoder.value(), decoder.range), (simple.value, simple.range));
+            symbol
+        }
+
+        /// The same for `N` values in a row with room for eight.
+        fn check_some<const N: usize>(
+            (decoder, simple): (&mut SymbolDecoder, &mut Simple),
+            random: &mut Random,
+        ) -> usize {
+            let mut cdf = [0; 9];
+            cdf[..N - 1].fill_with(|| random.below(32768) as u16);
+            cdf[..N - 1].sort_by_key(|&part| std::cmp::Reverse(part));
+            cdf[8] = random.below(33) as u16;
+            let mut other = [&cdf[..N], &cdf[8..]].concat();
+            let symbol = match random.below(2) {
+                0 if decoder.is_first::<N>(&mut cdf) => 0,
+                _ => decoder.of_some::<N>(&mut cdf),
+            };
+            assert_eq!(symbol, simple.symbol(&mut other));
+            assert_eq!(cdf[..N], other[..N]);
+            assert!(cdf[N..8].iter().all(|&part| part == 0), "room that is not used");
+            assert!(!simple.adapts || cdf[8] == other[N], "the number of uses");
             assert_eq!((decoder.value(), decoder.range), (simple.value, simple.range));
             symbol
         }
@@ -439,7 +520,7 @@ mod tests {
             // Some symbols are behind the end of the data.
             while simple.position < 8 * data.len() + 1000 {
                 let both = (&mut decoder, &mut simple);
-                match random.below(20) {
+                match random.below(40) {
                     0 => check::<3>(both, &mut random),
                     1 => check::<4>(both, &mut random),
                     2 => check::<6>(both, &mut random),
@@ -449,6 +530,13 @@ mod tests {
                     6 => check::<10>(both, &mut random),
                     7 => check::<14>(both, &mut random),
                     8 => check::<17>(both, &mut random),
+                    9 => check_some::<2>(both, &mut random),
+                    10 => check_some::<3>(both, &mut random),
+                    11 => check_some::<4>(both, &mut random),
+                    12 => check_some::<5>(both, &mut random),
+                    13 => check_some::<6>(both, &mut random),
+                    14 => check_some::<7>(both, &mut random),
+                    15 => check_some::<8>(both, &mut random),
                     _ => {
                         let symbol = check::<5>(both, &mut random);
                         found[symbol] += 1;

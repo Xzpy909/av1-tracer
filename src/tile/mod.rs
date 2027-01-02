@@ -14,6 +14,7 @@ pub(crate) mod neighbors;
 pub(crate) mod palette;
 mod plan;
 pub(crate) mod restoration;
+pub(crate) mod scaling;
 
 use crate::block::{flag, mode, neighbors, BlockInfo, BlockSize, TxSize};
 use crate::cdf::Cdfs;
@@ -35,6 +36,7 @@ pub(crate) use plan::{
     palette_areas, Overlap, Plan, PlannedBlock, PlannedTransform, TransformPart,
 };
 pub(crate) use restoration::{RestorationFilter, RestorationUnit};
+use scaling::Factors;
 use std::ops::Range;
 
 /// What all tiles of a frame have in common.
@@ -155,6 +157,7 @@ pub(crate) struct Tile<'a> {
 
     palettes: Box<Palettes>,
     levels: Box<Levels>,
+    factors: Box<Factors>,
 }
 
 /// The block that is being read.
@@ -238,6 +241,7 @@ impl<'a> Tile<'a> {
             tx_types: Grid::new(0..32, 0..32, TxType::DctDct),
             palettes: Default::default(),
             levels: Default::default(),
+            factors: Default::default(),
             rows,
             columns,
         }

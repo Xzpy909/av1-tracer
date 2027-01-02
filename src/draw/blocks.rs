@@ -36,6 +36,8 @@ pub(super) struct Painter<'a, T> {
     known: KnownParts,
     /// How much of the line above the row is there.
     known_above: usize,
+    /// What a color plane gets from luma, which is the same for both of them.
+    luma_changes: LumaChanges,
 }
 
 /// The palettes of a block: the colors of each plane, and the color of each sample.
@@ -77,6 +79,7 @@ impl<'a, T: Sample> Painter<'a, T> {
             columns: 0..0,
             known: KnownParts::new(drawing.shifts(1), &drawing.header.size),
             known_above: 0,
+            luma_changes: LumaChanges::default(),
         }
     }
 
@@ -301,16 +304,18 @@ impl<'a, T: Sample> Painter<'a, T> {
         size: TxSize,
     ) {
         let (luma, color) = self.planes.split_at_mut(1);
-        let frame_size = &self.drawing.header.size;
-        let luma_size = if block.lossless { TxSize::T4x4 } else { block.tx_size };
-        let end = luma_end(block.place(), block.info.size, luma_size, frame_size);
-        let shifts = self.drawing.shifts(plane);
-        let mut changes = LumaChanges::default();
-        changes.update(&luma[0], (row, column), size, shifts, end);
+        // Such a block is small enough to have one area in each plane.
+        if plane == 1 {
+            let frame_size = &self.drawing.header.size;
+            let luma_size = if block.lossless { TxSize::T4x4 } else { block.tx_size };
+            let end = luma_end(block.place(), block.info.size, luma_size, frame_size);
+            let shifts = self.drawing.shifts(plane);
+            self.luma_changes.update(&luma[0], (row, column), size, shifts, end);
+        }
         let color = &mut color[plane - 1];
         let stride = color.stride();
         let output = color.tail_mut(row * 4, column * 4);
         let alpha = block.cfl_alpha[plane - 1];
-        changes.add(alpha, output, stride, self.drawing.sequence.info.bit_depth);
+        self.luma_changes.add(alpha, output, stride, self.drawing.sequence.info.bit_depth);
     }
 }

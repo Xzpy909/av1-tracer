@@ -4,7 +4,7 @@
 use super::quantizer::SCALE;
 use crate::block::TxSize;
 use crate::simd::{dispatch, Floats, Simd};
-use crate::tile::coefficients::QuantizerMatrix;
+use crate::tile::scaling::QuantizerMatrix;
 use crate::transform::TxType;
 
 /// The matrices of a plane for all sizes of transforms, or none.

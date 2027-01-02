@@ -318,6 +318,32 @@ With the delay, videos are 1.26 times as fast on average. That is 1.32 times as 
 default settings, and 1.03 times as fast as dav1d with 4 frames. Videos with tiles gain nothing,
 because several threads read each frame anyway. The delay needs 1.3 to 1.7 times as much memory.
 
+### Pages as AVIF images
+
+These are six pages like those of comics, with 1600x2400 pixels, written by Pillow with libaom at
+quality 65. The light ones have flat colors, lines and text, and the others are full of detail. The
+times are the median of 15 runs on the same server, in ms. Those of av1-tracer are for `avif::decode`,
+which also turns the samples into RGB. dav1d 1.6.0 and rav1d 1.1.0 only decode, so a program needs a
+bit more time with them.
+
+| Page | 0.4.0 | av1-tracer | dav1d | rav1d | 0.4.0, 4 threads | av1-tracer | dav1d | rav1d |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Light, 4:2:0 | 42.3 | 26.2 | 15.9 | 26.2 | 21.5 | 7.5 | 4.5 | 8.0 |
+| Light, 4:4:4 | 43.2 | 29.8 | 18.4 | 31.9 | 23.1 | 8.9 | 5.1 | 10.1 |
+| Light, gray | 25.1 | 16.1 | 11.1 | 20.1 | 12.5 | 5.0 | 3.2 | 6.7 |
+| Full, 4:2:0 | 83.7 | 70.4 | 56.8 | 61.5 | 24.0 | 20.4 | 16.9 | 19.7 |
+| Full, 4:4:4 | 87.1 | 79.1 | 64.3 | 69.3 | 25.5 | 22.6 | 18.7 | 20.8 |
+| Full, gray | 57.3 | 50.7 | 44.6 | 47.9 | 16.5 | 15.0 | 13.4 | 14.7 |
+
+- **Conversion to RGB:** It took 10 to 14 ms of each page with colors on one thread, and takes 3 to 4
+  ms now. The samples of the color planes and the factors have 16 bits, so that vector instructions
+  multiply many of them at once. Gray images have only one channel.
+- **Flat colors:** Light pages mostly consist of palettes. Their colors are read with fewer decisions,
+  which a processor often guesses wrong.
+- **Order of the work:** Light pages copy blocks from other places on the same page, so each row of
+  them needs all rows above it. Different threads took turns, and waking up the next one took longer
+  than its work. Now a thread goes on with the next row itself.
+
 ### On ARM processors
 
 Until version 0.4.0, only x86-64 had code with vector instructions. On ARM processors, the compiler

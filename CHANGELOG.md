@@ -8,6 +8,8 @@
   had the same value for red, green and blue. `Image::channels` tells which it is
 - Breaking: images and frames that are larger than allowed give `DecodeError::TooLarge`, no longer
   `DecodeError::Unsupported`
+- AVIF images are decoded 1.1 to 1.6 times as fast on one thread. Light pages of comics gain the most,
+  and are up to 2.8 times as fast on four threads
 - Programs that only read pictures can leave out the feature `video`, and are
   [smaller](docs/usage.md#smaller-programs) then
 - Videos lose more of the noise that would cost data again in the next frames. Frames that others depend

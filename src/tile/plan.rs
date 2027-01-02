@@ -125,7 +125,7 @@ pub(crate) struct PlannedTransform {
 
 /// A coefficient that is not zero, with its position in the transform: the column times the coded
 /// height, plus the row. The position takes the lower 10 bits.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct Coefficient(i32);
 
 impl Coefficient {
