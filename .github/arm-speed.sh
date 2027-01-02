@@ -2,7 +2,7 @@
 # Times av1dec from several commits and dav1d, and shows where the time goes.
 set -e
 # Names of programs, each with a commit
-versions="old=origin/main new=HEAD"
+versions="before=4976389 new=HEAD"
 rounds=5
 profiled="new dav1d"
 mkdir -p work/clips work/bin
@@ -111,10 +111,37 @@ profile)
       options="--threads 1 clips/$clip.ivf"
       [ "$name" = dav1d ] && options="--threads 1 -q -i clips/$clip.ivf --muxer null -o /dev/null"
       echo "== $clip $name"
-      perf record -q -F 2500 -o perf.data bin/$name $options > /dev/null 2>&1 ||
-        perf record -q -e cpu-clock -F 2500 -o perf.data bin/$name $options > /dev/null 2>&1 || true
+      perf record -q -F 8000 -o perf.data bin/$name $options > /dev/null 2>&1 || true
       perf report -i perf.data --stdio --sort symbol --percent-limit 0.3 2> /dev/null |
         grep -v '^$' | cut -c1-150 || true
+      [ "$name" = dav1d ] || python3 - bin/$name "$clip" <<'P'
+# The instructions of our functions that take most of the time, with the number of samples
+import collections, re, subprocess, sys
+program, clip = sys.argv[1:]
+def lines(*command):
+    return subprocess.run(command, capture_output=True, text=True).stdout.splitlines()
+counts = collections.defaultdict(collections.Counter)
+for line in lines('perf', 'script', '-i', 'perf.data', '--no-demangle', '-F', 'ip,sym,symoff'):
+    found = re.match(r'\s*[0-9a-f]+\s+(\S+)\+0x([0-9a-f]+)', line)
+    if found: counts[found[1]][int(found[2], 16)] += 1
+total = sum(sum(c.values()) for c in counts.values())
+for symbol, places in sorted(counts.items(), key=lambda item: -sum(item[1].values()))[:16]:
+    samples = sum(places.values())
+    code = []
+    for line in lines('objdump', '-d', '--no-show-raw-insn', f'--disassemble={symbol}', program):
+        found = re.match(r'\s*([0-9a-f]+):\s+(.*)', line)
+        if found: code.append((int(found[1], 16), found[2].split('//')[0].split('<')[0].strip()))
+    if not code: continue
+    print(f'## {clip} {100 * samples / total:.2f} % {samples} samples {symbol}')
+    start, block = code[0][0], []
+    for place, text in code + [(None, 'b')]:
+        if place is not None: block.append((places[place - start], place, text))
+        if re.match(r'(b|bl|cbn?z|tbn?z|ret)\b', text):
+            if sum(c for c, _, _ in block) >= 0.012 * samples:
+                print(f'-- {100 * sum(c for c, _, _ in block) / samples:.1f} %, {len(block)} instructions')
+                for c, place, text in block: print(f'{c:5d} {place:x} {text}')
+            block = []
+P
     done
   done
   ;;
