@@ -217,7 +217,7 @@ impl<'a> Alpha<'a> {
 const SMALL_IMAGE: usize = 1 << 18;
 
 /// Makes an image with the colors of a frame: one channel for gray, or red, green and blue. The
-/// transparency follows if there is some.
+/// transparency follows if there is some. The format can also ask for all four channels.
 pub(super) fn to_rgb<T: Sample>(
     frame: &Frame,
     alpha: Option<Alpha>,
@@ -228,7 +228,7 @@ pub(super) fn to_rgb<T: Sample>(
     const ROWS: usize = 64;
     let converter = Converter::new(&frame.picture, color, format)?;
     let (width, height) = (converter.width, converter.height);
-    let channels = converter.channels() + usize::from(alpha.is_some());
+    let channels = converter.channels(alpha.is_some());
     let parts = (0..height).step_by(ROWS).map(|start| start..(start + ROWS).min(height));
     let samples = Canvas::with_one_plane(width * channels, parts.collect());
 
@@ -291,12 +291,19 @@ impl Converter {
         })
     }
 
-    /// The number of channels without transparency.
-    fn channels(&self) -> usize {
-        if let Conversion::Gray = self.conversion {
-            1
-        } else {
-            3
+    /// The number of channels of the image.
+    fn channels(&self, has_alpha: bool) -> usize {
+        match self.format.rgba {
+            true => 4,
+            false => self.color_channels() + usize::from(has_alpha),
+        }
+    }
+
+    /// How many different channels there are without transparency.
+    fn color_channels(&self) -> usize {
+        match self.conversion {
+            Conversion::Gray => 1,
+            _ => 3,
         }
     }
 
@@ -310,9 +317,11 @@ impl Converter {
         output: &mut dyn Iterator<Item = &mut [T]>,
     ) {
         let &Converter { width, height, bit_depth, ref matrix, format, .. } = self;
-        // Each channel has a row of its own first.
-        let count = self.channels() + usize::from(alpha.is_some());
-        let mut channels = vec![vec![T::default(); width.next_multiple_of(BLOCK)]; count];
+        // Each channel has a row of its own first. The one for alpha stays as it is if nothing is
+        // transparent.
+        let count = self.color_channels() + usize::from(alpha.is_some() || format.rgba);
+        let opaque = T::new((1 << format.bit_depth) - 1);
+        let mut channels = vec![vec![opaque; width.next_multiple_of(BLOCK)]; count];
         let mut upsampler = Upsampler::new(self);
         let mut buffer = Vec::new();
         for (y, output) in (first..).zip(output) {
@@ -338,6 +347,9 @@ impl Converter {
                 alpha.fill(y, height, format.bit_depth, &mut channel[..width]);
             }
             match &channels[..] {
+                [gray, alpha] if format.rgba => {
+                    rows::join([gray, gray, gray, alpha], output.as_chunks_mut().0);
+                }
                 [a, b] => rows::join([a, b], output.as_chunks_mut().0),
                 [a, b, c] => rows::join([a, b, c], output.as_chunks_mut().0),
                 [a, b, c, d] => rows::join([a, b, c, d], output.as_chunks_mut().0),
@@ -387,7 +399,8 @@ mod tests {
     use crate::header::FrameSize;
     use std::sync::Arc;
 
-    const FORMAT: Format = Format { bit_depth: 8, upsampling: Upsampling::Bilinear, threads: 2 };
+    const FORMAT: Format =
+        Format { bit_depth: 8, rgba: false, upsampling: Upsampling::Bilinear, threads: 2 };
 
     fn color(matrix: u8, full_range: bool) -> ColorInfo {
         let chroma_position = ChromaPosition::Unknown;
@@ -563,7 +576,7 @@ mod tests {
                 .collect();
             let shorts = frame(layout, bit_depth, color, &planes);
             let upsampling = [Upsampling::Bilinear, Upsampling::Nearest][random.below(2)];
-            let format = Format { bit_depth: output_depth, upsampling, threads: 1 };
+            let format = Format { bit_depth: output_depth, rgba: false, upsampling, threads: 1 };
             let expected = simple(&shorts, &color, &format);
             let mut frames = vec![shorts];
             if bit_depth == 8 {
@@ -606,14 +619,23 @@ mod tests {
         assert_eq!(output, [0, 0, 1023, 1023]);
 
         // It is the last channel, for gray and for colors.
-        let to_rgb = |frame: &Frame| {
-            let alpha = Some(Alpha::new(&small).unwrap());
-            to_rgb::<u8>(frame, alpha, &frame.color(), &FORMAT).unwrap()
+        let to_rgb = |frame: &Frame, has_alpha: bool, rgba| {
+            let alpha = has_alpha.then(|| Alpha::new(&small).unwrap());
+            let format = Format { rgba, ..FORMAT };
+            let raster = to_rgb::<u8>(frame, alpha, &frame.color(), &format).unwrap();
+            (raster.channels, raster.samples)
         };
-        let raster = to_rgb(&gray(color(1, true), &[7, 9]));
-        assert_eq!((raster.channels, raster.samples), (2, vec![7, 0, 9, 255]));
-        let planes = [[1, 4], [2, 5], [3, 6]].map(|samples| vec![samples.to_vec()]);
-        let raster = to_rgb(&frame(ChromaLayout::Yuv444, 8, color(0, true), &planes));
-        assert_eq!((raster.channels, raster.samples), (4, vec![3, 1, 2, 0, 6, 4, 5, 255]));
+        let frames = [[1, 4], [2, 5], [3, 6]].map(|samples| vec![samples.to_vec()]);
+        let (gray, colors) = (
+            gray(color(1, true), &[7, 9]),
+            frame(ChromaLayout::Yuv444, 8, color(0, true), &frames),
+        );
+        assert_eq!(to_rgb(&gray, true, false), (2, vec![7, 0, 9, 255]));
+        assert_eq!(to_rgb(&gray, true, true), (4, vec![7, 7, 7, 0, 9, 9, 9, 255]));
+        assert_eq!(to_rgb(&gray, false, true), (4, vec![7, 7, 7, 255, 9, 9, 9, 255]));
+        for rgba in [false, true] {
+            assert_eq!(to_rgb(&colors, true, rgba), (4, vec![3, 1, 2, 0, 6, 4, 5, 255]));
+        }
+        assert_eq!(to_rgb(&colors, false, true), (4, vec![3, 1, 2, 255, 6, 4, 5, 255]));
     }
 }

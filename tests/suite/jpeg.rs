@@ -66,6 +66,13 @@ fn same_pixels_as_libjpeg() {
             let image = jpeg::decode_with(file, &options).unwrap();
             assert_eq!(((image.width, image.height), image.channels), (size, channels));
             assert_eq!(checksum(&image), expected, "{size:?}");
+
+            options.rgba = true;
+            let rgba = jpeg::decode_with(file, &options).unwrap();
+            let Pixels::U8(samples) = &image.pixels else { panic!("there should be 8 bits") };
+            let pixels = samples.chunks_exact(channels as usize);
+            let pixels = pixels.flat_map(|p| [p[0], p[p.len() / 2], p[p.len() - 1], 255]);
+            assert_eq!((rgba.channels, rgba.pixels), (4, Pixels::U8(pixels.collect())));
         }
     }
 }

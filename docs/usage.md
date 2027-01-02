@@ -56,6 +56,20 @@ for frame in Animation::open(&file)?.frames() {
 `avif::decode_with` takes `Options`. `max_pixels` is the largest size to accept. Larger images give
 `DecodeError::TooLarge`, so that programs can tell them from files that are damaged or not supported.
 
+Programs that show images most often need red, green, blue and alpha for each pixel. With `rgba`, all
+images are like this:
+
+```rust
+use av1_tracer::avif::{self, Options};
+
+let mut options = Options::default();
+options.rgba = true;
+let image = avif::decode_with(&file, &options)?;
+```
+
+This hardly takes longer than an image with three channels. To convert one later, a program has to go
+through all of its memory again. For large photos, that can take half as long as decoding them.
+
 ## Encoding
 
 An image needs its pixels as red, green and blue, with or without alpha, or as gray:

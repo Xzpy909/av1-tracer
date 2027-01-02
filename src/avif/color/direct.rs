@@ -54,7 +54,7 @@ impl<T: Sample> Direct<T> {
         };
         let borders = starts[1..starts.len() - 1].iter().filter(|_| has_borders);
         let view = Some(view).filter(|view| !view.is_same(converter.width, converter.height));
-        let channels = converter.channels();
+        let channels = converter.channels(false);
         let pixels = if let Some(view) = &view {
             let mut places: Vec<_> = parts.iter().map(|rows| view.place(rows.clone())).collect();
             if view.is_reversed() {
@@ -98,7 +98,7 @@ impl<T: Sample> Direct<T> {
         };
         let &Converter { width, height, .. } = &self.converter;
         let (width, height) = self.view.map_or((width, height), |view| (view.width, view.height));
-        Raster { width, height, channels: self.converter.channels(), samples }
+        Raster { width, height, channels: self.converter.channels(false), samples }
     }
 
     /// Makes the pixels of a part. `row` gives the rows of the planes.
@@ -110,20 +110,18 @@ impl<T: Sample> Direct<T> {
             (Pixels::Rows(canvas), None) => canvas.make(part, |output| {
                 self.converter.fill_rows(first, row, None, &mut output.rows(length));
             }),
-            (_, Some(view)) => {
-                if self.converter.channels() == 1 {
-                    self.show::<P, 1>(part, row, view, pixels);
-                } else {
-                    self.show::<P, 3>(part, row, view, pixels);
-                }
-            }
+            (_, Some(view)) => match self.converter.channels(false) {
+                1 => self.show::<P, 1>(part, row, view, pixels),
+                3 => self.show::<P, 3>(part, row, view, pixels),
+                _ => self.show::<P, 4>(part, row, view, pixels),
+            },
             (Pixels::Columns(_), None) => unreachable!("only a view can turn the image"),
         }
     }
 
     /// The number of samples in a row of the image as it is stored.
     fn row_length(&self) -> usize {
-        self.converter.width * self.converter.channels()
+        self.converter.width * self.converter.channels(false)
     }
 
     /// The same as [`make`](Self::make), if the pixels have another order in the end.
@@ -300,7 +298,8 @@ mod tests {
                 chroma_position: positions[random.below(3)],
             };
             let upsampling = [Upsampling::Bilinear, Upsampling::Nearest][random.below(2)];
-            let format = Format { bit_depth: output_depth, upsampling, threads: 1 };
+            let rgba = random.below(3) == 0;
+            let format = Format { bit_depth: output_depth, rgba, upsampling, threads: 1 };
 
             let bands = (band_log2, offset);
             let picture = Picture::new(size, bit_depth, layout, color, bands, pool.queue(), None);

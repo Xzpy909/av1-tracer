@@ -64,6 +64,10 @@ pub struct Options {
     pub eight_bit: bool,
     /// Rotate, flip and crop the image as the file says. On by default.
     pub apply_transforms: bool,
+    /// Give all images four channels: red, green, blue and alpha. Graphics cards need it like this, so
+    /// programs that show images do not have to convert them. Without transparency, alpha is the
+    /// largest value. Off by default. Gain maps keep their number of channels.
+    pub rgba: bool,
     /// How to enlarge the color planes, which are often smaller than the image.
     pub upsampling: Upsampling,
     /// Largest number of threads to use, by default one per CPU core. Use 1 if the program already
@@ -77,6 +81,7 @@ impl Default for Options {
             max_pixels: 1 << 28,
             eight_bit: false,
             apply_transforms: true,
+            rgba: false,
             upsampling: Upsampling::default(),
             threads: default_threads(),
         }
@@ -111,7 +116,7 @@ pub struct Image {
     /// The height in pixels.
     pub height: u32,
     /// 1 for gray, or 3 for red, green and blue. If there is transparency (alpha), it comes last, so
-    /// this is 2 or 4 then.
+    /// this is 2 or 4 then. With [`Options::rgba`], it is always 4.
     pub channels: u32,
     /// The number of bits per sample.
     pub bit_depth: u32,
@@ -197,7 +202,8 @@ pub fn decode_gain_map_with(
     meta.check_properties(tone_map)?;
     let Facts { channels, base_headroom, alternate_headroom, has_base_primaries } =
         Facts::parse(&meta.data(tone_map)?)?;
-    let image = MainImage::from_item(&meta, map)?.decode(options)?;
+    let options = Options { rgba: false, ..options.clone() };
+    let image = MainImage::from_item(&meta, map)?.decode(&options)?;
     let alternate = MainImage::from_item(&meta, tone_map)?;
     let (color, icc_profile) = alternate.colors()?;
     let bit_depth = meta.properties(tone_map).find_map(|property| match property {
@@ -644,6 +650,8 @@ fn finish(
 #[derive(Clone, Copy, Debug)]
 struct Format {
     bit_depth: u8,
+    /// See [`Options::rgba`].
+    rgba: bool,
     upsampling: Upsampling,
     threads: usize,
 }
@@ -653,7 +661,8 @@ impl Format {
     fn new(layout: ChromaLayout, bit_depth: u8, color: &ColorInfo, options: &Options) -> Self {
         let depth = color::rgb_depth(layout, bit_depth, color);
         let bit_depth = if options.eight_bit { 8 } else { depth };
-        Format { bit_depth, upsampling: options.upsampling, threads: options.threads }
+        let &Options { rgba, upsampling, threads, .. } = options;
+        Format { bit_depth, rgba, upsampling, threads }
     }
 }
 

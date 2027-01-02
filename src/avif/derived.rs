@@ -291,7 +291,7 @@ impl<'m, 'a> MainImage<'m, 'a> {
             premultiplied_alpha,
             threads: options.threads,
         };
-        let raster = canvas.finish(is_gray, has_alpha);
+        let raster = canvas.finish(is_gray && !options.rgba, has_alpha || options.rgba);
         finish_raster(raster, settings, first.bit_depth as u8, wrap)
     }
 

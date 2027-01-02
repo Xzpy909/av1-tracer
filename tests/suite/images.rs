@@ -93,6 +93,13 @@ fn ten_bits() {
             assert!((small - f32::from(sample)).abs() < 3.0, "({x}, {y}) is different");
         }
     }
+
+    options.eight_bit = false;
+    options.rgba = true;
+    let rgba = avif::decode_with(TEN_BITS, &options).unwrap();
+    assert_eq!((rgba.channels, rgba.bit_depth), (4, 10));
+    let pixels = samples.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 1023]);
+    assert_eq!(rgba.pixels, Pixels::U16(pixels.collect()));
 }
 
 #[test]
