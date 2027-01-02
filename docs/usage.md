@@ -35,7 +35,8 @@ use av1_tracer::avif::{self, Animation, Pixels};
 let image = avif::decode(&file)?;
 match image.pixels {
     Pixels::U8(samples) => {
-        // `image.channels` samples for each pixel: red, green, blue, and alpha if there is some
+        // `image.channels` samples for each pixel. 1 is gray, 2 are gray and alpha, 3 are red,
+        // green and blue, and 4 are these and alpha.
     }
     Pixels::U16(samples) => {
         // The same for images with 10 or 12 bits, see `image.bit_depth`

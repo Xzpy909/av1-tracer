@@ -2,33 +2,15 @@
 
 use super::boxes::{Crop, Transform};
 use crate::error::{DecodeError, Result};
+use crate::sample::Sample;
 use std::ops::Range;
-
-/// The type of a sample: `u8` or `u16`.
-pub(super) trait Sample: Copy + Default + Send + Sync + Into<u16> {
-    fn from_u16(value: u16) -> Self;
-}
-
-impl Sample for u8 {
-    #[inline(always)]
-    fn from_u16(value: u16) -> u8 {
-        value as u8
-    }
-}
-
-impl Sample for u16 {
-    #[inline(always)]
-    fn from_u16(value: u16) -> u16 {
-        value
-    }
-}
 
 /// An image whose pixels are stored row by row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Raster<T> {
     pub width: usize,
     pub height: usize,
-    /// 1, 3 or 4 samples per pixel.
+    /// 1 to 4 samples per pixel.
     pub channels: usize,
     pub samples: Vec<T>,
 }
@@ -115,6 +97,7 @@ impl<T: Sample> Raster<T> {
     ) -> Self {
         match self.channels {
             1 => self.take_pixels::<1>(width, height, from),
+            2 => self.take_pixels::<2>(width, height, from),
             3 => self.take_pixels::<3>(width, height, from),
             _ => self.take_pixels::<4>(width, height, from),
         }

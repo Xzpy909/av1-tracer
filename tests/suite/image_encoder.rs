@@ -66,16 +66,10 @@ fn errors(file: &[u8], image: &Image) -> Vec<u8> {
     options.eight_bit = true;
     let decoded = avif::decode_with(file, &options).unwrap();
     assert_eq!((decoded.width, decoded.height), (image.width, image.height));
-    // Decoded images always have three colors.
-    let has_alpha = image.channels % 2 == 0;
-    assert_eq!(decoded.channels, 3 + u32::from(has_alpha));
-    let pixels = samples(image).chunks_exact(image.channels as usize);
-    let expected = pixels.flat_map(|pixel| match *pixel {
-        [gray] => vec![gray; 3],
-        [gray, alpha] => vec![gray, gray, gray, alpha],
-        _ => pixel.to_vec(),
-    });
-    samples(&decoded).iter().zip(expected).map(|(a, b)| a.abs_diff(b)).collect()
+    let colors = if is_monochrome(file) { 1 } else { 3 };
+    assert_eq!(decoded.channels, colors + u32::from(image.channels % 2 == 0));
+    let (decoded, expected) = (all_samples(&decoded), all_samples(image));
+    decoded.iter().zip(expected).map(|(a, b)| a.abs_diff(b) as u8).collect()
 }
 
 fn largest_error(file: &[u8], image: &Image) -> u8 {

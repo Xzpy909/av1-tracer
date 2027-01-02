@@ -34,12 +34,13 @@ use crate::error::{DecodeError, Result};
 use crate::frame::{Frame, Picture};
 use crate::header::{ChromaLayout, ColorInfo, FrameSize};
 use crate::obu::{read_obu, ObuKind};
+use crate::sample::Sample;
 use crate::threads::in_parallel;
 use boxes::{Colors, Item, Kind, Meta, Property, Reader, Transform};
 use color::Alpha;
 use derived::Budget;
 use gain_map::Facts;
-use raster::{Raster, Sample};
+use raster::Raster;
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -110,8 +111,8 @@ pub struct Image {
     pub width: u32,
     /// The height in pixels.
     pub height: u32,
-    /// 3 for red, green and blue, or 4 if there is transparency (alpha) too. To encode an image, it
-    /// can also be 1 for gray, or 2 for gray and alpha.
+    /// 1 for gray, or 3 for red, green and blue. If there is transparency (alpha), it comes last, so
+    /// this is 2 or 4 then.
     pub channels: u32,
     /// The number of bits per sample.
     pub bit_depth: u32,
@@ -680,6 +681,7 @@ fn finish(
     }
 }
 
+#[derive(Clone, Copy, Debug)]
 struct Format {
     bit_depth: u8,
     upsampling: Upsampling,

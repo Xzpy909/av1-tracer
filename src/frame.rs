@@ -558,7 +558,7 @@ impl<'a> Plane<'a> {
         buffer
     }
 
-    fn has_bytes(&self) -> bool {
+    pub(crate) fn has_bytes(&self) -> bool {
         matches!(self.picture.samples, Samples::Bytes(..))
     }
 
@@ -569,7 +569,8 @@ impl<'a> Plane<'a> {
         self.has_bytes().then(|| (0..self.height).map(move |y| plane.samples(y)))
     }
 
-    fn samples<T: Sample>(&self, y: usize) -> &'a [T] {
+    /// A row, whose samples have to be of this kind.
+    pub(crate) fn samples<T: Sample>(&self, y: usize) -> &'a [T] {
         let band = self.picture.band_of(y, self.shift_y);
         self.picture.help_with(band);
         self.picture.bands(self.index, band, band).into_row(y, 0..self.width)
@@ -598,26 +599,32 @@ pub(crate) mod tests {
         };
         let size = FrameSize::new(width, height);
         let layout = ChromaLayout::Monochrome;
-        let mut picture = Picture::from_planes(size, bit_depth, layout, color, vec![samples]);
+        let picture = Picture::from_planes(size, bit_depth, layout, color, vec![samples]);
         if T::IS_BYTE {
-            let pool = Pool::new(1);
-            let bytes = Picture::new(size, bit_depth, layout, color, 6, pool.queue());
-            for band in 0..bytes.band_count() {
-                let mut output = bytes.fill::<T>(band);
-                for output in &mut output.planes() {
-                    for y in output.rows() {
-                        let row =
-                            picture.bands::<u16>(0, 0, 0).into_row(y.min(height - 1), 0..width);
-                        for (output, &sample) in output.row_mut(y, 0..width).iter_mut().zip(row) {
-                            *output = T::new(sample.into());
-                        }
-                    }
-                }
-                bytes.finish(output);
-            }
-            picture = bytes;
+            return with_bytes(&picture);
         }
         picture
+    }
+
+    /// The same picture with bytes in memory.
+    pub fn with_bytes(picture: &Picture) -> Picture {
+        let Picture { size, bit_depth, layout, color, .. } = *picture;
+        let pool = Pool::new(1);
+        let bytes = Picture::new(size, bit_depth, layout, color, 6, pool.queue());
+        for band in 0..bytes.band_count() {
+            let mut output = bytes.fill::<u8>(band);
+            for (samples, output) in picture.planes().iter().zip(&mut output.planes()) {
+                let (last, width) = (samples.rows().end - 1, samples.columns().end);
+                for y in output.rows() {
+                    let row = samples.row(y.min(last), 0..width);
+                    for (output, &sample) in output.row_mut(y, 0..width).iter_mut().zip(row) {
+                        *output = sample as u8;
+                    }
+                }
+            }
+            bytes.finish(output);
+        }
+        bytes
     }
 
     #[test]

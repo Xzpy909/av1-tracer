@@ -6,8 +6,8 @@ av1-tracer is still in development. It supports:
 - Decoding key frames and inter frames with 8, 10 or 12 bits, in all chroma layouts
 - Deblocking, CDEF, super-resolution, loop restoration and film grain
 - Videos with layers for several sizes or frame rates
-- AVIF images as RGB with 8, 10 or 12 bits, with transparency, ICC profile, Exif and XMP. They can
-  consist of tiles or layers, and can be rotated, flipped and cropped.
+- AVIF images as RGB or gray with 8, 10 or 12 bits, with transparency, ICC profile, Exif and XMP.
+  They can consist of tiles or layers, and can be rotated, flipped and cropped.
 - AVIF images that are put together from others in any order: overlays, grids inside of grids, and
   grids of rotated images
 - Animated AVIF images

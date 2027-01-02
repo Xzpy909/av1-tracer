@@ -127,15 +127,17 @@ fn file(items: &[Item]) -> Vec<u8> {
     [new_box(b"ftyp", b"avif\0\0\0\0avifmif1"), new_box(b"meta", &meta.concat())].concat()
 }
 
-/// The pixel at a place, always with transparency.
+/// The pixel at a place, always with three colors and transparency.
 fn pixel(image: &Image, x: u32, y: u32) -> [u8; 4] {
     let Pixels::U8(samples) = &image.pixels else { panic!("there should be 8 bits") };
     let channels = image.channels as usize;
     let pixel = &samples[(y * image.width + x) as usize * channels..][..channels];
     match *pixel {
+        [gray] => [gray, gray, gray, 255],
+        [gray, alpha] => [gray, gray, gray, alpha],
         [red, green, blue] => [red, green, blue, 255],
         [red, green, blue, alpha] => [red, green, blue, alpha],
-        _ => panic!("there should be 3 or 4 channels"),
+        _ => panic!("there should be 1 to 4 channels"),
     }
 }
 
@@ -145,7 +147,8 @@ fn check(items: &[Item], expected: Image, name: &str) {
     let image = avif::decode(&file).unwrap_or_else(|error| panic!("{name}: {error}"));
     let info = avif::read_info(&file).unwrap();
     assert_eq!((info.width, info.height), (image.width, image.height), "{name}");
-    assert_eq!((info.bit_depth, info.has_alpha), (image.bit_depth, image.channels == 4), "{name}");
+    let has_alpha = image.channels % 2 == 0;
+    assert_eq!((info.bit_depth, info.has_alpha), (image.bit_depth, has_alpha), "{name}");
     assert_eq!((image.width, image.height), (expected.width, expected.height), "{name}");
     assert_eq!(image.channels, expected.channels, "{name}");
     for (x, y) in (0..image.height).flat_map(|y| (0..image.width).map(move |x| (x, y))) {
@@ -212,7 +215,7 @@ fn transparent_layers() {
     let items = [overlay([0, 0, 0, 0xffff], [64, 48], &layers), av1(&a), av1(&b), alpha(&mask, 3)];
     let expected = image(64, 48, 3, |x, y| {
         let (below, above) = (pixel(&a, x, y), pixel(&b, x, y));
-        let alpha = at(&gray(&mask), x, y, [0, 0]).unwrap()[0];
+        let alpha = pixel(&mask, x, y)[0];
         [0, 1, 2, 3].map(|c| if c == 3 { 255 } else { mix(below[c], above[c], alpha) })
     });
     check(&items, expected, "transparent layer");
@@ -221,16 +224,37 @@ fn transparent_layers() {
     let items = [overlay([0, 0, 0, 0xffff], [64, 48], &layers[..1]), av1(&a), alpha(&mask, 1)];
     let expected = image(64, 48, 4, |x, y| {
         let [red, green, blue, _] = pixel(&a, x, y);
-        [red, green, blue, pixel(&gray(&mask), x, y)[0]]
+        [red, green, blue, pixel(&mask, x, y)[0]]
     });
     check(&items, expected, "transparent overlay");
 }
 
-/// A gray image as RGB
-fn gray(mask: &Image) -> Image {
-    let Pixels::U8(samples) = &mask.pixels else { panic!("there should be 8 bits") };
-    let samples = samples.iter().flat_map(|&sample| [sample; 3]).collect();
-    Image::srgb(mask.width, mask.height, 3, samples)
+/// Gray images have no colors, if there are none around them either.
+#[test]
+fn gray_parts() {
+    let part = image(40, 30, 1, |x, y| [(5 * x + y) as u8; 4]);
+    for (background, channels) in [
+        ([0x8080, 0x8080, 0x8080, 0xffff], 1),
+        ([0; 4], 2),
+        ([0, 0, 0x8080, 0xffff], 3),
+        ([0, 0, 0x8080, 0], 4),
+    ] {
+        let items = [overlay(background, [64, 48], &[(2, 3, 5)]), av1(&part)];
+        let around = background.map(|sample| (sample >> 8) as u8);
+        let expected =
+            image(64, 48, channels, |x, y| match at(&part, x, y, [3, 5]).unwrap_or(around) {
+                [gray, .., alpha] if channels == 2 => [gray, alpha, 0, 0],
+                pixel => pixel,
+            });
+        check(&items, expected, &format!("gray on {background:?}"));
+    }
+    let colors = picture(40, 30, 3);
+    let items = [grid(1, 2, 80, 30, &[2, 3]), av1(&part).with(FLIP), av1(&colors).with(FLIP)];
+    let expected = image(80, 30, 3, |x, y| match x {
+        0..40 => pixel(&part, 39 - x, y),
+        _ => pixel(&colors, 79 - x, y),
+    });
+    check(&items, expected, "gray next to colors");
 }
 
 #[test]
@@ -331,7 +355,7 @@ fn damaged_files() {
         }
         let (image, info) = (avif::decode_with(&file, &options), avif::read_info(&file));
         if let (Ok(image), Ok(info)) = (image, info) {
-            assert_eq!(info.has_alpha, image.channels == 4, "change {i}");
+            assert_eq!(info.has_alpha, image.channels % 2 == 0, "change {i}");
         }
     }
 }

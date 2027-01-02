@@ -42,7 +42,7 @@ fn check(image: &Image, size: (u32, u32), tolerance: u8, expected: impl Fn(u32, 
 fn check_info(file: &[u8], image: &Image, is_animated: bool) {
     let info = avif::read_info(file).unwrap();
     assert_eq!((info.width, info.height), (image.width, image.height));
-    assert_eq!((info.bit_depth, info.has_alpha), (image.bit_depth, image.channels == 4));
+    assert_eq!((info.bit_depth, info.has_alpha), (image.bit_depth, image.channels % 2 == 0));
     assert_eq!((info.is_animated, &info.icc_profile), (is_animated, &image.icc_profile));
     if let Some(color) = info.color {
         assert_eq!(color.matrix, image.color.matrix);

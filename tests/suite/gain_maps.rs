@@ -163,12 +163,8 @@ fn exact_map() {
         assert_eq!(decoded.alternate_headroom, gain_map.alternate_headroom);
         assert_eq!((decoded.color, decoded.bit_depth), (hdr.color, 10));
         assert_eq!(decoded.has_base_primaries, gain_map.has_base_primaries);
-        let expected = samples(&gain_map.image);
-        let expected: Vec<_> = match has_color {
-            true => expected,
-            false => expected.into_iter().flat_map(|sample| [sample; 3]).collect(),
-        };
-        assert!(samples(&decoded.image) == expected);
+        assert_eq!(decoded.image.channels, gain_map.image.channels);
+        assert!(samples(&decoded.image) == samples(&gain_map.image));
         assert!(avif::decode(&file).unwrap().pixels == image.pixels);
 
         // Another file with the same map

@@ -3,11 +3,12 @@
 
 use super::boxes::{Item, Meta, Property, Reader};
 use super::color::Alpha;
-use super::raster::{Raster, Sample};
+use super::raster::Raster;
 use super::{check_transforms, finish_raster, Grid, Image, MainImage, Options, Pixels, Settings};
 use crate::error::{DecodeError, Result};
 use crate::frame::Frame;
 use crate::header::ColorInfo;
+use crate::sample::Sample;
 
 /// How many images can be inside of each other. More would hardly make sense, and an image that
 /// contains itself has no end.
@@ -232,16 +233,18 @@ impl<'m, 'a> MainImage<'m, 'a> {
         check_transforms(&transforms)?;
         let (width, height) = layout.size();
         let mut canvas = Canvas::<T>::new(width, height, first.bit_depth);
-        let mut has_alpha = false;
+        let (mut is_gray, mut has_alpha) = (true, false);
         if let Layout::Overlay(overlay) = layout {
             canvas.fill(overlay.background);
-            has_alpha = overlay.background[3] < u16::MAX;
+            let [red, green, blue, alpha] = overlay.background;
+            (is_gray, has_alpha) = (red == green && green == blue, alpha < u16::MAX);
         }
         for (i, part) in parts.enumerate() {
             let part = part?;
             if !has_same_colors(&part, first) {
                 return Err(DecodeError::Unsupported("images made of parts with different colors"));
             }
+            is_gray &= part.channels < 3;
             match layout {
                 Layout::Grid(grid) => {
                     let (tile_width, tile_height) = (part.width as usize, part.height as usize);
@@ -266,7 +269,7 @@ impl<'m, 'a> MainImage<'m, 'a> {
                     let (row, column) = (i / grid.columns, i % grid.columns);
                     let place = [column * tile_width, row * tile_height].map(|place| place as i64);
                     canvas.put(&part, place, false);
-                    has_alpha |= part.channels == 4;
+                    has_alpha |= part.channels % 2 == 0;
                 }
                 Layout::Overlay(overlay) => canvas.put(&part, overlay.places[i], true),
             }
@@ -286,7 +289,8 @@ impl<'m, 'a> MainImage<'m, 'a> {
             transforms,
             premultiplied_alpha,
         };
-        finish_raster(canvas.finish(has_alpha), settings, first.bit_depth as u8, wrap)
+        let raster = canvas.finish(is_gray, has_alpha);
+        finish_raster(raster, settings, first.bit_depth as u8, wrap)
     }
 
     /// The image with the transparency of the whole image.
@@ -326,7 +330,7 @@ impl<T: Sample> Canvas<T> {
     /// Fills everything with a color that has 16 bits.
     fn fill(&mut self, color: [u16; 4]) {
         let max = self.max();
-        let color = color.map(|sample| T::from_u16(scale(sample, 0xffff, max)));
+        let color = color.map(|sample| T::new(scale(sample, 0xffff, max).into()));
         self.raster.samples.chunks_exact_mut(4).for_each(|pixel| pixel.copy_from_slice(&color));
     }
 
@@ -366,27 +370,33 @@ impl<T: Sample> Canvas<T> {
             let to = &mut self.raster.samples[to..to + columns.len() * 4];
             for (to, from) in to.chunks_exact_mut(4).zip(from.chunks_exact(channels)) {
                 let sample = |i: usize| scale(from[i].into(), own_max, max);
-                let alpha = if channels == 4 { sample(3) } else { max as u16 };
-                let color = [sample(0), sample(1), sample(2)];
+                let alpha = if channels % 2 == 0 { sample(channels - 1) } else { max as u16 };
+                let color = if channels < 3 { [sample(0); 3] } else { [0, 1, 2].map(sample) };
                 if !blend || u32::from(alpha) == max {
                     let [red, green, blue] = color;
-                    to.copy_from_slice(&[red, green, blue, alpha].map(T::from_u16));
+                    to.copy_from_slice(
+                        &[red, green, blue, alpha].map(|value| T::new(value.into())),
+                    );
                 } else if alpha > 0 || image.premultiplied_alpha {
-                    let below = [to[0], to[1], to[2], to[3]].map(Into::into);
+                    let below = [to[0], to[1], to[2], to[3]].map(T::to_u16);
                     let pixel = mix(below, color, alpha, max, image.premultiplied_alpha);
-                    to.copy_from_slice(&pixel.map(T::from_u16));
+                    to.copy_from_slice(&pixel.map(|value| T::new(value.into())));
                 }
             }
         }
     }
 
-    /// Leaves out the transparency if there is none.
-    fn finish(self, has_alpha: bool) -> Raster<T> {
-        if has_alpha {
-            return self.raster;
-        }
-        let samples = self.raster.samples.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]);
-        Raster { channels: 3, samples: samples.collect(), ..self.raster }
+    /// Leaves out the channels that are not needed.
+    fn finish(self, is_gray: bool, has_alpha: bool) -> Raster<T> {
+        let channels: &[usize] = match (is_gray, has_alpha) {
+            (false, true) => return self.raster,
+            (false, false) => &[0, 1, 2],
+            (true, true) => &[0, 3],
+            (true, false) => &[0],
+        };
+        let pixels = self.raster.samples.chunks_exact(4);
+        let samples = pixels.flat_map(|pixel| channels.iter().map(|&channel| pixel[channel]));
+        Raster { channels: channels.len(), samples: samples.collect(), ..self.raster }
     }
 
     /// Replaces the transparency.

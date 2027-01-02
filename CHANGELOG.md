@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Breaking: gray AVIF images have one channel after decoding, or two with transparency. Before, they
+  had the same value for red, green and blue. `Image::channels` tells which it is
 - Breaking: images and frames that are larger than allowed give `DecodeError::TooLarge`, no longer
   `DecodeError::Unsupported`
 - Videos lose more of the noise that would cost data again in the next frames. Frames that others depend

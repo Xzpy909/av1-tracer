@@ -795,6 +795,12 @@ impl<T: Bytes> Bytes for Twice<T> {
     }
 
     #[inline(always)]
+    fn narrow_and_clamp([first, second]: [Self::Shorts; 2]) -> Self {
+        let [low, high] = [[first.0, second.0], [first.1, second.1]].map(T::narrow_and_clamp);
+        Twice(low, high)
+    }
+
+    #[inline(always)]
     fn mix(self, other: Self, factors: [u8; 2]) -> [Self::Shorts; 2] {
         let ([a, b], [c, d]) = (self.0.mix(other.0, factors), self.1.mix(other.1, factors));
         [Twice(a, c), Twice(b, d)]

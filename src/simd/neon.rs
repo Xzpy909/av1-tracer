@@ -1304,6 +1304,14 @@ impl Bytes for Bytes16 {
     }
 
     #[inline(always)]
+    fn narrow_and_clamp([first, last]: [Shorts8; 2]) -> Self {
+        run! {
+            let bytes = vqmovun_high_s16(vqmovun_s16(first.0), last.0);
+            Bytes16(vreinterpretq_s8_u8(bytes))
+        }
+    }
+
+    #[inline(always)]
     fn mix(self, other: Self, factors: [u8; 2]) -> [Shorts8; 2] {
         run! {
             let [a, b] = factors.map(|factor| vdupq_n_s8(factor as i8));
