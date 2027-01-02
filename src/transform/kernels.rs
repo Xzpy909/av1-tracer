@@ -6,6 +6,23 @@
 use super::numbers::Numbers;
 use super::Kernel;
 
+/// Repeats some steps for each number below `$count`, which is up to 32. In a loop, the compiler would
+/// not know all places and factors if there are many steps.
+macro_rules! repeat {
+    ($i:ident < $count:expr, $steps:block) => {
+        repeat!(
+            $i < $count, $steps, 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25
+            26 27 28 29 30 31
+        )
+    };
+    ($i:ident < $count:expr, $steps:block, $($number:literal)*) => {$(
+        if $number < $count {
+            let $i = $number;
+            $steps
+        }
+    )*};
+}
+
 /// 4096 times the cosine of `i` / 128 half turns.
 pub(crate) const COSINES: [i16; 65] = [
     4096, 4095, 4091, 4085, 4076, 4065, 4052, 4036, 4017, 3996, 3973, 3948, 3920, 3889, 3857, 3822,
@@ -72,7 +89,7 @@ pub(crate) const ANGLES: [u8; 32] = [
 ];
 
 #[inline(always)]
-fn dct<V: Numbers, const N: usize, const PART: usize>(values: &mut [V; N], range: u32) {
+pub(super) fn dct<V: Numbers, const N: usize, const PART: usize>(values: &mut [V; N], range: u32) {
     // The bits of the indices are in reverse order.
     let input = *values;
     for (value, &from) in values.iter_mut().zip(&const { reversed_bits::<N>() }) {
@@ -118,61 +135,70 @@ fn double_dct<V: Numbers, const N: usize, const PART: usize, const HALF: usize>(
     values: &mut [V; N],
     range: u32,
 ) {
+    second_half::<V, N, PART, HALF>(&mut values[HALF..2 * HALF], range);
+    repeat!(i < HALF, { butterfly(values, i, 2 * HALF - 1 - i, range) });
+}
+
+/// What the second half of `2 * HALF` values goes through in a DCT before it meets the first half.
+#[inline(always)]
+pub(super) fn second_half<
+    V: Numbers,
+    const N: usize,
+    const PART: usize,
+    const HALF: usize,
+>(
+    values: &mut [V],
+    range: u32,
+) {
     let order = &const { reversed_bits::<N>() };
-    let second = &mut values[HALF..2 * HALF];
-    for i in 0..HALF / 2 {
+    repeat!(i < HALF / 2, {
         let other = HALF - 1 - i;
         let from = (usize::from(order[HALF + i]), usize::from(order[HALF + other]));
         let angle = usize::from(ANGLES[HALF / 2 + i]);
-        rotate_input::<V, N, PART>(second, (i, other), from, angle);
-    }
-    mix_groups::<V, HALF, 2>(second, range);
+        rotate_input::<V, N, PART>(values, (i, other), from, angle);
+    });
+    mix_groups::<V, HALF, 2>(values, range);
     if HALF >= 8 {
-        mix_groups::<V, HALF, 4>(second, range);
+        mix_groups::<V, HALF, 4>(values, range);
     }
     if HALF >= 16 {
-        mix_groups::<V, HALF, 8>(second, range);
+        mix_groups::<V, HALF, 8>(values, range);
     }
     if HALF == 32 {
-        mix_groups::<V, HALF, 16>(second, range);
-    }
-    for i in 0..HALF {
-        butterfly(values, i, 2 * HALF - 1 - i, range);
+        mix_groups::<V, HALF, 16>(values, range);
     }
 }
 
 /// A step for the second half of a DCT, which consists of `SIZE` values in groups of `GROUP`.
 #[inline(always)]
 fn mix_groups<V: Numbers, const SIZE: usize, const GROUP: usize>(values: &mut [V], range: u32) {
-    for group in 0..SIZE / GROUP {
+    repeat!(i < SIZE / 2, {
+        let (group, i) = (i / (GROUP / 2), i % (GROUP / 2));
         let (first, last) = (group * GROUP, (group + 1) * GROUP - 1);
-        for i in 0..GROUP / 2 {
-            if group % 2 == 0 {
-                butterfly(values, first + i, last - i, range);
-            } else {
-                butterfly(values, last - i, first + i, range);
-            }
+        if group % 2 == 0 {
+            butterfly(values, first + i, last - i, range);
+        } else {
+            butterfly(values, last - i, first + i, range);
         }
-    }
+    });
     // In each pair of groups, the values in the middle are rotated. Their partners are at the same
     // distance from the end.
     let pairs = SIZE / (4 * GROUP);
-    for i in 0..SIZE / 2 {
+    repeat!(i < SIZE / 2, {
         let position = i % (2 * GROUP);
-        if position < GROUP / 2 || position >= GROUP + GROUP / 2 {
-            continue;
+        if GROUP / 2 <= position && position < GROUP + GROUP / 2 {
+            let angle = match pairs {
+                0 => 32,
+                _ if position < GROUP => usize::from(ANGLES[pairs + i / (2 * GROUP)]),
+                _ => usize::from(ANGLES[pairs + i / (2 * GROUP)]) + 64,
+            };
+            rotate_and_swap(values, SIZE - 1 - i, i, angle);
         }
-        let angle = match pairs {
-            0 => 32,
-            _ if position < GROUP => usize::from(ANGLES[pairs + i / (2 * GROUP)]),
-            _ => usize::from(ANGLES[pairs + i / (2 * GROUP)]) + 64,
-        };
-        rotate_and_swap(values, SIZE - 1 - i, i, angle);
-    }
+    });
 }
 
 #[inline(always)]
-fn adst4<V: Numbers, const N: usize>(values: &mut [V; N]) {
+pub(super) fn adst4<V: Numbers, const N: usize>(values: &mut [V; N]) {
     let input = [values[0], values[2], values[1], values[3]];
     let results = V::mix_four(
         input,
@@ -191,42 +217,46 @@ pub(crate) const ADST_ORDER: [usize; 16] = [0, 8, 12, 4, 6, 14, 10, 2, 3, 11, 15
 
 /// The ADST for 8 or 16 values. `zero` has only zeros.
 #[inline(always)]
-fn adst<V: Numbers, const N: usize>(values: &mut [V; N], zero: V, range: u32) {
+pub(super) fn adst<V: Numbers, const N: usize, const PART: usize>(
+    values: &mut [V; N],
+    zero: V,
+    range: u32,
+) {
     let input = *values;
-    for (i, value) in values.iter_mut().enumerate() {
-        *value = input[if i % 2 == 0 { N - 1 - i } else { i - 1 }];
-    }
-    for i in 0..N / 2 {
-        rotate_and_swap(values, 2 * i, 2 * i + 1, 64 - 32 / N - i * 128 / N);
-    }
-    for i in 0..N / 2 {
-        butterfly(values, i, N / 2 + i, range);
-    }
-    if N == 16 {
-        rotate_and_swap(values, 8, 9, 56);
-        rotate_and_swap(values, 10, 11, 24);
-        rotate_and_swap(values, 13, 12, 8);
-        rotate_and_swap(values, 15, 14, 40);
-        for i in [0, 1, 2, 3, 8, 9, 10, 11] {
-            butterfly(values, i, i + 4, range);
+    repeat!(i < N, { values[i] = input[if i % 2 == 0 { N - 1 - i } else { i - 1 }] });
+    // The order of these steps lets a processor with 16 registers keep most numbers in them.
+    repeat!(i < N / 4, {
+        for pair in [i, i + N / 4] {
+            let (a, b) = (2 * pair, 2 * pair + 1);
+            let from = (N - 1 - 2 * pair, 2 * pair);
+            rotate_input::<V, N, PART>(values, (a, b), from, 64 - 32 / N - pair * 128 / N);
+            values.swap(a, b);
         }
-    }
-    for start in (0..N).step_by(8) {
+        butterfly(values, 2 * i, N / 2 + 2 * i, range);
+        butterfly(values, 2 * i + 1, N / 2 + 2 * i + 1, range);
+        if N == 16 {
+            let (a, b) = (8 + 2 * i + i / 2, 8 + 2 * i + 1 - i / 2);
+            rotate_and_swap(values, a, b, [56, 24, 8, 40][i % 4]);
+        }
+    });
+    repeat!(i < N / 8, {
+        let start = 8 * i;
+        if N == 16 {
+            repeat!(i < 4, { butterfly(values, start + i, start + i + 4, range) });
+        }
         rotate_and_swap(values, start + 4, start + 5, 48);
         rotate_and_swap(values, start + 7, start + 6, 16);
-    }
-    for start in (0..N).step_by(4) {
-        butterfly(values, start, start + 2, range);
-        butterfly(values, start + 1, start + 3, range);
-        rotate_and_swap(values, start + 2, start + 3, 32);
-    }
-    let input = *values;
-    for (i, (value, from)) in values.iter_mut().zip(ADST_ORDER).enumerate() {
-        *value = input[from * N / 16];
-        if i % 2 == 1 {
-            *value = zero.subtract(*value, range);
+        for start in [start, start + 4] {
+            butterfly(values, start, start + 2, range);
+            butterfly(values, start + 1, start + 3, range);
+            rotate_and_swap(values, start + 2, start + 3, 32);
         }
-    }
+    });
+    let input = *values;
+    repeat!(i < N, {
+        let value = input[ADST_ORDER[i % 16] * N / 16];
+        values[i] = if i % 2 == 1 { zero.subtract(value, range) } else { value };
+    });
 }
 
 /// What the transform without a change of frequencies does with each number.
@@ -267,7 +297,7 @@ impl Kernel {
                 if N == 4 {
                     adst4(values);
                 } else if N <= 16 {
-                    adst(values, zero, range);
+                    adst::<V, N, 1>(values, zero, range);
                 }
                 if self == Kernel::FlipAdst {
                     values.reverse();

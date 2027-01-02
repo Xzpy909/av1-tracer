@@ -160,7 +160,7 @@ impl<'a, T: Sample> Painter<'a, T> {
                 // The transform reads several of these at once, which has to wait for writing them. So
                 // something else comes between.
                 for coefficient in take(&mut coefficients, usize::from(transform.count)) {
-                    self.coefficients.values[coefficient.position()] = coefficient.value();
+                    self.coefficients.set::<T>(coefficient.position(), coefficient.value());
                 }
                 if !is_inter {
                     self.predict_transform(block, plane, place, size, palettes.as_ref());

@@ -72,13 +72,15 @@ impl TxType {
     }
 }
 
-/// The coefficients of one block, and room for numbers between the two passes.
+/// The coefficients of one block, and room for numbers between the two passes. Only the first 32 rows
+/// and columns can have coefficients, and they are stored column after column.
 pub(crate) struct Coefficients {
-    /// Column after column. Only the first 32 rows and columns can have coefficients.
+    /// Those of samples with more than 8 bits.
     pub values: Box<Aligned<[i32; 32 * 32]>>,
-    /// Row after row.
-    between: Box<Aligned<[i16; 64 * 32]>>,
-    /// The same for larger numbers.
+    /// Those of samples with 8 bits, or the others if they do not need more than 16.
+    shorts: Box<Aligned<[i16; 32 * 32]>>,
+    room: Box<small::Room>,
+    /// Row after row, for larger numbers.
     large: Box<Aligned<[i32; 64 * 32]>>,
 }
 
@@ -86,8 +88,22 @@ impl Default for Coefficients {
     fn default() -> Self {
         Coefficients {
             values: Box::new(Aligned([0; 32 * 32])),
-            between: Box::new(Aligned([0; 64 * 32])),
+            shorts: Box::new(Aligned([0; 32 * 32])),
+            room: Box::default(),
             large: Box::new(Aligned([0; 64 * 32])),
+        }
+    }
+}
+
+impl Coefficients {
+    /// Sets a coefficient of a block whose samples have the type `T`. The place is that of its column
+    /// times the height of the block, which counts as 32 if it is larger, plus the row.
+    #[inline(always)]
+    pub fn set<T: Sample>(&mut self, place: usize, value: i32) {
+        if T::IS_BYTE {
+            self.shorts[place % 1024] = value as i16;
+        } else {
+            self.values[place % 1024] = value;
         }
     }
 }
@@ -120,31 +136,12 @@ struct Pass {
     result_range: u32,
 }
 
-impl Pass {
-    /// If this is 2 or 4, only the first half or quarter of `length` numbers can be other than zero.
-    #[inline(always)]
-    fn part(&self, length: usize) -> usize {
-        match self.filled {
-            filled if 4 * filled <= length => 4,
-            filled if 2 * filled <= length || length == 64 => 2,
-            _ => 1,
-        }
-    }
-}
-
 /// The coefficients of a block.
 struct Input<'a> {
     columns: &'a mut [i32],
     height: usize,
-    /// Only the first ones, as many as given here, can be other than zero.
-    rows: usize,
-    /// How many rows of results are needed.
-    needed: usize,
     /// Blocks whose sides differ by a factor of two are scaled by the square root of 1/2.
     scale: bool,
-    /// Numbers with 16 bits are enough for a row if its absolute values have a sum below this. They
-    /// always are if this is `i16::MAX`.
-    limit: i16,
 }
 
 /// The samples of a block, which the results are added to.
@@ -171,42 +168,57 @@ macro_rules! with_length {
 impl Transform {
     /// Adds the transformed coefficients to the samples in `output`, and clears them.
     pub fn add<T: Sample>(&self, coefficients: &mut Coefficients, output: &mut [T], stride: usize) {
-        let Coefficients { values, between, large } = coefficients;
-        let (values, between, large) = (&mut values[..], &mut between[..], &mut large[..]);
+        let Coefficients { values, shorts, room, large } = coefficients;
         let (width, height) = (self.size.width(), self.size.height());
         let max = ((1 << self.bit_depth) - 1) as i16;
-        let range = (u32::from(self.bit_depth) + 6).max(16);
         let mut output = Output { samples: T::any(output), stride, width, max };
+        let is_constant = self.kind == TxType::DctDct && self.columns == 1 && self.rows == 1;
+        let length = self.columns * height.min(32);
+        if T::IS_BYTE && has_vectors() && !self.lossless {
+            if is_constant {
+                let value = self.constant(i32::from(std::mem::take(&mut shorts[0])), 16);
+                let value = value.clamp(-i32::from(max), i32::from(max));
+                small::add_constant(value as i16, height, &mut output);
+                return;
+            }
+            return small::transform(self, &mut shorts[..], room, &mut output);
+        }
+        if T::IS_BYTE {
+            for (value, short) in values[..length].iter_mut().zip(&mut shorts[..length]) {
+                *value = std::mem::take(short).into();
+            }
+        }
+        let range = (u32::from(self.bit_depth) + 6).max(16);
         if self.lossless {
             large::transform_lossless(&values[..16], range, &mut output);
             values[..16].fill(0);
             return;
         }
-        if self.kind == TxType::DctDct && self.columns == 1 && self.rows == 1 {
+        if is_constant {
             let value = self.constant(values[0], range).clamp(-i32::from(max), i32::from(max));
             values[0] = 0;
             small::add_constant(value as i16, height, &mut output);
             return;
         }
-        if range == 16 && width == height && width <= 8 {
-            let is_done = match width {
-                4 => small::transform_square(Length::<4>, self.kind, values, &mut output),
-                _ => small::transform_square(Length::<8>, self.kind, values, &mut output),
-            };
-            if is_done {
-                return;
+        let values = &mut values[..length];
+        if range == 16 && has_vectors() {
+            let limit = self.kind.kernels().1.limit(width);
+            if small::narrow(values, height.min(32), limit, &mut shorts[..length]) {
+                values.fill(0);
+                return small::transform(self, &mut shorts[..], room, &mut output);
             }
+            shorts[..length].fill(0);
         }
         let [rows, columns] = self.passes();
-        let mut input = self.input(values, &columns);
-        if range == 16 && has_vectors() {
-            with_length!(width, small::transform_rows(&rows, &mut input, between, large));
-            with_length!(height, small::transform_columns(&columns, between, &mut output));
-        } else {
-            with_length!(width, large::transform_rows(&rows, &input, 0..self.rows, large));
-            with_length!(height, large::transform_columns(&columns, large, &mut output));
-            values[..self.columns * height.min(32)].fill(0);
-        }
+        let input = self.input(values);
+        with_length!(width, large::transform_rows(&rows, &input, 0..self.rows, &mut large[..]));
+        with_length!(height, large::transform_columns(&columns, &large[..], &mut output));
+        values.fill(0);
+    }
+
+    /// Whether the sides of the block differ by a factor of two.
+    fn scale(&self) -> bool {
+        self.size.width_log2().abs_diff(self.size.height_log2()) == 1
     }
 
     /// How to transform the rows and the columns.
@@ -227,16 +239,8 @@ impl Transform {
         ]
     }
 
-    fn input<'a>(&self, values: &'a mut [i32], columns: &Pass) -> Input<'a> {
-        let (width, height) = (self.size.width(), self.size.height());
-        Input {
-            columns: values,
-            height: height.min(32),
-            rows: self.rows,
-            needed: height / columns.part(height),
-            scale: self.size.width_log2().abs_diff(self.size.height_log2()) == 1,
-            limit: if self.bit_depth == 8 { i16::MAX } else { self.kind.kernels().1.limit(width) },
-        }
+    fn input<'a>(&self, values: &'a mut [i32]) -> Input<'a> {
+        Input { columns: values, height: self.size.height().min(32), scale: self.scale() }
     }
 
     /// If only the first coefficient is there, all differences are the same.
@@ -253,6 +257,7 @@ impl Transform {
 }
 
 /// How much results are scaled down after the rows.
+#[inline(always)]
 fn row_shift(size: TxSize) -> u32 {
     [0, 0, 1, 1, 2, 1, 2, 1, 2][size.width_log2() + size.height_log2() - 4]
 }
@@ -491,10 +496,10 @@ mod tests {
             let mut expected = samples.clone();
             let mut values = coefficients.values.clone();
             let [row_pass, column_pass] = transform.passes();
-            let input = transform.input(&mut values[..], &column_pass);
+            let input = transform.input(&mut values[..]);
             // What is left from earlier blocks must not matter.
             let mut between = vec![12345678; 64 * 32];
-            coefficients.between.fill(-4321);
+            coefficients.room.fill(-4321);
             coefficients.large.fill(-87654321);
             with_length!(width, large::transform_rows(&row_pass, &input, 0..rows, &mut between));
             let samples_of_block = AnySamples::Shorts(&mut expected);
@@ -506,11 +511,17 @@ mod tests {
             transform.add(&mut coefficients, &mut output, 70);
             assert!(output == expected, "{size:?} {kind:?} with {bit_depth} bits, {i}");
             assert!(coefficients.values.iter().all(|&value| value == 0));
+            assert!(coefficients.shorts.iter().all(|&value| value == 0));
             if bit_depth == 8 {
-                coefficients.values = values;
+                coefficients.room.fill(-4321);
+                for (place, &value) in values.iter().enumerate().filter(|(_, &value)| value != 0) {
+                    coefficients.set::<u8>(place, value);
+                }
                 let mut output: Vec<u8> = samples.iter().map(|&sample| sample as u8).collect();
                 transform.add(&mut coefficients, &mut output, 70);
                 assert!(output.into_iter().map(u16::from).eq(expected), "{size:?} {kind:?}: bytes");
+                assert!(coefficients.values.iter().all(|&value| value == 0));
+                assert!(coefficients.shorts.iter().all(|&value| value == 0));
             }
         }
     }
