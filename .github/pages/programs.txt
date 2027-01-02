@@ -1,1 +1,1 @@
-base=./base base-avx2=./base@LEVEL=avx2 reading=./base@NODRAW=1 reading-avx2=./base@NODRAW=1,LEVEL=avx2 dav1d=./dav1d dav1d-avx2=./dav1d@MASK=avx2
+base=./base base-avx2=./base@LEVEL=avx2 new=./new new-avx2=./new@LEVEL=avx2 dav1d=./dav1d dav1d-avx2=./dav1d@MASK=avx2
