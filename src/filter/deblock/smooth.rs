@@ -378,11 +378,11 @@ impl<S: Simd> Numbers for InShorts<S> {
         samples: &[T],
         stride: usize,
     ) -> [S::Shorts; 8] {
+        let rows = Rows::<_, 8>::new((samples, stride), LINES);
         // Each part of a vector with 128 bits has the next 8 lines.
         let mut lines = [self.0.shorts(0); 8];
         for i in 0..LINES.min(8) {
-            let parts = Rows::<_, 8>::new((&samples[i * stride..], 8 * stride), LINES.div_ceil(8));
-            lines[i] = self.0.load_rows(parts, 0);
+            lines[i] = self.0.load_rows(rows.every::<8>(i), 0);
         }
         transpose(lines)
     }
@@ -394,10 +394,10 @@ impl<S: Simd> Numbers for InShorts<S> {
         samples: &mut [T],
         stride: usize,
     ) {
+        let mut rows = RowsMut::<_, 8>::new((samples, stride), LINES);
         let lines = transpose(columns);
         for i in 0..LINES.min(8) {
-            let parts = (&mut samples[i * stride..], 8 * stride);
-            lines[i].store_rows(&mut RowsMut::<_, 8>::new(parts, LINES.div_ceil(8)), 0);
+            lines[i].store_rows(&mut rows.every::<8>(i), 0);
         }
     }
 
@@ -552,11 +552,11 @@ impl<S: Simd> Numbers for InBytes<S> {
         samples: &[T],
         stride: usize,
     ) -> [S::Bytes; 8] {
+        let rows = Rows::<_, 8>::new((samples, stride), LINES);
         // Each vector has a line and the one that comes 8 lines later.
         let mut lines = [self.0.bytes(0); 8];
         for i in 0..8 {
-            let pair = Rows::<_, 8>::new((&samples[i * stride..], 8 * stride), LINES / 8);
-            lines[i] = self.0.load_rows_of_bytes(pair, 0);
+            lines[i] = self.0.load_rows_of_bytes(rows.every::<8>(i), 0);
         }
         S::Bytes::transpose(lines)
     }
@@ -568,9 +568,10 @@ impl<S: Simd> Numbers for InBytes<S> {
         samples: &mut [T],
         stride: usize,
     ) {
-        for (i, lines) in S::Bytes::transpose(columns).into_iter().enumerate() {
-            let pair = (&mut samples[i * stride..], 8 * stride);
-            lines.store_rows(&mut RowsMut::<_, 8>::new(pair, LINES / 8), 0);
+        let mut rows = RowsMut::<_, 8>::new((samples, stride), LINES);
+        let lines = S::Bytes::transpose(columns);
+        for i in 0..8 {
+            lines[i].store_rows(&mut rows.every::<8>(i), 0);
         }
     }
 
@@ -581,11 +582,11 @@ impl<S: Simd> Numbers for InBytes<S> {
         samples: &mut [T],
         stride: usize,
     ) {
+        let mut rows = RowsMut::<_, 4>::new((samples, stride), LINES);
         let (first, last) = (a.interleave(c), b.interleave(d));
         for i in 0..2 {
             for (k, lines) in first[i].interleave(last[i]).into_iter().enumerate() {
-                let samples = (&mut samples[(8 * i + 4 * k) * stride..], stride);
-                lines.store_rows(&mut RowsMut::<_, 4>::new(samples, LINES / 4), 0);
+                lines.store_rows(&mut rows, 8 * i + 4 * k);
             }
         }
     }

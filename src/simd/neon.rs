@@ -1023,14 +1023,14 @@ impl Bytes16 {
     }
 }
 
-/// Replaces each pair of rows with this distance.
+/// Replaces pairs of rows. The second row of each comes some rows after the first one.
 #[inline(always)]
 fn exchange(
     rows: &mut [Bytes16; 8],
-    distance: usize,
+    (first, distance): ([usize; 4], usize),
     replace: impl Fn(int8x16_t, int8x16_t) -> [int8x16_t; 2],
 ) {
-    for i in (0..8).filter(|i| i & distance == 0) {
+    for i in first {
         let [first, second] = replace(rows[i].0, rows[i + distance].0);
         (rows[i], rows[i + distance]) = (Bytes16(first), Bytes16(second));
     }
@@ -1183,14 +1183,14 @@ impl Bytes for Bytes16 {
     fn transpose(mut rows: [Self; 8]) -> [Self; 8] {
         // Exchanges bytes of neighbors, then pairs of bytes between rows with a distance of two, and
         // then groups of 4.
-        exchange(&mut rows, 1, |a, b| run!([vtrn1q_s8(a, b), vtrn2q_s8(a, b)]));
-        exchange(&mut rows, 2, |a, b| {
+        exchange(&mut rows, ([0, 2, 4, 6], 1), |a, b| run!([vtrn1q_s8(a, b), vtrn2q_s8(a, b)]));
+        exchange(&mut rows, ([0, 1, 4, 5], 2), |a, b| {
             run! {
                 let (a, b) = (vreinterpretq_s16_s8(a), vreinterpretq_s16_s8(b));
                 [vtrn1q_s16(a, b), vtrn2q_s16(a, b)].map(|row| vreinterpretq_s8_s16(row))
             }
         });
-        exchange(&mut rows, 4, |a, b| {
+        exchange(&mut rows, ([0, 1, 2, 3], 4), |a, b| {
             run! {
                 let (a, b) = (vreinterpretq_s32_s8(a), vreinterpretq_s32_s8(b));
                 [vtrn1q_s32(a, b), vtrn2q_s32(a, b)].map(|row| vreinterpretq_s8_s32(row))

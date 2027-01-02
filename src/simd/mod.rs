@@ -1,7 +1,7 @@
 //! Vector instructions, which do the same with several numbers at once.
 //!
 //! A type with the trait [`Simd`] stands for the instructions of a processor. Code that uses this
-//! trait works with AVX-512, AVX2, SSE4.1, and with [`Portable`], which leaves everything to the
+//! trait works with AVX-512, AVX2, SSE4.1, NEON, and with `Portable`, which leaves everything to the
 //! compiler. The results are always the same. [`dispatch!`] makes functions that pick the best
 //! type while the program runs.
 //!
@@ -622,28 +622,42 @@ pub(crate) use dispatch;
 
 /// Asks the processor to load a block of values that will be needed soon. It does this on the side.
 #[inline(always)]
-#[allow(unsafe_code)]
 pub(crate) fn load_early<T>(values: &[T], stride: usize, rows: usize, columns: usize) {
+    let start = values.as_ptr().cast::<u8>();
+    let (stride, size) = (stride * size_of::<T>(), columns * size_of::<T>());
+    // The processor loads at least 64 bytes at once.
+    for y in 0..rows {
+        load_address_early(start.wrapping_add(y * stride));
+        load_address_early(start.wrapping_add(y * stride + size - 1));
+    }
+    for x in (64..size - 1).step_by(64) {
+        for y in 0..rows {
+            load_address_early(start.wrapping_add(y * stride + x));
+        }
+    }
+}
+
+/// The same for the memory around an address. Nothing happens if there is none.
+#[inline(always)]
+#[allow(unsafe_code)]
+fn load_address_early(address: *const u8) {
     #[cfg(target_arch = "x86_64")]
     {
         use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
-        let start = values.as_ptr().cast::<i8>();
-        let (stride, size) = (stride * size_of::<T>(), columns * size_of::<T>());
         // SAFETY: This works with every address.
-        let load = |place: usize| unsafe { _mm_prefetch::<_MM_HINT_T0>(start.wrapping_add(place)) };
-        // The processor loads 64 bytes at once.
-        for y in 0..rows {
-            load(y * stride);
-            load(y * stride + size - 1);
-        }
-        for x in (64..size - 1).step_by(64) {
-            for y in 0..rows {
-                load(y * stride + x);
-            }
-        }
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(address.cast()) };
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = (values, stride, rows, columns);
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: This works with every address, and the program cannot see a difference.
+    unsafe {
+        std::arch::asm!(
+            "prfm pldl1keep, [{}]",
+            in(reg) address,
+            options(nostack, preserves_flags, readonly)
+        );
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = address;
 }
 
 /// Calls a function with everything that this processor has, and with the portable vectors.

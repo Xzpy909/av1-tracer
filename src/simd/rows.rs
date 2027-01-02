@@ -61,14 +61,21 @@ impl<'a, T, const W: usize> Rows<'a, T, W> {
         Rows { starts: [first.wrapping_add(start)], stride, height, values: PhantomData }
     }
 
-    /// The first row of each pair, and the second one. A last row that is alone is left out.
+    /// Every `N`th row, starting with one of the first ones.
+    #[inline(always)]
+    pub fn every<const N: usize>(&self, first: usize) -> Self {
+        assert!(first < N && first <= self.height);
+        // These are some of the same rows, so they are in the array too.
+        let start = self.starts[0].wrapping_add(first * self.stride);
+        let height = (self.height - first).div_ceil(N);
+        Rows { starts: [start], stride: self.stride.wrapping_mul(N), height, values: PhantomData }
+    }
+
+    /// The first row of each pair, and the second one.
     #[cfg(any(test, target_arch = "x86_64", target_arch = "aarch64"))]
     #[inline(always)]
     pub fn pairs(self) -> [Self; 2] {
-        // These are some of the same rows, so they are in the array too.
-        let starts = [self.starts[0], self.starts[0].wrapping_add(self.stride)];
-        let (stride, height) = (self.stride.wrapping_mul(2), self.height / 2);
-        starts.map(|start| Rows { starts: [start], stride, height, ..self })
+        [self.every::<2>(0), self.every::<2>(1)]
     }
 }
 
@@ -93,6 +100,21 @@ impl<'a, T, const W: usize> RowsMut<'a, T, W> {
     pub fn as_rows(&self) -> Rows<'_, T, W> {
         let RowsMut { starts: [start], stride, height, .. } = *self;
         Rows { starts: [start], stride, height, values: PhantomData }
+    }
+
+    /// Every `N`th row, starting with one of the first ones.
+    #[inline(always)]
+    pub fn every<const N: usize>(&mut self, first: usize) -> RowsMut<'_, T, W> {
+        assert!(first < N && first <= self.height);
+        // These are some of the same rows, so they are in the array too.
+        let start = self.starts[0].wrapping_add(first * self.stride);
+        let height = (self.height - first).div_ceil(N);
+        RowsMut {
+            starts: [start],
+            stride: self.stride.wrapping_mul(N),
+            height,
+            values: PhantomData,
+        }
     }
 }
 

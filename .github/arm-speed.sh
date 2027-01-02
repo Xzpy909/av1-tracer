@@ -2,7 +2,7 @@
 # Times av1dec from several commits and dav1d, and shows where the time goes.
 set -e
 # Names of programs, each with a commit
-versions="before=4976389 new=HEAD"
+versions="main=726bb92 before=08ceb04 new=HEAD"
 rounds=4
 profiled="new dav1d"
 mkdir -p work/clips work/bin
@@ -53,8 +53,11 @@ build)
     git worktree add -f "tree-$name" "${version#*=}" > /dev/null
     (
       cd "tree-$name"
-      CARGO_TARGET_DIR=$PWD/target cargo build --release --example av1dec 2>&1 | tail -1
+      CARGO_TARGET_DIR=$PWD/target cargo build --release --example av1dec --example av1enc \
+        --example ppm2avif 2>&1 | tail -1
       cp target/release/examples/av1dec "../bin/$name"
+      cp target/release/examples/av1enc "../bin/$name-enc"
+      cp target/release/examples/ppm2avif "../bin/$name-ppm"
     ) &
   done
   wait
@@ -102,6 +105,26 @@ for threads in ['1', '4']:
     for what in [statistics.median, min]:
         means = [math.exp(statistics.mean(math.log(what(times[n, c])) for c in clips)) for n in names]
         print('mean'.ljust(10), *[f'{mean:8.0f} x{means[0] / mean:6.3f}' for mean in means])
+P
+  ;;
+encode)
+  bin/dav1d -q -i clips/sport8.ivf --muxer yuv4mpeg2 -o in.y4m -l 12
+  python3 - <<'P'
+import hashlib, statistics, subprocess, time
+for speed in ['2', '8']:
+    for cores in ['0', '0-3']:
+        times, sums = {}, {}
+        for _ in range(3):
+            for name in ['main', 'new']:
+                start = time.perf_counter()
+                subprocess.run(['taskset', '-c', cores, f'bin/{name}-enc', '--quiet', '--speed', speed,
+                                'in.y4m', f'{name}.ivf'], check=True, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL)
+                times.setdefault(name, []).append(time.perf_counter() - start)
+                sums[name] = hashlib.md5(open(f'{name}.ivf', 'rb').read()).hexdigest()
+        row = {name: f'{statistics.median(t):.2f} {min(t):.2f}' for name, t in times.items()}
+        same = 'same files' if len(set(sums.values())) == 1 else 'DIFFERENT files'
+        print(f'encoding at speed {speed}, cores {cores}, seconds (median, lowest):', row, same)
 P
   ;;
 profile)
