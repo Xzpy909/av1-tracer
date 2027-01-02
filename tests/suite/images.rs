@@ -5,7 +5,9 @@
 
 use crate::damage::Random;
 use crate::gain_maps::GAIN_MAP;
-use av1_tracer::avif::{self, Animation, Image, Options, Pixels, Upsampling};
+use crate::image_encoder::{noisy, text};
+use av1_tracer::avif::{self, Animation, EncodeOptions, Image, ImageDecoder};
+use av1_tracer::avif::{Options, Pixels, Upsampling};
 use av1_tracer::DecodeError;
 
 /// Made with libavif: 4:2:0 with transparency, metadata, and a quarter turn.
@@ -140,6 +142,43 @@ fn animation() {
     file[at..at + 4].copy_from_slice(b"free");
     assert!(avif::decode(&file).unwrap().pixels == image.pixels);
     check_info(&file, &image, true);
+}
+
+/// Images come out the same from a decoder that has decoded others before, with their memory or not.
+#[test]
+fn one_decoder_for_many_images() {
+    let encode = |image: &Image, bit_depth: u8| {
+        let mut options = EncodeOptions::default();
+        (options.speed, options.bit_depth) = (10, Some(bit_depth));
+        avif::encode(image, &options).unwrap()
+    };
+    let new_files = [
+        encode(&text(400, 300, 20), 8),
+        encode(&noisy(390, 250, 4), 8),
+        encode(&noisy(300, 250, 3), 10),
+        encode(&noisy(320, 240, 1), 8),
+        encode(&text(900, 700, 30), 8),
+    ];
+    let mut files = vec![PHOTO, TEN_BITS, GRID, ANIMATION, GAIN_MAP];
+    files.extend(new_files.iter().map(Vec::as_slice));
+    for (threads, rgba) in [(1, false), (3, true), (4, false)] {
+        let mut options = Options::default();
+        (options.threads, options.rgba) = (threads, rgba);
+        let mut decoder = ImageDecoder::new(options.clone());
+        for round in 0..6 {
+            for (i, file) in files.iter().enumerate() {
+                // Most of those without their end give an error. It has to go on after this.
+                for file in [&file[..file.len() * (round + 1) / 8], file] {
+                    let image = decoder.decode(file);
+                    let is_same = image == avif::decode_with(file, &options);
+                    assert!(is_same, "file {i}, {threads} threads, {} bytes", file.len());
+                    if (round + i) % 3 > 0 {
+                        image.into_iter().for_each(|image| decoder.reuse(image));
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]

@@ -46,6 +46,14 @@ pub(crate) struct SampleBuffers {
     pub shorts: Mutex<VecDeque<SharedSamples<u16>>>,
 }
 
+impl SampleBuffers {
+    /// Gives room for so many samples. This is the memory that came last, if it has the right size.
+    pub fn take<T: Sample>(&self, count: usize) -> SharedSamples<T> {
+        let last = lock(T::buffers(self)).pop_back();
+        last.map_or_else(|| SharedSamples::new(count), |last| last.resized(count))
+    }
+}
+
 struct State {
     /// Those that read data. They start before the others.
     reading: VecDeque<Task>,
@@ -335,10 +343,11 @@ impl Queue {
     /// slower, because it has to be cleared.
     pub fn samples<T: Sample>(&self, length: usize) -> SharedSamples<T> {
         let mut buffers = lock(T::buffers(&self.buffers));
-        let found = buffers.iter().position(|buffer| buffer.len() == length);
+        let same = buffers.iter().position(|buffer| buffer.len() == length);
+        let found = same.or_else(|| buffers.iter().position(|buffer| buffer.fits(length)));
         let buffer = found.and_then(|index| buffers.swap_remove_back(index));
         drop(buffers);
-        buffer.unwrap_or_else(|| SharedSamples::new(length))
+        buffer.map_or_else(|| SharedSamples::new(length), |buffer| buffer.resized(length))
     }
 
     /// Keeps memory for later, but not more than `limit` buffers.

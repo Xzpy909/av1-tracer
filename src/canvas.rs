@@ -26,6 +26,35 @@ impl<T: Sample> SharedSamples<T> {
         SharedSamples { samples, is_new: true }
     }
 
+    /// Uses the memory of samples that nobody needs any longer.
+    pub fn from_vec(samples: Vec<T>) -> Self {
+        let mut samples = ManuallyDrop::new(samples);
+        // SAFETY: The types have the same layout, and this function owns the memory.
+        let samples = unsafe {
+            Vec::from_raw_parts(samples.as_mut_ptr().cast(), samples.len(), samples.capacity())
+        };
+        SharedSamples { samples, is_new: false }
+    }
+
+    /// Whether there is enough room for so many samples, but not far too much.
+    pub fn fits(&self, count: usize) -> bool {
+        (count..=count.saturating_mul(2)).contains(&self.samples.capacity())
+    }
+
+    /// Changes the number of samples. This is new memory if the old one does not fit.
+    pub fn resized(mut self, count: usize) -> Self {
+        if self.len() == count {
+            return self;
+        }
+        if !self.fits(count) {
+            drop(self);
+            return Self::new(count);
+        }
+        // SAFETY: There is enough room, and these values do not have to be anything.
+        unsafe { self.samples.set_len(count) };
+        SharedSamples { is_new: true, ..self }
+    }
+
     pub fn len(&self) -> usize {
         self.samples.len()
     }
@@ -118,10 +147,14 @@ impl<T: Sample> Canvas<T> {
         Band { canvas: self, band }
     }
 
-    /// A single plane whose bands have these rows.
-    pub fn with_one_plane(width: usize, bands: Vec<Range<usize>>) -> Self {
+    /// A single plane whose bands have these rows. `memory` gives room for so many samples.
+    pub fn with_one_plane(
+        width: usize,
+        bands: Vec<Range<usize>>,
+        memory: impl FnOnce(usize) -> SharedSamples<T>,
+    ) -> Self {
         let height = bands.last().map_or(0, |rows| rows.end);
-        Canvas::new(vec![(SharedSamples::new(width * height), width, bands)])
+        Canvas::new(vec![(memory(width * height), width, bands)])
     }
 
     /// Fills and finishes a band of the first plane. What `fill` leaves out is cleared.
@@ -269,7 +302,12 @@ const AHEAD: usize = 8;
 
 impl<T: Sample> Stripes<T> {
     /// `stripes` are the columns of each one. They start where those of the stripe before end.
-    pub fn new(height: usize, stripes: Vec<Range<usize>>) -> Self {
+    /// `memory` gives room for so many samples.
+    pub fn new(
+        height: usize,
+        stripes: Vec<Range<usize>>,
+        memory: impl FnOnce(usize) -> SharedSamples<T>,
+    ) -> Self {
         let mut starts = vec![0];
         for columns in &stripes {
             assert!(starts.last() == Some(&columns.start) && columns.start <= columns.end);
@@ -278,7 +316,7 @@ impl<T: Sample> Stripes<T> {
         let width = starts[stripes.len()];
         assert!(width > 0);
         let states = stripes.iter().map(|_| AtomicU8::new(EMPTY)).collect();
-        Stripes { samples: SharedSamples::new(width * height), width, starts, states }
+        Stripes { samples: memory(width * height), width, starts, states }
     }
 
     /// Fills and finishes a stripe. `fill` gets the number of each row, and the part of it in the
@@ -367,7 +405,7 @@ mod tests {
     /// What nobody has filled is zero, and memory with old samples is known.
     #[test]
     fn new_memory_is_cleared() {
-        let canvas = Canvas::<u8>::with_one_plane(4, vec![0..2, 2..5, 5..6]);
+        let canvas = Canvas::<u8>::with_one_plane(4, vec![0..2, 2..5, 5..6], SharedSamples::new);
         canvas.make(2, |samples| {
             assert!(samples.next(5).is_none());
             samples.next(4).unwrap().fill(3);
@@ -400,16 +438,36 @@ mod tests {
     }
 
     #[test]
+    fn old_memory_is_used_if_it_fits() {
+        for (count, fits) in [(100, true), (60, true), (50, true), (40, false), (110, false)] {
+            let old = SharedSamples::from_vec(vec![7u8; 100]);
+            assert_eq!(old.fits(count), fits);
+            let canvas = Canvas::with_one_plane(10, vec![0..3, 3..count / 10], |new_count| {
+                assert_eq!(new_count, count);
+                let memory = old.resized(count);
+                let capacity = memory.samples.capacity();
+                assert_eq!((memory.len(), capacity), (count, if fits { 100 } else { count }));
+                memory
+            });
+            // Nobody sees the old samples.
+            canvas.make(1, |_| {});
+            canvas.make(0, |samples| samples.rows(10).for_each(|row| row.fill(3)));
+            let samples = canvas.into_first_plane();
+            assert_eq!(samples, [vec![3; 30], vec![0; count - 30]].concat());
+        }
+    }
+
+    #[test]
     #[should_panic]
     fn missing_bands_are_noticed() {
-        let canvas = Canvas::<u8>::with_one_plane(4, vec![0..2, 2..5]);
+        let canvas = Canvas::<u8>::with_one_plane(4, vec![0..2, 2..5], SharedSamples::new);
         canvas.make(1, |_| {});
         canvas.into_first_plane();
     }
 
     #[test]
     fn stripes_are_next_to_each_other() {
-        let stripes = Stripes::<u8>::new(3, vec![0..2, 2..2, 2..5]);
+        let stripes = Stripes::<u8>::new(3, vec![0..2, 2..2, 2..5], SharedSamples::new);
         std::thread::scope(|scope| {
             for i in 0..3 {
                 let stripes = &stripes;
@@ -429,7 +487,7 @@ mod tests {
     #[test]
     #[should_panic]
     fn missing_stripes_are_noticed() {
-        let stripes = Stripes::<u8>::new(3, vec![0..2, 2..5]);
+        let stripes = Stripes::<u8>::new(3, vec![0..2, 2..5], SharedSamples::new);
         stripes.make(1, |_, _| {});
         stripes.into_samples();
     }
@@ -437,7 +495,7 @@ mod tests {
     #[test]
     #[should_panic]
     fn stripes_are_filled_once() {
-        let stripes = Stripes::<u8>::new(3, vec![0..2, 2..5]);
+        let stripes = Stripes::<u8>::new(3, vec![0..2, 2..5], SharedSamples::new);
         stripes.make(1, |_, _| {});
         stripes.make(1, |_, _| {});
     }

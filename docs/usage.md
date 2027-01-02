@@ -70,6 +70,23 @@ let image = avif::decode_with(&file, &options)?;
 This hardly takes longer than an image with three channels. To convert one later, a program has to go
 through all of its memory again. For large photos, that can take half as long as decoding them.
 
+Programs that open many images should use one `ImageDecoder` for all of them. It keeps its threads and
+its memory for the next image, and new ones take time, above all on Windows:
+
+```rust
+use av1_tracer::avif::{ImageDecoder, Options};
+
+let mut decoder = ImageDecoder::new(Options::default());
+for file in &files {
+    let image = decoder.decode(file)?;
+    show(&image);
+    decoder.reuse(image);
+}
+```
+
+`reuse` gives back an image that nobody needs any longer, so that the next one can have its memory.
+Without it, everything works as well, but large photos gain less.
+
 ## Encoding
 
 An image needs its pixels as red, green and blue, with or without alpha, or as gray:

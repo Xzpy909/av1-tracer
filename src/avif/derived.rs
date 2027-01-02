@@ -4,7 +4,8 @@
 use super::boxes::{Item, Meta, Property, Reader};
 use super::color::Alpha;
 use super::raster::Raster;
-use super::{check_transforms, finish_raster, Grid, Image, MainImage, Options, Pixels, Settings};
+use super::{check_transforms, finish_raster, Grid, Kept};
+use super::{Image, MainImage, Options, Pixels, Settings};
 use crate::error::{DecodeError, Result};
 use crate::frame::Frame;
 use crate::header::ColorInfo;
@@ -171,6 +172,7 @@ impl<'m, 'a> MainImage<'m, 'a> {
     pub(super) fn compose(
         &self,
         options: &Options,
+        kept: &Kept,
         depth: usize,
         budget: &mut Budget,
     ) -> Result<Image> {
@@ -180,7 +182,7 @@ impl<'m, 'a> MainImage<'m, 'a> {
             return Err(DecodeError::TooLarge);
         }
         budget.add_pixels(width, height)?;
-        let alpha = self.alpha_item().map(|item| self.decode_item(item, options, None));
+        let alpha = self.alpha_item().map(|item| self.decode_item(item, options, kept, None));
         let alpha = alpha.transpose()?;
         if let Some(alpha) = &alpha {
             budget.add_pixels(alpha.width(), alpha.height())?;
@@ -192,7 +194,7 @@ impl<'m, 'a> MainImage<'m, 'a> {
             if !part.is_composed() {
                 budget.add_bytes(part.data_size()?)?;
             }
-            part.decode_part(&options_for_parts, depth + 1, budget)
+            part.decode_part(&options_for_parts, kept, depth + 1, budget)
         });
         let first = parts.next().ok_or(DecodeError::Invalid("the image has no parts"))??;
         let facts = Image {

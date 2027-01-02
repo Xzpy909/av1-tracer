@@ -2,7 +2,7 @@
 
 use super::{Converter, FindRow, Format, Raster};
 use crate::avif::raster::View;
-use crate::canvas::{Canvas, Stripes};
+use crate::canvas::{Canvas, SharedSamples, Stripes};
 use crate::error::Result;
 use crate::frame::{Picture, Taker};
 use crate::grid::Grid;
@@ -41,7 +41,14 @@ enum Pixels<T> {
 type Border = Vec<Vec<u16>>;
 
 impl<T: Sample> Direct<T> {
-    pub fn new(picture: &Picture, color: &ColorInfo, format: &Format, view: View) -> Result<Self> {
+    /// `memory` gives room for so many samples.
+    pub fn new(
+        picture: &Picture,
+        color: &ColorInfo,
+        format: &Format,
+        view: View,
+        memory: impl FnOnce(usize) -> SharedSamples<T>,
+    ) -> Result<Self> {
         let converter = Converter::new(picture, color, format)?;
         let bands = 0..picture.band_count();
         let starts = bands.map(|band| picture.band_rows(band, 0).start);
@@ -62,12 +69,12 @@ impl<T: Sample> Direct<T> {
             }
             if view.is_turned() {
                 let columns = places.iter().map(|p| p.start * channels..p.end * channels);
-                Pixels::Columns(Stripes::new(view.height, columns.collect()))
+                Pixels::Columns(Stripes::new(view.height, columns.collect(), memory))
             } else {
-                Pixels::Rows(Canvas::with_one_plane(view.width * channels, places))
+                Pixels::Rows(Canvas::with_one_plane(view.width * channels, places, memory))
             }
         } else {
-            Pixels::Rows(Canvas::with_one_plane(converter.width * channels, parts.clone()))
+            Pixels::Rows(Canvas::with_one_plane(converter.width * channels, parts.clone(), memory))
         };
         Ok(Direct {
             view,
@@ -232,7 +239,8 @@ mod tests {
     ) -> Raster<T> {
         let size = (picture.size.upscaled_width, picture.size.height);
         let view = View::new(size, transforms).unwrap();
-        let direct = Direct::<T>::new(picture, &picture.color, format, view).unwrap();
+        let direct =
+            Direct::<T>::new(picture, &picture.color, format, view, SharedSamples::new).unwrap();
         let count = picture.band_count();
         let mut bands: Vec<(usize, Vec<Grid<P>>)> = (0..count)
             .map(|band| {
@@ -327,12 +335,14 @@ mod tests {
                     8 => convert::<u8, u8>(&picture, &planes, &format, &transforms, &mut random),
                     _ => convert::<u16, u8>(&picture, &planes, &format, &transforms, &mut random),
                 };
-                let expected = to_rgb::<u8>(&whole, None, &color, &format).unwrap();
+                let expected =
+                    to_rgb::<u8>(&whole, None, &color, &format, SharedSamples::new).unwrap();
                 assert!(result == expected.apply(&all, 1).unwrap(), "{name}");
             } else {
                 let result =
                     convert::<u16, u16>(&picture, &planes, &format, &transforms, &mut random);
-                let expected = to_rgb::<u16>(&whole, None, &color, &format).unwrap();
+                let expected =
+                    to_rgb::<u16>(&whole, None, &color, &format, SharedSamples::new).unwrap();
                 assert!(result == expected.apply(&all, 1).unwrap(), "{name}");
             }
         }

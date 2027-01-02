@@ -1,7 +1,7 @@
 //! Images that are stored as a grid of smaller ones. Many phones do this.
 
 use super::boxes::{Item, Property, Reader};
-use super::{decode_av1, MainImage, Options};
+use super::{decode_av1, Kept, MainImage, Options};
 use crate::error::{DecodeError, Result};
 use crate::frame::{FindTaker, Frame, Picture};
 use crate::header::{ChromaLayout, FrameSize};
@@ -70,6 +70,7 @@ impl MainImage<'_, '_> {
         grid: &Item,
         tiles: &[&Item],
         options: &Options,
+        kept: &Kept,
         taker: Option<Box<FindTaker>>,
     ) -> Result<Frame> {
         self.meta.check_properties(grid)?;
@@ -98,9 +99,10 @@ impl MainImage<'_, '_> {
         let assembly = Assembly::new(grid, taker);
         in_parallel(threads, vec![(); threads], |()| {
             // This keeps the memory for the next tile.
-            let pool = Arc::new(Pool::new(threads_per_tile));
-            assembly.work(|i| {
-                decode_av1(self.meta, tiles[i], &data[i], options.max_pixels, &pool, None)
+            kept.with_pool(threads_per_tile, |pool| {
+                assembly.work(|i| {
+                    decode_av1(self.meta, tiles[i], &data[i], options.max_pixels, pool, None)
+                });
             });
         });
         assembly.finish()
