@@ -38,7 +38,20 @@ impl Level {
         let level = *LEVEL.get_or_init(Level::find);
         #[cfg(test)]
         let level = level.limit(LIMIT.get());
-        level
+        /// Whether the program is only for processors that have all of these.
+        macro_rules! always_has {
+            ($($feature:literal)*) => { cfg!(all($(target_feature = $feature),*)) };
+        }
+        let has_avx2 = always_has!("avx2" "bmi1" "bmi2" "fma" "lzcnt" "popcnt");
+        let has_avx512 = has_avx2
+            && always_has!("avx512f" "avx512bw" "avx512dq" "avx512vl" "avx512vbmi" "avx512vnni");
+        // This changes nothing, but it lets the compiler leave out what is only for older ones.
+        match level {
+            Level::Avx2(_) | Level::Sse4(_) | Level::Lower if has_avx512 => Level::Avx512(Zmm(())),
+            Level::Sse4(_) | Level::Lower if has_avx2 => Level::Avx2(Ymm(())),
+            Level::Lower if always_has!("sse4.1") => Level::Sse4(Twice(Xmm(()), Xmm(()))),
+            _ => level,
+        }
     }
 
     /// A lower level, if this one is above the limit.

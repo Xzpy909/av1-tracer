@@ -11,7 +11,8 @@
 - AVIF images are decoded 1.1 to 1.6 times as fast on one thread. Light pages of comics gain the most,
   and are up to 2.8 times as fast on four threads
 - Programs that only read pictures can leave out the feature `video`, and are
-  [smaller](docs/usage.md#smaller-programs) then
+  [smaller](docs/usage.md#smaller-programs) then. With that and other changes, this library takes
+  about half as much room in them
 - Videos lose more of the noise that would cost data again in the next frames. Frames that others depend
   on are mixed with up to 16 frames before and after them, and with more where nothing moves. At the
   same quality, videos are about 2 % smaller, and noisy ones 5 to 17 %. Encoding them takes about 3 %

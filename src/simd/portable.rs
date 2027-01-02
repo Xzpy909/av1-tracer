@@ -794,7 +794,7 @@ impl<const L: usize> Shorts for Vector<[i16; 2], L> {
 
     #[inline(always)]
     fn store_start<T: Short>(self, output: &mut [T]) {
-        assert!(!T::IS_BYTE && output.len() <= 2 * L);
+        assert!(output.len() <= 2 * L);
         for (output, &number) in output.iter_mut().zip(self.0.as_flattened()) {
             *output = T::from_i16(number);
         }

@@ -620,7 +620,9 @@ impl<'a, T: Sample, const W: usize, const PLANES: usize> RowOfSamples<'a, T, W, 
             };
         }
         // Larger vectors are slower, because it takes more steps to put rows together.
-        if T::IS_BYTE {
+        if S::IS_PORTABLE {
+            filter!(InShorts(simd.four()));
+        } else if T::IS_BYTE {
             filter!(InBytes(simd.eight()));
         } else {
             filter!(InShorts(simd.eight()));
@@ -677,7 +679,9 @@ fn lines_of_any_kind<S: Simd, T: Sample, const PLANES: usize>(
     }
     while start < columns.end {
         let rest = columns.end - start;
-        if T::IS_BYTE {
+        if S::IS_PORTABLE {
+            filter!(InShorts(simd.four()), 8);
+        } else if T::IS_BYTE {
             if rest > 16 {
                 filter!(InBytes(simd.eight()), 32);
             } else {
@@ -785,7 +789,8 @@ impl<S: Simd> Numbers for InShorts<S> {
 
     #[inline(always)]
     fn only_inside(self, samples: S::Shorts, others: S::Shorts, inside: [&[u8]; 2]) -> S::Shorts {
-        let [a, b] = inside.map(|inside| self.zero() - self.0.load_line(inside));
+        let a = self.zero() - self.0.load_line(inside[0]);
+        let b = self.zero() - self.0.load_line(inside[1]);
         samples + (others - samples).and(a).and(b)
     }
 
@@ -867,7 +872,8 @@ impl<S: Simd> Numbers for InBytes<S> {
 
     #[inline(always)]
     fn only_inside(self, samples: S::Bytes, others: S::Bytes, inside: [&[u8]; 2]) -> S::Bytes {
-        let [a, b] = inside.map(|inside| self.zero() - self.0.load_bytes(inside));
+        let a = self.zero() - self.0.load_bytes(inside[0]);
+        let b = self.zero() - self.0.load_bytes(inside[1]);
         samples + (others - samples).and(a).and(b)
     }
 
@@ -991,6 +997,13 @@ fn filter_block<
             numbers.store_rows(result, output, y);
         };
     }
+    if N::LENGTH == 8 {
+        // Portable vectors are so small that the code would become too large without a loop.
+        for step in 0..W * PLANES / rows {
+            filter_rows!(step * rows);
+        }
+        return;
+    }
     // The compiler makes much slower code for a loop, because it wants to count with a pointer for
     // each place.
     macro_rules! repeat {
@@ -1074,7 +1087,11 @@ pub(crate) fn change<S: Simd>(simd: S, samples: S::Shorts, sum: S::Shorts) -> S:
 /// Divides by 16, and rounds.
 #[inline(always)]
 fn divide<S: Simd>(simd: S, sum: S::Shorts) -> S::Shorts {
-    (sum + sum.shift_right(15)).multiply_high(simd.shorts(1 << 11))
+    let sum = sum + sum.shift_right(15);
+    if S::IS_PORTABLE {
+        return (sum + simd.shorts(8)).shift_right(4);
+    }
+    sum.multiply_high(simd.shorts(1 << 11))
 }
 
 /// The rows and columns to the two next samples in each direction.

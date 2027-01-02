@@ -689,8 +689,18 @@ fn filter_any_width<S: Simd, T: Sample, R: Rounding>(
     // Bytes always have the same.
     let steps = (if T::IS_BYTE { 3 } else { shift }, rounding);
     let (width, height) = size;
-    let (eight, place) = (simd.eight(), (0, height));
+    let (four, eight, place) = (simd.four(), simd.eight(), (0, height));
     match width {
+        4 if S::IS_PORTABLE => {
+            filter_strip::<_, T, R, 4, 8, 4, 4>(four, input, taps, work, steps, output, place);
+        }
+        // With larger vectors, the program would only become larger.
+        _ if S::IS_PORTABLE => {
+            for x in (0..width).step_by(8) {
+                let (output, place) = ((&mut *output.0, output.1), (x, height));
+                filter_strip::<_, T, R, 8, 16, 6, 8>(four, input, taps, work, steps, output, place);
+            }
+        }
         4 => filter_strip::<_, T, R, 4, 8, 4, 4>(eight, input, taps, work, steps, output, place),
         8 => filter_strip::<_, T, R, 8, 16, 6, 8>(eight, input, taps, work, steps, output, place),
         32.. if S::LANES == 16 => {

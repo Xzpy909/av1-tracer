@@ -344,7 +344,7 @@ pub(crate) trait Shorts: Copy + Add<Output = Self> + Sub<Output = Self> {
     /// Stores all numbers.
     fn store_line<T: Short>(self, output: &mut [T]);
     /// Stores as many of the first numbers as there is room for. This is a multiple of 4. The
-    /// numbers in memory have 16 bits.
+    /// numbers in memory have 16 bits, only portable vectors can also store bytes.
     fn store_start<T: Short>(self, output: &mut [T]);
     /// Stores several rows, see [`Simd::load_rows`].
     fn store_rows<T: Short, const W: usize, const B: usize>(

@@ -379,6 +379,24 @@ Without the feature `video`, the library still reads AVIF images and key frames,
 before. Frames that need others give `DecodeError::Unsupported`. They are in videos and animations,
 and in the few AVIF images that have several layers.
 
+On x86-64, most of the code is there four times: for AVX-512, AVX2, SSE4.1, and for processors with
+none of them. If your program only has to run on newer processors, tell the compiler, and it leaves out
+what is for older ones. This is a setting in `.cargo/config.toml` of your project:
+
+```toml
+[build]
+rustflags = ["-C", "target-cpu=x86-64-v2"]
+```
+
+This is how much room the library takes in a program that only calls `avif::decode`:
+
+| Settings | Processors | Size |
+| --- | --- | ---: |
+| The usual ones | All with 64 bits | 4.4 MB |
+| Without `video` | All with 64 bits | 3.3 MB |
+| Without `video`, `x86-64-v2` | With SSE4.1, from about 2011 on | 2.7 MB |
+| Without `video`, `x86-64-v3` | With AVX2, most from 2015 on | 2.1 MB |
+
 ## Examples
 
 The first one writes the frames of a video as raw samples, one plane after the other. The second

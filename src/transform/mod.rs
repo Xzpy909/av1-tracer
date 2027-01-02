@@ -126,7 +126,7 @@ impl Pass {
     fn part(&self, length: usize) -> usize {
         match self.filled {
             filled if 4 * filled <= length => 4,
-            filled if 2 * filled <= length => 2,
+            filled if 2 * filled <= length || length == 64 => 2,
             _ => 1,
         }
     }
