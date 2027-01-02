@@ -41,14 +41,33 @@ pub(crate) enum Samples {
     Bytes(Canvas<u8>, OnceLock<Vec<WideBand>>),
     /// The same for those with more bits.
     Shorts(Canvas<u16>),
+    /// Something else takes the bands, and the picture does not keep them.
+    Taken(AnyTaker),
 }
+
+/// Takes the bands of a picture as soon as they are finished, in any order.
+pub(crate) trait Taker<T>: Send + Sync {
+    /// `planes` have the rows of [`Picture::band_rows`].
+    fn take(&self, band: usize, planes: &[Grid<T>]);
+}
+
+/// The same for one of the two kinds of samples.
+pub(crate) enum AnyTaker {
+    Bytes(Arc<dyn Taker<u8>>),
+    Shorts(Arc<dyn Taker<u16>>),
+}
+
+/// Gives something that takes the bands of a picture, if it does not have to keep them. The picture
+/// has no samples yet.
+pub(crate) type FindTaker = dyn Fn(&Picture) -> Option<AnyTaker> + Send + Sync;
 
 /// The samples of a band with 16 bits, as soon as someone needs them.
 type WideBand = OnceLock<Vec<u16>>;
 
 impl Picture {
     /// A picture without samples, for as many bands as there are superblock rows. These have `1 <<
-    /// band_log2` lines, and the bands lie higher by `band_offset` lines.
+    /// band_log2` lines, and the bands lie higher by `band_offset` lines. `taker` can tell that the
+    /// picture does not have to keep them.
     pub fn new(
         size: FrameSize,
         bit_depth: u8,
@@ -56,6 +75,7 @@ impl Picture {
         color: ColorInfo,
         (band_log2, band_offset): (u32, usize),
         queue: &Arc<Queue>,
+        taker: Option<&FindTaker>,
     ) -> Self {
         let count = (size.mi_rows * 4).div_ceil(1 << band_log2);
         let mut picture = Picture {
@@ -71,9 +91,10 @@ impl Picture {
             changed: Condvar::new(),
             queue: Some(queue.clone()),
         };
-        picture.samples = match bit_depth {
-            8 => picture.new_planes::<u8>(queue),
-            _ => picture.new_planes::<u16>(queue),
+        picture.samples = match (taker.and_then(|find| find(&picture)), bit_depth) {
+            (Some(taker), _) => Samples::Taken(taker),
+            (None, 8) => picture.new_planes::<u8>(queue),
+            (None, _) => picture.new_planes::<u16>(queue),
         };
         picture
     }
@@ -92,7 +113,7 @@ impl Picture {
     /// Another picture of the same kind without samples.
     pub fn new_like(&self, queue: &Arc<Queue>) -> Self {
         let bands = (self.band_log2, self.band_offset);
-        Self::new(self.size, self.bit_depth, self.layout, self.color, bands, queue)
+        Self::new(self.size, self.bit_depth, self.layout, self.color, bands, queue, None)
     }
 
     /// A finished picture.
@@ -200,16 +221,29 @@ impl Picture {
 
     fn is_finished(&self, band: usize) -> bool {
         match &self.samples {
-            Samples::Finished(_) => true,
+            Samples::Finished(_) | Samples::Taken(_) => true,
             Samples::Bytes(canvas, _) => canvas.is_finished(band),
             Samples::Shorts(canvas) => canvas.is_finished(band),
         }
     }
 
+    /// Waits until something has happened that [`notify`](Self::notify) tells about, and helps with the
+    /// work that is left.
+    pub fn wait_until(&self, has_happened: impl Fn() -> bool) {
+        if let Some(queue) = &self.queue {
+            while !has_happened() && queue.help() {}
+        }
+        self.sleep_until(has_happened);
+    }
+
     #[cold]
     fn wait_for(&self, band: usize) {
+        self.sleep_until(|| self.is_finished(band));
+    }
+
+    fn sleep_until(&self, has_happened: impl Fn() -> bool) {
         let mut has_failed = lock(&self.has_failed);
-        while !self.is_finished(band) {
+        while !has_happened() {
             assert!(!*has_failed, "a thread of the decoder has panicked");
             has_failed = wait(&self.changed, has_failed);
         }
@@ -228,9 +262,19 @@ impl Picture {
         canvas.expect("the picture is made in bands with this kind of samples").fill(band)
     }
 
+    /// What takes the bands, if the picture does not keep them.
+    pub fn taker<T: Sample>(&self) -> Option<&dyn Taker<T>> {
+        T::taker(&self.samples)
+    }
+
     /// Hands in the samples of a band.
     pub fn finish<T: Sample>(&self, band: Band<T>) {
         band.finish();
+        self.notify();
+    }
+
+    /// Lets everyone know that a band is finished.
+    pub fn notify(&self) {
         // With the lock, nobody can miss this between looking for the band and waiting.
         drop(lock(&self.has_failed));
         self.changed.notify_all();
@@ -250,7 +294,7 @@ impl Drop for Picture {
         // Most often, this is enough for two pictures.
         let limit = (2 + queue.more_frames()) * self.layout.planes();
         match samples {
-            Samples::Finished(_) => {}
+            Samples::Finished(_) | Samples::Taken(_) => {}
             Samples::Bytes(canvas, _) => queue.keep(canvas.into_samples(), limit),
             Samples::Shorts(canvas) => queue.keep(canvas.into_samples(), limit),
         }
@@ -618,7 +662,7 @@ pub(crate) mod tests {
     pub fn with_bytes(picture: &Picture) -> Picture {
         let Picture { size, bit_depth, layout, color, .. } = *picture;
         let pool = Pool::new(1);
-        let bytes = Picture::new(size, bit_depth, layout, color, (6, 8), pool.queue());
+        let bytes = Picture::new(size, bit_depth, layout, color, (6, 8), pool.queue(), None);
         for band in 0..bytes.band_count() {
             let mut output = bytes.fill::<u8>(band);
             for (samples, output) in picture.planes().iter().zip(&mut output.planes()) {
@@ -699,7 +743,8 @@ pub(crate) mod tests {
         let queue = crate::pool::Pool::new(1);
         let color = picture::<u16>(Grid::default(), 1, 1, 8).color;
         let size = FrameSize::new(100, 130);
-        let picture = Picture::new(size, 8, ChromaLayout::Yuv420, color, (6, 8), queue.queue());
+        let (layout, queue) = (ChromaLayout::Yuv420, queue.queue());
+        let picture = Picture::new(size, 8, layout, color, (6, 8), queue, None);
         assert_eq!(picture.band_count(), 3);
         assert_eq!([0, 1, 2].map(|i| picture.band_rows(i, 0)), [0..56, 56..120, 120..136]);
         assert_eq!([0, 1, 2].map(|i| picture.band_rows(i, 1)), [0..28, 28..60, 60..68]);

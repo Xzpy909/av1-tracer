@@ -6,7 +6,7 @@ mod rows;
 
 use crate::bits::BitReader;
 use crate::error::{DecodeError, Result};
-use crate::frame::{Frame, Picture, Reference};
+use crate::frame::{FindTaker, Frame, Picture, Reference};
 use crate::grain::add_grain;
 use crate::header::{
     FilmGrain, FrameHeader, FrameType, OperatingPoint, ParsedHeader, References, SequenceHeader,
@@ -36,6 +36,8 @@ pub struct Decoder {
     operating_point: usize,
     /// The spatial layer to give out, instead of the highest one.
     spatial_layer: Option<u8>,
+    /// For images, what can take the samples instead of the frame.
+    taker: Option<Box<FindTaker>>,
     state: State,
     /// A frame of which some tiles are still missing.
     current: Option<Current>,
@@ -111,6 +113,7 @@ impl Decoder {
             is_image: false,
             operating_point: 0,
             spatial_layer: None,
+            taker: None,
             state: State::default(),
             current: None,
             at_risk: ALL_SLOTS,
@@ -156,6 +159,12 @@ impl Decoder {
         self.is_image = true;
         self.operating_point = operating_point;
         self.spatial_layer = spatial_layer;
+    }
+
+    /// Lets something else have the samples of the last frame in the next packet, if the decoder does
+    /// not need them. There must be no other packet after it.
+    pub(crate) fn set_taker(&mut self, taker: Option<Box<FindTaker>>) {
+        self.taker = taker;
     }
 
     /// How many packets to read ahead. With several threads, this can make decoding much faster. The
@@ -331,7 +340,8 @@ impl Decoder {
                     return Ok(());
                 }
                 let mut r = BitReader::new(obu.payload);
-                self.start_frame(&mut r, obu)?;
+                let is_last = obu.kind == ObuKind::Frame && end == packet.bytes().len();
+                self.start_frame(&mut r, obu, is_last)?;
                 if obu.kind == ObuKind::Frame {
                     r.align();
                     self.add_tiles(r.remaining_bytes(), packet, end)?;
@@ -346,8 +356,8 @@ impl Decoder {
         Ok(())
     }
 
-    /// Reads the header of a frame.
-    fn start_frame(&mut self, r: &mut BitReader, obu: &Obu) -> Result<()> {
+    /// Reads the header of a frame. `is_last` tells whether nothing follows in the packet.
+    fn start_frame(&mut self, r: &mut BitReader, obu: &Obu, is_last: bool) -> Result<()> {
         /// An image can have some hidden frames and layers. A file with more of them would only
         /// take a lot of time.
         const MAX_IMAGE_FRAMES: usize = 64;
@@ -379,7 +389,12 @@ impl Decoder {
         if header.size.upscaled_width.saturating_mul(header.size.height) > self.max_samples {
             return Err(DecodeError::TooLarge);
         }
-        let setup = Setup::new(sequence, header, &self.state.references, self.pool.queue())?;
+        // Nobody may need the samples again, for film grain or for copies of blocks.
+        let has_grain = self.film_grain && header.film_grain.apply;
+        let is_final = is_last && header.show_frame && !has_grain && !header.intrabc;
+        let taker = self.taker.as_deref().filter(|_| is_final);
+        let slots = &self.state.references;
+        let setup = Setup::new(sequence, header, slots, self.pool.queue(), taker)?;
         self.current = Some(Current { setup, spatial_id: obu.spatial_id, places: Vec::new() });
         Ok(())
     }

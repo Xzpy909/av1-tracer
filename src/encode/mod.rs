@@ -875,10 +875,13 @@ fn key_frame_header(sequence: &SequenceHeader, size: FrameSize, quantizer: u8) -
 pub(crate) mod tests {
     use super::*;
     use crate::encode::color::ColorQuality;
+    use crate::frame::{AnyTaker, Reference, Taker};
     use crate::grid::Grid;
     use crate::header::{HLG, PQ};
+    use crate::sample::Sample;
     use crate::tile::coefficients::Class;
     use crate::Decoder;
+    use std::sync::Mutex;
 
     /// Numbers that look random, but are the same each time.
     pub struct Random(u64);
@@ -1481,6 +1484,18 @@ pub(crate) mod tests {
         change: impl FnOnce(&mut FrameHeader),
         name: &str,
     ) -> Arc<FrameHeader> {
+        let (data, expected) = encode_alone(frame, quality, change);
+        let decoded = Decoder::new().decode(&data).unwrap();
+        assert_same(&Frame { picture: expected.picture }, &decoded[0], name);
+        expected.header
+    }
+
+    /// Encodes a frame without others. Gives its data, and what the decoder should get.
+    fn encode_alone(
+        frame: &Frame,
+        quality: &FrameQuality,
+        change: impl FnOnce(&mut FrameHeader),
+    ) -> (Vec<u8>, Reference) {
         let size = FrameSize::new(frame.width(), frame.height());
         let sequence = sequence_header(&size, frame.bit_depth(), frame.layout(), frame.color());
         let mut header = key_frame_header(&sequence, size, quality.base);
@@ -1492,9 +1507,73 @@ pub(crate) mod tests {
         let (encoded, expected) =
             encode_frame(&original, &sequence, header, sources, quality, DEFAULT_SPEED, threads);
         data.extend(encoded);
-        let decoded = Decoder::new().decode(&data).unwrap();
-        assert_same(&Frame { picture: expected.picture }, &decoded[0], name);
-        expected.header
+        (data, expected)
+    }
+
+    /// Takes the finished bands of a picture.
+    #[derive(Default)]
+    struct Collector(Mutex<Vec<(usize, Vec<Grid<u16>>)>>);
+
+    impl<T: Sample> Taker<T> for Collector {
+        fn take(&self, band: usize, planes: &[Grid<T>]) {
+            let planes = planes.iter().map(|plane| {
+                let samples = plane.data().iter().map(|sample| sample.to_u16()).collect();
+                Grid::from_data(plane.rows(), plane.columns(), samples)
+            });
+            self.0.lock().unwrap().push((band, planes.collect()));
+        }
+    }
+
+    /// The first row of a tile may be drawn before the last one of the tile above is read. It gets the
+    /// same samples, and so does something that takes them instead of the frame.
+    #[test]
+    fn decoder_gets_the_same_rows_of_tiles() {
+        for i in 0..16 {
+            let (bit_depth, layout) = ([8, 10][i % 2], ALL_LAYOUTS[i / 2 % 4]);
+            let (columns_log2, rows_log2) = [(0, 1), (1, 2), (2, 3), (0, 3), (1, 3)][i % 5];
+            let frame = test_frame(300, 500 + i, bit_depth, layout);
+            let weights = Grid::new(0..frame.height().div_ceil(8), 0..38, 2.0);
+            let base = [60, 160, 255][i % 3];
+            let quality =
+                FrameQuality { base, weights, color: None, noise: None, with_lines: None };
+            let (data, expected) = encode_alone(&frame, &quality, |header| {
+                header.tiles = TileInfo::equal(&header.size, false, columns_log2, rows_log2);
+            });
+            let tiles = &expected.header.tiles;
+            let (columns, rows) = (tiles.columns(), tiles.rows());
+            assert!(rows > 1);
+            let expected = Frame { picture: expected.picture };
+            for threads in [1, 2, 3, 8] {
+                let name = format!("{layout:?}, {columns}x{rows} tiles, {threads} threads");
+                let mut decoder = Decoder::new();
+                decoder.set_threads(threads);
+                assert_same(&expected, &decoder.decode(&data).unwrap()[0], &name);
+
+                let collector = Arc::new(Collector::default());
+                let taker = collector.clone();
+                let mut decoder = Decoder::new();
+                decoder.set_threads(threads);
+                decoder.set_taker(Some(Box::new(move |picture| match picture.bit_depth {
+                    8 => Some(AnyTaker::Bytes(taker.clone())),
+                    _ => Some(AnyTaker::Shorts(taker.clone())),
+                })));
+                let decoded = decoder.decode(&data).unwrap().remove(0);
+                let count = decoded.picture.band_count();
+                let all = || collector.0.lock().unwrap();
+                decoded.picture.wait_until(|| all().len() == count);
+                let mut found = vec![0; expected.planes().len()];
+                for (_, planes) in &*all() {
+                    for ((plane, samples), found) in expected.planes().zip(planes).zip(&mut found) {
+                        for y in samples.rows().start..samples.rows().end.min(plane.height()) {
+                            let row: Vec<u16> = plane.rows().nth(y).unwrap().to_vec();
+                            assert!(samples.row(y, 0..row.len()) == row, "{name}: taken line {y}");
+                            *found += 1;
+                        }
+                    }
+                }
+                assert!(expected.planes().map(|plane| plane.height()).eq(found), "{name}");
+            }
+        }
     }
 
     /// Blocks can have any segments, and all sizes of transforms have quantizer matrices.

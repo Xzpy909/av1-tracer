@@ -2,7 +2,7 @@
 
 use crate::canvas::{Canvas, SharedSamples};
 use crate::draw::{Memory, Scratch};
-use crate::frame::Samples;
+use crate::frame::{AnyTaker, Samples, Taker};
 use crate::grid::Grid;
 use crate::pool::SampleBuffers;
 use crate::simd::Short;
@@ -34,6 +34,8 @@ pub(crate) trait Sample: Short + Debug + PartialEq {
     /// The planes of a picture that is made in bands.
     fn canvas(samples: &Samples) -> Option<&Canvas<Self>>;
     fn new_planes(canvas: Canvas<Self>) -> Samples;
+    /// What takes the bands of a picture that does not keep them.
+    fn taker(samples: &Samples) -> Option<&dyn Taker<Self>>;
     /// Memory of pictures that nobody uses any longer.
     fn buffers(all: &SampleBuffers) -> &Mutex<VecDeque<SharedSamples<Self>>>;
     /// The memory of a thread for drawing.
@@ -70,6 +72,13 @@ impl Sample for u8 {
 
     fn new_planes(canvas: Canvas<Self>) -> Samples {
         Samples::Bytes(canvas, Default::default())
+    }
+
+    fn taker(samples: &Samples) -> Option<&dyn Taker<Self>> {
+        match samples {
+            Samples::Taken(AnyTaker::Bytes(taker)) => Some(&**taker),
+            _ => None,
+        }
     }
 
     fn buffers(all: &SampleBuffers) -> &Mutex<VecDeque<SharedSamples<Self>>> {
@@ -115,6 +124,13 @@ impl Sample for u16 {
 
     fn new_planes(canvas: Canvas<Self>) -> Samples {
         Samples::Shorts(canvas)
+    }
+
+    fn taker(samples: &Samples) -> Option<&dyn Taker<Self>> {
+        match samples {
+            Samples::Taken(AnyTaker::Shorts(taker)) => Some(&**taker),
+            _ => None,
+        }
     }
 
     fn buffers(all: &SampleBuffers) -> &Mutex<VecDeque<SharedSamples<Self>>> {

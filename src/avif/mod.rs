@@ -31,18 +31,18 @@ mod write;
 
 use crate::decoder::{default_threads, Decoder};
 use crate::error::{DecodeError, Result};
-use crate::frame::{Frame, Picture};
+use crate::frame::{AnyTaker, FindTaker, Frame, Picture};
 use crate::header::{ChromaLayout, ColorInfo, FrameSize};
 use crate::obu::{read_obu, ObuKind};
 use crate::sample::Sample;
 use crate::threads::in_parallel;
 use boxes::{Colors, Item, Kind, Meta, Property, Reader, Transform};
-use color::Alpha;
+use color::{Alpha, Direct};
 use derived::Budget;
 use gain_map::Facts;
 use raster::Raster;
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// A plane of an image.
 type Samples = crate::grid::Grid<u16>;
@@ -437,10 +437,14 @@ impl<'m, 'a> MainImage<'m, 'a> {
             return self.compose(options, depth, budget);
         }
         let alpha = self.alpha();
+        let (color, icc_profile) = self.colors()?;
+        // Without transparency, the pixels can be made while the frame is drawn.
+        let direct = Arc::new(OnceLock::new());
+        let taker = alpha.is_none().then(|| find_direct(color, options, direct.clone()));
         // The color planes and the alpha plane are independent.
-        let parts = [Some(Layers::Item(self.item)), alpha];
-        let decode = |part| match part {
-            Layers::Item(item) => self.decode_item(item, options),
+        let parts = [Some((Layers::Item(self.item), taker)), alpha.map(|alpha| (alpha, None))];
+        let decode = |(part, taker)| match part {
+            Layers::Item(item) => self.decode_item(item, options, taker),
             Layers::Tiles(tiles) => self.decode_grid(self.item, &tiles, options),
         };
         let parts = parts.into_iter().flatten().collect();
@@ -450,11 +454,13 @@ impl<'m, 'a> MainImage<'m, 'a> {
         for frame in [Some(&frame), alpha.as_ref()].into_iter().flatten() {
             budget.add_pixels(frame.width(), frame.height())?;
         }
-        let (color, icc_profile) = self.colors()?;
         let color = color.unwrap_or(frame.color());
         let transforms: Vec<_> = self.transforms().filter(|_| options.apply_transforms).collect();
         let premultiplied_alpha = self.is_premultiplied();
         let settings = Settings { color, icc_profile, transforms, premultiplied_alpha };
+        if let Some(direct) = direct.get() {
+            return direct.finish(&frame, settings);
+        }
         finish(&frame, alpha.as_ref(), settings, options)
     }
 
@@ -466,12 +472,18 @@ impl<'m, 'a> MainImage<'m, 'a> {
         })
     }
 
-    /// Decodes an image that is stored as AV1, or as a grid of such images.
-    fn decode_item(&self, item: &Item, options: &Options) -> Result<Frame> {
+    /// Decodes an image that is stored as AV1, or as a grid of such images. `taker` may take the
+    /// samples of the frame.
+    fn decode_item(
+        &self,
+        item: &Item,
+        options: &Options,
+        taker: Option<Box<FindTaker>>,
+    ) -> Result<Frame> {
         match &item.kind {
             b"av01" => {
                 let data = self.meta.data(item)?;
-                decode_av1(self.meta, item, &data, options.max_pixels, options.threads)
+                decode_av1(self.meta, item, &data, options.max_pixels, options.threads, taker)
             }
             b"grid" => {
                 let tiles = self.meta.references(b"dimg", item.id).iter();
@@ -514,7 +526,7 @@ impl<'m, 'a> MainImage<'m, 'a> {
                 break;
             }
             let decode = |(i, (tile, data)): (usize, (&&Item, Cow<[u8]>))| {
-                (i, decode_av1(self.meta, tile, &data, options.max_pixels, threads))
+                (i, decode_av1(self.meta, tile, &data, options.max_pixels, threads, None))
             };
             for (i, tile) in in_parallel(count, group, decode) {
                 let tile = tile?;
@@ -614,13 +626,14 @@ impl Grid {
     }
 }
 
-/// Decodes the data of an image that is stored as AV1.
+/// Decodes the data of an image that is stored as AV1. `taker` may take the samples of the frame.
 fn decode_av1(
     meta: &Meta,
     item: &Item,
     data: &[u8],
     max_pixels: usize,
     threads: usize,
+    taker: Option<Box<FindTaker>>,
 ) -> Result<Frame> {
     meta.check_properties(item)?;
     let mut decoder = Decoder::new();
@@ -639,6 +652,7 @@ fn decode_av1(
     if !has_sequence_header(data) {
         decoder.decode(headers)?;
     }
+    decoder.set_taker(taker);
     decoder.decode(data)?.pop().ok_or(DecodeError::Invalid("the image has no visible frame"))
 }
 
@@ -664,6 +678,59 @@ struct Settings<'a> {
     premultiplied_alpha: bool,
 }
 
+/// An image that is made while its frame is drawn.
+enum DirectImage {
+    Bytes(Arc<Direct<u8>>),
+    Shorts(Arc<Direct<u16>>, u8),
+}
+
+/// Prepares to make the pixels of an image while its frame is drawn. They come to `output` if this is
+/// possible for the frame.
+fn find_direct(
+    color: Option<ColorInfo>,
+    options: &Options,
+    output: Arc<OnceLock<DirectImage>>,
+) -> Box<FindTaker> {
+    let options = options.clone();
+    Box::new(move |picture| {
+        let color = color.unwrap_or(picture.color);
+        let format = Format::new(picture.layout, picture.bit_depth, &color, &options);
+        fn taker<T: Sample>(direct: &Arc<Direct<T>>, picture: &Picture) -> AnyTaker {
+            match picture.bit_depth {
+                8 => AnyTaker::Bytes(direct.clone()),
+                _ => AnyTaker::Shorts(direct.clone()),
+            }
+        }
+        let (image, taker) = if format.bit_depth == 8 {
+            let direct = Arc::new(Direct::new(picture, &color, &format).ok()?);
+            let taker = taker(&direct, picture);
+            (DirectImage::Bytes(direct), taker)
+        } else {
+            let direct = Arc::new(Direct::new(picture, &color, &format).ok()?);
+            let taker = taker(&direct, picture);
+            (DirectImage::Shorts(direct, format.bit_depth), taker)
+        };
+        output.set(image).ok().map(|()| taker)
+    })
+}
+
+impl DirectImage {
+    /// Waits until the image is there.
+    fn finish(&self, frame: &Frame, settings: Settings) -> Result<Image> {
+        check_transforms(&settings.transforms)?;
+        match self {
+            DirectImage::Bytes(direct) => {
+                frame.picture.wait_until(|| direct.is_finished());
+                finish_raster(direct.take_raster(), settings, 8, Pixels::U8)
+            }
+            DirectImage::Shorts(direct, bit_depth) => {
+                frame.picture.wait_until(|| direct.is_finished());
+                finish_raster(direct.take_raster(), settings, *bit_depth, Pixels::U16)
+            }
+        }
+    }
+}
+
 /// Makes an image from the decoded planes.
 fn finish(
     frame: &Frame,
@@ -671,10 +738,8 @@ fn finish(
     settings: Settings,
     options: &Options,
 ) -> Result<Image> {
-    let depth = color::rgb_depth(frame.layout(), frame.bit_depth(), &settings.color);
-    let bit_depth = if options.eight_bit { 8 } else { depth };
-    let format = Format { bit_depth, upsampling: options.upsampling, threads: options.threads };
-    if bit_depth == 8 {
+    let format = Format::new(frame.layout(), frame.bit_depth(), &settings.color, options);
+    if format.bit_depth == 8 {
         finish_with(frame, alpha, settings, format, Pixels::U8)
     } else {
         finish_with(frame, alpha, settings, format, Pixels::U16)
@@ -686,6 +751,15 @@ struct Format {
     bit_depth: u8,
     upsampling: Upsampling,
     threads: usize,
+}
+
+impl Format {
+    /// The one for planes of this kind.
+    fn new(layout: ChromaLayout, bit_depth: u8, color: &ColorInfo, options: &Options) -> Self {
+        let depth = color::rgb_depth(layout, bit_depth, color);
+        let bit_depth = if options.eight_bit { 8 } else { depth };
+        Format { bit_depth, upsampling: options.upsampling, threads: options.threads }
+    }
 }
 
 fn finish_with<T: Sample>(

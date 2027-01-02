@@ -8,8 +8,10 @@
   had the same value for red, green and blue. `Image::channels` tells which it is
 - Breaking: images and frames that are larger than allowed give `DecodeError::TooLarge`, no longer
   `DecodeError::Unsupported`
-- AVIF images are decoded 1.1 to 1.6 times as fast on one thread. Light pages of comics gain the most,
-  and are up to 2.8 times as fast on four threads
+- AVIF images are decoded 1.3 to 1.6 times as fast on one thread. On four threads, light pages of
+  comics are up to 2.9 times as fast. Photos with 24 to 50 megapixels are 1.4 to 1.6 times as fast
+  there, and need 40 to 50 % less memory
+- Videos are decoded up to 1.1 times as fast, and those with a very high bitrate 1.15 times
 - Programs that only read pictures can leave out the feature `video`, and are
   [smaller](docs/usage.md#smaller-programs) then. With that and other changes, this library takes
   about half as much room in them

@@ -1,6 +1,6 @@
 //! Threads that share the work on the samples.
 
-use crate::canvas::{new_samples, SharedSamples};
+use crate::canvas::SharedSamples;
 use crate::draw::Scratch;
 use crate::sample::Sample;
 use crate::tile::Plan;
@@ -13,6 +13,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 /// it, but never for later ones. As these are started in the same order, at least one of them can
 /// always go on.
 pub(crate) type Task = Box<dyn FnOnce(&mut Scratch) + Send>;
+
+/// Tells whether a task can run now without waiting for another one.
+pub(crate) type IsReady = Box<dyn Fn() -> bool + Send>;
 
 /// Runs tasks on several threads. When it is dropped, the threads finish what is left, and end.
 pub(crate) struct Pool {
@@ -46,8 +49,9 @@ pub(crate) struct SampleBuffers {
 struct State {
     /// Those that read data. They start before the others.
     reading: VecDeque<Task>,
-    /// Those that make samples.
-    drawing: VecDeque<Task>,
+    /// Those that make samples. Some of them can tell whether they are ready. These start before all
+    /// others then, because what was read for them is still in the caches.
+    drawing: VecDeque<(Task, Option<IsReady>)>,
     workers: usize,
     /// How many of them have nothing to do.
     idle: usize,
@@ -89,14 +93,27 @@ struct SharedState<T> {
 impl<T> Shared<T> {
     /// Changes the value, and lets the others know.
     pub fn change(&self, change: impl FnOnce(&mut T)) {
+        self.change_some(|value| {
+            change(value);
+            true
+        });
+    }
+
+    /// The same for changes that may not be enough for those who wait. This is so if `change`
+    /// returns false.
+    pub fn change_some(&self, change: impl FnOnce(&mut T) -> bool) {
         let mut state = lock(&self.state);
-        change(&mut state.value);
-        let has_waiting = state.waiting > 0;
+        let has_waiting = change(&mut state.value) && state.waiting > 0;
         drop(state);
         // This asks the system, which takes a while even if nobody waits.
         if has_waiting {
             self.changed.notify_all();
         }
+    }
+
+    /// Looks at the value as it is now.
+    pub fn look<R>(&self, look: impl FnOnce(&T) -> R) -> R {
+        look(&lock(&self.state).value)
     }
 
     /// Waits until something can be found in the value.
@@ -122,7 +139,22 @@ impl<T> Shared<T> {
 
 impl State {
     fn next_task(&mut self) -> Option<Task> {
-        self.reading.pop_front().or_else(|| self.drawing.pop_front())
+        let ready = self.ready_task();
+        ready.or_else(|| self.reading.pop_front()).or_else(|| self.next_drawing())
+    }
+
+    /// The first task that makes samples, whether it is ready or not.
+    fn next_drawing(&mut self) -> Option<Task> {
+        self.drawing.pop_front().map(|(task, _)| task)
+    }
+
+    /// The first one of those that make samples and are ready.
+    fn ready_task(&mut self) -> Option<Task> {
+        /// The next ones of each row of tiles are among so many.
+        const MAX_TASKS: usize = 16;
+        let mut tasks = self.drawing.iter().take(MAX_TASKS);
+        let index = tasks.position(|(_, is_ready)| is_ready.as_ref().is_some_and(|f| f()))?;
+        self.drawing.remove(index).map(|(task, _)| task)
     }
 }
 
@@ -158,7 +190,13 @@ impl Drop for Pool {
 impl Queue {
     /// Runs a task that makes samples, now or later.
     pub fn add(self: &Arc<Self>, task: Task) {
-        self.start(|state| state.drawing.push_back(task));
+        self.start(|state| state.drawing.push_back((task, None)));
+    }
+
+    /// The same for one that should start early, as soon as it is ready. It must not need anything
+    /// from tasks that no thread has started yet then.
+    pub fn add_early(self: &Arc<Self>, task: Task, is_ready: IsReady) {
+        self.start(|state| state.drawing.push_back((task, Some(is_ready))));
     }
 
     /// The same for one that reads data.
@@ -203,8 +241,20 @@ impl Queue {
     /// The same, but only for tasks that make samples. Those that read data may call this while they
     /// wait, because these never need anything from them.
     pub fn help_with_drawing(&self) -> bool {
-        let task = lock(&self.state).drawing.pop_front();
+        let task = lock(&self.state).next_drawing();
         task.map(|task| self.run(task)).is_some()
+    }
+
+    /// Runs tasks that make samples as long as some are ready, but only if all other threads have
+    /// something to do. Threads that read data can call this at any time.
+    pub fn help_if_busy(&self) {
+        loop {
+            let mut state = lock(&self.state);
+            let task = if state.idle == 0 { state.ready_task() } else { None };
+            drop(state);
+            let Some(task) = task else { return };
+            self.run(task);
+        }
     }
 
     /// Helps with the tasks if there are too many. This limits how much memory they take.
@@ -245,7 +295,7 @@ impl Queue {
         let found = buffers.iter().position(|buffer| buffer.len() == length);
         let buffer = found.and_then(|index| buffers.swap_remove_back(index));
         drop(buffers);
-        buffer.unwrap_or_else(|| new_samples(length))
+        buffer.unwrap_or_else(|| SharedSamples::new(length))
     }
 
     /// Keeps memory for later, but not more than `limit` buffers.
@@ -341,5 +391,36 @@ mod tests {
             }
             assert_eq!(count.load(Ordering::Relaxed), 100);
         }
+    }
+
+    /// What is ready comes first, then the tasks that read, and then all others in their order.
+    #[test]
+    fn ready_tasks_start_early() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let is_open = Arc::new(AtomicUsize::new(0));
+        let task = |name: &'static str| -> Task {
+            let order = order.clone();
+            Box::new(move |_| lock(&order).push(name))
+        };
+        let when_open = || -> Option<IsReady> {
+            let is_open = is_open.clone();
+            Some(Box::new(move || is_open.load(Ordering::Relaxed) > 0))
+        };
+        let reading = [task("read"), task("read more")].into();
+        let drawing = [
+            (task("first"), None),
+            (task("later ready"), when_open()),
+            (task("ready"), Some(Box::new(|| true) as IsReady)),
+            (task("last"), None),
+        ];
+        let drawing = drawing.into();
+        let mut state = State { reading, drawing, workers: 0, idle: 0, is_closed: false };
+        for i in 0..6 {
+            is_open.store(i / 2, Ordering::Relaxed);
+            state.next_task().expect("there are six")(&mut Scratch::default());
+        }
+        assert!(state.next_task().is_none());
+        let expected = ["ready", "read", "later ready", "read more", "first", "last"];
+        assert_eq!(*lock(&order), expected);
     }
 }

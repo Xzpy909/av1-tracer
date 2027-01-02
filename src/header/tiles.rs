@@ -126,7 +126,16 @@ impl TileInfo {
     pub fn fewest(size: &FrameSize, superblock_128: bool) -> Self {
         let limits = TileLimits::new(size, superblock_128);
         let columns_log2 = limits.min_columns_log2;
-        let rows_log2 = limits.min_rows_log2(columns_log2);
+        Self::equal(size, superblock_128, columns_log2, limits.min_rows_log2(columns_log2))
+    }
+
+    /// The same for other numbers of tiles, which are given as base 2 logarithms.
+    pub fn equal(
+        size: &FrameSize,
+        superblock_128: bool,
+        columns_log2: u32,
+        rows_log2: u32,
+    ) -> Self {
         let shift = superblock_shift(superblock_128);
         let starts =
             |length: usize, log2| equal_steps(length.div_ceil(1 << shift), log2, shift, length);

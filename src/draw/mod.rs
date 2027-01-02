@@ -3,6 +3,8 @@
 //! Each row of superblocks is a task of its own, so several threads can work on a frame. A row
 //! needs very little from the one above: the last line for predicting intra blocks, and the last
 //! few lines for the filters. The rows below can still be missing, because nothing depends on them.
+//! The first row of a tile only needs the lines for the filters. It can be drawn before the one above,
+//! whose thread filters both then.
 //!
 //! If blocks can be copied from everywhere above, the rows of a tile are drawn one after the other.
 
@@ -15,7 +17,7 @@ use crate::filter::{self, FilterBuffers, FrameFilters};
 use crate::frame::Picture;
 use crate::grid::Grid;
 use crate::header::{FrameHeader, SequenceHeader};
-use crate::pool::{lock, Queue, Shared};
+use crate::pool::{lock, Queue, Shared, Task};
 use crate::predict::inter::Scale;
 use crate::predict::warp::Warp;
 use crate::sample::Sample;
@@ -58,8 +60,7 @@ pub(crate) struct Scratch {
     pub shorts: Memory<u16>,
 }
 
-#[derive(Default)]
-pub(crate) struct Memory<T: Sample> {
+pub(crate) struct Memory<T> {
     /// The samples of the row, and some lines above.
     planes: Vec<Grid<T>>,
     predictions: Predictions<T>,
@@ -68,6 +69,22 @@ pub(crate) struct Memory<T: Sample> {
     edges: Edges,
     region: Region,
     filters: FilterBuffers<T>,
+    /// The finished samples, if the picture does not keep them.
+    output: Vec<Grid<T>>,
+}
+
+impl<T: Sample> Default for Memory<T> {
+    fn default() -> Self {
+        Memory {
+            planes: Vec::new(),
+            predictions: Predictions::default(),
+            coefficients: Coefficients::default(),
+            edges: Edges::default(),
+            region: Region::default(),
+            filters: FilterBuffers::default(),
+            output: Vec::new(),
+        }
+    }
 }
 
 /// What a row of superblocks leaves behind for the next one.
@@ -75,9 +92,13 @@ pub(crate) struct Memory<T: Sample> {
 struct Handover<T> {
     /// How much of the last line is there, in units of 4 luma samples.
     ready: usize,
+    /// How much of it there should be before the next row goes on, if that one waits.
+    wanted: usize,
     /// The last line of each plane before the filters.
     line: Vec<Vec<T>>,
     tail: Option<Tail<T>>,
+    /// The next row, if it was drawn before and only needs the tail.
+    next: Option<Memory<T>>,
 }
 
 /// What the filters need from a row of superblocks for the next one.
@@ -124,10 +145,16 @@ impl<T: Sample> DrawRows for Drawing<T> {
     fn add_row(self: Arc<Self>, row: usize, plans: Vec<Plan>) {
         self.filters.add_units(plans.iter().flat_map(|plan| &plan.restoration));
         let queue = self.queue.clone();
-        queue.add(Box::new(move |scratch| match self.header.intrabc {
+        let drawing = self.clone();
+        let task: Task = Box::new(move |scratch| match self.header.intrabc {
             true => self.draw_in_order(row, plans, T::memory(scratch)),
             false => self.draw_row(row, plans, T::memory(scratch)),
-        }));
+        });
+        // The others also need earlier frames, whose rows may not have started yet.
+        match drawing.header.frame_type.is_intra() {
+            true => queue.add_early(task, Box::new(move || drawing.is_ready(row))),
+            false => queue.add(task),
+        }
     }
 }
 
@@ -182,6 +209,19 @@ impl<T: Sample> Drawing<T> {
         (self.header.size.mi_cols * 4) >> self.shifts(plane).0
     }
 
+    /// Whether a row is the first one of its tiles.
+    fn starts_tiles(&self, row: usize) -> bool {
+        self.header.tiles.row_starts.contains(&(self.lines(row).start / 4))
+    }
+
+    /// Whether a row of an intra frame does not have to wait. The one above should be so far ahead
+    /// that this is unlikely.
+    fn is_ready(&self, row: usize) -> bool {
+        let enough = self.header.size.mi_cols / 4;
+        let is_ahead = || self.handovers[row - 1].look(|handover| handover.ready >= enough);
+        self.header.intrabc || self.starts_tiles(row) || is_ahead()
+    }
+
     /// Draws a row as soon as all others above it in its tiles are done. If another thread is at
     /// work on these, it will also draw this one.
     fn draw_in_order(&self, row: usize, plans: Vec<Plan>, memory: &mut Memory<T>) {
@@ -205,7 +245,7 @@ impl<T: Sample> Drawing<T> {
 
     fn draw_row(&self, row: usize, plans: Vec<Plan>, memory: &mut Memory<T>) {
         let _guard = FailureGuard(self, row);
-        let Memory { planes, predictions, coefficients, edges, region, filters } = memory;
+        let Memory { planes, predictions, coefficients, edges, region, .. } = memory;
         self.make_room(row, planes);
         let lines = self.lines(row);
         let (rows, columns) = (lines.start / 4..lines.end / 4, self.header.size.mi_cols);
@@ -216,23 +256,58 @@ impl<T: Sample> Drawing<T> {
         let marks = (&mut *edges, &mut *region);
         let mut painter = Painter::new(self, row, planes, predictions, coefficients, marks);
         plans.iter().for_each(|plan| painter.draw(plan));
+        self.queue.keep_plans(plans, self.handovers.len());
 
         deblock.smooth_vertical_edges(edges, header, planes, rows.clone());
         deblock.smooth_horizontal_edges(edges, header, planes, rows.start + 1..rows.end);
         // Without filters, the bands are the rows of superblocks.
-        if self.picture.band_offset() > 0 {
-            if row + 1 < self.handovers.len() {
-                self.hand_over_tail(row, planes, edges, region);
-            }
-            if row > 0 {
-                self.take_tail(row, planes, edges, region);
-                deblock.smooth_horizontal_edges(edges, header, planes, rows.start..rows.start + 1);
-            }
+        let needs_tail = self.picture.band_offset() > 0;
+        let mut next = None;
+        if needs_tail && row + 1 < self.handovers.len() {
+            next = self.hand_over_tail(row, planes, edges, region);
         }
-        let mut band = self.picture.fill(row);
-        filter::finish_band(self, region, row, planes, &mut band.planes(), filters);
-        self.picture.finish(band);
-        self.queue.keep_plans(plans, self.handovers.len());
+        let mut is_ready = true;
+        if needs_tail && row > 0 && self.starts_tiles(row) {
+            // The row above may not even be read yet. So whoever draws it goes on with this one.
+            self.handovers[row - 1].change(|handover| {
+                is_ready = handover.tail.is_some();
+                if !is_ready {
+                    handover.next = Some(std::mem::take(memory));
+                }
+            });
+        }
+        if is_ready {
+            self.filter_row(row, memory);
+        }
+        if let Some(mut memory) = next {
+            self.filter_row(row + 1, &mut memory);
+        }
+    }
+
+    /// Finishes a row that was drawn, as soon as the tail of the one above is there.
+    fn filter_row(&self, row: usize, memory: &mut Memory<T>) {
+        let Memory { planes, edges, region, filters, output, .. } = memory;
+        if self.picture.band_offset() > 0 && row > 0 {
+            self.take_tail(row, planes, edges, region);
+            let start = self.lines(row).start / 4;
+            let (deblock, header) = (&self.filters.deblock, &self.header);
+            deblock.smooth_horizontal_edges(edges, header, planes, start..start + 1);
+        }
+        let Some(taker) = self.picture.taker() else {
+            let mut band = self.picture.fill(row);
+            filter::finish_band(self, region, row, planes, &mut band.planes(), filters);
+            return self.picture.finish(band);
+        };
+        output.resize_with(planes.len(), Grid::default);
+        for (plane, output) in output.iter_mut().enumerate() {
+            let (shift_x, shift_y) = self.shifts(plane);
+            let columns = 0..self.picture.band_width(shift_x);
+            output.reuse(self.picture.band_rows(row, shift_y), columns, T::default());
+        }
+        let mut outputs: Vec<_> = output.iter_mut().map(Grid::view_mut).collect();
+        filter::finish_band(self, region, row, planes, &mut outputs, filters);
+        taker.take(row, output);
+        self.picture.notify();
     }
 
     /// Prepares the planes for a row.
@@ -266,7 +341,7 @@ impl<T: Sample> Drawing<T> {
             return;
         }
         let end = end.min(columns);
-        self.handovers[row].change(|handover| {
+        self.handovers[row].change_some(|handover| {
             if handover.line.is_empty() {
                 let widths = (0..planes.len()).map(|plane| self.coded_width(plane));
                 handover.line = widths.map(Vec::with_capacity).collect();
@@ -277,16 +352,21 @@ impl<T: Sample> Drawing<T> {
                 line.extend_from_slice(samples.row(last, line.len()..(end * 4) >> shift_x));
             }
             handover.ready = end;
+            end >= handover.wanted
         });
     }
 
     /// Copies the last line of the row above, from where it is known to at least `end`. Returns
     /// how much is known now.
     fn take_line(&self, row: usize, planes: &mut [Grid<T>], known: usize, end: usize) -> usize {
+        let columns = self.header.size.mi_cols;
         self.handovers[row - 1].wait_for(|handover| {
-            if handover.ready < end {
+            if handover.ready < end.max(handover.wanted) {
+                // Waiting takes long, so this row should not have to do it again soon.
+                handover.wanted = handover.wanted.max((end + columns / 8).min(columns));
                 return None;
             }
+            handover.wanted = 0;
             for (plane, (samples, line)) in planes.iter_mut().zip(&handover.line).enumerate() {
                 let (shift_x, shift_y) = self.shifts(plane);
                 let columns = (known * 4) >> shift_x..(handover.ready * 4) >> shift_x;
@@ -297,7 +377,14 @@ impl<T: Sample> Drawing<T> {
         })
     }
 
-    fn hand_over_tail(&self, row: usize, planes: &[Grid<T>], edges: &Edges, region: &Region) {
+    /// Keeps what the filters need for the row below. Gives back that row if it was already drawn.
+    fn hand_over_tail(
+        &self,
+        row: usize,
+        planes: &[Grid<T>],
+        edges: &Edges,
+        region: &Region,
+    ) -> Option<Memory<T>> {
         let lines = planes.iter().enumerate().map(|(plane, samples)| {
             let shift_y = self.shifts(plane).1;
             let end = self.lines(row).end >> shift_y;
@@ -309,7 +396,12 @@ impl<T: Sample> Drawing<T> {
         });
         let (edges, region) = (self.filters.deblock.end(edges), region.end());
         let tail = Tail { lines: lines.collect(), edges, region };
-        self.handovers[row].change(|handover| handover.tail = Some(tail));
+        let mut next = None;
+        self.handovers[row].change(|handover| {
+            handover.tail = Some(tail);
+            next = handover.next.take();
+        });
+        next
     }
 
     fn take_tail(

@@ -322,18 +322,18 @@ because several threads read each frame anyway. The delay needs 1.3 to 1.7 times
 
 These are six pages like those of comics, with 1600x2400 pixels, written by Pillow with libaom at
 quality 65. The light ones have flat colors, lines and text, and the others are full of detail. The
-times are the median of 15 runs on the same server, in ms. Those of av1-tracer are for `avif::decode`,
-which also turns the samples into RGB. dav1d 1.6.0 and rav1d 1.1.0 only decode, so a program needs a
-bit more time with them.
+times are the median of 15 runs, in ms. Those of av1-tracer are for `avif::decode`, which also turns
+the samples into RGB. dav1d 1.6.0 and rav1d 1.1.0 only decode, so a program needs a bit more time with
+them.
 
 | Page | 0.4.0 | av1-tracer | dav1d | rav1d | 0.4.0, 4 threads | av1-tracer | dav1d | rav1d |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Light, 4:2:0 | 42.3 | 26.2 | 15.9 | 26.2 | 21.5 | 7.5 | 4.5 | 8.0 |
-| Light, 4:4:4 | 43.2 | 29.8 | 18.4 | 31.9 | 23.1 | 8.9 | 5.1 | 10.1 |
-| Light, gray | 25.1 | 16.1 | 11.1 | 20.1 | 12.5 | 5.0 | 3.2 | 6.7 |
-| Full, 4:2:0 | 83.7 | 70.4 | 56.8 | 61.5 | 24.0 | 20.4 | 16.9 | 19.7 |
-| Full, 4:4:4 | 87.1 | 79.1 | 64.3 | 69.3 | 25.5 | 22.6 | 18.7 | 20.8 |
-| Full, gray | 57.3 | 50.7 | 44.6 | 47.9 | 16.5 | 15.0 | 13.4 | 14.7 |
+| Light, 4:2:0 | 41.6 | 26.5 | 16.1 | 26.4 | 21.7 | 7.5 | 4.6 | 8.2 |
+| Light, 4:4:4 | 42.2 | 29.6 | 18.7 | 31.8 | 23.4 | 8.4 | 5.2 | 10.0 |
+| Light, gray | 25.0 | 16.1 | 11.2 | 20.5 | 12.8 | 5.3 | 3.3 | 6.5 |
+| Full, 4:2:0 | 82.4 | 61.4 | 57.2 | 61.9 | 24.6 | 16.8 | 17.8 | 19.2 |
+| Full, 4:4:4 | 85.7 | 67.8 | 64.1 | 68.7 | 25.7 | 19.2 | 18.8 | 21.6 |
+| Full, gray | 56.9 | 43.7 | 45.1 | 48.3 | 16.5 | 12.3 | 13.5 | 15.1 |
 
 - **Conversion to RGB:** It took 10 to 14 ms of each page with colors on one thread, and takes 3 to 4
   ms now. The samples of the color planes and the factors have 16 bits, so that vector instructions
@@ -343,6 +343,38 @@ bit more time with them.
 - **Order of the work:** Light pages copy blocks from other places on the same page, so each row of
   them needs all rows above it. Different threads took turns, and waking up the next one took longer
   than its work. Now a thread goes on with the next row itself.
+
+The full pages also gain from what was made for larger photos.
+
+### Large photos
+
+Photos with 24 and 50 megapixels have tiles, so several threads can read them. These are two photos,
+written by av1-tracer at quality 80, and by Pillow with libaom at the same number. The times are the
+median of 3 runs on one thread and of 4 runs on four, in ms. Those of av1-tracer are with the
+conversion to RGB again, and the others are without it:
+
+| Photo | 0.4.0 | av1-tracer | dav1d | rav1d | 0.4.0, 4 threads | av1-tracer | dav1d | rav1d |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 24 megapixels, av1-tracer | 412 | 294 | 289 | 311 | 120 | 78 | 84 | 91 |
+| 24 megapixels, libaom | 571 | 444 | 409 | 446 | 164 | 115 | 110 | 121 |
+| 50 megapixels, av1-tracer | 727 | 509 | 473 | 513 | 205 | 132 | 133 | 142 |
+| 50 megapixels, libaom | 1058 | 818 | 722 | 790 | 292 | 212 | 193 | 216 |
+
+On average, these photos are 1.35 times as fast as with version 0.4.0 on one thread, and 1.47 times on
+four. dav1d is 1.08 times as fast on one thread, and there is hardly a difference on four.
+
+- **Tiles below others:** Their rows of blocks no longer wait for the tiles above. Each one is drawn as
+  soon as it is read, because what was read is still in the cache of the processor then.
+- **RGB right away:** Each row also turns into RGB right after it was drawn. So nothing has to be
+  loaded again, and the samples of the whole frame need no memory of their own. The large photo from
+  libaom takes 179 MB instead of 346.
+- **Coefficients:** In such photos, nothing takes as long as reading their levels. This is the first
+  part with assembly of our own, for processors with AVX2. The probabilities are also stored in an
+  order that needs fewer instructions, which helps all processors. This part is 1.2 times as fast now,
+  and videos with a high bitrate gain too: the one with a lot of detail is 1.12 times as fast on one
+  thread, and 1.18 times on four.
+- **Small blocks:** Only those samples around a block are loaded that its mode needs. The simplest
+  modes take them right from the picture.
 
 ### On ARM processors
 

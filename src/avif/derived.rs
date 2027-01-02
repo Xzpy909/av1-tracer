@@ -180,7 +180,8 @@ impl<'m, 'a> MainImage<'m, 'a> {
             return Err(DecodeError::TooLarge);
         }
         budget.add_pixels(width, height)?;
-        let alpha = self.alpha_item().map(|item| self.decode_item(item, options)).transpose()?;
+        let alpha = self.alpha_item().map(|item| self.decode_item(item, options, None));
+        let alpha = alpha.transpose()?;
         if let Some(alpha) = &alpha {
             budget.add_pixels(alpha.width(), alpha.height())?;
         }

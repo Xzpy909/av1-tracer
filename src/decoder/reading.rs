@@ -5,7 +5,7 @@ use crate::cdf::Cdfs;
 use crate::draw::{DrawRows, Drawing};
 use crate::error::{DecodeError, Result};
 use crate::filter::band_offset;
-use crate::frame::{Ending, Picture, Reference};
+use crate::frame::{Ending, FindTaker, Picture, Reference};
 use crate::grid::Grid;
 use crate::header::{FrameHeader, MotionKind, SequenceHeader};
 use crate::motion::{FrameMotion, MotionField, SavingRules};
@@ -91,6 +91,7 @@ impl Setup {
         header: FrameHeader,
         slots: &[Option<Arc<Reference>>; 8],
         queue: &Arc<Queue>,
+        taker: Option<&FindTaker>,
     ) -> Result<Self> {
         let mut references = [const { None }; 8];
         let mut scales = [Scale::NONE; 8];
@@ -125,6 +126,7 @@ impl Setup {
             info.color,
             (sequence.superblock_size().ilog2(), band_offset(&header)),
             queue,
+            taker,
         );
         let saving_rules = SavingRules::new(&sequence, &header);
         let frame = Arc::new(Reference {
@@ -247,7 +249,9 @@ impl Setup {
         let mut final_cdfs = None;
         for place in places {
             let tile = Tile::new(&context, place.rows, place.columns, &data[place.bytes], queue);
-            let cdfs = tile.decode(|plan| rows.add(plan))?;
+            let cdfs = tile.decode(|plan| {
+                rows.add(plan);
+            })?;
             if place.number == self.frame.header.tiles.context_update_tile {
                 final_cdfs = Some(cdfs);
             }
@@ -313,7 +317,12 @@ impl Reading {
                 let (rows, columns) = (place.rows.clone(), place.columns.clone());
                 let data = &self.data[place.bytes.clone()];
                 let tile = Tile::new(&context, rows, columns, data, &self.queue);
-                tile.decode(|plan| self.rows.add(plan))
+                tile.decode(|plan| {
+                    // The other tiles should catch up first if this one is ahead.
+                    if !self.rows.add(plan) {
+                        self.queue.help_if_busy();
+                    }
+                })
             });
             self.results.change(|results| {
                 results.count += 1;
