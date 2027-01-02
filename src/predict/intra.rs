@@ -49,6 +49,31 @@ pub(crate) struct EdgeFilter {
     pub visible_height: usize,
 }
 
+impl IntraMode {
+    /// The angle of a mode with a direction. It is 90 for straight down, and 180 for to the right.
+    #[inline(always)]
+    pub fn angle(self) -> Option<usize> {
+        const ANGLES: [i32; 8] = [90, 180, 45, 135, 113, 157, 203, 67];
+        if self.filter.is_some() || !mode::is_directional(self.mode) {
+            return None;
+        }
+        let angle = ANGLES[usize::from(self.mode - mode::V) % 8];
+        Some((angle + 3 * i32::from(self.angle_delta)) as usize)
+    }
+
+    /// How many samples above and to the left are needed for an area, counted from its corner.
+    #[inline(always)]
+    pub fn reach(self, width: usize, height: usize) -> (usize, usize) {
+        match self.angle() {
+            Some(..90) => (width + height, 0),
+            Some(90) => (width, 0),
+            Some(180) => (0, height),
+            Some(181..) => (0, width + height),
+            _ => (width, height),
+        }
+    }
+}
+
 impl EdgeFilter {
     /// For an area at a position in a plane, both in samples. `end` is where the plane ends.
     pub fn new(is_smooth: bool, (y, x): (usize, usize), size: TxSize, end: (usize, usize)) -> Self {
@@ -157,6 +182,13 @@ impl IntraPredictor {
         }
     }
 
+    /// Prepares another prediction with the same memory. What is in the edges does not matter until they
+    /// are filled in again.
+    pub fn set_size(&mut self, width_log2: usize, height_log2: usize, bit_depth: u8) {
+        (self.width_log2, self.height_log2) = (width_log2, height_log2);
+        self.bit_depth = bit_depth;
+    }
+
     pub(super) fn width(&self) -> usize {
         1 << self.width_log2
     }
@@ -171,37 +203,63 @@ impl IntraPredictor {
     pub fn load_edges<T: Sample>(
         &mut self,
         samples: &Grid<T>,
-        (y, x): (usize, usize),
+        place: (usize, usize),
         above: usize,
         left: usize,
+    ) {
+        // The part that belongs to the block and to the one behind it
+        let length = self.width() + self.height();
+        self.load_parts(samples, place, (above, left), (length, length));
+    }
+
+    /// The same if only the first samples of the edges are needed. See [`IntraMode::reach`].
+    #[inline(always)]
+    pub fn load_parts<T: Sample>(
+        &mut self,
+        samples: &Grid<T>,
+        (y, x): (usize, usize),
+        (above, left): (usize, usize),
+        (needed_above, needed_left): (usize, usize),
     ) {
         self.have_above = above > 0;
         self.have_left = left > 0;
         let base = 1 << (self.bit_depth - 1);
-        // The part that belongs to the block and to the one behind it
-        let length = self.width() + self.height();
-        let edge = &mut self.above[START..START + length];
-        if above > 0 {
-            let above = above.min(length);
-            let row = samples.row(y - 1, x..x + above);
-            for (value, sample) in edge.iter_mut().zip(row) {
-                *value = sample.to_u16();
+        if needed_above > 0 {
+            let mut known = above.min(needed_above);
+            let edge = &mut self.above[START..];
+            let last = if known > 0 {
+                let row = samples.tail(y - 1, x);
+                copy_samples(row, known, edge);
+                row[known - 1].to_u16()
+            } else if left > 0 {
+                samples[(y, x - 1)].to_u16()
+            } else {
+                base - 1
+            };
+            while known < needed_above {
+                edge[known..known + 16].fill(last);
+                known += 16;
             }
-            edge[above..].fill(row[above - 1].to_u16());
-        } else {
-            edge.fill(if left > 0 { samples[(y, x - 1)].to_u16() } else { base - 1 });
         }
-        let edge = &mut self.left[START..START + length];
-        if left > 0 {
-            let left = left.min(length);
-            let column = Rows::<_, 1>::new((samples.tail(y, x - 1), samples.stride()), left);
-            for (i, value) in edge[..left].iter_mut().enumerate() {
-                *value = column.row(i)[0].to_u16();
+        if needed_left > 0 {
+            let mut known = left.min(needed_left);
+            let edge = &mut self.left[START..];
+            let last = if known > 0 {
+                let column = Rows::<_, 1>::new((samples.tail(y, x - 1), samples.stride()), known);
+                let edge = &mut edge[..known];
+                for i in 0..known {
+                    edge[i] = column.row(i)[0].to_u16();
+                }
+                edge[known - 1]
+            } else if above > 0 {
+                samples[(y - 1, x)].to_u16()
+            } else {
+                base + 1
+            };
+            while known < needed_left {
+                edge[known..known + 16].fill(last);
+                known += 16;
             }
-            let last = edge[left - 1];
-            edge[left..].fill(last);
-        } else {
-            edge.fill(if above > 0 { samples[(y - 1, x)].to_u16() } else { base + 1 });
         }
         self.corner = match (above > 0, left > 0) {
             (true, true) => samples[(y - 1, x - 1)].to_u16(),
@@ -215,19 +273,17 @@ impl IntraPredictor {
     /// video does that at all. For color that is predicted from luma, this gives the average.
     pub fn run<T: Sample>(
         &self,
-        IntraMode { mode, angle_delta, filter }: IntraMode,
+        mode: IntraMode,
         edge_filter: impl FnOnce() -> Option<EdgeFilter>,
         output: &mut [T],
         stride: usize,
     ) {
-        if let Some(filter) = filter {
+        if let Some(filter) = mode.filter {
             predict_filtered(self, &FILTER_PAIRS[filter], output, stride);
-        } else if mode::is_directional(mode) {
-            const ANGLES: [i32; 8] = [90, 180, 45, 135, 113, 157, 203, 67];
-            let angle = ANGLES[usize::from(mode - mode::V)] + 3 * i32::from(angle_delta);
-            directional::predict(self, angle as usize, edge_filter(), output, stride);
+        } else if let Some(angle) = mode.angle() {
+            directional::predict(self, angle, edge_filter(), output, stride);
         } else {
-            predict_plain(self, mode, output, stride);
+            predict_plain(self, mode.mode, output, stride);
         }
     }
 
@@ -248,6 +304,132 @@ impl IntraPredictor {
         }
         ((sum + count / 2) / count) as u16
     }
+}
+
+/// Copies the samples of a row. The output has some room behind them.
+#[inline(always)]
+fn copy_samples<T: Sample>(row: &[T], count: usize, output: &mut [u16]) {
+    // Whole groups are faster, and there are nearly always enough samples for them.
+    let all = count.next_multiple_of(16);
+    if let (Some(row), Some(output)) = (row.get(..all), output.get_mut(..all)) {
+        for (output, row) in output.as_chunks_mut::<16>().0.iter_mut().zip(row.as_chunks::<16>().0)
+        {
+            for i in 0..16 {
+                output[i] = row[i].to_u16();
+            }
+        }
+        return;
+    }
+    for (output, sample) in output.iter_mut().zip(&row[..count]) {
+        *output = sample.to_u16();
+    }
+}
+
+/// Predicts an area at a position in a plane from the samples next to it, without a copy of them. This is
+/// only possible for the simplest modes, and returns false for the others. `above` and `left` are how
+/// many samples there are on each side.
+#[inline(always)]
+pub(crate) fn predict_directly<T: Sample>(
+    samples: &mut Grid<T>,
+    place: (usize, usize),
+    size: TxSize,
+    mode: IntraMode,
+    (above, left): (usize, usize),
+    bit_depth: u8,
+) -> bool {
+    let (width, height) = (size.width(), size.height());
+    let is_average = mode.filter.is_none() && matches!(mode.mode, mode::DC | mode::CFL);
+    let is_possible = match mode.angle() {
+        Some(90) => above >= width,
+        Some(180) => left >= height,
+        None if is_average => (above >= width || above == 0) && (left >= height || left == 0),
+        _ => false,
+    };
+    if !is_possible {
+        return false;
+    }
+    let sides = match mode.angle() {
+        Some(90) => Sides::Above,
+        Some(_) => Sides::Left,
+        None => Sides::Average(above > 0, left > 0),
+    };
+    match width {
+        4 => predict_from::<_, 4>(samples, place, height, sides, bit_depth),
+        8 => predict_from::<_, 8>(samples, place, height, sides, bit_depth),
+        16 => predict_from::<_, 16>(samples, place, height, sides, bit_depth),
+        32 => predict_from::<_, 32>(samples, place, height, sides, bit_depth),
+        _ => predict_from::<_, 64>(samples, place, height, sides, bit_depth),
+    }
+    true
+}
+
+/// Where the samples for a simple mode come from.
+#[derive(Clone, Copy)]
+enum Sides {
+    /// The same ones for each row
+    Above,
+    /// One for each row
+    Left,
+    /// The average of those above and to the left, if they are there
+    Average(bool, bool),
+}
+
+fn predict_from<T: Sample, const W: usize>(
+    samples: &mut Grid<T>,
+    (y, x): (usize, usize),
+    height: usize,
+    sides: Sides,
+    bit_depth: u8,
+) {
+    let stride = samples.stride();
+    let row = match sides {
+        Sides::Above => *samples.tail(y - 1, x).first_chunk().expect("the row is long enough"),
+        Sides::Left => {
+            for y in y..y + height {
+                let sample = samples[(y, x - 1)];
+                samples.row_mut(y, x..x + W).fill(sample);
+            }
+            return;
+        }
+        Sides::Average(have_above, have_left) => {
+            let (mut sum, mut count) = (0, 0);
+            if have_above {
+                let row: &[T; W] = samples.tail(y - 1, x).first_chunk().expect("it is long enough");
+                sum = row.iter().map(|sample| u32::from(sample.to_u16())).sum();
+                count = W;
+            }
+            if have_left {
+                let column = Rows::<_, 1>::new((samples.tail(y, x - 1), stride), height);
+                for y in 0..height {
+                    sum += u32::from(column.row(y)[0].to_u16());
+                }
+                count += height;
+            }
+            [T::new(average(sum, count, W.min(height), bit_depth)); W]
+        }
+    };
+    let mut output = RowsMut::<_, W>::new((samples.tail_mut(y, x), stride), height);
+    for y in 0..height {
+        *output.row(y) = row;
+    }
+}
+
+/// The average of `count` samples, which is the sum of one or two sides. `shorter` is the length of the
+/// shorter side. Without samples, this is the value in the middle.
+#[inline(always)]
+fn average(sum: u32, count: usize, shorter: usize, bit_depth: u8) -> i32 {
+    if count == 0 {
+        return 1 << (bit_depth - 1);
+    }
+    let all = (sum + count as u32 / 2) >> shorter.trailing_zeros();
+    // Dividing by a number that the compiler knows is much faster.
+    (match count >> shorter.trailing_zeros() {
+        1 => all,
+        2 => all / 2,
+        3 => all / 3,
+        4 => all / 4,
+        _ => all / 5,
+    }) as i32
 }
 
 dispatch! {
@@ -528,5 +710,77 @@ pub(super) mod tests {
         let mut output = vec![0; expected.len()];
         filtered(simd, predictor, &FILTER_PAIRS[filter], &mut output, predictor.width());
         assert_eq!(output, expected, "filter {filter}");
+    }
+
+    /// Only some of the samples around an area matter for a mode. So the result is the same if nothing
+    /// else is loaded, or if the samples are used where they are.
+    #[test]
+    fn only_some_samples_are_needed() {
+        fn check<T: Sample>(random: &mut Random, direct: &mut usize) {
+            let (width_log2, height_log2) = (2 + random.below(5), 2 + random.below(5));
+            if usize::abs_diff(width_log2, height_log2) > 2 {
+                return;
+            }
+            let size = TxSize::from_log2(width_log2, height_log2);
+            let (width, height) = (size.width(), size.height());
+            let bit_depth = if size_of::<T>() == 1 { 8 } else { 10 };
+            let mut grid = Grid::with_border(256, 256, 16, T::default());
+            let values = 1 << [bit_depth, 2][random.below(2)];
+            grid.data_mut().fill_with(|| T::new(random.below(values) as i32));
+
+            let mode = IntraMode {
+                mode: random.below(14) as u8,
+                angle_delta: random.below(7) as i8 - 3,
+                filter: (random.below(6) == 0 && width.max(height) < 64).then(|| random.below(5)),
+            };
+            let (y, x) = (4 * (1 + random.below(8)), 4 * (1 + random.below(8)));
+            // There are some samples, or all of them, or none.
+            let mut count = |own: usize, other: usize| match random.below(4) {
+                0 => 0,
+                1 => 4 * (1 + random.below((own + other) / 4)),
+                2 => own,
+                _ => own + other,
+            };
+            let (above, left) = (count(width, height), count(height, width));
+            let is_smooth = random.below(2) == 0;
+            let has_filter = random.below(4) > 0;
+            let edge_filter =
+                || has_filter.then(|| EdgeFilter::new(is_smooth, (y, x), size, (100, 100)));
+            let run = |predictor: &IntraPredictor| {
+                let mut output = vec![T::default(); width * height];
+                predictor.run(mode, edge_filter, &mut output, width);
+                output
+            };
+
+            let mut predictor = IntraPredictor::new(width_log2, height_log2, bit_depth);
+            predictor.load_edges(&grid, (y, x), above, left);
+            let expected = run(&predictor);
+
+            let mut other = IntraPredictor::new(2, 2, 8);
+            other.above.fill_with(|| random.below(1 << bit_depth) as u16);
+            other.left.fill_with(|| random.below(1 << bit_depth) as u16);
+            other.set_size(width_log2, height_log2, bit_depth);
+            other.load_parts(&grid, (y, x), (above, left), mode.reach(width, height));
+            let name = format!("{mode:?} {size:?} {above} {left} {has_filter} {is_smooth}");
+            assert!(run(&other) == expected, "{name}");
+
+            let before = grid.clone();
+            if predict_directly(&mut grid, (y, x), size, mode, (above, left), bit_depth) {
+                *direct += 1;
+                for (i, row) in expected.chunks_exact(width).enumerate() {
+                    assert!(grid.row(y + i, x..x + width) == row, "{name}, row {i}");
+                    grid.row_mut(y + i, x..x + width)
+                        .copy_from_slice(before.row(y + i, x..x + width));
+                }
+            }
+            assert!(grid.data() == before.data(), "{name}: nothing else changes");
+        }
+
+        let (random, mut direct) = (&mut Random::new(5), 0);
+        for _ in 0..10_000 {
+            check::<u8>(random, &mut direct);
+            check::<u16>(random, &mut direct);
+        }
+        assert!(direct > 1000, "{direct}");
     }
 }
