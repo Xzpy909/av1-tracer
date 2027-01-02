@@ -12,10 +12,6 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-/// How far the bands of a frame are shifted up from the superblocks, in luma rows. The filters
-/// for the last rows of a superblock need the ones below it.
-pub(crate) const BAND_OFFSET: usize = 8;
-
 /// The samples of a frame, which may still be in the works. The planes are divided into bands, and
 /// each of them is finished as a whole.
 pub(crate) struct Picture {
@@ -27,6 +23,8 @@ pub(crate) struct Picture {
     band_count: usize,
     /// The height of a band in luma rows.
     band_log2: u32,
+    /// How many luma rows the bands lie above the superblocks.
+    band_offset: usize,
     /// Whether some bands will never be finished, because of a bug.
     has_failed: Mutex<bool>,
     changed: Condvar,
@@ -49,13 +47,14 @@ pub(crate) enum Samples {
 type WideBand = OnceLock<Vec<u16>>;
 
 impl Picture {
-    /// A picture without samples, for as many bands as there are superblock rows.
+    /// A picture without samples, for as many bands as there are superblock rows. These have `1 <<
+    /// band_log2` lines, and the bands lie higher by `band_offset` lines.
     pub fn new(
         size: FrameSize,
         bit_depth: u8,
         layout: ChromaLayout,
         color: ColorInfo,
-        band_log2: u32,
+        (band_log2, band_offset): (u32, usize),
         queue: &Arc<Queue>,
     ) -> Self {
         let count = (size.mi_rows * 4).div_ceil(1 << band_log2);
@@ -67,6 +66,7 @@ impl Picture {
             samples: Samples::Finished(Vec::new()),
             band_count: count,
             band_log2,
+            band_offset,
             has_failed: Mutex::new(false),
             changed: Condvar::new(),
             queue: Some(queue.clone()),
@@ -91,7 +91,8 @@ impl Picture {
 
     /// Another picture of the same kind without samples.
     pub fn new_like(&self, queue: &Arc<Queue>) -> Self {
-        Self::new(self.size, self.bit_depth, self.layout, self.color, self.band_log2, queue)
+        let bands = (self.band_log2, self.band_offset);
+        Self::new(self.size, self.bit_depth, self.layout, self.color, bands, queue)
     }
 
     /// A finished picture.
@@ -110,6 +111,7 @@ impl Picture {
             samples: Samples::Finished(planes),
             band_count: 1,
             band_log2: 0,
+            band_offset: 0,
             has_failed: Mutex::new(false),
             changed: Condvar::new(),
             queue: None,
@@ -129,10 +131,16 @@ impl Picture {
         self.band_count
     }
 
+    /// How many luma rows the bands lie above the superblocks.
+    pub fn band_offset(&self) -> usize {
+        self.band_offset
+    }
+
     /// The rows of a plane that belong to a band. The end of the last one is rounded up to whole
     /// blocks of 8x8 luma samples.
     pub fn band_rows(&self, band: usize, shift_y: usize) -> Range<usize> {
-        let start = |band: usize| ((band << self.band_log2).saturating_sub(BAND_OFFSET)) >> shift_y;
+        let start =
+            |band: usize| ((band << self.band_log2).saturating_sub(self.band_offset)) >> shift_y;
         let end = match band + 1 == self.band_count {
             true => (self.size.mi_rows * 4) >> shift_y,
             false => start(band + 1),
@@ -148,7 +156,7 @@ impl Picture {
     /// Which band has a row.
     #[inline]
     pub fn band_of(&self, row: usize, shift_y: usize) -> usize {
-        (((row << shift_y) + BAND_OFFSET) >> self.band_log2).min(self.band_count - 1)
+        (((row << shift_y) + self.band_offset) >> self.band_log2).min(self.band_count - 1)
     }
 
     /// All planes of a picture that was finished from the start.
@@ -610,7 +618,7 @@ pub(crate) mod tests {
     pub fn with_bytes(picture: &Picture) -> Picture {
         let Picture { size, bit_depth, layout, color, .. } = *picture;
         let pool = Pool::new(1);
-        let bytes = Picture::new(size, bit_depth, layout, color, 6, pool.queue());
+        let bytes = Picture::new(size, bit_depth, layout, color, (6, 8), pool.queue());
         for band in 0..bytes.band_count() {
             let mut output = bytes.fill::<u8>(band);
             for (samples, output) in picture.planes().iter().zip(&mut output.planes()) {
@@ -691,7 +699,7 @@ pub(crate) mod tests {
         let queue = crate::pool::Pool::new(1);
         let color = picture::<u16>(Grid::default(), 1, 1, 8).color;
         let size = FrameSize::new(100, 130);
-        let picture = Picture::new(size, 8, ChromaLayout::Yuv420, color, 6, queue.queue());
+        let picture = Picture::new(size, 8, ChromaLayout::Yuv420, color, (6, 8), queue.queue());
         assert_eq!(picture.band_count(), 3);
         assert_eq!([0, 1, 2].map(|i| picture.band_rows(i, 0)), [0..56, 56..120, 120..136]);
         assert_eq!([0, 1, 2].map(|i| picture.band_rows(i, 1)), [0..28, 28..60, 60..68]);

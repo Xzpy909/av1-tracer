@@ -269,7 +269,7 @@ impl<T: Sample> Painter<'_, T> {
         let shifts = (area.shift_x, area.shift_y);
         let (place, size) = ((area.row, area.column), (area.width, area.height));
         let source = CopySource::new(place, size, block.info.mv[0], shifts);
-        let first_line = self.drawing.first_line(self.index, shifts.1);
+        let first_line = self.drawing.lines(self.index).start >> shifts.1;
         let picture = &self.drawing.picture;
         let grid = &mut self.planes[area.plane];
         let copy = &mut self.predictions.other;

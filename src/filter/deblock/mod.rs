@@ -51,10 +51,16 @@ pub(crate) struct Deblock {
 /// and those of U and V.
 type Levels = [u8; 4];
 
+/// Whether the edges in a frame are smoothed at all.
+pub(super) fn is_used(header: &FrameHeader) -> bool {
+    let levels = &header.loop_filter.levels;
+    levels[0] > 0 || levels[1] > 0
+}
+
 impl Deblock {
     pub fn new(sequence: &SequenceHeader, header: &FrameHeader) -> Self {
         let filter = &header.loop_filter;
-        let is_on = filter.levels[0] > 0 || filter.levels[1] > 0;
+        let is_on = is_used(header);
         let mut is_used = [is_on; 3];
         for plane in 1..3 {
             is_used[plane] &= plane < sequence.planes() && filter.levels[plane + 1] > 0;

@@ -4,6 +4,7 @@ use super::rows::Rows;
 use crate::cdf::Cdfs;
 use crate::draw::{DrawRows, Drawing};
 use crate::error::{DecodeError, Result};
+use crate::filter::band_offset;
 use crate::frame::{Ending, Picture, Reference};
 use crate::grid::Grid;
 use crate::header::{FrameHeader, MotionKind, SequenceHeader};
@@ -122,7 +123,7 @@ impl Setup {
             info.bit_depth,
             info.layout,
             info.color,
-            sequence.superblock_size().ilog2(),
+            (sequence.superblock_size().ilog2(), band_offset(&header)),
             queue,
         );
         let saving_rules = SavingRules::new(&sequence, &header);

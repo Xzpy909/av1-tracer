@@ -60,7 +60,6 @@ impl<'a, T: Sample> Painter<'a, T> {
         predictions: &'a mut Predictions<T>,
         coefficients: &'a mut Coefficients,
         (edges, region): (&'a mut Edges, &'a mut Region),
-        is_above_known: bool,
     ) -> Self {
         Painter {
             drawing,
@@ -77,7 +76,7 @@ impl<'a, T: Sample> Painter<'a, T> {
             rows: 0..0,
             columns: 0..0,
             known: KnownParts::new(drawing.shifts(1), &drawing.header.size),
-            known_above: if is_above_known { usize::MAX } else { 0 },
+            known_above: 0,
         }
     }
 
