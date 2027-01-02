@@ -441,8 +441,12 @@ mod tests {
             let planes = planes(&image, &format);
             let planes: Vec<&[u16]> = planes.iter().map(Vec::as_slice).collect();
             let frame = Frame::new(5000, 1, 12, format.layout, format.color, &planes).unwrap();
-            let output =
-                super::super::Format { bit_depth: 8, upsampling: Upsampling::Nearest, threads: 1 };
+            let output = super::super::Format {
+                bit_depth: 8,
+                rgba: false,
+                upsampling: Upsampling::Nearest,
+                threads: 1,
+            };
             let raster: Raster<u8> = to_rgb(&frame, None, &format.color, &output).unwrap();
             assert!(raster.samples == samples, "matrix {matrix}");
         }

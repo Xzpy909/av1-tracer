@@ -63,6 +63,7 @@ pub fn read_info(file: &[u8]) -> Result<JpegInfo, DecodeError> {
 }
 
 /// Decodes the image of a JPEG file. It has 3 channels, or 1 if the file has no colors.
+/// [`Options::rgba`] can change that.
 ///
 /// Pictures for printing (CMYK), and those with arithmetic coding, more than 8 bits or without any
 /// loss are not supported.
@@ -103,7 +104,7 @@ pub fn decode_gain_map_with(
     options: &Options,
 ) -> Result<Option<GainMap>, DecodeError> {
     let Some(found) = gain_map::find(file)? else { return Ok(None) };
-    let options = &Options { upsampling: Upsampling::Bilinear, ..options.clone() };
+    let options = &Options { upsampling: Upsampling::Bilinear, rgba: false, ..options.clone() };
     let map = decode_image(found.file, &found.headers, options)?;
     let main = Headers::read(file)?;
     // The map lies on the image as it is stored.
@@ -133,9 +134,14 @@ fn decode_image(file: &[u8], headers: &Headers, options: &Options) -> Result<Ima
         return Err(DecodeError::TooLarge);
     }
     let coefficients = Coefficients::read(file, &frame)?;
-    let samples = pixels::draw(&coefficients, &frame, headers.has_rgb(&frame), options);
-    let channels = if frame.components.len() == 1 { 1 } else { 3 };
-    Ok(Image::srgb(frame.width as u32, frame.height as u32, channels, samples))
+    let mut samples = pixels::draw(&coefficients, &frame, headers.has_rgb(&frame), options);
+    let mut channels = if frame.components.len() == 1 { 1 } else { 3 };
+    if options.rgba {
+        let pixels = samples.chunks_exact(channels);
+        samples = pixels.flat_map(|p| [p[0], p[channels / 2], p[channels - 1], 255]).collect();
+        channels = 4;
+    }
+    Ok(Image::srgb(frame.width as u32, frame.height as u32, channels as u32, samples))
 }
 
 /// Turns an image as the Exif data says.

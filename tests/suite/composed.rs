@@ -151,9 +151,14 @@ fn check(items: &[Item], expected: Image, name: &str) {
     assert_eq!((info.bit_depth, info.has_alpha), (image.bit_depth, has_alpha), "{name}");
     assert_eq!((image.width, image.height), (expected.width, expected.height), "{name}");
     assert_eq!(image.channels, expected.channels, "{name}");
+    let mut options = Options::default();
+    options.rgba = true;
+    let rgba = avif::decode_with(&file, &options).unwrap();
+    assert_eq!((rgba.width, rgba.height, rgba.channels), (image.width, image.height, 4), "{name}");
     for (x, y) in (0..image.height).flat_map(|y| (0..image.width).map(move |x| (x, y))) {
         let (own, expected) = (pixel(&image, x, y), pixel(&expected, x, y));
         assert_eq!(own, expected, "{name}: column {x}, row {y}");
+        assert_eq!(pixel(&rgba, x, y), expected, "{name}: column {x}, row {y} as RGBA");
     }
 }
 
